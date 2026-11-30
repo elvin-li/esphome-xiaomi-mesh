@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM alpine:3.20
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -8,8 +8,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+# Use Alpine's prebuilt native py3-cryptography package across amd64, arm64, and armv7
+RUN apk add --no-cache python3 py3-cryptography
 
 COPY pyproject.toml README.md /app/
 COPY xiaomi_mesh /app/xiaomi_mesh
