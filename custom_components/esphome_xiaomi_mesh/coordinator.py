@@ -1,0 +1,275 @@
+"""Home Assistant Bluetooth Coordinator for Xiaomi BLE Mesh 1.0/2.0 & MiBeacon.
+
+Automatically leverages ALL of Home Assistant's configured ESPHome
+`bluetooth_proxy` devices and local Bluetooth adapters via HA's built-in
+`homeassistant.components.bluetooth` and `bleak_retry_connector` — no duplicate
+`:6053` connections or ESPHome encryption keys required!
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Callable
+
+from homeassistant.components import bluetooth
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, callback
+
+from ._mesh_crypto import (
+    GATT_PROXY_DATA_IN_UUID,
+    GATT_PROXY_DATA_OUT_UUID,
+    PROXY_MSG_NETWORK,
+    MeshDevice,
+    MeshEngine,
+    sar_encode,
+)
+from ._mibeacon import (
+    decode_mibeacon_eid,
+    decrypt_mibeacon,
+    parse_mibeacon,
+    parse_mibeacon_objects,
+)
+from .const import (
+    CONF_APP_KEY,
+    CONF_DEVICES,
+    CONF_IV_INDEX,
+    CONF_MIBEACON_DEVICES,
+    CONF_NET_KEY,
+    CONF_UNICAST_ADDRESS,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class XiaomiMeshCoordinator:
+    """Bridges HA Bluetooth (ESPHome proxies + local adapters) with `MeshEngine`."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        self.hass = hass
+        self.entry = entry
+        self.mesh = MeshEngine()
+        self._listeners: list[Callable[[], None]] = []
+        self._unsub_bt: Callable[[], None] | None = None
+        self._gatt_task: asyncio.Task | None = None
+        self._client = None
+        self._tx_lock = asyncio.Lock()
+        self._running = False
+
+        # Candidate 0x1828 proxy nodes: mac -> (ble_device, rssi, last_seen)
+        self._proxy_candidates: dict[str, tuple[object, int, float]] = {}
+        self.active_proxy_mac: str = ""
+        self.active_proxy_source: str = ""
+
+        # MiBeacon state: mac -> {key: value}
+        self._mibeacon_keys: dict[str, dict] = {}
+        self._mibeacon_last_cnt: dict[str, int] = {}
+        self.mibeacon_states: dict[str, dict[str, object]] = {}
+
+        self._load_config()
+
+    def _load_config(self) -> None:
+        data = {**self.entry.data, **self.entry.options}
+        nk = str(data.get(CONF_NET_KEY) or "").strip()
+        ak = str(data.get(CONF_APP_KEY) or "").strip()
+        if nk and ak:
+            self.mesh.configure(
+                net_key_hex=nk,
+                app_key_hex=ak,
+                iv_index=int(data.get(CONF_IV_INDEX, 0)),
+                unicast_address=int(data.get(CONF_UNICAST_ADDRESS, 1)),
+            )
+        for item in data.get(CONF_DEVICES, []):
+            if not isinstance(item, dict) or not item.get("pri_address"):
+                continue
+            pri = int(item["pri_address"])
+            did = str(item.get("did") or f"mesh_{pri:04x}")
+            self.mesh.register_device(
+                MeshDevice(
+                    did=did,
+                    name=str(item.get("name") or f"Xiaomi Mesh 0x{pri:04X}"),
+                    mac=str(item.get("mac") or "").upper(),
+                    pdid=int(item.get("pdid") or 0),
+                    model=str(item.get("model") or ""),
+                    pri_address=pri,
+                    ele_num=int(item.get("ele_num") or 1),
+                    mesh_type=int(item.get("mesh_type") or 0),
+                    category=str(item.get("category") or "switch"),
+                )
+            )
+        for mb in data.get(CONF_MIBEACON_DEVICES, []):
+            if isinstance(mb, dict) and mb.get("mac"):
+                mac = str(mb["mac"]).strip().upper()
+                self._mibeacon_keys[mac] = mb
+
+    @callback
+    def async_add_listener(self, update_callback: Callable[[], None]) -> Callable[[], None]:
+        self._listeners.append(update_callback)
+
+        def _remove() -> None:
+            if update_callback in self._listeners:
+                self._listeners.remove(update_callback)
+
+        return _remove
+
+    @callback
+    def _notify_listeners(self) -> None:
+        for cb in list(self._listeners):
+            try:
+                cb()
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Error notifying entity listener")
+
+    async def async_start(self) -> None:
+        self._running = True
+        self._unsub_bt = bluetooth.async_register_callback(
+            self.hass,
+            self._handle_bt_adv,
+            bluetooth.BluetoothCallbackMatcher(connectable=False),
+            bluetooth.BluetoothScanningMode.PASSIVE,
+        )
+        self._gatt_task = self.hass.async_create_background_task(
+            self._gatt_loop(),
+            name=f"esphome_xiaomi_mesh_gatt_{self.entry.entry_id}",
+        )
+
+    async def async_stop(self) -> None:
+        self._running = False
+        if self._unsub_bt is not None:
+            self._unsub_bt()
+            self._unsub_bt = None
+        if self._gatt_task is not None:
+            self._gatt_task.cancel()
+            try:
+                await self._gatt_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._gatt_task = None
+        if self._client is not None:
+            try:
+                await self._client.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+            self._client = None
+
+    @callback
+    def _handle_bt_adv(
+        self,
+        service_info: bluetooth.BluetoothServiceInfoBleak,
+        _change: bluetooth.BluetoothChange,
+    ) -> None:
+        mac = service_info.address.upper()
+        rssi = int(service_info.rssi or -75)
+        svc_data = service_info.service_data or {}
+
+        # 1. Check 0x1828 GATT Proxy Service Data
+        proxy_bytes = svc_data.get("00001828-0000-1000-8000-00805f9b34fb")
+        if proxy_bytes and self.mesh.keys_ready:
+            matched, _ = self.mesh.match_proxy_adv(bytes(proxy_bytes))
+            if matched:
+                self._proxy_candidates[mac] = (service_info.device, rssi, time.monotonic())
+
+        # 2. Check 0xFE95 Xiaomi MiBeacon Service Data
+        mb_bytes = svc_data.get("0000fe95-0000-1000-8000-00805f9b34fb")
+        if mb_bytes:
+            self._handle_mibeacon(mac, rssi, bytes(mb_bytes))
+
+    def _handle_mibeacon(self, mac: str, rssi: int, raw: bytes) -> None:
+        frame = parse_mibeacon(raw, rssi=rssi, fallback_mac=mac)
+        if frame is None or not frame.has_object:
+            return
+        meta = self._mibeacon_keys.get(frame.mac)
+        bkey = bytes.fromhex(meta["beaconkey"]) if (meta and meta.get("beaconkey")) else b""
+        if frame.is_encrypted and not bkey:
+            return
+        dec = decrypt_mibeacon(frame, bkey)
+        if dec is None:
+            return
+        plaintext, full_cnt = dec
+        if self._mibeacon_last_cnt.get(frame.mac) == full_cnt:
+            return
+        self._mibeacon_last_cnt[frame.mac] = full_cnt
+        bucket = self.mibeacon_states.setdefault(frame.mac, {})
+        changed = False
+        for obj in parse_mibeacon_objects(plaintext):
+            for key, val, _comp, _m in decode_mibeacon_eid(obj.eid, obj.edata):
+                bucket[key] = val
+                changed = True
+        if changed:
+            self._notify_listeners()
+
+    async def _gatt_loop(self) -> None:
+        from bleak import BleakClient
+        from bleak_retry_connector import establish_connection
+
+        while self._running:
+            await asyncio.sleep(2.0)
+            if not self.mesh.keys_ready:
+                continue
+            if self._client is not None and getattr(self._client, "is_connected", False):
+                continue
+
+            self.active_proxy_mac = ""
+            now = time.monotonic()
+            fresh = [
+                (mac, dev, rssi)
+                for mac, (dev, rssi, ts) in list(self._proxy_candidates.items())
+                if now - ts <= 60.0
+            ]
+            if not fresh:
+                continue
+            fresh.sort(key=lambda item: item[2], reverse=True)
+            mac, ble_dev, rssi = fresh[0]
+            try:
+                fresh_dev = bluetooth.async_ble_device_from_address(self.hass, mac, connectable=True) or ble_dev
+                client = await establish_connection(BleakClient, fresh_dev, f"xiaomi_mesh_{mac}")
+
+                def _on_notify(_sender, data: bytearray) -> None:
+                    self.hass.loop.call_soon_threadsafe(self._process_gatt_chunk, bytes(data))
+
+                await client.start_notify(GATT_PROXY_DATA_OUT_UUID, _on_notify)
+                mtu = int(getattr(client, "mtu_size", 23) or 23)
+                for chunk in self.mesh.build_proxy_set_filter_blacklist(mtu=mtu):
+                    await client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False)
+                self._client = client
+                self.active_proxy_mac = mac
+                _LOGGER.info("Connected to Xiaomi Mesh GATT Proxy %s (RSSI %d dBm, MTU %d)", mac, rssi, mtu)
+                self._notify_listeners()
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("Xiaomi Mesh GATT Proxy connect to %s failed: %s", mac, exc)
+                self._client = None
+                await asyncio.sleep(3.0)
+
+    @callback
+    def _process_gatt_chunk(self, data: bytes) -> None:
+        changed = False
+        now = time.monotonic()
+        for evt in self.mesh.ingest_proxy_chunk(data):
+            dev, props, _ev = self.mesh.resolve_decoded_event(evt, now)
+            if dev is not None and props:
+                changed = True
+        if changed:
+            self._notify_listeners()
+
+    async def async_set_property(self, did: str, siid: int, piid: int, value: object) -> bool:
+        """Send an encrypted SIG Mesh / Xiaomi 0x038F property write through HA's ESPHome proxy."""
+        pdus = self.mesh.build_set_property_pdus(did, siid, piid, value, ack=True)
+        if not pdus or self._client is None or not getattr(self._client, "is_connected", False):
+            return False
+        async with self._tx_lock:
+            try:
+                mtu = int(getattr(self._client, "mtu_size", 23) or 23)
+                for net_pdu in pdus:
+                    for chunk in sar_encode(PROXY_MSG_NETWORK, net_pdu, mtu=mtu):
+                        await self._client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False)
+                dev = self.mesh.devices_by_did.get(did)
+                if dev is not None:
+                    dev.last_values[(siid, piid)] = value
+                    self._notify_listeners()
+                return True
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("Failed writing Mesh GATT Proxy command: %s", exc)
+                self._client = None
+                return False

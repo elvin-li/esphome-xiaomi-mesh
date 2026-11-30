@@ -1,0 +1,60 @@
+# ESPHome Bluetooth Proxy + Optional 0x2B ADV-Bearer TX Component
+#
+# Use this ONLY if you have ZERO mains-powered Xiaomi Mesh devices (no 0x1828
+# GATT Proxy node) and need an ESP32 to directly broadcast raw SIG BLE Mesh
+# `AD Type 0x2B` Network PDUs to battery-powered / single-fire Mesh switches.
+#
+# It remains 100% compatible with standard Home Assistant `bluetooth_proxy`
+# and BTHome at the same time!
+
+substitutions:
+  name: xiaomi-mesh-adv-proxy
+  friendly_name: "Xiaomi Mesh ADV Proxy"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+  services:
+    - service: send_mesh_pdu
+      variables:
+        pdu_hex: string
+      then:
+        - lambda: |-
+            id(xiaomi_mesh_adv_tx).send_mesh_pdu_hex(pdu_hex);
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+external_components:
+  - source: github://elvin-li/esphome-xiaomi-mesh@main
+    path: esphome/components
+    components: [xiaomi_mesh_adv]
+
+esp32_ble_tracker:
+  scan_parameters:
+    active: true
+    interval: 1100ms
+    window: 1100ms
+
+bluetooth_proxy:
+  active: true
+
+xiaomi_mesh_adv:
+  id: xiaomi_mesh_adv_tx
+  tx_duration_ms: 80

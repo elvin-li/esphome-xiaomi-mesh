@@ -1,0 +1,514 @@
+"""Atomic 0600 configuration, key management, and Mesh/MiBeacon importer.
+
+Supports three clean ways to obtain Xiaomi BLE Mesh & MiBeacon keys:
+  1. Import from existing Xiaomi Hub / Xiaomi Gateway 3 / XiaomiHub JSON dump
+     (`primary_netkey`, `ctl_appkey`, `iv_index`, `devices`, `bindkeys`).
+  2. Manual paste of `NetKey` + `AppKey` + unicast addresses or MiBeacon `bindkey`s.
+  3. Zero-cloud standalone mode: generate a fresh local random `NetKey` + `AppKey`
+     (ideal for pure local Mesh networks with zero cloud dependency).
+
+Security invariants:
+  - Bounded `O_NOFOLLOW` JSON reads (`<= 256 KiB`).
+  - Atomic `0600` config persistence (`tempfile.mkstemp` + `fsync` + `os.replace`).
+  - Public API snapshots always redact `net_key`, `app_key`, `noise_psk`,
+    `beaconkey`, and MQTT `password` (`has_*` booleans instead of raw secrets).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import tempfile
+from pathlib import Path
+
+from .mesh_crypto import MeshDevice, generate_local_mesh_keys
+
+_MAX_CONFIG_BYTES = 256 * 1024
+_HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+_HEX24_OR_32_RE = re.compile(r"^[0-9a-fA-F]{24}$|^[0-9a-fA-F]{32}$")
+_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
+_VALID_CATEGORIES = frozenset({"switch", "plug", "light", "dimmer", "cct_light", "sensor", "curtain"})
+
+
+def default_config() -> dict:
+    return {
+        "proxies": [],
+        "local_ble": {
+            "enabled": False,
+            "adapter": "",
+        },
+        "mesh": {
+            "net_key": "",
+            "app_key": "",
+            "iv_index": 0,
+            "unicast_address": 1,
+            "seq": 1,
+            "devices": [],
+        },
+        "mibeacon": {
+            "devices": [],
+        },
+        "mqtt": {
+            "enabled": False,
+            "host": "",
+            "port": 1883,
+            "tls": False,
+            "username": "",
+            "password": "",
+            "discovery_prefix": "homeassistant",
+            "topic_prefix": "esphome_xiaomi_mesh",
+        },
+        "web": {
+            "host": "0.0.0.0",
+            "port": 18090,
+        },
+    }
+
+
+def _read_json_capped(path: Path, max_bytes: int = _MAX_CONFIG_BYTES) -> dict | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        raw = os.read(fd, max_bytes + 1)
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    if not raw or len(raw) > max_bytes:
+        return None
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _atomic_write_0600(path: Path, payload: dict) -> None:
+    if path.is_symlink():
+        raise OSError(f"refusing to write symlink: {path.name}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(data)
+            while view:
+                n = os.write(fd, view)
+                if n <= 0:
+                    raise OSError("short write")
+                view = view[n:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def normalize_mac(mac: str) -> str:
+    clean = re.sub(r"[^0-9A-Fa-f]", "", str(mac or "")).upper()
+    if len(clean) != 12:
+        return ""
+    return ":".join(clean[i : i + 2] for i in range(0, 12, 2))
+
+
+def parse_address(val: object) -> int:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s.startswith("0x"):
+            return int(s, 16)
+        return int(s, 10)
+    raise ValueError(f"invalid unicast address: {val!r}")
+
+
+def parse_import_bundle(payload: dict) -> dict:
+    """Parse XiaomiHub / Gateway3 / native JSON export into normalized mesh + mibeacon updates.
+
+    Accepts multiple community formats:
+      - Native: `{"net_key": "...", "app_key": "...", "iv_index": 0, "devices": [...]}`
+      - Xiaomi `_sync.ble_mesh_ctl_info`: `{"primary_netkey": {"key": "..."}, "ctl_appkey": {"key": "..."}, "iv_index": "00000000", "uni_address": 1}`
+      - Gateway3 / MiCloud bindkey list: `{"mibeacon": [{"mac": "...", "beaconkey": "...", "name": "..."}]}`
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("import payload must be a JSON object")
+
+    mesh_out: dict = {}
+    src_mesh = payload.get("mesh") if isinstance(payload.get("mesh"), dict) else payload
+
+    # Extract NetKey & AppKey (native or Xiaomi _sync.ble_mesh_ctl_info format)
+    nk = ""
+    ak = ""
+    if isinstance(src_mesh.get("primary_netkey"), dict):
+        nk = str(src_mesh["primary_netkey"].get("key") or "").strip()
+    elif isinstance(src_mesh.get("net_key"), str):
+        nk = src_mesh["net_key"].strip()
+    elif isinstance(src_mesh.get("netkey"), str):
+        nk = src_mesh["netkey"].strip()
+
+    if isinstance(src_mesh.get("ctl_appkey"), dict):
+        ak = str(src_mesh["ctl_appkey"].get("key") or "").strip()
+    elif isinstance(src_mesh.get("app_key"), str):
+        ak = src_mesh["app_key"].strip()
+    elif isinstance(src_mesh.get("appkey"), str):
+        ak = src_mesh["appkey"].strip()
+
+    if nk:
+        if not _HEX32_RE.fullmatch(nk):
+            raise ValueError("net_key must be 32 hex characters (16 bytes)")
+        mesh_out["net_key"] = nk.lower()
+    if ak:
+        if not _HEX32_RE.fullmatch(ak):
+            raise ValueError("app_key must be 32 hex characters (16 bytes)")
+        mesh_out["app_key"] = ak.lower()
+
+    if "iv_index" in src_mesh and src_mesh["iv_index"] is not None:
+        iv_raw = src_mesh["iv_index"]
+        if isinstance(iv_raw, str):
+            s = iv_raw.strip()
+            mesh_out["iv_index"] = int(s, 16) if (s.lower().startswith("0x") or len(s) == 8) else int(s)
+        elif isinstance(iv_raw, int) and not isinstance(iv_raw, bool):
+            mesh_out["iv_index"] = max(0, iv_raw)
+
+    for uni_key in ("unicast_address", "uni_address"):
+        if uni_key in src_mesh and src_mesh[uni_key] is not None:
+            uni = parse_address(src_mesh[uni_key])
+            if 1 <= uni <= 0x7FFF:
+                mesh_out["unicast_address"] = uni
+            break
+
+    # Extract Mesh devices
+    raw_devs = src_mesh.get("devices") if isinstance(src_mesh.get("devices"), list) else []
+    parsed_mesh_devs: list[dict] = []
+    for item in raw_devs:
+        if not isinstance(item, dict):
+            continue
+        addr_raw = item.get("pri_address", item.get("unicast_address", item.get("uni_address")))
+        if addr_raw is None:
+            continue
+        try:
+            pri = parse_address(addr_raw)
+        except ValueError:
+            continue
+        if not (1 <= pri <= 0x7FFF):
+            continue
+        did = str(item.get("did") or f"mesh_{pri:04x}").strip()
+        name = str(item.get("name") or f"Mesh 0x{pri:04X}").strip()[:64]
+        mac = normalize_mac(str(item.get("mac") or ""))
+        cat = str(item.get("category") or "switch").strip().lower()
+        if cat not in _VALID_CATEGORIES:
+            cat = "switch"
+        ele_num = int(item.get("ele_num") or 1)
+        ele_num = max(1, min(16, ele_num))
+        pdid = int(item.get("pdid") or 0)
+        parsed_mesh_devs.append(
+            {
+                "did": did,
+                "name": name,
+                "mac": mac,
+                "pdid": pdid,
+                "model": str(item.get("model") or "").strip()[:64],
+                "pri_address": pri,
+                "ele_num": ele_num,
+                "mesh_type": int(item.get("mesh_type") or 0),
+                "category": cat,
+            }
+        )
+    if parsed_mesh_devs:
+        mesh_out["devices"] = parsed_mesh_devs
+
+    # Extract MiBeacon devices / bindkeys
+    raw_mb = []
+    if isinstance(payload.get("mibeacon"), dict) and isinstance(payload["mibeacon"].get("devices"), list):
+        raw_mb = payload["mibeacon"]["devices"]
+    elif isinstance(payload.get("mibeacon"), list):
+        raw_mb = payload["mibeacon"]
+    elif isinstance(payload.get("bindkeys"), list):
+        raw_mb = payload["bindkeys"]
+
+    parsed_mb: list[dict] = []
+    for item in raw_mb:
+        if not isinstance(item, dict):
+            continue
+        mac = normalize_mac(str(item.get("mac") or ""))
+        if not mac:
+            continue
+        key = str(item.get("beaconkey") or item.get("bindkey") or item.get("key") or "").strip()
+        if key and not _HEX24_OR_32_RE.fullmatch(key):
+            raise ValueError(f"invalid beaconkey for {mac}: expected 24 or 32 hex chars")
+        parsed_mb.append(
+            {
+                "mac": mac,
+                "name": str(item.get("name") or f"MiBeacon {mac[-5:]}").strip()[:64],
+                "beaconkey": key.lower(),
+                "did": str(item.get("did") or f"ble_{mac.replace(':', '').lower()}").strip(),
+                "model": str(item.get("model") or "").strip()[:64],
+            }
+        )
+
+    out: dict = {}
+    if mesh_out:
+        out["mesh"] = mesh_out
+    if parsed_mb:
+        out["mibeacon"] = {"devices": parsed_mb}
+    return out
+
+
+class KeyStore:
+    """Manages persistent 0600 configuration & secrets for `esphome-xiaomi-mesh`."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.config: dict = default_config()
+        self.load()
+
+    def load(self) -> dict:
+        base = default_config()
+        raw = _read_json_capped(self.path)
+        if raw is not None:
+            for section in ("local_ble", "mesh", "mibeacon", "mqtt", "web"):
+                if isinstance(raw.get(section), dict):
+                    base[section].update(raw[section])
+            if isinstance(raw.get("proxies"), list):
+                base["proxies"] = raw["proxies"]
+        self.config = base
+        return self.config
+
+    def save(self) -> None:
+        _atomic_write_0600(self.path, self.config)
+
+    def generate_offline_mesh(self) -> dict:
+        keys = generate_local_mesh_keys()
+        self.config["mesh"]["net_key"] = keys["net_key"]
+        self.config["mesh"]["app_key"] = keys["app_key"]
+        self.config["mesh"]["iv_index"] = keys["iv_index"]
+        self.config["mesh"]["unicast_address"] = keys["unicast_address"]
+        self.config["mesh"]["seq"] = 1
+        self.save()
+        return keys
+
+    def import_bundle(self, payload: dict) -> dict:
+        parsed = parse_import_bundle(payload)
+        if "mesh" in parsed:
+            m = parsed["mesh"]
+            for k in ("net_key", "app_key", "iv_index", "unicast_address"):
+                if k in m:
+                    self.config["mesh"][k] = m[k]
+            if "devices" in m:
+                by_did = {d["did"]: d for d in self.config["mesh"].get("devices", []) if isinstance(d, dict) and d.get("did")}
+                for dev in m["devices"]:
+                    by_did[dev["did"]] = dev
+                self.config["mesh"]["devices"] = list(by_did.values())
+        if "mibeacon" in parsed:
+            by_mac = {
+                normalize_mac(d.get("mac", "")): d
+                for d in self.config["mibeacon"].get("devices", [])
+                if isinstance(d, dict) and normalize_mac(d.get("mac", ""))
+            }
+            for dev in parsed["mibeacon"]["devices"]:
+                by_mac[dev["mac"]] = dev
+            self.config["mibeacon"]["devices"] = list(by_mac.values())
+        self.save()
+        return parsed
+
+    def upsert_proxy(self, host: str, port: int = 6053, *, noise_psk: str = "", name: str = "", enabled: bool = True) -> dict:
+        h = host.strip()
+        if not h:
+            raise ValueError("proxy host cannot be empty")
+        p = int(port)
+        if not (1 <= p <= 65535):
+            raise ValueError("proxy port must be 1..65535")
+        proxies = [x for x in self.config.get("proxies", []) if isinstance(x, dict)]
+        existing = next((x for x in proxies if x.get("host") == h and int(x.get("port", 6053)) == p), None)
+        if existing is not None:
+            existing["name"] = name.strip() or existing.get("name", "")
+            existing["enabled"] = bool(enabled)
+            if noise_psk.strip():
+                existing["noise_psk"] = noise_psk.strip()
+            entry = existing
+        else:
+            entry = {
+                "host": h,
+                "port": p,
+                "noise_psk": noise_psk.strip(),
+                "name": name.strip() or f"{h}:{p}",
+                "enabled": bool(enabled),
+            }
+            proxies.append(entry)
+        self.config["proxies"] = proxies
+        self.save()
+        return entry
+
+    def remove_proxy(self, host: str, port: int = 6053) -> bool:
+        before = len(self.config.get("proxies", []))
+        self.config["proxies"] = [
+            x
+            for x in self.config.get("proxies", [])
+            if not (isinstance(x, dict) and x.get("host") == host.strip() and int(x.get("port", 6053)) == int(port))
+        ]
+        changed = len(self.config["proxies"]) != before
+        if changed:
+            self.save()
+        return changed
+
+    def upsert_mesh_device(self, dev: dict) -> dict:
+        pri = parse_address(dev.get("pri_address"))
+        if not (1 <= pri <= 0x7FFF):
+            raise ValueError("pri_address must be in 0x0001..0x7FFF")
+        did = str(dev.get("did") or f"mesh_{pri:04x}").strip()
+        cat = str(dev.get("category") or "switch").strip().lower()
+        if cat not in _VALID_CATEGORIES:
+            cat = "switch"
+        rec = {
+            "did": did,
+            "name": str(dev.get("name") or f"Mesh 0x{pri:04X}").strip()[:64],
+            "mac": normalize_mac(str(dev.get("mac") or "")),
+            "pdid": int(dev.get("pdid") or 0),
+            "model": str(dev.get("model") or "").strip()[:64],
+            "pri_address": pri,
+            "ele_num": max(1, min(16, int(dev.get("ele_num") or 1))),
+            "mesh_type": int(dev.get("mesh_type") or 0),
+            "category": cat,
+        }
+        devs = [d for d in self.config["mesh"].get("devices", []) if isinstance(d, dict) and d.get("did") != did]
+        devs.append(rec)
+        self.config["mesh"]["devices"] = devs
+        self.save()
+        return rec
+
+    def remove_mesh_device(self, did: str) -> bool:
+        before = len(self.config["mesh"].get("devices", []))
+        self.config["mesh"]["devices"] = [
+            d for d in self.config["mesh"].get("devices", []) if not (isinstance(d, dict) and d.get("did") == did)
+        ]
+        changed = len(self.config["mesh"]["devices"]) != before
+        if changed:
+            self.save()
+        return changed
+
+    def upsert_mibeacon_device(self, mac: str, *, name: str = "", beaconkey: str = "", model: str = "") -> dict:
+        norm = normalize_mac(mac)
+        if not norm:
+            raise ValueError("invalid MAC address")
+        key = beaconkey.strip().lower()
+        if key and not _HEX24_OR_32_RE.fullmatch(key):
+            raise ValueError("beaconkey must be 24 or 32 hex chars")
+        devs = [d for d in self.config["mibeacon"].get("devices", []) if isinstance(d, dict)]
+        existing = next((d for d in devs if normalize_mac(d.get("mac", "")) == norm), None)
+        if existing is not None:
+            if name.strip():
+                existing["name"] = name.strip()[:64]
+            if key:
+                existing["beaconkey"] = key
+            if model.strip():
+                existing["model"] = model.strip()[:64]
+            rec = existing
+        else:
+            rec = {
+                "mac": norm,
+                "did": f"ble_{norm.replace(':', '').lower()}",
+                "name": name.strip()[:64] or f"MiBeacon {norm[-5:]}",
+                "beaconkey": key,
+                "model": model.strip()[:64],
+            }
+            devs.append(rec)
+        self.config["mibeacon"]["devices"] = devs
+        self.save()
+        return rec
+
+    def mesh_devices(self) -> list[MeshDevice]:
+        out: list[MeshDevice] = []
+        for d in self.config["mesh"].get("devices", []):
+            if not isinstance(d, dict) or not d.get("did"):
+                continue
+            out.append(
+                MeshDevice(
+                    did=str(d["did"]),
+                    name=str(d.get("name") or d["did"]),
+                    mac=normalize_mac(str(d.get("mac") or "")),
+                    pdid=int(d.get("pdid") or 0),
+                    model=str(d.get("model") or ""),
+                    pri_address=int(d.get("pri_address") or 0),
+                    ele_num=int(d.get("ele_num") or 1),
+                    mesh_type=int(d.get("mesh_type") or 0),
+                    category=str(d.get("category") or "switch"),
+                )
+            )
+        return out
+
+    def mibeacon_keys_by_mac(self) -> dict[str, dict]:
+        out: dict[str, dict] = {}
+        for d in self.config["mibeacon"].get("devices", []):
+            if not isinstance(d, dict):
+                continue
+            mac = normalize_mac(str(d.get("mac") or ""))
+            if mac:
+                out[mac] = d
+        return out
+
+    def redacted_config(self) -> dict:
+        """Return safe UI/API view of config with all cryptographic secrets redacted."""
+        cfg = self.config
+        mesh = cfg["mesh"]
+        mqtt = cfg["mqtt"]
+        return {
+            "proxies": [
+                {
+                    "host": p.get("host", ""),
+                    "port": int(p.get("port", 6053)),
+                    "name": p.get("name", ""),
+                    "enabled": bool(p.get("enabled", True)),
+                    "has_noise_psk": bool(p.get("noise_psk")),
+                }
+                for p in cfg.get("proxies", [])
+                if isinstance(p, dict)
+            ],
+            "local_ble": dict(cfg.get("local_ble", {})),
+            "mesh": {
+                "has_net_key": bool(mesh.get("net_key")),
+                "has_app_key": bool(mesh.get("app_key")),
+                "iv_index": int(mesh.get("iv_index", 0)),
+                "unicast_address": int(mesh.get("unicast_address", 1)),
+                "devices": list(mesh.get("devices", [])),
+            },
+            "mibeacon": {
+                "devices": [
+                    {
+                        "mac": d.get("mac", ""),
+                        "did": d.get("did", ""),
+                        "name": d.get("name", ""),
+                        "model": d.get("model", ""),
+                        "has_beaconkey": bool(d.get("beaconkey")),
+                    }
+                    for d in cfg["mibeacon"].get("devices", [])
+                    if isinstance(d, dict)
+                ]
+            },
+            "mqtt": {
+                "enabled": bool(mqtt.get("enabled", False)),
+                "host": mqtt.get("host", ""),
+                "port": int(mqtt.get("port", 1883)),
+                "tls": bool(mqtt.get("tls", False)),
+                "username": mqtt.get("username", ""),
+                "has_password": bool(mqtt.get("password")),
+                "discovery_prefix": mqtt.get("discovery_prefix", "homeassistant"),
+                "topic_prefix": mqtt.get("topic_prefix", "esphome_xiaomi_mesh"),
+            },
+            "web": dict(cfg.get("web", {})),
+        }

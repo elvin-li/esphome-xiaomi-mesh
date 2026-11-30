@@ -1,0 +1,1377 @@
+"""SIG BLE Mesh 1.0 & Xiaomi Mesh 2.0 Cryptography, GATT Proxy & 0x2B ADV Engine.
+
+Implements standard Bluetooth SIG Mesh Profile v1.0.1 cryptography and Xiaomi
+Vendor Model (`0x038F`) MIoT-Spec encoding/decoding:
+
+  - Key derivation: `s1`, `k1`, `k2` (NID / EncryptionKey / PrivacyKey),
+    `k3` (NetworkID), `k4` (AID).
+  - Proxy advertisement matching: verifies `0x1828` Service Data Network ID
+    against `k3(NetKey)` (and Node Identity hash when available).
+  - Passive `AD Type 0x2B` (Mesh Message) Network PDU decryption & `AD Type 0x2A`
+    Secure Network Beacon IV-index tracking directly from raw BLE advertisements
+    forwarded by any ESPHome `bluetooth_proxy`.
+  - Active `AD Type 0x2B` Network PDU construction (for optional ESPHome
+    `xiaomi_mesh_adv` ADV-Bearer TX component).
+  - GATT Proxy (`0x1828` / `0x2ADD` / `0x2ADE`) SAR framing & reassembly,
+    encrypted Proxy Configuration Blacklist filter, and segmented/unsegmented
+    Lower Transport Access PDUs.
+  - SIG Mesh lighting/switch models: Generic OnOff (`0x8201`..`0x8204`),
+    Generic Level (`0x8205`..`0x8208`), Light Lightness (`0x824B`..`0x824E`),
+    Light CTL (`0x825D`..`0x8260`), Light CTL Temperature (`0x8261`..`0x8266`).
+  - Xiaomi `0x038F` Vendor Model MIoT-Spec (`0xC1`/`0xC3`/`0xC4`/`0xC5`/`0xC6`/
+    `0xC8`/`0xCA`/`0xCB`) with typed little-endian value encoding/decoding.
+"""
+from __future__ import annotations
+
+import math
+import os
+import re
+import struct
+from dataclasses import dataclass, field
+
+GATT_PROXY_SERVICE_UUID = "00001828-0000-1000-8000-00805f9b34fb"
+GATT_PROXY_DATA_IN_UUID = "00002add-0000-1000-8000-00805f9b34fb"
+GATT_PROXY_DATA_OUT_UUID = "00002ade-0000-1000-8000-00805f9b34fb"
+
+PROXY_MSG_NETWORK = 0x00
+PROXY_MSG_BEACON = 0x01
+PROXY_MSG_CONFIG = 0x02
+PROXY_MSG_PROV = 0x03
+
+PROXY_CFG_SET_FILTER_TYPE = 0x00
+PROXY_CFG_ADD_ADDRESSES = 0x01
+PROXY_CFG_REMOVE_ADDRESSES = 0x02
+PROXY_CFG_FILTER_STATUS = 0x03
+PROXY_FILTER_WHITELIST = 0x00
+PROXY_FILTER_BLACKLIST = 0x01
+
+# Xiaomi Vendor Model (Company ID 0x038F -> LE bytes 0x8F 0x03)
+XIAOMI_COMPANY_LE = b"\x8f\x03"
+OP_MIOT_GET = b"\xc1\x8f\x03"
+OP_MIOT_SET = b"\xc3\x8f\x03"
+OP_MIOT_SET_UNACK = b"\xc4\x8f\x03"
+OP_MIOT_STATUS = b"\xc5\x8f\x03"
+OP_MIOT_ACTION_ACK = b"\xc6\x8f\x03"
+OP_MIOT_EVENT = b"\xc8\x8f\x03"
+OP_MIOT_ACTION = b"\xca\x8f\x03"
+OP_MIOT_EVENT_IND = b"\xcb\x8f\x03"
+
+# Standard SIG Mesh 2-byte big-endian opcodes (Mesh 1.0 & Mesh 2.0)
+OP_GEN_ONOFF_GET = b"\x82\x01"
+OP_GEN_ONOFF_SET = b"\x82\x02"
+OP_GEN_ONOFF_SET_UNACK = b"\x82\x03"
+OP_GEN_ONOFF_STATUS = b"\x82\x04"
+
+OP_GEN_LEVEL_GET = b"\x82\x05"
+OP_GEN_LEVEL_SET = b"\x82\x06"
+OP_GEN_LEVEL_SET_UNACK = b"\x82\x07"
+OP_GEN_LEVEL_STATUS = b"\x82\x08"
+
+OP_LIGHTNESS_GET = b"\x82\x4b"
+OP_LIGHTNESS_SET = b"\x82\x4c"
+OP_LIGHTNESS_SET_UNACK = b"\x82\x4d"
+OP_LIGHTNESS_STATUS = b"\x82\x4e"
+
+OP_CTL_GET = b"\x82\x5d"
+OP_CTL_SET = b"\x82\x5e"
+OP_CTL_SET_UNACK = b"\x82\x5f"
+OP_CTL_STATUS = b"\x82\x60"
+
+OP_CTL_TEMP_GET = b"\x82\x61"
+OP_CTL_TEMP_SET = b"\x82\x64"
+OP_CTL_TEMP_SET_UNACK = b"\x82\x65"
+OP_CTL_TEMP_STATUS = b"\x82\x66"
+
+_MAX_SAR_BYTES = 1024
+_MAX_SEG_SESSIONS = 64
+_MAX_MESH_DEVS = 512
+_MAX_MESH_PRODS = 128
+_MAX_REPLAY_CACHE = 1024
+_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
+
+_CRYPTO_CACHE: tuple | None = None
+_CRYPTO_CHECKED = False
+
+
+def _crypto():
+    global _CRYPTO_CACHE, _CRYPTO_CHECKED
+    if not _CRYPTO_CHECKED:
+        _CRYPTO_CHECKED = True
+        try:
+            from cryptography.hazmat.primitives import cmac
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+            from cryptography.hazmat.primitives.ciphers.aead import AESCCM
+
+            _CRYPTO_CACHE = (cmac, Cipher, algorithms, modes, AESCCM)
+        except Exception:  # noqa: BLE001
+            _CRYPTO_CACHE = None
+    return _CRYPTO_CACHE
+
+
+def has_crypto() -> bool:
+    """Return True if `cryptography` AES primitives are available."""
+    return _crypto() is not None
+
+
+def aes_cmac(key: bytes, msg: bytes) -> bytes:
+    """Compute AES-128-CMAC."""
+    mod = _crypto()
+    if mod is None:
+        raise RuntimeError("cryptography package is required")
+    cmac_mod, _cipher, algorithms, _modes, _aesccm = mod
+    c = cmac_mod.CMAC(algorithms.AES(key))
+    c.update(msg)
+    return c.finalize()
+
+
+def aes_ecb(key: bytes, block16: bytes) -> bytes:
+    """Compute single-block AES-128-ECB encryption."""
+    mod = _crypto()
+    if mod is None:
+        raise RuntimeError("cryptography package is required")
+    _cmac, cipher_cls, algorithms, modes, _aesccm = mod
+    enc = cipher_cls(algorithms.AES(key), modes.ECB()).encryptor()
+    return enc.update(block16) + enc.finalize()
+
+
+def s1(m: bytes) -> bytes:
+    """SIG Mesh s1 salt generation function (Section 3.8.2.4)."""
+    return aes_cmac(b"\x00" * 16, m)
+
+
+def k1(n: bytes, salt: bytes, p: bytes) -> bytes:
+    """SIG Mesh k1 derivation function (Section 3.8.2.5)."""
+    t = aes_cmac(salt, n)
+    return aes_cmac(t, p)
+
+
+def k2(n: bytes, p: bytes = b"\x00") -> tuple[int, bytes, bytes]:
+    """Derive `(NID, EncryptionKey, PrivacyKey)` from 16-byte `NetKey` (Section 3.8.2.6)."""
+    salt = s1(b"smk2")
+    t = aes_cmac(salt, n)
+    t1 = aes_cmac(t, p + b"\x01")
+    t2 = aes_cmac(t, t1 + p + b"\x02")
+    t3 = aes_cmac(t, t2 + p + b"\x03")
+    return t1[15] & 0x7F, t2, t3
+
+
+def k3(n: bytes) -> bytes:
+    """Derive 8-byte `NetworkID` from 16-byte `NetKey` (Section 3.8.2.7)."""
+    salt = s1(b"smk3")
+    t = aes_cmac(salt, n)
+    return aes_cmac(t, b"id64\x01")[-8:]
+
+
+def k4(n: bytes) -> int:
+    """Derive 6-bit `AID` from 16-byte `AppKey` (Section 3.8.2.8)."""
+    salt = s1(b"smk4")
+    t = aes_cmac(salt, n)
+    return aes_cmac(t, b"id6\x01")[15] & 0x3F
+
+
+def derive_identity_key(net_key: bytes) -> bytes:
+    """Derive 16-byte `IdentityKey` for Node Identity matching (Section 3.8.6.3.2)."""
+    return k1(net_key, s1(b"nkik"), b"id128\x01")
+
+
+def derive_beacon_key(net_key: bytes) -> bytes:
+    """Derive 16-byte `BeaconKey` for Secure Network Beacon authentication (Section 3.8.6.3.1)."""
+    return k1(net_key, s1(b"nkbk"), b"id128\x01")
+
+
+def match_proxy_service_data(
+    service_data: bytes,
+    network_id: bytes,
+    *,
+    identity_key: bytes = b"",
+    known_addresses: set[int] | None = None,
+) -> tuple[bool, int | None]:
+    """Check if `0x1828` GATT Proxy Service Data belongs to our Mesh network.
+
+    Returns `(matched, matched_unicast_addr_or_None)`.
+    Supports Identification Type `0x00` (Network ID) and `0x01` (Node Identity).
+    """
+    if not service_data or len(network_id) != 8:
+        return False, None
+    id_type = service_data[0]
+    if id_type == 0x00 and len(service_data) >= 9:
+        return service_data[1:9] == network_id, None
+    if id_type == 0x01 and len(service_data) >= 17 and len(identity_key) == 16 and known_addresses:
+        adv_hash = service_data[1:9]
+        adv_rand = service_data[9:17]
+        for addr in known_addresses:
+            plain = b"\x00" * 6 + adv_rand + struct.pack(">H", addr & 0xFFFF)
+            calc = aes_ecb(identity_key, plain)[8:16]
+            if calc == adv_hash:
+                return True, addr
+    return False, None
+
+
+def verify_secure_network_beacon(beacon: bytes, network_id: bytes, beacon_key: bytes) -> dict | None:
+    """Verify a 22-byte Secure Network Beacon (`0x01 | flags | net_id[8] | iv_index[4] | auth[8]`)."""
+    if len(beacon) < 22 or beacon[0] != 0x01:
+        return None
+    if beacon[2:10] != network_id:
+        return None
+    body = beacon[1:14]
+    auth = beacon[14:22]
+    if len(beacon_key) == 16:
+        calc = aes_cmac(beacon_key, body)[:8]
+        if calc != auth:
+            return None
+    flags = beacon[1]
+    iv_index = struct.unpack(">I", beacon[10:14])[0]
+    return {
+        "flags": flags,
+        "key_refresh": bool(flags & 0x01),
+        "iv_update": bool(flags & 0x02),
+        "iv_index": iv_index,
+    }
+
+
+def sar_encode(msg_type: int, payload: bytes, mtu: int = 23) -> list[bytes]:
+    """Encode a Proxy PDU into one or more GATT Proxy SAR chunks (Section 6.3.1)."""
+    max_chunk = max(4, mtu - 3)
+    body_max = max_chunk - 1
+    mtype = msg_type & 0x3F
+    if len(payload) <= body_max:
+        return [bytes([(0b00 << 6) | mtype]) + payload]
+    chunks: list[bytes] = []
+    pos = 0
+    total = len(payload)
+    while pos < total:
+        end = min(total, pos + body_max)
+        if pos == 0:
+            sar = 0b01
+        elif end >= total:
+            sar = 0b11
+        else:
+            sar = 0b10
+        chunks.append(bytes([(sar << 6) | mtype]) + payload[pos:end])
+        pos = end
+    return chunks
+
+
+class ProxySarAssembler:
+    """Reassemble incoming `0x2ADE` GATT Proxy SAR notifications."""
+
+    def __init__(self) -> None:
+        self._msg_type: int | None = None
+        self._buf = bytearray()
+
+    def reset(self) -> None:
+        self._msg_type = None
+        self._buf.clear()
+
+    def feed(self, chunk: bytes) -> tuple[int, bytes] | None:
+        if not chunk:
+            return None
+        sar = (chunk[0] >> 6) & 0x03
+        mtype = chunk[0] & 0x3F
+        body = chunk[1:]
+        if sar == 0b00:
+            self.reset()
+            return mtype, body
+        if sar == 0b01:
+            self._msg_type = mtype
+            self._buf = bytearray(body)
+            return None
+        if self._msg_type != mtype:
+            self.reset()
+            return None
+        if len(self._buf) + len(body) > _MAX_SAR_BYTES:
+            self.reset()
+            return None
+        self._buf.extend(body)
+        if sar == 0b11:
+            out = (mtype, bytes(self._buf))
+            self.reset()
+            return out
+        return None
+
+
+def _pack_u24(val: int) -> bytes:
+    return bytes([(val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF])
+
+
+def _unpack_u24(raw: bytes) -> int:
+    return (raw[0] << 16) | (raw[1] << 8) | raw[2]
+
+
+def encrypt_network_pdu(
+    *,
+    nid: int,
+    enc_key: bytes,
+    priv_key: bytes,
+    iv_index: int,
+    ctl: bool,
+    ttl: int,
+    seq: int,
+    src: int,
+    dst: int,
+    transport_pdu: bytes,
+    is_proxy_config: bool = False,
+) -> bytes:
+    """Encrypt & obfuscate a SIG Mesh Network PDU or Proxy Configuration PDU."""
+    mod = _crypto()
+    if mod is None:
+        raise RuntimeError("cryptography package is required")
+    aesccm = mod[4]
+
+    ctl_ttl = ((1 if ctl else 0) << 7) | (ttl & 0x7F)
+    seq_b = _pack_u24(seq & 0xFFFFFF)
+    src_b = struct.pack(">H", src & 0xFFFF)
+    dst_b = struct.pack(">H", dst & 0xFFFF)
+    iv_b = struct.pack(">I", iv_index & 0xFFFFFFFF)
+
+    if is_proxy_config:
+        nonce = b"\x03\x00" + seq_b + src_b + b"\x00\x00" + iv_b
+        tag_len = 8
+    else:
+        nonce = bytes([0x00, ctl_ttl]) + seq_b + src_b + b"\x00\x00" + iv_b
+        tag_len = 8 if ctl else 4
+
+    enc_payload = aesccm(enc_key, tag_length=tag_len).encrypt(nonce, dst_b + transport_pdu, b"")
+    priv_rand = enc_payload[:7].ljust(7, b"\x00")
+    pec = aes_ecb(priv_key, b"\x00\x00\x00\x00\x00" + iv_b + priv_rand)
+    hdr6 = bytes([ctl_ttl]) + seq_b + src_b
+    obf6 = bytes(a ^ b for a, b in zip(hdr6, pec[:6]))
+    ivi_nid = ((iv_index & 1) << 7) | (nid & 0x7F)
+    return bytes([ivi_nid]) + obf6 + enc_payload
+
+
+@dataclass(frozen=True)
+class DecryptedNetworkPdu:
+    iv_index: int
+    nid: int
+    ctl: bool
+    ttl: int
+    seq: int
+    src: int
+    dst: int
+    transport_pdu: bytes
+
+
+def decrypt_network_pdu(
+    pdu: bytes,
+    *,
+    nid: int,
+    enc_key: bytes,
+    priv_key: bytes,
+    iv_index: int,
+    is_proxy_config: bool = False,
+) -> DecryptedNetworkPdu | None:
+    """De-obfuscate & decrypt a SIG Mesh Network or Proxy Configuration PDU."""
+    mod = _crypto()
+    if mod is None or len(pdu) < 14:
+        return None
+    aesccm = mod[4]
+    ivi = (pdu[0] >> 7) & 0x01
+    pdu_nid = pdu[0] & 0x7F
+    if pdu_nid != (nid & 0x7F):
+        return None
+
+    # SIG Mesh Profile 3.4.6.3: IVI matches current IV Index or IV Index - 1
+    eff_iv = iv_index if (iv_index & 1) == ivi else max(0, iv_index - 1)
+    iv_b = struct.pack(">I", eff_iv & 0xFFFFFFFF)
+    obf6 = pdu[1:7]
+    enc_payload = pdu[7:]
+    if len(enc_payload) < 7:
+        return None
+    pec = aes_ecb(priv_key, b"\x00\x00\x00\x00\x00" + iv_b + enc_payload[:7])
+    hdr6 = bytes(a ^ b for a, b in zip(obf6, pec[:6]))
+    ctl_ttl = hdr6[0]
+    ctl = bool(ctl_ttl & 0x80)
+    ttl = ctl_ttl & 0x7F
+    seq_b = hdr6[1:4]
+    src_b = hdr6[4:6]
+    seq = _unpack_u24(seq_b)
+    src = struct.unpack(">H", src_b)[0]
+
+    if is_proxy_config:
+        nonce = b"\x03\x00" + seq_b + src_b + b"\x00\x00" + iv_b
+        tag_len = 8
+    else:
+        nonce = bytes([0x00, ctl_ttl]) + seq_b + src_b + b"\x00\x00" + iv_b
+        tag_len = 8 if ctl else 4
+    if len(enc_payload) < 2 + tag_len:
+        return None
+    try:
+        plain = aesccm(enc_key, tag_length=tag_len).decrypt(nonce, enc_payload, b"")
+    except Exception:  # noqa: BLE001
+        return None
+    dst = struct.unpack(">H", plain[:2])[0]
+    return DecryptedNetworkPdu(
+        iv_index=eff_iv,
+        nid=pdu_nid,
+        ctl=ctl,
+        ttl=ttl,
+        seq=seq,
+        src=src,
+        dst=dst,
+        transport_pdu=plain[2:],
+    )
+
+
+def encrypt_access_payload(
+    *,
+    app_key: bytes,
+    iv_index: int,
+    seq: int,
+    src: int,
+    dst: int,
+    access_payload: bytes,
+    aszmic: int = 0,
+    is_dev_key: bool = False,
+) -> bytes:
+    """Encrypt Upper Transport Access payload with `AppKey` (0x01) or `DevKey` (0x02)."""
+    mod = _crypto()
+    if mod is None:
+        raise RuntimeError("cryptography package is required")
+    aesccm = mod[4]
+    nonce_type = 0x02 if is_dev_key else 0x01
+    nonce = (
+        bytes([nonce_type, (aszmic & 1) << 7])
+        + _pack_u24(seq & 0xFFFFFF)
+        + struct.pack(">HHI", src & 0xFFFF, dst & 0xFFFF, iv_index & 0xFFFFFFFF)
+    )
+    return aesccm(app_key, tag_length=8 if aszmic else 4).encrypt(nonce, access_payload, b"")
+
+
+def decrypt_access_payload(
+    *,
+    app_key: bytes,
+    iv_index: int,
+    seq: int,
+    src: int,
+    dst: int,
+    enc_access: bytes,
+    aszmic: int = 0,
+    is_dev_key: bool = False,
+) -> bytes | None:
+    """Decrypt Upper Transport Access payload with `AppKey` (0x01) or `DevKey` (0x02)."""
+    mod = _crypto()
+    tag_len = 8 if aszmic else 4
+    if mod is None or len(enc_access) < tag_len + 1:
+        return None
+    aesccm = mod[4]
+    nonce_type = 0x02 if is_dev_key else 0x01
+    nonce = (
+        bytes([nonce_type, (aszmic & 1) << 7])
+        + _pack_u24(seq & 0xFFFFFF)
+        + struct.pack(">HHI", src & 0xFFFF, dst & 0xFFFF, iv_index & 0xFFFFFFFF)
+    )
+    try:
+        return aesccm(app_key, tag_length=tag_len).decrypt(nonce, enc_access, b"")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+@dataclass(frozen=True)
+class MeshSpecRule:
+    """One MIoT-Spec <-> Mesh opcode mapping rule."""
+
+    siid: int
+    piid: int
+    fmt: str  # bool, uint8, int8, uint16, int16, uint32, int32, float, string, hex
+    index: int = 0  # element offset from pri_address
+    notify: str = "C5"  # uppercase hex: 8204, 824E, 8260, 8266, 8208, C5
+    name: str = ""
+
+
+@dataclass
+class MeshDevice:
+    """Known Xiaomi BLE Mesh 1.0 / 2.0 device."""
+
+    did: str
+    name: str = ""
+    mac: str = ""
+    pdid: int = 0
+    model: str = ""
+    pri_address: int = 0
+    ele_num: int = 1
+    mesh_type: int = 0  # 0 = Mesh 1.0, 1 = Mesh 2.0
+    category: str = "switch"  # light | switch | dimmer | cct_light | sensor | plug | curtain
+    last_rssi: int = -75
+    last_seen: float = 0.0
+    last_values: dict[tuple[int, int], object] = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return {
+            "did": self.did,
+            "name": self.name,
+            "mac": self.mac,
+            "pdid": self.pdid,
+            "model": self.model,
+            "pri_address": self.pri_address,
+            "ele_num": self.ele_num,
+            "mesh_type": self.mesh_type,
+            "category": self.category,
+            "last_rssi": self.last_rssi,
+            "last_seen": self.last_seen,
+            "values": {f"{s}:{p}": v for (s, p), v in self.last_values.items()},
+        }
+
+
+# Built-in default rules by device category so users don't need cloud format tables
+CATEGORY_DEFAULT_RULES: dict[str, list[MeshSpecRule]] = {
+    "switch": [
+        MeshSpecRule(siid=2, piid=1, fmt="bool", index=0, notify="8204", name="on"),
+    ],
+    "plug": [
+        MeshSpecRule(siid=2, piid=1, fmt="bool", index=0, notify="8204", name="on"),
+    ],
+    "light": [
+        MeshSpecRule(siid=2, piid=1, fmt="bool", index=0, notify="8204", name="on"),
+        MeshSpecRule(siid=2, piid=2, fmt="uint8", index=0, notify="824E", name="brightness"),
+    ],
+    "dimmer": [
+        MeshSpecRule(siid=2, piid=1, fmt="bool", index=0, notify="8204", name="on"),
+        MeshSpecRule(siid=2, piid=2, fmt="uint8", index=0, notify="824E", name="brightness"),
+    ],
+    "cct_light": [
+        MeshSpecRule(siid=2, piid=1, fmt="bool", index=0, notify="8204", name="on"),
+        MeshSpecRule(siid=2, piid=2, fmt="uint8", index=0, notify="824E", name="brightness"),
+        MeshSpecRule(siid=2, piid=3, fmt="uint16", index=0, notify="8266", name="color_temperature"),
+    ],
+}
+
+
+def encode_miot_value(fmt: str, value: object) -> bytes | None:
+    """Encode a Python/JSON MIoT-Spec property value to Xiaomi little-endian wire bytes."""
+    f = (fmt or "").strip().lower()
+    if not f:
+        if isinstance(value, bool):
+            f = "bool"
+        elif isinstance(value, int):
+            f = "uint8" if 0 <= value <= 255 else ("uint16" if 0 <= value <= 65535 else "int32")
+        elif isinstance(value, float):
+            f = "float"
+        elif isinstance(value, str):
+            f = "string"
+    try:
+        if f == "bool":
+            return b"\x01" if bool(value) else b"\x00"
+        if f == "uint8":
+            return struct.pack("<B", max(0, min(255, int(value))))  # type: ignore[arg-type]
+        if f == "int8":
+            return struct.pack("<b", max(-128, min(127, int(value))))  # type: ignore[arg-type]
+        if f == "uint16":
+            return struct.pack("<H", max(0, min(65535, int(value))))  # type: ignore[arg-type]
+        if f == "int16":
+            return struct.pack("<h", max(-32768, min(32767, int(value))))  # type: ignore[arg-type]
+        if f == "uint32":
+            return struct.pack("<I", max(0, min(0xFFFFFFFF, int(value))))  # type: ignore[arg-type]
+        if f == "int32":
+            return struct.pack("<i", max(-0x80000000, min(0x7FFFFFFF, int(value))))  # type: ignore[arg-type]
+        if f == "float":
+            fv = float(value)  # type: ignore[arg-type]
+            if not math.isfinite(fv):
+                return None
+            return struct.pack("<f", fv)
+        if f == "string":
+            return str(value).encode("utf-8")[:64]
+        if f == "hex":
+            return bytes.fromhex(str(value).strip())[:64]
+    except (TypeError, ValueError, struct.error):
+        return None
+    return None
+
+
+def decode_miot_value(fmt: str, raw: bytes) -> object | None:
+    """Decode little-endian Xiaomi MIoT wire bytes into a typed Python value."""
+    f = (fmt or "").strip().lower()
+    if not raw:
+        return None
+    try:
+        if f == "bool":
+            return bool(raw[0] != 0)
+        if f == "uint8" and len(raw) >= 1:
+            return struct.unpack_from("<B", raw, 0)[0]
+        if f == "int8" and len(raw) >= 1:
+            return struct.unpack_from("<b", raw, 0)[0]
+        if f == "uint16" and len(raw) >= 2:
+            return struct.unpack_from("<H", raw, 0)[0]
+        if f == "int16" and len(raw) >= 2:
+            return struct.unpack_from("<h", raw, 0)[0]
+        if f == "uint32" and len(raw) >= 4:
+            return struct.unpack_from("<I", raw, 0)[0]
+        if f == "int32" and len(raw) >= 4:
+            return struct.unpack_from("<i", raw, 0)[0]
+        if f == "float" and len(raw) >= 4:
+            fv = struct.unpack_from("<f", raw, 0)[0]
+            return round(fv, 4) if math.isfinite(fv) else None
+        if f == "string":
+            return raw.decode("utf-8", errors="replace").rstrip("\x00")
+        if f == "hex":
+            return raw.hex()
+    except struct.error:
+        return None
+    if len(raw) == 1:
+        return raw[0]
+    if len(raw) == 2:
+        return struct.unpack("<H", raw)[0]
+    if len(raw) == 4:
+        return struct.unpack("<I", raw)[0]
+    return raw.hex()
+
+
+def _pct_to_lightness(val: int, fmt: str) -> int:
+    if fmt in ("uint8", ""):
+        pct = max(0, min(100, val))
+        return 0 if pct == 0 else max(1, min(65535, int(round(pct * 65535 / 100))))
+    return max(0, min(65535, val))
+
+
+def _lightness_to_spec(raw_u16: int, fmt: str) -> int:
+    if fmt in ("uint8", ""):
+        return 0 if raw_u16 == 0 else max(1, min(100, int(round(raw_u16 * 100 / 65535))))
+    return raw_u16
+
+
+def encode_miot_get_property(siid: int, piid: int) -> bytes:
+    return OP_MIOT_GET + bytes([siid & 0xFF, piid & 0xFF])
+
+
+def encode_miot_set_property(
+    siid: int,
+    piid: int,
+    value: bytes,
+    *,
+    ack: bool = True,
+    tid: int | None = None,
+) -> bytes:
+    op = OP_MIOT_SET if ack else OP_MIOT_SET_UNACK
+    tail = bytes([tid & 0xFF]) if tid is not None else b""
+    return op + bytes([siid & 0xFF, piid & 0xFF]) + value + tail
+
+
+def encode_miot_action(siid: int, aiid: int, tid: int, in_bytes: bytes = b"") -> bytes:
+    return OP_MIOT_ACTION + bytes([siid & 0xFF, aiid & 0xFF]) + in_bytes + bytes([tid & 0xFF])
+
+
+def encode_property_get(rule: MeshSpecRule | None, siid: int, piid: int) -> bytes:
+    notify = rule.notify.upper() if rule is not None else "C5"
+    if notify == "8204":
+        return OP_GEN_ONOFF_GET
+    if notify == "8208":
+        return OP_GEN_LEVEL_GET
+    if notify == "824E":
+        return OP_LIGHTNESS_GET
+    if notify == "8260":
+        return OP_CTL_GET
+    if notify == "8266":
+        return OP_CTL_TEMP_GET
+    return encode_miot_get_property(siid, piid)
+
+
+def encode_property_set(
+    rule: MeshSpecRule | None,
+    siid: int,
+    piid: int,
+    value: object,
+    tid: int,
+    *,
+    ack: bool = True,
+) -> bytes | None:
+    notify = rule.notify.upper() if rule is not None else "C5"
+    fmt = rule.fmt if rule is not None else ""
+    t = tid & 0xFF
+    try:
+        if notify == "8204":
+            op = OP_GEN_ONOFF_SET if ack else OP_GEN_ONOFF_SET_UNACK
+            return op + bytes([1 if bool(value) else 0, t])
+        if notify == "8208":
+            op = OP_GEN_LEVEL_SET if ack else OP_GEN_LEVEL_SET_UNACK
+            lvl = max(-32768, min(32767, int(value)))  # type: ignore[arg-type]
+            return op + struct.pack("<hB", lvl, t)
+        if notify == "824E":
+            op = OP_LIGHTNESS_SET if ack else OP_LIGHTNESS_SET_UNACK
+            u16 = _pct_to_lightness(int(value), fmt)  # type: ignore[arg-type]
+            return op + struct.pack("<HB", u16, t)
+        if notify == "8266":
+            op = OP_CTL_TEMP_SET if ack else OP_CTL_TEMP_SET_UNACK
+            kelvin = max(800, min(20000, int(value)))  # type: ignore[arg-type]
+            return op + struct.pack("<HhB", kelvin, 0, t)
+        if notify == "8260":
+            op = OP_CTL_SET if ack else OP_CTL_SET_UNACK
+            kelvin = max(800, min(20000, int(value)))  # type: ignore[arg-type]
+            return op + struct.pack("<HHhB", 0xFFFF, kelvin, 0, t)
+    except (TypeError, ValueError, struct.error):
+        return None
+
+    val_bytes = encode_miot_value(fmt, value)
+    if val_bytes is None:
+        return None
+    return encode_miot_set_property(siid, piid, val_bytes, ack=ack, tid=t)
+
+
+def decode_access_message(src: int, dst: int, access: bytes) -> dict | None:
+    """Decode Xiaomi `0x038F` MIoT Spec or standard SIG Mesh status messages."""
+    if not access:
+        return None
+    b0 = access[0]
+    if (b0 & 0xC0) == 0xC0 and len(access) >= 3:
+        op3 = access[:3]
+        params = access[3:]
+        if op3[1:3] == XIAOMI_COMPANY_LE:
+            if op3 == OP_MIOT_STATUS and len(params) >= 2:
+                return {
+                    "kind": "miot_status",
+                    "notify": "C5",
+                    "src": src,
+                    "dst": dst,
+                    "siid": params[0],
+                    "piid": params[1],
+                    "data_hex": params[2:].hex(),
+                }
+            if op3 in (OP_MIOT_EVENT, OP_MIOT_EVENT_IND) and len(params) >= 2:
+                return {
+                    "kind": "miot_event",
+                    "notify": f"{op3[0]:02X}",
+                    "src": src,
+                    "dst": dst,
+                    "siid": params[0],
+                    "eiid": params[1],
+                    "data_hex": params[2:].hex(),
+                }
+            if op3 == OP_MIOT_ACTION_ACK and len(params) >= 2:
+                return {
+                    "kind": "miot_action_ack",
+                    "notify": "C6",
+                    "src": src,
+                    "dst": dst,
+                    "siid": params[0],
+                    "aiid": params[1],
+                    "data_hex": params[2:].hex(),
+                }
+            return {
+                "kind": "miot_vendor",
+                "src": src,
+                "dst": dst,
+                "opcode": op3.hex(),
+                "data_hex": params.hex(),
+            }
+    if (b0 & 0xC0) == 0x80 and len(access) >= 2:
+        op2 = access[:2]
+        params = access[2:]
+        if op2 == OP_GEN_ONOFF_STATUS and len(params) >= 1:
+            return {
+                "kind": "gen_onoff_status",
+                "notify": "8204",
+                "src": src,
+                "dst": dst,
+                "present_onoff": int(params[0] != 0),
+            }
+        if op2 == OP_GEN_LEVEL_STATUS and len(params) >= 2:
+            return {
+                "kind": "gen_level_status",
+                "notify": "8208",
+                "src": src,
+                "dst": dst,
+                "present_level": struct.unpack_from("<h", params, 0)[0],
+            }
+        if op2 == OP_LIGHTNESS_STATUS and len(params) >= 2:
+            return {
+                "kind": "lightness_status",
+                "notify": "824E",
+                "src": src,
+                "dst": dst,
+                "present_lightness": struct.unpack_from("<H", params, 0)[0],
+            }
+        if op2 == OP_CTL_STATUS and len(params) >= 4:
+            lightness, temp = struct.unpack_from("<HH", params, 0)
+            return {
+                "kind": "ctl_status",
+                "notify": "8260",
+                "src": src,
+                "dst": dst,
+                "present_lightness": lightness,
+                "present_temperature": temp,
+            }
+        if op2 == OP_CTL_TEMP_STATUS and len(params) >= 2:
+            return {
+                "kind": "ctl_temp_status",
+                "notify": "8266",
+                "src": src,
+                "dst": dst,
+                "present_temperature": struct.unpack_from("<H", params, 0)[0],
+            }
+        return {
+            "kind": "sig_2b",
+            "src": src,
+            "dst": dst,
+            "opcode": op2.hex(),
+            "data_hex": params.hex(),
+        }
+    return {
+        "kind": "sig_1b",
+        "src": src,
+        "dst": dst,
+        "opcode": f"{b0:02x}",
+        "data_hex": access[1:].hex(),
+    }
+
+
+def generate_local_mesh_keys() -> dict:
+    """Generate fresh cryptographically random local NetKey + AppKey for zero-cloud mode."""
+    return {
+        "net_key": os.urandom(16).hex(),
+        "app_key": os.urandom(16).hex(),
+        "iv_index": 0,
+        "unicast_address": 0x0001,
+    }
+
+
+@dataclass
+class _SegBuffer:
+    src: int
+    dst: int
+    iv_index: int
+    seq_auth: int
+    aid: int
+    szmic: int
+    seg_n: int
+    parts: dict[int, bytes] = field(default_factory=dict)
+
+
+class MeshEngine:
+    """Unified SIG BLE Mesh 1.0 / Xiaomi Mesh 2.0 cryptographic & state engine.
+
+    Handles BOTH:
+      1. GATT Proxy (`0x1828` / `0x2ADD` / `0x2ADE`) SAR bidirectional PDUs.
+      2. Passive `AD Type 0x2B` (Mesh Message) & `AD Type 0x2A` (Secure Network
+         Beacon) broadcasts forwarded from any number of ESPHome BLE proxies,
+         with `(src, iv_index, seq)` replay deduplication across proxies.
+      3. Active `AD Type 0x2B` Network PDU encoding for optional ESPHome ADV-TX.
+    """
+
+    def __init__(self) -> None:
+        self.clear()
+
+    def clear(self) -> None:
+        self.keys_ready: bool = False
+        self.net_key: bytes = b""
+        self.app_key: bytes = b""
+        self.nid: int = 0
+        self.enc_key: bytes = b""
+        self.priv_key: bytes = b""
+        self.network_id: bytes = b""
+        self.identity_key: bytes = b""
+        self.beacon_key: bytes = b""
+        self.aid: int = 0
+        self.iv_index: int = 0
+        self.unicast_address: int = 0x0001
+        self.seq: int = 1
+        self._tid: int = 1
+        self.rx_pdus: int = 0
+        self.rx_adv_pdus: int = 0
+        self.tx_pdus: int = 0
+        self.last_error: str = ""
+        self._sar = ProxySarAssembler()
+        self._segs: dict[tuple[int, int], _SegBuffer] = {}
+        self._replay: dict[int, tuple[int, int]] = {}  # src -> (iv_index, max_seq)
+        self.devices_by_did: dict[str, MeshDevice] = {}
+        self.devices_by_mac: dict[str, MeshDevice] = {}
+        self.addr_to_dev: dict[int, tuple[MeshDevice, int]] = {}
+        self.rules_by_pdid: dict[int, dict[tuple[int, int], MeshSpecRule]] = {}
+        self.rules_by_notify: dict[tuple[int, int, str], MeshSpecRule] = {}
+
+    def configure(
+        self,
+        *,
+        net_key_hex: str,
+        app_key_hex: str,
+        iv_index: int = 0,
+        unicast_address: int = 0x0001,
+        seq: int = 1,
+    ) -> bool:
+        """Load 16-byte `NetKey` & `AppKey` and derive all SIG Mesh subkeys."""
+        if not has_crypto():
+            self.last_error = "cryptography package unavailable"
+            return False
+        try:
+            nk = bytes.fromhex(net_key_hex.strip())
+            ak = bytes.fromhex(app_key_hex.strip())
+        except ValueError:
+            self.last_error = "malformed hex key"
+            return False
+        if len(nk) != 16 or len(ak) != 16:
+            self.last_error = "NetKey and AppKey must each be 16 bytes (32 hex chars)"
+            return False
+        if not (1 <= unicast_address <= 0x7FFF):
+            self.last_error = "unicast_address must be in 0x0001..0x7FFF"
+            return False
+
+        nid, enc_k, priv_k = k2(nk, b"\x00")
+        self.net_key = nk
+        self.app_key = ak
+        self.nid = nid
+        self.enc_key = enc_k
+        self.priv_key = priv_k
+        self.network_id = k3(nk)
+        self.identity_key = derive_identity_key(nk)
+        self.beacon_key = derive_beacon_key(nk)
+        self.aid = k4(ak)
+        self.iv_index = int(iv_index) & 0xFFFFFFFF
+        self.unicast_address = int(unicast_address) & 0x7FFF
+        if seq > self.seq:
+            self.seq = int(seq) & 0xFFFFFF
+        self._replay.clear()
+        self.keys_ready = True
+        self.last_error = ""
+        return True
+
+    def next_seq(self) -> int:
+        val = self.seq & 0xFFFFFF
+        self.seq = (val + 1) & 0xFFFFFF
+        if self.seq == 0:
+            self.seq = 1
+        return val
+
+    def next_tid(self) -> int:
+        val = self._tid & 0xFF
+        self._tid = (val + 1) & 0xFF
+        if self._tid == 0:
+            self._tid = 1
+        return val
+
+    def register_device(self, dev: MeshDevice) -> MeshDevice:
+        """Register or update a Mesh device in all lookup tables."""
+        prev = self.devices_by_did.get(dev.did)
+        if prev is not None:
+            for off in range(prev.ele_num):
+                self.addr_to_dev.pop(prev.pri_address + off, None)
+            if prev.mac:
+                self.devices_by_mac.pop(prev.mac.upper(), None)
+        dev.mac = dev.mac.strip().upper()
+        self.devices_by_did[dev.did] = dev
+        if dev.mac and _MAC_RE.fullmatch(dev.mac):
+            self.devices_by_mac[dev.mac] = dev
+        if 1 <= dev.pri_address <= 0x7FFF:
+            for off in range(max(1, min(16, dev.ele_num))):
+                addr = dev.pri_address + off
+                if addr <= 0x7FFF:
+                    self.addr_to_dev[addr] = (dev, off)
+        return dev
+
+    def remove_device(self, did: str) -> bool:
+        old = self.devices_by_did.pop(did, None)
+        if old is None:
+            return False
+        if old.mac:
+            self.devices_by_mac.pop(old.mac, None)
+        for off in range(old.ele_num):
+            self.addr_to_dev.pop(old.pri_address + off, None)
+        return True
+
+    def add_rule(self, pdid: int, rule: MeshSpecRule) -> None:
+        bucket = self.rules_by_pdid.setdefault(pdid, {})
+        bucket[(rule.siid, rule.piid)] = rule
+        if rule.notify.upper() != "C5":
+            self.rules_by_notify[(pdid, rule.index, rule.notify.upper())] = rule
+
+    def get_rule(self, dev: MeshDevice, siid: int, piid: int) -> MeshSpecRule | None:
+        rule = self.rules_by_pdid.get(dev.pdid, {}).get((siid, piid))
+        if rule is not None:
+            return rule
+        # Multi-gang switches: siid 2..5 map to element index 0..3 with SIG OnOff 8204
+        if dev.category == "switch" and piid == 1 and 2 <= siid < 2 + max(1, dev.ele_num):
+            return MeshSpecRule(siid=siid, piid=1, fmt="bool", index=siid - 2, notify="8204", name="on")
+        for r in CATEGORY_DEFAULT_RULES.get(dev.category, ()):
+            if r.siid == siid and r.piid == piid:
+                return r
+        return None
+
+    def match_proxy_adv(self, service_data: bytes) -> tuple[bool, int | None]:
+        """Return `(True, addr)` if `0x1828` Service Data belongs to our Mesh network."""
+        if not self.keys_ready:
+            return False, None
+        return match_proxy_service_data(
+            service_data,
+            self.network_id,
+            identity_key=self.identity_key,
+            known_addresses=set(self.addr_to_dev.keys()),
+        )
+
+    def build_proxy_set_filter_blacklist(self, mtu: int = 23) -> list[bytes]:
+        """Build GATT Proxy Config PDU setting filter to Blacklist (receive all traffic)."""
+        if not self.keys_ready:
+            return []
+        cfg_pdu = bytes([PROXY_CFG_SET_FILTER_TYPE, PROXY_FILTER_BLACKLIST])
+        net_pdu = encrypt_network_pdu(
+            nid=self.nid,
+            enc_key=self.enc_key,
+            priv_key=self.priv_key,
+            iv_index=self.iv_index,
+            ctl=True,
+            ttl=0,
+            seq=self.next_seq(),
+            src=self.unicast_address,
+            dst=0x0000,
+            transport_pdu=cfg_pdu,
+            is_proxy_config=True,
+        )
+        self.tx_pdus += 1
+        return sar_encode(PROXY_MSG_CONFIG, net_pdu, mtu=mtu)
+
+    def build_network_pdus_for_access(
+        self,
+        dst: int,
+        access_payload: bytes,
+        *,
+        ttl: int = 7,
+    ) -> list[bytes]:
+        """Encrypt an Access PDU into one or more raw Mesh Network PDUs (usable over GATT Proxy OR `0x2B` ADV)."""
+        if not self.keys_ready or not access_payload or not (1 <= dst <= 0xFFFF):
+            return []
+        seq0 = self.next_seq()
+        enc_access = encrypt_access_payload(
+            app_key=self.app_key,
+            iv_index=self.iv_index,
+            seq=seq0,
+            src=self.unicast_address,
+            dst=dst,
+            access_payload=access_payload,
+            aszmic=0,
+        )
+        if len(enc_access) <= 15:
+            lt_pdu = bytes([0x40 | (self.aid & 0x3F)]) + enc_access
+            net_pdu = encrypt_network_pdu(
+                nid=self.nid,
+                enc_key=self.enc_key,
+                priv_key=self.priv_key,
+                iv_index=self.iv_index,
+                ctl=False,
+                ttl=ttl,
+                seq=seq0,
+                src=self.unicast_address,
+                dst=dst,
+                transport_pdu=lt_pdu,
+            )
+            self.tx_pdus += 1
+            return [net_pdu]
+
+        segs = [enc_access[i : i + 12] for i in range(0, len(enc_access), 12)]
+        if len(segs) > 32:
+            return []
+        seg_n = len(segs) - 1
+        seq_zero = seq0 & 0x1FFF
+        pdus: list[bytes] = []
+        for seg_o, seg_body in enumerate(segs):
+            seg_seq = seq0 if seg_o == 0 else self.next_seq()
+            hdr24 = (0 << 23) | (seq_zero << 10) | ((seg_o & 0x1F) << 5) | (seg_n & 0x1F)
+            lt_pdu = bytes([0xC0 | (self.aid & 0x3F)]) + _pack_u24(hdr24) + seg_body
+            net_pdu = encrypt_network_pdu(
+                nid=self.nid,
+                enc_key=self.enc_key,
+                priv_key=self.priv_key,
+                iv_index=self.iv_index,
+                ctl=False,
+                ttl=ttl,
+                seq=seg_seq,
+                src=self.unicast_address,
+                dst=dst,
+                transport_pdu=lt_pdu,
+            )
+            self.tx_pdus += 1
+            pdus.append(net_pdu)
+        return pdus
+
+    def build_mesh_access_tx(
+        self,
+        dst: int,
+        access_payload: bytes,
+        *,
+        ttl: int = 7,
+        mtu: int = 23,
+    ) -> list[bytes]:
+        """Build GATT Proxy `0x2ADD` SAR chunks for an Access payload."""
+        chunks: list[bytes] = []
+        for net_pdu in self.build_network_pdus_for_access(dst, access_payload, ttl=ttl):
+            chunks.extend(sar_encode(PROXY_MSG_NETWORK, net_pdu, mtu=mtu))
+        return chunks
+
+    def build_set_property_pdus(
+        self,
+        did: str,
+        siid: int,
+        piid: int,
+        value: object,
+        *,
+        ack: bool = True,
+        ttl: int = 7,
+    ) -> list[bytes]:
+        """Build raw encrypted Mesh Network PDUs for `set_property` (works over GATT Proxy or 0x2B ADV)."""
+        dev = self.devices_by_did.get(did)
+        if dev is None or not self.keys_ready:
+            return []
+        rule = self.get_rule(dev, siid, piid)
+        access = encode_property_set(rule, siid, piid, value, self.next_tid(), ack=ack)
+        if not access:
+            return []
+        dst = dev.pri_address + (rule.index if rule is not None else 0)
+        return self.build_network_pdus_for_access(dst, access, ttl=ttl)
+
+    def build_get_property_pdus(
+        self,
+        did: str,
+        siid: int,
+        piid: int,
+        *,
+        ttl: int = 7,
+    ) -> list[bytes]:
+        dev = self.devices_by_did.get(did)
+        if dev is None or not self.keys_ready:
+            return []
+        rule = self.get_rule(dev, siid, piid)
+        access = encode_property_get(rule, siid, piid)
+        dst = dev.pri_address + (rule.index if rule is not None else 0)
+        return self.build_network_pdus_for_access(dst, access, ttl=ttl)
+
+    def _check_replay(self, src: int, iv_index: int, seq: int) -> bool:
+        """Return True if packet is fresh (not a duplicate across multiple ESP32 proxies)."""
+        prev = self._replay.get(src)
+        cur = (iv_index, seq)
+        if prev is not None and cur <= prev:
+            return False
+        if len(self._replay) >= _MAX_REPLAY_CACHE:
+            self._replay.clear()
+        self._replay[src] = cur
+        return True
+
+    def _process_network_pdu(self, payload: bytes, *, source_bearer: str) -> list[dict]:
+        dec = decrypt_network_pdu(
+            payload,
+            nid=self.nid,
+            enc_key=self.enc_key,
+            priv_key=self.priv_key,
+            iv_index=self.iv_index,
+        )
+        if dec is None or dec.ctl or not dec.transport_pdu:
+            return []
+        if dec.src == self.unicast_address:
+            return []
+        if not self._check_replay(dec.src, dec.iv_index, dec.seq):
+            return []
+
+        lt0 = dec.transport_pdu[0]
+        seg = bool(lt0 & 0x80)
+        akf = bool(lt0 & 0x40)
+        aid = lt0 & 0x3F
+        if not akf or aid != self.aid:
+            return []
+
+        if not seg:
+            access = decrypt_access_payload(
+                app_key=self.app_key,
+                iv_index=dec.iv_index,
+                seq=dec.seq,
+                src=dec.src,
+                dst=dec.dst,
+                enc_access=dec.transport_pdu[1:],
+                aszmic=0,
+            )
+            if access is None:
+                return []
+            decoded = decode_access_message(dec.src, dec.dst, access)
+            if decoded is not None:
+                decoded["bearer"] = source_bearer
+                return [decoded]
+            return []
+
+        if len(dec.transport_pdu) < 5:
+            return []
+        hdr24 = _unpack_u24(dec.transport_pdu[1:4])
+        szmic = (hdr24 >> 23) & 1
+        seq_zero = (hdr24 >> 10) & 0x1FFF
+        seg_o = (hdr24 >> 5) & 0x1F
+        seg_n = hdr24 & 0x1F
+        if seg_o > seg_n:
+            return []
+        key = (dec.src, seq_zero)
+        buf = self._segs.get(key)
+        if buf is None:
+            if len(self._segs) >= _MAX_SEG_SESSIONS:
+                self._segs.clear()
+            seq_auth = (dec.seq & ~0x1FFF) | seq_zero
+            if seq_auth > dec.seq:
+                seq_auth = max(0, seq_auth - 0x2000)
+            buf = _SegBuffer(
+                src=dec.src,
+                dst=dec.dst,
+                iv_index=dec.iv_index,
+                seq_auth=seq_auth,
+                aid=aid,
+                szmic=szmic,
+                seg_n=seg_n,
+            )
+            self._segs[key] = buf
+        buf.parts[seg_o] = dec.transport_pdu[4:]
+        if len(buf.parts) < buf.seg_n + 1:
+            return []
+        self._segs.pop(key, None)
+        full_enc = b"".join(buf.parts[i] for i in range(buf.seg_n + 1))
+        access = decrypt_access_payload(
+            app_key=self.app_key,
+            iv_index=buf.iv_index,
+            seq=buf.seq_auth,
+            src=buf.src,
+            dst=buf.dst,
+            enc_access=full_enc,
+            aszmic=buf.szmic,
+        )
+        if access is None:
+            return []
+        decoded = decode_access_message(buf.src, buf.dst, access)
+        if decoded is not None:
+            decoded["bearer"] = source_bearer
+            return [decoded]
+        return []
+
+    def ingest_adv_mesh_pdu(self, net_pdu: bytes) -> list[dict]:
+        """Decrypt a passive `AD Type 0x2B` Mesh Message broadcast received via ESPHome proxy."""
+        if not self.keys_ready or not net_pdu:
+            return []
+        self.rx_adv_pdus += 1
+        return self._process_network_pdu(net_pdu, source_bearer="adv_0x2b")
+
+    def ingest_adv_beacon(self, beacon: bytes) -> dict | None:
+        """Process a passive `AD Type 0x2A` Secure Network Beacon to track IV Index."""
+        if not self.keys_ready:
+            return None
+        info = verify_secure_network_beacon(beacon, self.network_id, self.beacon_key)
+        if info is not None and info["iv_index"] >= self.iv_index:
+            self.iv_index = info["iv_index"]
+        return info
+
+    def ingest_proxy_chunk(self, chunk: bytes) -> list[dict]:
+        """Process one incoming `0x2ADE` GATT Proxy notification chunk."""
+        if not self.keys_ready:
+            return []
+        assembled = self._sar.feed(chunk)
+        if assembled is None:
+            return []
+        mtype, payload = assembled
+        self.rx_pdus += 1
+
+        if mtype == PROXY_MSG_BEACON:
+            info = self.ingest_adv_beacon(payload)
+            if info is not None:
+                return [{"kind": "mesh_beacon", "iv_index": self.iv_index}]
+            return []
+
+        if mtype == PROXY_MSG_CONFIG:
+            dec = decrypt_network_pdu(
+                payload,
+                nid=self.nid,
+                enc_key=self.enc_key,
+                priv_key=self.priv_key,
+                iv_index=self.iv_index,
+                is_proxy_config=True,
+            )
+            if dec is not None and len(dec.transport_pdu) >= 4 and dec.transport_pdu[0] == PROXY_CFG_FILTER_STATUS:
+                return [
+                    {
+                        "kind": "proxy_filter_status",
+                        "filter_type": dec.transport_pdu[1],
+                        "list_size": struct.unpack(">H", dec.transport_pdu[2:4])[0],
+                    }
+                ]
+            return []
+
+        if mtype != PROXY_MSG_NETWORK:
+            return []
+        return self._process_network_pdu(payload, source_bearer="gatt_proxy")
+
+    def resolve_decoded_event(self, evt: dict, now: float) -> tuple[MeshDevice | None, list[dict], dict | None]:
+        """Translate a decoded Mesh Access event into `(device, property_updates, event_dict)`."""
+        src = evt.get("src")
+        if not isinstance(src, int):
+            return None, [], None
+        entry = self.addr_to_dev.get(src)
+        if entry is None:
+            # Auto-discover unknown Mesh node in our own network!
+            auto_did = f"mesh_{src:04x}"
+            dev = self.register_device(
+                MeshDevice(
+                    did=auto_did,
+                    name=f"Xiaomi Mesh 0x{src:04X}",
+                    pri_address=src,
+                    ele_num=1,
+                    category="light" if evt.get("kind") in ("lightness_status", "ctl_status", "ctl_temp_status") else "switch",
+                    last_seen=now,
+                )
+            )
+            elem_idx = 0
+        else:
+            dev, elem_idx = entry
+            dev.last_seen = now
+
+        kind = evt.get("kind")
+        props: list[dict] = []
+        ev_out: dict | None = None
+
+        if kind == "miot_status":
+            siid = evt.get("siid")
+            piid = evt.get("piid")
+            raw = bytes.fromhex(str(evt.get("data_hex") or ""))
+            if isinstance(siid, int) and isinstance(piid, int):
+                rule = self.get_rule(dev, siid, piid)
+                val = decode_miot_value(rule.fmt if rule else "", raw)
+                if val is not None:
+                    dev.last_values[(siid, piid)] = val
+                    props.append({"did": dev.did, "siid": siid, "piid": piid, "value": val, "src": src})
+        elif kind == "gen_onoff_status":
+            rule = self.rules_by_notify.get((dev.pdid, elem_idx, "8204"))
+            siid = rule.siid if rule is not None else (2 + elem_idx)
+            piid = rule.piid if rule is not None else 1
+            val = bool(evt.get("present_onoff"))
+            dev.last_values[(siid, piid)] = val
+            props.append({"did": dev.did, "siid": siid, "piid": piid, "value": val, "src": src})
+        elif kind == "lightness_status":
+            rule = self.rules_by_notify.get((dev.pdid, elem_idx, "824E"))
+            siid = rule.siid if rule is not None else (2 + elem_idx)
+            piid = rule.piid if rule is not None else 2
+            val = _lightness_to_spec(int(evt.get("present_lightness") or 0), rule.fmt if rule else "uint8")
+            dev.last_values[(siid, piid)] = val
+            props.append({"did": dev.did, "siid": siid, "piid": piid, "value": val, "src": src})
+        elif kind == "ctl_temp_status":
+            rule = self.rules_by_notify.get((dev.pdid, elem_idx, "8266"))
+            siid = rule.siid if rule is not None else (2 + elem_idx)
+            piid = rule.piid if rule is not None else 3
+            val = int(evt.get("present_temperature") or 0)
+            dev.last_values[(siid, piid)] = val
+            props.append({"did": dev.did, "siid": siid, "piid": piid, "value": val, "src": src})
+        elif kind == "ctl_status":
+            r_l = self.rules_by_notify.get((dev.pdid, elem_idx, "824E"))
+            r_t = self.rules_by_notify.get((dev.pdid, elem_idx, "8266")) or self.rules_by_notify.get(
+                (dev.pdid, elem_idx, "8260")
+            )
+            siid_l, piid_l = (r_l.siid, r_l.piid) if r_l else (2 + elem_idx, 2)
+            siid_t, piid_t = (r_t.siid, r_t.piid) if r_t else (2 + elem_idx, 3)
+            lv = _lightness_to_spec(int(evt.get("present_lightness") or 0), r_l.fmt if r_l else "uint8")
+            tv = int(evt.get("present_temperature") or 0)
+            dev.last_values[(siid_l, piid_l)] = lv
+            dev.last_values[(siid_t, piid_t)] = tv
+            props.append({"did": dev.did, "siid": siid_l, "piid": piid_l, "value": lv, "src": src})
+            props.append({"did": dev.did, "siid": siid_t, "piid": piid_t, "value": tv, "src": src})
+        elif kind == "gen_level_status":
+            rule = self.rules_by_notify.get((dev.pdid, elem_idx, "8208"))
+            siid = rule.siid if rule else (2 + elem_idx)
+            piid = rule.piid if rule else 2
+            lv = int(evt.get("present_level") or 0)
+            dev.last_values[(siid, piid)] = lv
+            props.append({"did": dev.did, "siid": siid, "piid": piid, "value": lv, "src": src})
+        elif kind == "miot_event":
+            siid = evt.get("siid")
+            eiid = evt.get("eiid")
+            if isinstance(siid, int) and isinstance(eiid, int):
+                ev_out = {
+                    "did": dev.did,
+                    "src": src,
+                    "siid": siid,
+                    "eiid": eiid,
+                    "data_hex": str(evt.get("data_hex") or ""),
+                }
+        return dev, props, ev_out

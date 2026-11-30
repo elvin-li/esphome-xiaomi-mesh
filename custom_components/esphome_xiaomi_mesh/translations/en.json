@@ -1,0 +1,36 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "ESPHome Xiaomi BLE Mesh",
+        "description": "Enter your Xiaomi BLE Mesh NetKey & AppKey (32-char hex), paste a JSON export from XiaomiHub/Gateway3, or leave both blank to generate local offline keys. Automatically uses all ESPHome Bluetooth Proxies already configured in Home Assistant.",
+        "data": {
+          "net_key": "NetKey (32 hex chars, optional)",
+          "app_key": "AppKey (32 hex chars, optional)",
+          "iv_index": "IV Index",
+          "unicast_address": "Gateway Unicast Address",
+          "import_json": "Import JSON Bundle (optional)"
+        }
+      }
+    },
+    "error": {
+      "invalid_keys": "Invalid NetKey/AppKey or malformed JSON bundle."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Add Xiaomi Mesh Device",
+        "data": {
+          "device_name": "Device Name",
+          "pri_address": "Primary Unicast Address (e.g. 0x0010 or 16)",
+          "category": "Device Category",
+          "ele_num": "Element Count (e.g. 2 for 2-gang switch)"
+        }
+      }
+    },
+    "error": {
+      "invalid_device": "Invalid unicast address or device parameters."
+    }
+  }
+}

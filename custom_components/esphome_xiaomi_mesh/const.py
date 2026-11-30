@@ -1,0 +1,14 @@
+"""Constants for the ESPHome Xiaomi BLE Mesh Home Assistant integration."""
+from __future__ import annotations
+
+DOMAIN = "esphome_xiaomi_mesh"
+
+CONF_NET_KEY = "net_key"
+CONF_APP_KEY = "app_key"
+CONF_IV_INDEX = "iv_index"
+CONF_UNICAST_ADDRESS = "unicast_address"
+CONF_DEVICES = "devices"
+CONF_MIBEACON_DEVICES = "mibeacon_devices"
+CONF_IMPORT_JSON = "import_json"
+
+PLATFORMS = ["light", "switch", "sensor", "binary_sensor"]

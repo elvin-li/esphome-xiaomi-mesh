@@ -1,0 +1,196 @@
+"""Unit tests for SIG BLE Mesh 1.0/2.0 crypto, 0x2B ADV, GATT Proxy SAR & Xiaomi 0x038F."""
+from __future__ import annotations
+
+import hashlib
+import struct
+import unittest
+from pathlib import Path
+
+from xiaomi_mesh.mesh_crypto import (
+    OP_GEN_ONOFF_STATUS,
+    OP_LIGHTNESS_STATUS,
+    OP_MIOT_EVENT,
+    OP_MIOT_STATUS,
+    PROXY_MSG_BEACON,
+    PROXY_MSG_NETWORK,
+    MeshDevice,
+    MeshEngine,
+    MeshSpecRule,
+    ProxySarAssembler,
+    aes_cmac,
+    decrypt_access_payload,
+    decrypt_network_pdu,
+    derive_beacon_key,
+    encrypt_access_payload,
+    encrypt_network_pdu,
+    k1,
+    k2,
+    k3,
+    k4,
+    match_proxy_service_data,
+    s1,
+    sar_encode,
+)
+
+
+class TestSigMeshVectors(unittest.TestCase):
+    """Verify against official Bluetooth SIG Mesh Profile v1.0.1 Section 8.1 Sample Data."""
+
+    def test_s1_vector(self) -> None:
+        self.assertEqual(s1(b"test").hex(), "b73cefbd641ef2ea598c2b6efb62f79c")
+
+    def test_k1_vector(self) -> None:
+        n = bytes.fromhex("3216d1509884b533248541792b877f98")
+        salt = s1(b"salt")
+        p = s1(b"info")
+        self.assertEqual(salt.hex(), "2ba14ffa0df84a2831938d57d276cab4")
+        self.assertEqual(p.hex(), "5a09d60797eeb4478aada59db3352a0d")
+        self.assertEqual(k1(n, salt, p).hex(), "f6ed15a8934afbe7d83e8dcb57fcf5d7")
+
+    def test_k2_vector(self) -> None:
+        n = bytes.fromhex("f7a2a44f8e8a8029064f173ddc1e2b00")
+        nid, enc_k, priv_k = k2(n, b"\x00")
+        self.assertEqual(nid, 0x7F)
+        self.assertEqual(enc_k.hex(), "9f589181a0f50de73c8070c7a6d27f46")
+        self.assertEqual(priv_k.hex(), "4c715bd4a64b938f99b453351653124f")
+
+    def test_k3_vector(self) -> None:
+        n = bytes.fromhex("f7a2a44f8e8a8029064f173ddc1e2b00")
+        self.assertEqual(k3(n).hex(), "ff046958233db014")
+
+    def test_k4_vector(self) -> None:
+        n = bytes.fromhex("3216d1509884b533248541792b877f98")
+        self.assertEqual(k4(n), 0x38)
+
+    def test_hacs_bundled_crypto_parity(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        for a, b in (
+            (root / "xiaomi_mesh/mesh_crypto.py", root / "custom_components/esphome_xiaomi_mesh/_mesh_crypto.py"),
+            (root / "xiaomi_mesh/mibeacon.py", root / "custom_components/esphome_xiaomi_mesh/_mibeacon.py"),
+        ):
+            self.assertEqual(
+                hashlib.sha256(a.read_bytes()).hexdigest(),
+                hashlib.sha256(b.read_bytes()).hexdigest(),
+                f"HACS bundled copy out of sync: {b.name}",
+            )
+
+
+class TestMeshEngineRoundtrip(unittest.TestCase):
+    def setUp(self) -> None:
+        self.nk = "00112233445566778899aabbccddeeff"
+        self.ak = "ffeeddccbbaa99887766554433221100"
+        self.gw = MeshEngine()
+        self.assertTrue(self.gw.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0001))
+        self.node = MeshEngine()
+        self.assertTrue(self.node.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0020))
+
+    def test_proxy_service_data_match(self) -> None:
+        svc = b"\x00" + self.gw.network_id
+        matched, addr = self.gw.match_proxy_adv(svc)
+        self.assertTrue(matched)
+        self.assertIsNone(addr)
+        # Wrong network ID must not match
+        matched_bad, _ = match_proxy_service_data(b"\x00" + b"\x99" * 8, self.gw.network_id)
+        self.assertFalse(matched_bad)
+
+    def test_sar_fragment_and_reassemble(self) -> None:
+        payload = bytes(range(50))
+        chunks = sar_encode(PROXY_MSG_NETWORK, payload, mtu=23)
+        self.assertGreater(len(chunks), 2)
+        asm = ProxySarAssembler()
+        out = None
+        for ch in chunks:
+            out = asm.feed(ch)
+        self.assertEqual(out, (PROXY_MSG_NETWORK, payload))
+
+    def test_gatt_proxy_and_0x2b_adv_roundtrip_and_replay_dedup(self) -> None:
+        # Register a 2-gang switch at 0x0020
+        dev = MeshDevice(did="sw_0020", name="Hall Switch", pri_address=0x0020, ele_num=2, category="switch")
+        self.gw.register_device(dev)
+
+        # Gateway builds OnOff Set for element 1 (siid=3 -> addr 0x0021)
+        pdus = self.gw.build_set_property_pdus("sw_0020", 3, 1, True)
+        self.assertEqual(len(pdus), 1)
+        dec = decrypt_network_pdu(
+            pdus[0],
+            nid=self.node.nid,
+            enc_key=self.node.enc_key,
+            priv_key=self.node.priv_key,
+            iv_index=0x12345678,
+        )
+        self.assertIsNotNone(dec)
+        assert dec is not None
+        self.assertEqual(dec.src, 0x0001)
+        self.assertEqual(dec.dst, 0x0021)
+
+        # Node sends OnOff Status (0x8204) via passive AD Type 0x2B broadcast
+        status_access = OP_GEN_ONOFF_STATUS + b"\x01"
+        node_pdus = self.node.build_network_pdus_for_access(0x0001, status_access)
+        self.assertEqual(len(node_pdus), 1)
+        evts = self.gw.ingest_adv_mesh_pdu(node_pdus[0])
+        self.assertEqual(len(evts), 1)
+        self.assertEqual(evts[0]["kind"], "gen_onoff_status")
+        self.assertEqual(evts[0]["present_onoff"], 1)
+        self.assertEqual(evts[0]["bearer"], "adv_0x2b")
+
+        # Duplicate 0x2B packet received by a second ESP32 proxy is deduplicated
+        dup = self.gw.ingest_adv_mesh_pdu(node_pdus[0])
+        self.assertEqual(dup, [])
+
+        # Resolve into device property update
+        rdev, props, ev = self.gw.resolve_decoded_event(evts[0], now=100.0)
+        self.assertIs(rdev, dev)
+        self.assertIsNone(ev)
+        self.assertEqual(props[0]["siid"], 2)
+        self.assertEqual(props[0]["piid"], 1)
+        self.assertIs(props[0]["value"], True)
+
+    def test_segmented_miot_status_over_gatt_proxy(self) -> None:
+        dev = MeshDevice(did="lamp_20", name="Desk Lamp", pdid=777, pri_address=0x0020, category="cct_light")
+        self.gw.register_device(dev)
+        self.gw.add_rule(777, MeshSpecRule(siid=4, piid=2, fmt="string", notify="C5"))
+
+        # Long MIoT string (>11 bytes) forces Lower Transport segmentation!
+        long_access = OP_MIOT_STATUS + bytes([4, 2]) + b"hello_xiaomi_mesh_2.0"
+        chunks = self.node.build_mesh_access_tx(0x0001, long_access, mtu=23)
+        self.assertGreater(len(chunks), 2)
+
+        received = []
+        for ch in chunks:
+            received.extend(self.gw.ingest_proxy_chunk(ch))
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0]["kind"], "miot_status")
+        _, props, _ = self.gw.resolve_decoded_event(received[0], now=200.0)
+        self.assertEqual(props[0]["value"], "hello_xiaomi_mesh_2.0")
+
+    def test_secure_network_beacon_updates_iv_index(self) -> None:
+        bkey = derive_beacon_key(bytes.fromhex(self.nk))
+        new_iv = 0x12345679
+        body = bytes([0x00]) + self.gw.network_id + struct.pack(">I", new_iv)
+        auth = aes_cmac(bkey, body)[:8]
+        beacon = b"\x01" + body + auth
+        info = self.gw.ingest_adv_beacon(beacon)
+        self.assertIsNotNone(info)
+        self.assertEqual(self.gw.iv_index, new_iv)
+
+    def test_proxy_filter_blacklist_and_auto_discover(self) -> None:
+        chunks = self.gw.build_proxy_set_filter_blacklist(mtu=23)
+        self.assertGreaterEqual(len(chunks), 1)
+
+        # Auto-discover an unregistered node broadcasting Lightness Status
+        access = OP_LIGHTNESS_STATUS + struct.pack("<H", 32768)
+        node2 = MeshEngine()
+        node2.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0055)
+        pdus = node2.build_network_pdus_for_access(0x0001, access)
+        evts = self.gw.ingest_adv_mesh_pdu(pdus[0])
+        self.assertEqual(len(evts), 1)
+        dev, props, _ = self.gw.resolve_decoded_event(evts[0], now=300.0)
+        self.assertIsNotNone(dev)
+        assert dev is not None
+        self.assertEqual(dev.did, "mesh_0055")
+        self.assertEqual(dev.category, "light")
+        self.assertEqual(props[0]["value"], 50)
+
+
+if __name__ == "__main__":
+    unittest.main()

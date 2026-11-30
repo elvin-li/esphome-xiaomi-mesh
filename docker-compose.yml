@@ -1,0 +1,12 @@
+services:
+  esphome-xiaomi-mesh:
+    image: ghcr.io/elvin-li/esphome-xiaomi-mesh:latest
+    container_name: esphome-xiaomi-mesh
+    restart: unless-stopped
+    # host network enables mDNS (_esphomelib._tcp.local.) auto-discovery of ESPHome proxies
+    network_mode: host
+    volumes:
+      - ./data:/data
+    environment:
+      - EXM_CONFIG=/data/config.json
+      - EXM_WEB_PORT=18090

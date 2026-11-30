@@ -1,0 +1,36 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "ESPHome 小米蓝牙 Mesh 代理",
+        "description": "填写小米蓝牙 Mesh 1.0/2.0 的 NetKey 与 AppKey（32 位十六进制），或直接粘贴 XiaomiHub / 网关导出 JSON，或全部留空生成纯本地离线密钥。本集成会自动复用 Home Assistant 中已有的所有 ESPHome Bluetooth Proxy，无需重复配对！",
+        "data": {
+          "net_key": "NetKey (32位 Hex，可留空)",
+          "app_key": "AppKey (32位 Hex，可留空)",
+          "iv_index": "IV Index (默认 0)",
+          "unicast_address": "网关单播地址 (默认 1)",
+          "import_json": "一键导入 JSON 导出包 (可选)"
+        }
+      }
+    },
+    "error": {
+      "invalid_keys": "NetKey/AppKey 格式错误或导入 JSON 无法解析。"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "添加小米 Mesh 设备",
+        "data": {
+          "device_name": "设备名称",
+          "pri_address": "设备单播地址 (如 0x0010 或 16)",
+          "category": "设备类型",
+          "ele_num": "路数 / Element 数量 (如双键开关填 2)"
+        }
+      }
+    },
+    "error": {
+      "invalid_device": "设备单播地址或参数无效。"
+    }
+  }
+}
