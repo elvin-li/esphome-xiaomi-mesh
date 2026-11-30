@@ -265,34 +265,45 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         coord = self._coordinator()
         discovered = coord.discovered_unsaved_devices if coord is not None else []
         disc_text = (
-            ", ".join(f"0x{d.pri_address:04X} ({d.category})" for d in discovered[:8])
+            ", ".join(
+                f"{d.mac + ' / ' if d.mac else ''}0x{d.pri_address:04X} ({d.category})"
+                for d in discovered[:8]
+            )
             if discovered
-            else "暂无（按一下实体开关或米家操作一次即可自动发现）"
+            else "暂无（按一下实体开关或在米家操作一次即可自动发现）"
         )
-        suggested_addr = (
-            f"0x{discovered[0].pri_address:04X}"
-            if discovered
-            else f"0x{_next_free_addr(cur):04X}"
-        )
+        suggested_mac = discovered[0].mac if (discovered and discovered[0].mac) else ""
+        suggested_addr = f"0x{discovered[0].pri_address:04X}" if discovered else ""
 
         if user_input is not None:
             try:
                 name = str(user_input.get("device_name") or "").strip()
+                mac_raw = str(user_input.get("mac") or "").strip()
                 addr_str = str(user_input.get("pri_address") or "").strip()
                 cat = str(user_input.get("category") or "switch").strip()
                 ele_num = max(1, min(16, int(user_input.get("ele_num") or 1)))
-                if not name or not addr_str:
-                    raise ValueError("missing name or address")
-                pri = _parse_unicast(addr_str)
-                did = f"mesh_{pri:04x}"
-                if _has_addr_conflict(cur, pri, ele_num, exclude_did=did):
+                if not name:
+                    raise ValueError("missing name")
+                mac = _normalize_mac(mac_raw) if mac_raw else ""
+                pri = _parse_unicast(addr_str) if addr_str else 0
+                if pri == 0 and not mac:
+                    raise ValueError("need mac or pri_address")
+                did = f"mesh_{pri:04x}" if pri > 0 else f"mesh_{mac.replace(':', '').lower()}"
+                if pri > 0 and _has_addr_conflict(cur, pri, ele_num, exclude_did=did):
                     errors["base"] = "address_conflict"
                 else:
-                    devices = [d for d in cur.get(CONF_DEVICES, []) if isinstance(d, dict) and d.get("did") != did]
+                    devices = [
+                        d
+                        for d in cur.get(CONF_DEVICES, [])
+                        if isinstance(d, dict)
+                        and d.get("did") != did
+                        and (not mac or str(d.get("mac") or "").upper() != mac)
+                    ]
                     devices.append(
                         {
                             "did": did,
                             "name": name,
+                            "mac": mac,
                             "pri_address": pri,
                             "category": cat,
                             "ele_num": ele_num,
@@ -305,11 +316,12 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         schema = vol.Schema(
             {
                 vol.Required("device_name", default=""): str,
-                vol.Required("pri_address", default=suggested_addr): str,
+                vol.Optional("mac", default=suggested_mac): str,
                 vol.Optional("category", default="switch"): vol.In(
                     ["switch", "plug", "light", "dimmer", "cct_light", "sensor"]
                 ),
                 vol.Optional("ele_num", default=1): int,
+                vol.Optional("pri_address", default=suggested_addr): str,
             }
         )
         return self.async_show_form(
@@ -317,7 +329,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
             data_schema=schema,
             errors=errors,
             description_placeholders={
-                "suggested_addr": suggested_addr,
+                "suggested_addr": suggested_addr or f"0x{_next_free_addr(cur):04X}",
                 "discovered": disc_text,
             },
         )

@@ -220,7 +220,7 @@ class HaMqttBridge:
 
     def register_mesh_device(self, dev: MeshDevice) -> None:
         """Publish HA Auto-Discovery entity config for a Xiaomi BLE Mesh device."""
-        if not self._cfg.get("enabled"):
+        if not self._cfg.get("enabled") or dev.pri_address <= 0:
             return
         node = node_id_for_did(dev.did)
         self._node_to_did[node] = dev.did

@@ -124,7 +124,7 @@ dialog h1{margin:0;font-size:16px}
 </head>
 <body>
 <header>
-  <h1>ESPHome Xiaomi Mesh Bridge <span class="pill" id="ver">v0.2.0</span></h1>
+  <h1>ESPHome Xiaomi Mesh Bridge <span class="pill" id="ver">v0.3.0</span></h1>
   <div class="btn-group">
     <span class="pill" id="gattBadge">GATT Proxy: --</span>
     <span class="pill" id="mqttBadge">MQTT: --</span>
@@ -138,40 +138,44 @@ dialog h1{margin:0;font-size:16px}
   </section>
 
   <section class="card wide accordion" aria-labelledby="guideHeading">
-    <h2 id="guideHeading">快速上手与单播地址填写说明</h2>
+    <h2 id="guideHeading">小白快速上手指南（MAC 识别 &amp; 标准 ESPHome 蓝牙代理）</h2>
     <details>
-      <summary>场景 A：接入家里已有的小米 BLE Mesh 1.0 / 2.0 设备（米家 / 领普 / 易来等）</summary>
-      <div class="guide-body">
-        <ol>
-          <li>在「ESPHome 蓝牙代理」中添加局域网内的 ESP32 <code>bluetooth_proxy</code>。</li>
-          <li>在「Mesh 网络密钥」中填入该小米家庭真实的 <code>NetKey</code> + <code>AppKey</code>，或直接粘贴 XiaomiHub / Gateway 3 导出的 JSON（<strong>不要点击「生成本地离线密钥」</strong>，小米原厂设备只认自己入网时写进去的密钥）。</li>
-          <li><strong>不需要先手填单播地址</strong>：密钥匹配后，只要实体按一下开关或在米家操作一次，设备就会自动出现在「Mesh 设备控制」里并显示它的真实单播地址（如 <code>0x0010</code>），直接点<strong>「保存」</strong>即可。</li>
-        </ol>
-      </div>
-    </details>
-    <details>
-      <summary>场景 B：纯本地离线模式（零云端私有 SIG Mesh 网络）</summary>
-      <div class="guide-body">
-        <ol>
-          <li>点击「生成本地离线密钥」创建私有 <code>NetKey</code> / <code>AppKey</code>，弹窗会一次性显示明文密钥（也可随时点击「导出配置包 JSON」给 HACS 或手机 nRF Mesh 使用）。</li>
-          <li>对于<strong>支持标准 SIG Mesh PB-GATT (<code>0x1827</code>) 的通用 / 开源固件设备</strong>：复位设备后会自动出现在下方「附近蓝牙 / Mesh 扫描发现」→「待配网标准 SIG Mesh 设备」，直接点击<strong>「一键离线配网」</strong>即可自动分配空闲单播地址、写入密钥并绑定模型。</li>
-          <li><strong>硬件限制说明</strong>：市面上的小米原厂 Mesh 设备（广播 <code>0xFE95</code>）在固件层强制校小米云证书，无法通过标准 <code>0x1827</code> 离线配网；必须先在米家 / XiaomiHub 完成一次入网后按场景 A 导入密钥，之后日常控制 100% 本地离线断网可用。</li>
-        </ol>
-      </div>
-    </details>
-    <details>
-      <summary>「设备单播地址 (pri_address)」是什么？应该怎么填？</summary>
+      <summary>没刷 xiaomi_mesh_adv，只用标准 ESPHome 蓝牙代理能控领普开关吗？</summary>
       <div class="guide-body">
         <ul>
-          <li><strong>含义</strong>：SIG Mesh 网络中每台设备的唯一寻址 ID，相当于局域网里的 IP 地址。</li>
-          <li><strong>范围与格式</strong>：有效范围 <code>0x0001</code>～<code>0x7FFF</code>（十进制 <code>1</code>～<code>32767</code>），其中 <code>0x0001</code>（<code>1</code>）默认留给网关自己；支持十六进制（如 <code>0x0010</code>）或十进制（如 <code>16</code>）。</li>
-          <li><strong>多路设备</strong>：双键/三键开关（路数填 <code>2</code> 或 <code>3</code>）只填<strong>第 1 路主地址</strong>，其余路自动按 <code>+1</code>、<code>+2</code> 顺延，下一台设备需避开已占用的连续地址段。</li>
-          <li><strong>填什么值</strong>：
-            <ul>
-              <li>已有小米设备：填该设备在米家网络中被分配的真实地址（导入 JSON 会自动带入，或按键触发后自动发现）。</li>
-              <li>离线私有设备：使用「一键离线配网」会自动分配空闲地址；若用 nRF Mesh 配网，则填你在 nRF Mesh 中分配的同一个地址。</li>
-            </ul>
-          </li>
+          <li><strong>可以，绝大多数家庭完全不用刷 adv！</strong></li>
+          <li><strong>读状态（开关 → HA）</strong>：标准 ESPHome <code>bluetooth_proxy</code> 原生转发 <code>0x1828</code> 与 <code>0x2B</code> 广播，<strong>零火/单火领普开关状态都能直接读</strong>。</li>
+          <li><strong>双向控制（HA → 开关）</strong>：只要家里有 <strong>≥ 1 个常电 Mesh 节点</strong>（例如任意 1 个零火版领普开关、Mesh 灯泡或 Mesh 插座），标准 ESPHome 代理连接它的 <code>0x1828</code> GATT Proxy 后，即可自动中继控制全屋所有零火与单火开关。</li>
+          <li>仅在「全屋 0 个常电 Mesh 设备、全部是单火开关」时，才需要任选其一：加插 1 个常电 Mesh 设备，或给 1 个 ESP32 编译加入 <code>xiaomi_mesh_adv</code>。</li>
+        </ul>
+      </div>
+    </details>
+    <details>
+      <summary>场景 A：领普 / 米家原厂 Mesh 开关（添加只需按一下开关，不用懂单播地址）</summary>
+      <div class="guide-body">
+        <ol>
+          <li>添加你的标准 ESPHome <code>bluetooth_proxy</code>（ESP32）。</li>
+          <li>在「Mesh 网络密钥」中导入该家庭真实的 <code>NetKey</code> + <code>AppKey</code>（或 XiaomiHub / Gateway 3 导出的 JSON；<strong>领普等小米原厂固件不可点「生成本地离线密钥」</strong>，但导入密钥后日常控制 100% 纯本地断网，无需小米网关与小米云）。</li>
+          <li>在「Mesh 设备控制」点击 <strong>「按键识别添加开关 / 灯」</strong>，走过去把领普开关的各键各按一遍，系统自动识别 <strong>MAC 地址与路数（1/2/3 键）</strong>，填个中文名点保存即可——<strong>全程不用手填单播地址</strong>！</li>
+        </ol>
+      </div>
+    </details>
+    <details>
+      <summary>场景 B：纯本地离线私有 SIG Mesh 网络（标准 0x1827 设备 / 开源固件）</summary>
+      <div class="guide-body">
+        <ol>
+          <li>点击「生成本地离线密钥」创建私有 <code>NetKey</code> / <code>AppKey</code>（弹窗会一次性展示明文密钥，也可点「导出配置包」给 HACS / nRF Mesh 使用）。</li>
+          <li>若设备复位后出现在下方「待配网标准 SIG Mesh (<code>0x1827</code>)」，点<strong>「一键离线配网」</strong>即可纯离线入网并自动分配内部地址、绑定模型。</li>
+          <li>如果领普开关复位后出现在「小米待入网设备 (<code>0xFE95</code>)」，说明该批次固件锁定了小米证书认证，需按场景 A 先完成一次入网导出密钥，之后即可脱离小米网关纯本地断网运行。</li>
+        </ol>
+      </div>
+    </details>
+    <details>
+      <summary>高级说明：为什么底层还有「单播地址 (pri_address)」？（一般无需手填）</summary>
+      <div class="guide-body">
+        <ul>
+          <li>蓝牙 SIG Mesh 协议底层用 16 位单播地址（<code>0x0001</code>～<code>0x7FFF</code>）寻址，但本工具已支持<strong>按 MAC 地址区分设备 + 按键自动学习绑定</strong>，小白完全可以把单播地址留空。</li>
+          <li>仅在手动导入或使用 nRF Mesh 外部配网时，才需要展开「高级选项」填入如 <code>0x0010</code> 或 <code>16</code>（多键开关填第 1 路地址，系统自动避让冲突）。</li>
         </ul>
       </div>
     </details>
@@ -270,7 +274,7 @@ dialog h1{margin:0;font-size:16px}
         <h3>已入网 Mesh 节点 (<code>0x1828</code> GATT Proxy)</h3>
         <div tabindex="0" role="region" aria-label="附近已入网 Mesh 代理节点" class="table-wrapper">
           <table>
-            <thead><tr><th>MAC</th><th>NetworkID</th><th>RSSI</th><th>匹配状态</th></tr></thead>
+            <thead><tr><th>MAC</th><th>NetworkID</th><th>RSSI</th><th>匹配 / 操作</th></tr></thead>
             <tbody id="nearbyProxyList"></tbody>
           </table>
         </div>
@@ -300,13 +304,13 @@ dialog h1{margin:0;font-size:16px}
     <h2 id="meshDevHeading">
       Xiaomi / SIG Mesh 设备控制
       <span class="btn-group">
-        <span class="pill info" id="nextAddrPill">建议空闲地址: 0x0010</span>
+        <button type="button" class="primary" id="btnStartLearn">按键识别添加开关 / 灯（推荐）</button>
         <button type="button" id="btnQueryAll">查询全部状态</button>
       </span>
     </h2>
     <div tabindex="0" role="region" aria-labelledby="meshDevHeading" class="table-wrapper">
       <table>
-        <thead><tr><th>名称</th><th>单播地址</th><th>类型</th><th>当前状态</th><th>快捷控制</th><th>管理</th></tr></thead>
+        <thead><tr><th>名称 / MAC</th><th>连接标识</th><th>类型</th><th>当前状态</th><th>快捷控制</th><th>管理</th></tr></thead>
         <tbody id="meshDevs"></tbody>
       </table>
     </div>
@@ -316,15 +320,12 @@ dialog h1{margin:0;font-size:16px}
       <div class="row3">
         <div class="field">
           <label for="dName">设备名称 *</label>
-          <input id="dName" name="name" required placeholder="如 客厅吸顶灯 / 卧室双键开关">
+          <input id="dName" name="name" required placeholder="如 客厅领普双键开关 / 卧室吸顶灯">
         </div>
         <div class="field">
-          <label for="dAddr">
-            设备单播地址 *
-            <button type="button" class="sm" id="btnFillNextAddr" style="margin-inline-start:6px">填入建议地址</button>
-          </label>
-          <input id="dAddr" name="pri_address" required aria-describedby="dAddrHelp" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="如 0x0010 或 16">
-          <span id="dAddrHelp" class="hint">范围 0x0001～0x7FFF（支持 0x 十六进制或十进制，不可与网关 0x0001 冲突）。多路开关填第 1 路地址；已有小米设备按一次开关即可自动发现。</span>
+          <label for="dMac">设备 BLE MAC 地址（推荐，便于区分）</label>
+          <input id="dMac" name="mac" aria-describedby="dMacHelp" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="AA:BB:CC:DD:EE:FF（可从上方扫描点选）">
+          <span id="dMacHelp" class="hint">只填名称和 MAC 即可保存，按一下开关后自动绑定底层 Mesh 地址，不用手动查单播地址。</span>
         </div>
         <div class="field">
           <label for="dCat">设备类型</label>
@@ -340,13 +341,23 @@ dialog h1{margin:0;font-size:16px}
       </div>
       <div class="row">
         <div class="field">
-          <label for="dEle">路数 / Element 数量</label>
+          <label for="dEle">开关路数（按键数量）</label>
           <input id="dEle" name="ele_num" inputmode="numeric" value="1" aria-describedby="dEleHelp">
-          <span id="dEleHelp" class="hint">单控填 1；双键开关填 2、三键填 3（自动占用连续单播地址）。</span>
+          <span id="dEleHelp" class="hint">单键开关/灯填 1；领普双键开关填 2、三键填 3。</span>
         </div>
         <div class="field">
-          <label for="dMac">BLE MAC（可选）</label>
-          <input id="dMac" name="mac" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="AA:BB:CC:DD:EE:FF">
+          <details id="advAddrDetails" style="border:1px solid var(--border);border-radius:8px;padding:8px 10px;background:var(--card-2)">
+            <summary style="cursor:pointer;font-size:12px;color:var(--muted)">高级选项：手动指定底层单播地址（可留空自动识别）</summary>
+            <div class="field" style="margin-top:8px;margin-bottom:0">
+              <label for="dAddr">
+                单播地址 (pri_address)
+                <button type="button" class="sm" id="btnFillNextAddr" style="margin-inline-start:6px">填入建议地址</button>
+                <span class="pill info" id="nextAddrPill" style="margin-inline-start:4px">建议: 0x0010</span>
+              </label>
+              <input id="dAddr" name="pri_address" aria-describedby="dAddrHelp" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="留空自动识别，或填 0x0010 / 16">
+              <span id="dAddrHelp" class="hint">范围 0x0001～0x7FFF（不可与网关 0x0001 冲突）。只填 MAC 时请留空，按键后系统自动绑定。</span>
+            </div>
+          </details>
         </div>
       </div>
       <div class="btn-group">
@@ -438,6 +449,47 @@ dialog h1{margin:0;font-size:16px}
   <form method="dialog" class="dialog-actions">
     <button type="button" id="btnCopyKeyJson" class="primary">复制 JSON</button>
     <button value="close" autofocus>关闭</button>
+  </form>
+</dialog>
+
+<dialog id="learnDialog" closedby="any" aria-labelledby="learnDialogTitle">
+  <h1 id="learnDialogTitle">按键识别添加开关 / 灯（免填单播地址）</h1>
+  <div id="learnStatusBanner" class="banner warn" role="status" aria-live="polite">
+    等待按一下你要添加的领普开关（双键/三键开关把每个按键都按一遍，系统会自动识别路数）...
+  </div>
+  <div class="log" id="learnHitsLog" style="max-height:130px">正在监听 ESPHome 蓝牙代理上报...</div>
+  <form id="learnSaveForm" aria-labelledby="learnDialogTitle" novalidate>
+    <input type="hidden" id="learnAddr" value="">
+    <div class="row">
+      <div class="field">
+        <label for="learnName">给设备起个名字 *</label>
+        <input id="learnName" name="name" required placeholder="如 客厅领普三键开关">
+      </div>
+      <div class="field">
+        <label for="learnMac">识别到的 MAC 地址</label>
+        <input id="learnMac" name="mac" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="自动识别或可手动补充">
+      </div>
+    </div>
+    <div class="row">
+      <div class="field">
+        <label for="learnCat">设备类型</label>
+        <select id="learnCat" name="category">
+          <option value="switch">开关 (switch)</option>
+          <option value="light">调光灯 (light)</option>
+          <option value="cct_light">色温吸顶灯 (cct_light)</option>
+          <option value="plug">插座 (plug)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="learnEle">识别到的路数</label>
+        <input id="learnEle" name="ele_num" inputmode="numeric" value="1">
+      </div>
+    </div>
+    <div class="msg" id="learnMsg" role="status" aria-live="polite"></div>
+    <div class="dialog-actions">
+      <button type="submit" class="primary" id="btnSaveLearn" disabled>保存此设备</button>
+      <button type="button" id="btnCloseLearn" autofocus>关闭</button>
+    </div>
   </form>
 </dialog>
 
@@ -642,9 +694,9 @@ async function refresh(){
         <td class="mono">${esc(p.mac)}</td>
         <td class="mono">${esc(p.network_id || (p.id_type === 1 ? 'NodeIdentity' : '--'))}</td>
         <td class="mono">${p.rssi} dBm</td>
-        <td>${p.matches_network
-          ? '<span class="pill ok">已匹配当前网络</span>'
-          : (m.keys_ready ? '<span class="pill err">密钥不匹配</span>' : '<span class="pill warn">未配密钥</span>')}</td>
+        <td><div class="btn-group">${p.matches_network
+          ? `<span class="pill ok">已匹配</span><button type="button" class="sm" data-act="fill-mesh-mac" data-mac="${esc(p.mac)}">按 MAC 添加</button>`
+          : (m.keys_ready ? '<span class="pill err">密钥不匹配</span>' : '<span class="pill warn">未配密钥</span>')}</div></td>
       </tr>`).join('') || '<tr><td colspan="4" class="muted">暂未扫到 0x1828 Mesh Proxy 节点</td></tr>';
 
     document.getElementById('unprovMiList').innerHTML = (nb.unprov_xiaomi || []).map(u => `
@@ -663,27 +715,36 @@ async function refresh(){
         <td><button type="button" class="sm" data-act="fill-mb" data-mac="${esc(b.mac)}" data-name="${esc(b.saved_name || b.local_name || ('MiBeacon ' + b.mac.slice(-5)))}">填入表单</button></td>
       </tr>`).join('') || '<tr><td colspan="4" class="muted">暂未扫到 MiBeacon 传感器</td></tr>';
 
-    // Mesh devices table
+    // Mesh devices table (MAC-first display)
     document.getElementById('meshDevs').innerHTML = (s.mesh.devices || []).map(d => {
       const did = esc(d.did);
+      const pending = !d.pri_address;
       const badges = [];
       if(!d.saved) badges.push('<span class="pill warn">自动发现·未保存</span>');
+      if(pending) badges.push('<span class="pill warn">待按键绑定</span>');
       if(d.has_dev_key) badges.push('<span class="pill info">DevKey</span>');
+      const macLine = d.mac ? `<div class="mono muted">${esc(d.mac)}</div>` : '';
+      const addrCol = pending
+        ? '<span class="pill warn">尚未绑定（请按一下开关）</span>'
+        : `<div class="mono">${esc(d.mac || fmtAddrSpan(d.pri_address, d.ele_num))}</div>${d.mac ? `<div class="muted mono">内部 ${esc(fmtAddrSpan(d.pri_address, d.ele_num))}</div>` : ''}`;
       return `<tr>
-        <td><div>${esc(d.name)}</div><div class="btn-group" style="margin-top:3px">${badges.join('')}</div></td>
-        <td class="mono">${esc(fmtAddrSpan(d.pri_address, d.ele_num))}</td>
+        <td><div>${esc(d.name)}</div>${macLine}<div class="btn-group" style="margin-top:3px">${badges.join('')}</div></td>
+        <td>${addrCol}</td>
         <td>${esc(d.category)} (${d.ele_num}路)</td>
         <td>${fmtValues(d)}</td>
-        <td>${renderControls(d)}</td>
+        <td>${pending ? `<button type="button" class="sm primary" data-act="bind-learn" data-did="${did}" data-name="${esc(d.name)}">按键绑定</button>` : renderControls(d)}</td>
         <td><div class="btn-group">
           ${!d.saved ? `<button type="button" class="sm primary" data-act="save-disc" data-did="${did}">保存</button>` : ''}
-          <button type="button" class="sm" data-act="query-dev" data-did="${did}">查状态</button>
+          ${!pending ? `<button type="button" class="sm" data-act="query-dev" data-did="${did}">查状态</button>` : ''}
           <button type="button" class="sm" data-act="edit-dev" data-did="${did}">编辑</button>
-          ${d.has_dev_key ? `<button type="button" class="sm" data-act="cfg-dev" data-did="${did}">下发AppKey</button>` : ''}
+          ${d.has_dev_key && !pending ? `<button type="button" class="sm" data-act="cfg-dev" data-did="${did}">下发AppKey</button>` : ''}
           <button type="button" class="sm danger" data-act="del-dev" data-did="${did}">删</button>
         </div></td>
       </tr>`;
-    }).join('') || '<tr><td colspan="6" class="muted">尚未添加 Mesh 设备（导入真实密钥后，按键操作设备即可自动发现；或使用上方 PB-GATT 离线配网）</td></tr>';
+    }).join('') || '<tr><td colspan="6" class="muted">尚未添加 Mesh 设备：点右上角「按键识别添加开关 / 灯」，按一下领普开关即可自动识别保存！</td></tr>';
+
+    // Sync live Learn Mode dialog if open
+    if(typeof renderLearnState === 'function') renderLearnState(s.mesh.learn);
 
     // Saved MiBeacon table
     document.getElementById('mbDevs').innerHTML = (s.mibeacon || []).map(b => `
@@ -915,25 +976,34 @@ document.getElementById('btnQueryAll').addEventListener('click', async () => {
 document.getElementById('meshDevForm').addEventListener('submit', async e => {
   e.preventDefault();
   const name = document.getElementById('dName').value.trim();
+  const mac = document.getElementById('dMac').value.trim();
+  const addrRaw = dAddrEl.value.trim();
   if(!name){ setMsg('devMsg', '请填写设备名称', true); document.getElementById('dName').focus(); return; }
-  if(!validateAddrField(dAddrEl)){
-    setMsg('devMsg', dAddrEl.validationMessage || '请填写有效的单播地址（如 0x0010 或 16）', true);
+  if(!mac && !addrRaw){
+    setMsg('devMsg', '请填写设备 MAC 地址（或展开高级选项填写单播地址），也可直接用「按键识别添加」', true);
+    document.getElementById('dMac').focus();
+    return;
+  }
+  if(addrRaw && !validateAddrField(dAddrEl)){
+    setMsg('devMsg', dAddrEl.validationMessage || '单播地址格式错误（需为 0x0001～0x7FFF）', true);
+    document.getElementById('advAddrDetails').open = true;
     dAddrEl.focus();
     return;
   }
   const payload = {
     name,
-    pri_address: dAddrEl.value.trim(),
+    mac,
+    pri_address: addrRaw || 0,
     category: document.getElementById('dCat').value,
     ele_num: +document.getElementById('dEle').value || 1,
-    mac: document.getElementById('dMac').value.trim(),
   };
   const editDid = document.getElementById('dEditDid').value.trim();
   if(editDid) payload.did = editDid;
   try{
-    await api('/api/mesh/devices', { method: 'POST', body: JSON.stringify(payload) });
+    const r = await api('/api/mesh/devices', { method: 'POST', body: JSON.stringify(payload) });
     resetDevForm();
-    setMsg('devMsg', editDid ? '设备已更新' : '已保存设备');
+    const pendingMsg = r.device && !r.device.pri_address ? '（按一下实体开关或点「按键绑定」即可自动完成地址绑定）' : '';
+    setMsg('devMsg', (editDid ? '设备已更新' : '已保存设备') + pendingMsg);
     refresh();
   }catch(err){ setMsg('devMsg', '错误: ' + err.message, true); }
 });
@@ -972,6 +1042,103 @@ document.getElementById('mqttForm').addEventListener('submit', async e => {
     setMsg('mqttMsg', 'MQTT 配置已更新');
     refresh();
   }catch(err){ setMsg('mqttMsg', '错误: ' + err.message, true); }
+});
+
+// Interactive Switch-Press Learn Mode Dialog
+const learnDialog = document.getElementById('learnDialog');
+let learnPollTimer = null;
+let learnHadHit = false;
+
+function renderLearnState(learn){
+  if(!learnDialog.open || !learn) return;
+  const banner = document.getElementById('learnStatusBanner');
+  const log = document.getElementById('learnHitsLog');
+  const hits = learn.hits || [];
+  const sug = learn.suggested;
+  if(hits.length){
+    log.innerHTML = hits.slice().reverse().map(h =>
+      `<div><span class="muted">${esc(h.ts)}</span> ${h.mac ? `<span class="mono">${esc(h.mac)}</span> · ` : ''}内部 ${esc(h.src_hex)} · ${esc(h.summary)} (${esc(h.bearer)})</div>`
+    ).join('');
+  }else{
+    log.textContent = learn.active ? `正在监听... 剩余 ${Math.ceil(learn.remaining_s)} 秒（请按一下开关或在米家点一下该设备）` : '尚未收到按键信号，可关闭后重新开启或检查上方密钥是否匹配。';
+  }
+  if(sug){
+    banner.className = 'banner ok';
+    banner.textContent = `已识别到设备！${sug.mac ? `MAC: ${sug.mac} · ` : ''}检测到 ${sug.ele_num} 路 (${(sug.channels_seen||[]).join(', ')})。如果是多键开关，可继续按其他按键自动累加路数，确认后起名保存即可。`;
+    document.getElementById('learnAddr').value = String(sug.pri_address);
+    if(sug.mac && document.activeElement !== document.getElementById('learnMac')){
+      document.getElementById('learnMac').value = sug.mac;
+    }
+    if(document.activeElement !== document.getElementById('learnEle')){
+      document.getElementById('learnEle').value = String(sug.ele_num);
+    }
+    if(document.activeElement !== document.getElementById('learnCat')){
+      document.getElementById('learnCat').value = sug.category || 'switch';
+    }
+    document.getElementById('btnSaveLearn').disabled = false;
+    if(!learnHadHit){
+      learnHadHit = true;
+      if(!document.getElementById('learnName').value){
+        document.getElementById('learnName').focus();
+      }
+    }
+  }else if(learn.active){
+    banner.className = 'banner warn';
+    banner.textContent = `监听中（剩余 ${Math.ceil(learn.remaining_s)} 秒）：请走过去按一下你要添加的领普开关（双键/三键把各键各按一遍可自动识别路数）...`;
+  }else{
+    banner.className = 'banner warn';
+    banner.textContent = '识别窗口已结束。如未收到信号，请确认上方 GATT Proxy 已连接且 NetKey 匹配。';
+  }
+}
+
+async function openLearnDialog(targetDid='', targetName=''){
+  learnHadHit = false;
+  document.getElementById('learnAddr').value = '';
+  document.getElementById('learnName').value = targetName || '';
+  document.getElementById('learnMac').value = '';
+  document.getElementById('learnCat').value = 'switch';
+  document.getElementById('learnEle').value = '1';
+  document.getElementById('btnSaveLearn').disabled = true;
+  setMsg('learnMsg', '');
+  try{
+    const r = await api('/api/mesh/learn/start', { method: 'POST', body: JSON.stringify({ duration_s: 45, target_did: targetDid }) });
+    learnDialog.showModal();
+    renderLearnState(r.learn);
+    if(learnPollTimer) clearInterval(learnPollTimer);
+    learnPollTimer = setInterval(refresh, 1000);
+  }catch(err){
+    setMsg('devMsg', '开启按键识别失败: ' + err.message, true);
+  }
+}
+
+document.getElementById('btnStartLearn').addEventListener('click', () => openLearnDialog());
+document.getElementById('btnCloseLearn').addEventListener('click', () => learnDialog.close());
+learnDialog.addEventListener('close', () => {
+  if(learnPollTimer){ clearInterval(learnPollTimer); learnPollTimer = null; }
+  api('/api/mesh/learn/stop', { method: 'POST', body: '{}' }).catch(() => {});
+});
+
+document.getElementById('learnSaveForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const name = document.getElementById('learnName').value.trim();
+  const pri = document.getElementById('learnAddr').value.trim();
+  if(!name){ setMsg('learnMsg', '请先给设备起个名字', true); document.getElementById('learnName').focus(); return; }
+  if(!pri){ setMsg('learnMsg', '尚未收到设备按键信号', true); return; }
+  try{
+    await api('/api/mesh/devices', {
+      method: 'POST',
+      body: JSON.stringify({
+        name,
+        mac: document.getElementById('learnMac').value.trim(),
+        pri_address: Number(pri),
+        category: document.getElementById('learnCat').value,
+        ele_num: +document.getElementById('learnEle').value || 1,
+      }),
+    });
+    setMsg('devMsg', `已保存设备「${name}」`);
+    learnDialog.close();
+    refresh();
+  }catch(err){ setMsg('learnMsg', '保存失败: ' + err.message, true); }
 });
 
 // PB-GATT Provisioning Dialog
@@ -1037,12 +1204,20 @@ document.addEventListener('click', async e => {
       });
       setMsg('devMsg', `已将自动发现的设备 0x${Number(d.pri_address).toString(16).toUpperCase().padStart(4,'0')} 持久化保存`);
       refresh();
+    }else if(act === 'fill-mesh-mac'){
+      resetDevForm();
+      document.getElementById('dMac').value = btn.dataset.mac || '';
+      document.getElementById('dName').value = 'Mesh ' + (btn.dataset.mac || '').slice(-5);
+      document.getElementById('dName').focus();
+      setMsg('devMsg', '已填入 MAC，填写设备名称后直接点「添加设备」即可（无需填单播地址）');
+    }else if(act === 'bind-learn'){
+      await openLearnDialog(btn.dataset.did || '', btn.dataset.name || '');
     }else if(act === 'edit-dev'){
       const d = state.devicesByDid[btn.dataset.did];
       if(!d) return;
       document.getElementById('dEditDid').value = d.did;
       document.getElementById('dName').value = d.name || '';
-      document.getElementById('dAddr').value = '0x' + Number(d.pri_address).toString(16).toUpperCase().padStart(4, '0');
+      document.getElementById('dAddr').value = d.pri_address ? ('0x' + Number(d.pri_address).toString(16).toUpperCase().padStart(4, '0')) : '';
       document.getElementById('dCat').value = d.category || 'switch';
       document.getElementById('dEle').value = String(d.ele_num || 1);
       document.getElementById('dMac').value = d.mac || '';
@@ -1209,6 +1384,14 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     val = body.get("value")
                     sent = _run_coro_sync(loop, app.send_mesh_property(did, siid, piid, val))
                     self._send_json(200, {"ok": True, "sent": bool(sent)})
+                    return
+                if path == "/api/mesh/learn/start":
+                    dur = float(body.get("duration_s", 45.0))
+                    tdid = str(body.get("target_did") or "")
+                    self._send_json(200, {"ok": True, "learn": app.start_learn_mode(duration_s=dur, target_did=tdid)})
+                    return
+                if path == "/api/mesh/learn/stop":
+                    self._send_json(200, {"ok": True, "learn": app.stop_learn_mode()})
                     return
                 if path == "/api/mesh/query":
                     did = str(body.get("did") or "").strip()

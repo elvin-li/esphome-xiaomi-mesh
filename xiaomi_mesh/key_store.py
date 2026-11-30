@@ -453,19 +453,55 @@ class KeyStore:
         return None
 
     def upsert_mesh_device(self, dev: dict) -> dict:
-        pri = parse_address(dev.get("pri_address"))
-        if not (1 <= pri <= 0x7FFF):
-            raise ValueError("pri_address must be in 0x0001..0x7FFF")
+        mac = normalize_mac(str(dev.get("mac") or ""))
+        pri_raw = dev.get("pri_address")
+        if pri_raw is None or (isinstance(pri_raw, str) and not pri_raw.strip()) or pri_raw == 0:
+            pri = 0
+        else:
+            pri = parse_address(pri_raw)
+            if not (1 <= pri <= 0x7FFF):
+                raise ValueError("pri_address must be in 0x0001..0x7FFF")
+        if pri == 0 and not mac:
+            raise ValueError("请填写设备 MAC 地址（或展开高级选项填写单播地址）")
+
         ele_num = max(1, min(16, int(dev.get("ele_num") or 1)))
-        did = str(dev.get("did") or f"mesh_{pri:04x}").strip()
-        existing = next(
-            (d for d in self.config["mesh"].get("devices", []) if isinstance(d, dict) and d.get("did") == did),
-            None,
-        )
-        conflict = self.find_address_conflict(pri, ele_num, exclude_did=did)
-        if conflict:
-            raise ValueError(conflict)
-        cat = str(dev.get("category") or "switch").strip().lower()
+        explicit_did = str(dev.get("did") or "").strip()
+        existing = None
+        if explicit_did:
+            existing = next(
+                (d for d in self.config["mesh"].get("devices", []) if isinstance(d, dict) and d.get("did") == explicit_did),
+                None,
+            )
+        if existing is None and mac:
+            existing = next(
+                (d for d in self.config["mesh"].get("devices", []) if isinstance(d, dict) and normalize_mac(d.get("mac", "")) == mac),
+                None,
+            )
+        if existing is None and pri > 0:
+            existing = next(
+                (d for d in self.config["mesh"].get("devices", []) if isinstance(d, dict) and int(d.get("pri_address") or 0) == pri),
+                None,
+            )
+
+        if explicit_did:
+            did = explicit_did
+        elif existing is not None and existing.get("did"):
+            did = str(existing["did"])
+        elif pri > 0:
+            did = f"mesh_{pri:04x}"
+        else:
+            did = f"mesh_{mac.replace(':', '').lower()}"
+
+        # Preserve previously learned pri_address when editing a MAC-first device without changing address
+        if pri == 0 and existing is not None and int(existing.get("pri_address") or 0) > 0:
+            pri = int(existing["pri_address"])
+
+        if pri > 0:
+            conflict = self.find_address_conflict(pri, ele_num, exclude_did=did)
+            if conflict:
+                raise ValueError(conflict)
+
+        cat = str(dev.get("category") or (existing.get("category") if existing else "switch") or "switch").strip().lower()
         if cat not in _VALID_CATEGORIES:
             cat = "switch"
         dkey = str(dev.get("dev_key") or dev.get("device_key") or "").strip().lower()
@@ -473,15 +509,16 @@ class KeyStore:
             raise ValueError("dev_key must be 32 hex characters")
         if not dkey and existing is not None:
             dkey = str(existing.get("dev_key") or "").strip().lower()
+        default_name = f"Mesh {mac[-5:]}" if mac else f"Mesh 0x{pri:04X}"
         rec = {
             "did": did,
-            "name": str(dev.get("name") or f"Mesh 0x{pri:04X}").strip()[:64],
-            "mac": normalize_mac(str(dev.get("mac") or "")),
-            "pdid": int(dev.get("pdid") or 0),
-            "model": str(dev.get("model") or "").strip()[:64],
+            "name": str(dev.get("name") or (existing.get("name") if existing else "") or default_name).strip()[:64],
+            "mac": mac or (normalize_mac(str(existing.get("mac") or "")) if existing else ""),
+            "pdid": int(dev.get("pdid") or (existing.get("pdid") if existing else 0) or 0),
+            "model": str(dev.get("model") or (existing.get("model") if existing else "") or "").strip()[:64],
             "pri_address": pri,
             "ele_num": ele_num,
-            "mesh_type": int(dev.get("mesh_type") or 0),
+            "mesh_type": int(dev.get("mesh_type") or (existing.get("mesh_type") if existing else 0) or 0),
             "category": cat,
             "dev_key": dkey,
         }

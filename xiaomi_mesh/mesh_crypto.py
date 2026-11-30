@@ -982,6 +982,7 @@ class _SegBuffer:
     aid: int
     szmic: int
     seg_n: int
+    ttl: int = 0
     is_dev_key: bool = False
     parts: dict[int, bytes] = field(default_factory=dict)
 
@@ -1417,6 +1418,7 @@ class MeshEngine:
             decoded = decode_access_message(dec.src, dec.dst, access)
             if decoded is not None:
                 decoded["bearer"] = source_bearer
+                decoded["ttl"] = dec.ttl
                 return [decoded]
             return []
 
@@ -1445,6 +1447,7 @@ class MeshEngine:
                 aid=aid,
                 szmic=szmic,
                 seg_n=seg_n,
+                ttl=dec.ttl,
                 is_dev_key=is_dev_key,
             )
             self._segs[key] = buf
@@ -1471,6 +1474,7 @@ class MeshEngine:
         decoded = decode_access_message(buf.src, buf.dst, access)
         if decoded is not None:
             decoded["bearer"] = source_bearer
+            decoded["ttl"] = buf.ttl
             return [decoded]
         return []
 
@@ -1537,31 +1541,47 @@ class MeshEngine:
         src = evt.get("src")
         if not isinstance(src, int):
             return None, [], None
+        adv_mac = str(evt.get("adv_mac") or "").strip().upper()
+        if adv_mac and not _MAC_RE.fullmatch(adv_mac):
+            adv_mac = ""
         entry = self.addr_to_dev.get(src)
         if entry is None:
-            # Auto-discover unknown Mesh node in our own network!
-            auto_did = f"mesh_{src:04x}"
-            if kind in ("ctl_status", "ctl_temp_status"):
-                inferred_cat = "cct_light"
-            elif kind == "lightness_status":
-                inferred_cat = "light"
+            # Check if a user already registered this device by MAC (pending unicast auto-binding!)
+            mac_dev = self.devices_by_mac.get(adv_mac) if adv_mac else None
+            if mac_dev is not None and mac_dev.pri_address == 0:
+                mac_dev.pri_address = src
+                mac_dev.last_seen = now
+                self.register_device(mac_dev)
+                dev, elem_idx = mac_dev, 0
             else:
-                inferred_cat = "switch"
-            dev = self.register_device(
-                MeshDevice(
-                    did=auto_did,
-                    name=f"Xiaomi Mesh 0x{src:04X}",
-                    pri_address=src,
-                    ele_num=1,
-                    category=inferred_cat,
-                    saved=False,
-                    last_seen=now,
+                # Auto-discover unknown Mesh node in our own network!
+                auto_did = f"mesh_{src:04x}"
+                if kind in ("ctl_status", "ctl_temp_status"):
+                    inferred_cat = "cct_light"
+                elif kind == "lightness_status":
+                    inferred_cat = "light"
+                else:
+                    inferred_cat = "switch"
+                label = f"Mesh {adv_mac[-5:]}" if adv_mac else f"Xiaomi Mesh 0x{src:04X}"
+                dev = self.register_device(
+                    MeshDevice(
+                        did=auto_did,
+                        name=label,
+                        mac=adv_mac,
+                        pri_address=src,
+                        ele_num=1,
+                        category=inferred_cat,
+                        saved=False,
+                        last_seen=now,
+                    )
                 )
-            )
-            elem_idx = 0
+                elem_idx = 0
         else:
             dev, elem_idx = entry
             dev.last_seen = now
+            if adv_mac and not dev.mac and adv_mac not in self.devices_by_mac:
+                dev.mac = adv_mac
+                self.devices_by_mac[adv_mac] = dev
 
         props: list[dict] = []
         ev_out: dict | None = None

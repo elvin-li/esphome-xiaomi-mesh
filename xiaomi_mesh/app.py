@@ -55,6 +55,9 @@ class BridgeApp:
         self._persisted_seq: int = int(self.store.config["mesh"].get("seq", 1))
         self._persisted_iv: int = int(self.store.config["mesh"].get("iv_index", 0))
         self._sync_task: asyncio.Task | None = None
+        self._learn_until: float = 0.0
+        self._learn_target_did: str = ""
+        self._learn_hits: list[dict] = []
 
         # Crash-safe startup SEQ stride bump so an abrupt reboot never triggers SIG Mesh replay drops
         if self.store.config["mesh"].get("net_key") and self.store.config["mesh"].get("app_key"):
@@ -158,6 +161,58 @@ class BridgeApp:
         except Exception:  # noqa: BLE001
             pass
 
+    def start_learn_mode(self, *, duration_s: float = 45.0, target_did: str = "") -> dict:
+        """Start interactive switch-press Learn Mode to identify devices without knowing unicast addresses."""
+        self._learn_hits.clear()
+        self._learn_target_did = target_did.strip()
+        self._learn_until = time.monotonic() + max(5.0, min(120.0, float(duration_s)))
+        label = f"（目标设备 {self._learn_target_did}）" if self._learn_target_did else ""
+        self._log_event("learn", f"已开启按键识别模式{label}，请在 {int(duration_s)} 秒内按一下实体开关或在米家操作一次")
+        return self.learn_snapshot()
+
+    def stop_learn_mode(self) -> dict:
+        self._learn_until = 0.0
+        self._learn_target_did = ""
+        return self.learn_snapshot()
+
+    def learn_snapshot(self) -> dict:
+        now = time.monotonic()
+        rem = max(0.0, self._learn_until - now)
+        active = rem > 0.0
+        suggested: dict | None = None
+        if self._learn_hits:
+            last = self._learn_hits[-1]
+            anchor = int(last["src"])
+            # Collect unique srcs within a tight multi-gang block (span <= 4 elements)
+            srcs = sorted({int(h["src"]) for h in self._learn_hits})
+            cluster = [s for s in srcs if abs(s - anchor) <= 3]
+            if cluster:
+                lo, hi = min(cluster), max(cluster)
+                if hi - lo <= 3:
+                    mac = ""
+                    cat = str(last.get("category") or "switch")
+                    for h in reversed(self._learn_hits):
+                        if lo <= int(h["src"]) <= hi:
+                            if not mac and h.get("mac"):
+                                mac = str(h["mac"])
+                            if h.get("category") in ("cct_light", "light"):
+                                cat = str(h["category"])
+                    suggested = {
+                        "pri_address": lo,
+                        "pri_address_hex": f"0x{lo:04X}",
+                        "ele_num": max(1, hi - lo + 1),
+                        "mac": mac,
+                        "category": cat,
+                        "channels_seen": [f"0x{s:04X}" for s in cluster],
+                    }
+        return {
+            "active": active,
+            "remaining_s": round(rem, 1),
+            "target_did": self._learn_target_did,
+            "hits": list(self._learn_hits[-20:]),
+            "suggested": suggested,
+        }
+
     def _on_mesh_event(self, evt: dict) -> None:
         kind = str(evt.get("kind") or "")
         bearer = str(evt.get("bearer") or "mesh")
@@ -169,20 +224,91 @@ class BridgeApp:
         if kind.startswith("cfg_"):
             self._log_event("cfg", f"{kind} src=0x{int(evt.get('src', 0)):04X} status={evt.get('status', '')}")
             return
-        existed = evt.get("src") in self.mesh.addr_to_dev
-        dev, props, ev_out = self.mesh.resolve_decoded_event(evt, time.monotonic())
+        now = time.monotonic()
+        src = evt.get("src")
+        adv_mac = str(evt.get("adv_mac") or "").strip().upper()
+        existed = src in self.mesh.addr_to_dev
+        pending_mac_dev = self.mesh.devices_by_mac.get(adv_mac) if adv_mac else None
+        was_pending_mac = bool(pending_mac_dev is not None and pending_mac_dev.pri_address == 0)
+
+        dev, props, ev_out = self.mesh.resolve_decoded_event(evt, now)
         if dev is None:
             return
-        if not existed:
+
+        # Persist automatic MAC -> pri_address binding for a saved MAC-only device
+        if was_pending_mac and dev.saved and dev.pri_address > 0:
+            try:
+                self.store.upsert_mesh_device(
+                    {
+                        "did": dev.did,
+                        "name": dev.name,
+                        "mac": dev.mac,
+                        "pri_address": dev.pri_address,
+                        "ele_num": dev.ele_num,
+                        "category": dev.category,
+                    }
+                )
+                self.mqtt.register_mesh_device(dev)
+                self._log_event("bind", f"已自动将 MAC {dev.mac} 绑定到设备地址 0x{dev.pri_address:04X}")
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("auto-bind persist failed: %s", exc)
+        elif not existed:
+            mac_txt = f" MAC={dev.mac}" if dev.mac else ""
             self._log_event(
                 "discover",
-                f"自动发现同网设备 0x{dev.pri_address:04X} ({dev.category}) via {proxy} — 可在设备列表一键保存",
+                f"自动发现同网设备{mac_txt} (0x{dev.pri_address:04X}, {dev.category}) via {proxy} — 可一键保存",
             )
+
+        # Record hit when interactive Learn Mode is active
+        if now < self._learn_until and isinstance(src, int):
+            if kind in ("ctl_status", "ctl_temp_status"):
+                inferred_cat = "cct_light"
+            elif kind == "lightness_status":
+                inferred_cat = "light"
+            else:
+                inferred_cat = dev.category or "switch"
+            prop_txt = ", ".join(f"{p['siid']}:{p['piid']}={p['value']}" for p in props) if props else kind
+            self._learn_hits.append(
+                {
+                    "ts": datetime.now().strftime("%H:%M:%S"),
+                    "src": src,
+                    "src_hex": f"0x{src:04X}",
+                    "mac": adv_mac or dev.mac,
+                    "kind": kind,
+                    "category": inferred_cat,
+                    "summary": prop_txt,
+                    "bearer": bearer,
+                }
+            )
+            # If user explicitly clicked "按键绑定" for a specific MAC-only device, bind immediately!
+            if self._learn_target_did:
+                target = self.mesh.devices_by_did.get(self._learn_target_did)
+                sug = self.learn_snapshot().get("suggested")
+                if target is not None and sug is not None:
+                    try:
+                        self.store.upsert_mesh_device(
+                            {
+                                "did": target.did,
+                                "name": target.name,
+                                "mac": target.mac or str(sug.get("mac") or ""),
+                                "pri_address": int(sug["pri_address"]),
+                                "ele_num": max(target.ele_num, int(sug["ele_num"])),
+                                "category": target.category,
+                            }
+                        )
+                        self.reload_mesh_config()
+                        self._log_event(
+                            "bind",
+                            f"按键绑定成功：{target.name} ({target.mac or target.did}) -> 0x{int(sug['pri_address']):04X}",
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        _LOGGER.debug("learn target bind failed: %s", exc)
+
         for prop in props:
             self.mqtt.publish_mesh_state(dev, int(prop["siid"]), int(prop["piid"]), prop["value"])
             self._log_event(
                 bearer,
-                f"{dev.name} (0x{dev.pri_address:04X}) {prop['siid']}:{prop['piid']}={prop['value']} via {proxy}",
+                f"{dev.name} ({dev.mac or f'0x{dev.pri_address:04X}'}) {prop['siid']}:{prop['piid']}={prop['value']} via {proxy}",
             )
         if ev_out is not None:
             self._log_event(
@@ -504,7 +630,8 @@ class BridgeApp:
                 "seq": self.mesh.seq,
                 "next_free_address": next_addr,
                 "next_free_address_hex": f"0x{next_addr:04X}",
-                "devices": [d.to_dict() for d in sorted(self.mesh.devices_by_did.values(), key=lambda x: (not x.saved, x.pri_address))],
+                "learn": self.learn_snapshot(),
+                "devices": [d.to_dict() for d in sorted(self.mesh.devices_by_did.values(), key=lambda x: (not x.saved, x.pri_address == 0, x.pri_address))],
             },
             "mibeacon": mb_list,
             "mqtt": {

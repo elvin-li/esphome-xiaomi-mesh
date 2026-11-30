@@ -397,6 +397,65 @@ class TestProvisionerAndDiagnostics(unittest.IsolatedAsyncioTestCase):
                 await app.stop()
                 await srv.stop()
 
+    async def test_mac_first_auto_bind_and_multigang_learn_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app = BridgeApp(Path(td) / "config.json")
+            nk = "00112233445566778899aabbccddeeff"
+            ak = "ffeeddccbbaa99887766554433221100"
+            app.store.import_bundle({"net_key": nk, "app_key": ak})
+            app.reload_mesh_config()
+
+            # 1. User adds a Linptech switch by MAC ONLY (no unicast address!)
+            rec = app.store.upsert_mesh_device({"name": "卧室领普开关", "mac": "aa:bb:cc:dd:ee:44", "category": "switch"})
+            self.assertEqual(rec["pri_address"], 0)
+            app.reload_mesh_config()
+
+            srv = FakeEspHomeServer(name="esp-bedroom")
+            port = await srv.start()
+            app.store.upsert_proxy("127.0.0.1", port, name="esp-bedroom")
+            await app.start(enable_web=False)
+            try:
+                await asyncio.sleep(0.25)
+
+                # Switch broadcasts passive 0x2B status from its real BLE MAC -> auto-binds pri_address=0x0024!
+                sw_node = MeshEngine()
+                sw_node.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x0024)
+                pdus = sw_node.build_network_pdus_for_access(0x0001, OP_GEN_ONOFF_STATUS + b"\x01")
+                raw_2b = bytes([1 + len(pdus[0]), 0x2B]) + pdus[0]
+                await srv.push_raw_adv("AA:BB:CC:DD:EE:44", -55, raw_2b)
+                await asyncio.sleep(0.15)
+
+                bound = app.mesh.devices_by_mac.get("AA:BB:CC:DD:EE:44")
+                self.assertIsNotNone(bound)
+                assert bound is not None
+                self.assertEqual(bound.pri_address, 0x0024)
+                # Persisted on disk automatically!
+                reloaded_devs = app.store.mesh_devices()
+                self.assertEqual(reloaded_devs[0].pri_address, 0x0024)
+
+                # 2. Switch-press Learn Mode detects a 3-gang Linptech switch (0x0030, 0x0031, 0x0032)!
+                app.start_learn_mode(duration_s=30.0)
+                for ch_addr in (0x0030, 0x0031, 0x0032):
+                    ch_node = MeshEngine()
+                    ch_node.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=ch_addr)
+                    p_ch = ch_node.build_network_pdus_for_access(0x0001, OP_GEN_ONOFF_STATUS + b"\x01")
+                    raw_ch = bytes([1 + len(p_ch[0]), 0x2B]) + p_ch[0]
+                    await srv.push_raw_adv("AA:BB:CC:DD:EE:30", -50, raw_ch)
+                    await asyncio.sleep(0.05)
+
+                learn = app.learn_snapshot()
+                self.assertTrue(learn["active"])
+                self.assertIsNotNone(learn["suggested"])
+                sug = learn["suggested"]
+                self.assertEqual(sug["pri_address"], 0x0030)
+                self.assertEqual(sug["ele_num"], 3)
+                self.assertEqual(sug["mac"], "AA:BB:CC:DD:EE:30")
+                app.stop_learn_mode()
+                self.assertFalse(app.learn_snapshot()["active"])
+            finally:
+                await app.stop()
+                await srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

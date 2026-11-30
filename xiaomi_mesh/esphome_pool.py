@@ -259,6 +259,8 @@ class EspHomeProxyPool:
         self._nearby_unprov_sig: dict[str, dict] = {}
         self._nearby_unprov_xiaomi: dict[str, dict] = {}
         self._nearby_mibeacon: dict[str, dict] = {}
+        # Track highest-TTL direct 0x2B originator MAC per Mesh src address
+        self._src_best_ttl: dict[int, tuple[int, str]] = {}
 
         # Stats
         self.adv_total: int = 0
@@ -411,6 +413,14 @@ class EspHomeProxyPool:
                 events = self.mesh.ingest_adv_mesh_pdu(net_pdu)
                 for evt in events:
                     self.mesh_adv_total += 1
+                    src = evt.get("src")
+                    ttl = int(evt.get("ttl", 0))
+                    if isinstance(src, int):
+                        prev_t = self._src_best_ttl.get(src)
+                        if prev_t is None or ttl >= prev_t[0]:
+                            self._src_best_ttl[src] = (ttl, adv.mac)
+                            evt["adv_mac"] = adv.mac
+                            evt["adv_rssi"] = adv.rssi
                     self._emit_mesh_event(evt, proxy_key)
 
         # 3. 0x1828 GATT Proxy Service Data -> record ALL nearby proxies & match our NetworkID
@@ -418,6 +428,11 @@ class EspHomeProxyPool:
             matched, matched_addr = (
                 self.mesh.match_proxy_adv(adv.mesh_proxy_data) if self.mesh.keys_ready else (False, None)
             )
+            if matched and matched_addr is not None:
+                entry = self.mesh.addr_to_dev.get(matched_addr)
+                if entry is not None and not entry[0].mac and adv.mac not in self.mesh.devices_by_mac:
+                    entry[0].mac = adv.mac
+                    self.mesh.devices_by_mac[adv.mac] = entry[0]
             prev = self._nearby_proxies.get(adv.mac)
             keep_proxy = proxy_key
             keep_rssi = adv.rssi

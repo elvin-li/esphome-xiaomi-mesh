@@ -53,6 +53,24 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(code, 200)
 
+                # MAC-only device creation (no unicast address required!) + Learn Mode endpoints
+                code, mac_resp = await asyncio.to_thread(
+                    req,
+                    "POST",
+                    "/api/mesh/devices",
+                    {"name": "Linptech Hall", "mac": "AA:BB:CC:11:22:99", "category": "switch", "ele_num": 3},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(mac_resp)["device"]["pri_address"], 0)
+                self.assertEqual(json.loads(mac_resp)["device"]["mac"], "AA:BB:CC:11:22:99")
+
+                code, ls = await asyncio.to_thread(req, "POST", "/api/mesh/learn/start", {"duration_s": 20})
+                self.assertEqual(code, 200)
+                self.assertTrue(json.loads(ls)["learn"]["active"])
+                code, le = await asyncio.to_thread(req, "POST", "/api/mesh/learn/stop", {})
+                self.assertEqual(code, 200)
+                self.assertFalse(json.loads(le)["learn"]["active"])
+
                 # Safe export omits secrets; explicit secret export includes them
                 code, exp_safe = await asyncio.to_thread(req, "POST", "/api/export", {"include_secrets": False})
                 self.assertEqual(code, 200)

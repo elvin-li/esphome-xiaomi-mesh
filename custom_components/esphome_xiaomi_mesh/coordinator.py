@@ -114,15 +114,18 @@ class XiaomiMeshCoordinator:
             self._persisted_seq = bumped
             self._persisted_iv = iv
         for item in data.get(CONF_DEVICES, []):
-            if not isinstance(item, dict) or not item.get("pri_address"):
+            if not isinstance(item, dict):
                 continue
-            pri = int(item["pri_address"])
-            did = str(item.get("did") or f"mesh_{pri:04x}")
+            pri = int(item.get("pri_address") or 0)
+            mac_s = str(item.get("mac") or "").strip().upper()
+            if pri <= 0 and not mac_s:
+                continue
+            did = str(item.get("did") or (f"mesh_{pri:04x}" if pri > 0 else f"mesh_{mac_s.replace(':', '').lower()}"))
             self.mesh.register_device(
                 MeshDevice(
                     did=did,
-                    name=str(item.get("name") or f"Xiaomi Mesh 0x{pri:04X}"),
-                    mac=str(item.get("mac") or "").upper(),
+                    name=str(item.get("name") or (f"Mesh {mac_s[-5:]}" if mac_s else f"Xiaomi Mesh 0x{pri:04X}")),
+                    mac=mac_s,
                     pdid=int(item.get("pdid") or 0),
                     model=str(item.get("model") or ""),
                     pri_address=pri,

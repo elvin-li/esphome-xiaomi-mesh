@@ -30,13 +30,14 @@
         }
       },
       "add_mesh_device": {
-        "title": "添加 / 编辑 Mesh 设备",
-        "description": "「设备单播地址 (pri_address)」是设备在 SIG Mesh 网络中的唯一地址（范围 0x0001～0x7FFF，支持十六进制如 0x0010 或十进制如 16；0x0001 默认留给网关）。多键开关只需填第 1 路主地址，其余路自动顺延。\n\n已自动发现的同网设备地址：{discovered}\n建议的下一个空闲地址：{suggested_addr}",
+        "title": "添加 / 编辑 Mesh 设备（推荐用 MAC 区分）",
+        "description": "推荐直接填写设备名称 + BLE MAC 地址（便于区分每个开关）；底层单播地址可留空（或直接使用下方已自动发现的地址）。双键/三键领普开关按路数填 2 或 3。\n\n已自动发现的同网设备：{discovered}\n建议空闲地址（高级）：{suggested_addr}",
         "data": {
           "device_name": "设备名称",
-          "pri_address": "设备单播地址（如 0x0010 或 16）",
+          "mac": "设备 BLE MAC 地址（推荐，如 AA:BB:CC:DD:EE:FF）",
           "category": "设备类型",
-          "ele_num": "路数 / Element 数量（如双键开关填 2）"
+          "ele_num": "开关路数 / 按键数（如双键开关填 2）",
+          "pri_address": "高级：底层单播地址（可留空自动识别，或填如 0x0010）"
         }
       },
       "provision_sig_device": {
