@@ -3,13 +3,13 @@
     "step": {
       "user": {
         "title": "ESPHome 小米蓝牙 Mesh 代理",
-        "description": "填写小米蓝牙 Mesh 1.0/2.0 的 NetKey 与 AppKey（32 位十六进制），或直接粘贴 XiaomiHub / 网关导出 JSON，或全部留空生成纯本地离线密钥。本集成会自动复用 Home Assistant 中已有的所有 ESPHome Bluetooth Proxy，无需重复配对！",
+        "description": "• 接入家里已有的小米 Mesh 1.0/2.0 设备：请填写小米家庭真实的 NetKey 与 AppKey（32 位十六进制），或直接粘贴 XiaomiHub / 网关导出 JSON（不要留空，小米原厂设备需使用真实家庭密钥）。\n• 纯本地离线模式（零云端私有 SIG Mesh）：仅适用于支持标准 0x1827 PB-GATT 的通用或开源固件设备——将 NetKey 与 AppKey 留空即可自动生成本地密钥，完成添加后再点「配置 → 离线配网标准 SIG Mesh 设备」。\n\n本集成会自动复用 Home Assistant 中已有的所有 ESPHome Bluetooth Proxy，无需重复配对！",
         "data": {
-          "net_key": "NetKey (32位 Hex，可留空)",
-          "app_key": "AppKey (32位 Hex，可留空)",
-          "iv_index": "IV Index (默认 0)",
-          "unicast_address": "网关单播地址 (默认 1)",
-          "import_json": "一键导入 JSON 导出包 (可选)"
+          "net_key": "NetKey（32 位 Hex；留空则生成本地离线密钥）",
+          "app_key": "AppKey（32 位 Hex；留空则生成本地离线密钥）",
+          "iv_index": "IV Index（默认 0）",
+          "unicast_address": "网关单播地址（默认 1 / 0x0001）",
+          "import_json": "一键导入 JSON 导出包（可选）"
         }
       }
     },
@@ -20,17 +20,71 @@
   "options": {
     "step": {
       "init": {
-        "title": "添加小米 Mesh 设备",
+        "title": "管理 ESPHome 小米蓝牙 Mesh",
+        "menu_options": {
+          "add_mesh_device": "添加 / 编辑 Mesh 设备",
+          "provision_sig_device": "离线配网标准 SIG Mesh 设备 (0x1827 PB-GATT)",
+          "remove_mesh_device": "删除 Mesh 设备",
+          "add_mibeacon": "添加 / 更新 MiBeacon (0xFE95) 传感器密钥",
+          "update_keys": "更新 Mesh 密钥 / 一键导入 JSON"
+        }
+      },
+      "add_mesh_device": {
+        "title": "添加 / 编辑 Mesh 设备",
+        "description": "「设备单播地址 (pri_address)」是设备在 SIG Mesh 网络中的唯一地址（范围 0x0001～0x7FFF，支持十六进制如 0x0010 或十进制如 16；0x0001 默认留给网关）。多键开关只需填第 1 路主地址，其余路自动顺延。\n\n已自动发现的同网设备地址：{discovered}\n建议的下一个空闲地址：{suggested_addr}",
         "data": {
           "device_name": "设备名称",
-          "pri_address": "设备单播地址 (如 0x0010 或 16)",
+          "pri_address": "设备单播地址（如 0x0010 或 16）",
           "category": "设备类型",
-          "ele_num": "路数 / Element 数量 (如双键开关填 2)"
+          "ele_num": "路数 / Element 数量（如双键开关填 2）"
+        }
+      },
+      "provision_sig_device": {
+        "title": "离线配网标准 SIG Mesh 设备 (PB-GATT 0x1827)",
+        "description": "直接通过 Home Assistant 的 ESPHome 蓝牙代理执行标准 SIG Mesh ECDH 离线入网（零云端），自动分配单播地址并下发 AppKey 与绑定模型。\n\n附近待配网 0x1827 设备：{nearby_sig}\n建议分配的空闲单播地址：{suggested_addr}",
+        "data": {
+          "mac": "设备 BLE MAC（AA:BB:CC:DD:EE:FF）",
+          "device_name": "设备名称（可选）",
+          "pri_address": "分配的单播地址（如 0x0010）",
+          "category": "默认设备类型"
+        }
+      },
+      "remove_mesh_device": {
+        "title": "删除 Mesh 设备",
+        "data": {
+          "did": "选择要删除的设备"
+        }
+      },
+      "add_mibeacon": {
+        "title": "添加 MiBeacon (0xFE95) 传感器",
+        "description": "填写传感器的 BLE MAC 与可选 24/32 位十六进制 BeaconKey/Bindkey（明文传感器可留空）。\n\n附近扫描到的 MiBeacon 传感器：{nearby_mibeacon}",
+        "data": {
+          "mac": "传感器 BLE MAC（AA:BB:CC:DD:EE:FF）",
+          "device_name": "传感器名称（可选）",
+          "beaconkey": "BeaconKey / Bindkey（24 或 32 位 Hex，可选）"
+        }
+      },
+      "update_keys": {
+        "title": "更新 Mesh 密钥 / 导入 JSON",
+        "description": "可直接粘贴 XiaomiHub / Gateway 3 / Docker Web UI 导出的 JSON 配置包，或手动填写 NetKey/AppKey（留空保持不变）。",
+        "data": {
+          "net_key": "NetKey（32 位 Hex，留空保持不变）",
+          "app_key": "AppKey（32 位 Hex，留空保持不变）",
+          "iv_index": "IV Index",
+          "unicast_address": "网关单播地址",
+          "import_json": "一键导入 JSON 导出包（可选）"
         }
       }
     },
     "error": {
-      "invalid_device": "设备单播地址或参数无效。"
+      "invalid_device": "设备单播地址无效（需在 0x0001～0x7FFF 内）或未填写设备名称。",
+      "address_conflict": "单播地址与网关（0x0001）或已有设备的连续地址段冲突。",
+      "provision_failed": "PB-GATT 离线配网失败：请确认设备支持标准 0x1827 且处于待配网状态并靠近 ESPHome 蓝牙代理。",
+      "invalid_mibeacon": "MAC 地址或 BeaconKey 格式错误（密钥需为 24 或 32 位十六进制）。",
+      "invalid_keys": "NetKey/AppKey 格式错误或导入 JSON 无法解析。"
+    },
+    "abort": {
+      "no_devices": "当前没有已保存的 Mesh 设备。"
     }
   }
 }

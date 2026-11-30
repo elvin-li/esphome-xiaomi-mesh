@@ -36,6 +36,61 @@ class TestKeyStore(unittest.TestCase):
             self.assertEqual(ks2.mesh_devices()[0].pri_address, 0x0012)
             self.assertEqual(ks2.mesh_devices()[0].category, "cct_light")
 
+    def test_unicast_allocator_conflicts_seq_stride_and_export(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            ks = KeyStore(cfg_path)
+            ks.generate_offline_mesh()
+
+            # First suggested free address defaults to 0x0010
+            self.assertEqual(ks.next_free_unicast_address(), 0x0010)
+            ks.upsert_mesh_device(
+                {
+                    "name": "Double Switch",
+                    "pri_address": "0x0010",
+                    "ele_num": 2,
+                    "category": "switch",
+                    "dev_key": "aa" * 16,
+                }
+            )
+            # 0x0010 and 0x0011 are occupied -> next free is 0x0012
+            self.assertEqual(ks.next_free_unicast_address(), 0x0012)
+
+            # Conflict with gateway (0x0001) or overlapping element (0x0011) rejected
+            with self.assertRaises(ValueError):
+                ks.upsert_mesh_device({"name": "Bad GW", "pri_address": 1})
+            with self.assertRaises(ValueError):
+                ks.upsert_mesh_device({"name": "Overlap", "pri_address": "0x0011"})
+
+            # Editing same did preserves dev_key and does not self-conflict
+            ks.upsert_mesh_device({"did": "mesh_0010", "name": "Hall Switch", "pri_address": "0x0010", "ele_num": 2})
+            self.assertEqual(ks.mesh_devices()[0].name, "Hall Switch")
+            self.assertEqual(ks.mesh_devices()[0].dev_key, "aa" * 16)
+
+            # Redacted config never leaks dev_key
+            red = ks.redacted_config()
+            self.assertNotIn("dev_key", red["mesh"]["devices"][0])
+            self.assertTrue(red["mesh"]["devices"][0]["has_dev_key"])
+
+            # Export bundle without vs with secrets
+            safe_exp = ks.export_bundle(include_secrets=False)
+            self.assertNotIn("net_key", safe_exp["mesh"])
+            self.assertNotIn("dev_key", safe_exp["mesh"]["devices"][0])
+            full_exp = ks.export_bundle(include_secrets=True)
+            self.assertEqual(len(full_exp["mesh"]["net_key"]), 32)
+            self.assertEqual(full_exp["mesh"]["devices"][0]["dev_key"], "aa" * 16)
+
+            # SEQ stride bump protects against crash replay drops
+            bumped = ks.advance_seq_stride(64)
+            self.assertEqual(bumped, 65)
+            ks_reload = KeyStore(cfg_path)
+            self.assertEqual(ks_reload.config["mesh"]["seq"], 65)
+
+            # MiBeacon delete works
+            ks.upsert_mibeacon_device("11:22:33:44:55:66", name="Door")
+            self.assertTrue(ks.remove_mibeacon_device("11:22:33:44:55:66"))
+            self.assertEqual(ks.mibeacon_keys_by_mac(), {})
+
     def test_import_xiaomihub_ctl_info_format(self) -> None:
         bundle = {
             "primary_netkey": {"key": "00112233445566778899aabbccddeeff"},

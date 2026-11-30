@@ -51,9 +51,18 @@ from xiaomi_mesh.mibeacon import mac_str_to_int
 class FakeEspHomeServer:
     """Wire-accurate Fake ESPHome :6053 server supporting Plaintext AND Noise NNpsk0."""
 
-    def __init__(self, *, noise_psk: bytes | None = None, name: str = "esp-livingroom") -> None:
+    def __init__(
+        self,
+        *,
+        noise_psk: bytes | None = None,
+        name: str = "esp-livingroom",
+        expose_prov_service: bool = False,
+        on_gatt_write=None,
+    ) -> None:
         self.noise_psk = noise_psk
         self.name = name
+        self.expose_prov_service = expose_prov_service
+        self.on_gatt_write = on_gatt_write
         self._server: asyncio.Server | None = None
         self.port: int = 0
         self.written_gatt: list[tuple[int, int, bytes]] = []
@@ -198,7 +207,18 @@ class FakeEspHomeServer:
                         + pb_field_bytes(3, ch_out)
                         + pb_field_varint(4, 0x1828)
                     )
-                    await send_pkt(MSG_BLE_GATT_SERVICES_RESP, pb_field_varint(1, addr) + pb_field_bytes(2, svc))
+                    resp_svcs = pb_field_varint(1, addr) + pb_field_bytes(2, svc)
+                    if self.expose_prov_service:
+                        p_in = pb_field_varint(2, 21) + pb_field_varint(5, 0x2ADB)
+                        p_out = pb_field_varint(2, 24) + pb_field_varint(5, 0x2ADC)
+                        psvc = (
+                            pb_field_varint(2, 20)
+                            + pb_field_bytes(3, p_in)
+                            + pb_field_bytes(3, p_out)
+                            + pb_field_varint(4, 0x1827)
+                        )
+                        resp_svcs += pb_field_bytes(2, psvc)
+                    await send_pkt(MSG_BLE_GATT_SERVICES_RESP, resp_svcs)
                     await send_pkt(MSG_BLE_GATT_SERVICES_DONE, pb_field_varint(1, addr))
                 elif mtype == MSG_BLE_GATT_NOTIFY_REQ:
                     addr, handle = 0, 0
@@ -222,6 +242,10 @@ class FakeEspHomeServer:
                     self.written_gatt.append((addr, handle, data))
                     if resp_req:
                         await send_pkt(MSG_BLE_GATT_WRITE_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle))
+                    if self.on_gatt_write is not None:
+                        res = self.on_gatt_write(addr, handle, data)
+                        if asyncio.iscoroutine(res):
+                            asyncio.create_task(res)
                 elif mtype == MSG_EXECUTE_SERVICE_REQ:
                     skey, sarg = 0, ""
                     for f, w, v in pb_iter_fields(payload):

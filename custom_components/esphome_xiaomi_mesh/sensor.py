@@ -10,11 +10,13 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import DOMAIN
 from .coordinator import XiaomiMeshCoordinator
 
-_SENSOR_META = {
+_SENSOR_META: dict[str, tuple[SensorDeviceClass | None, str | None, SensorStateClass | None]] = {
     "temperature": (SensorDeviceClass.TEMPERATURE, "°C", SensorStateClass.MEASUREMENT),
     "humidity": (SensorDeviceClass.HUMIDITY, "%", SensorStateClass.MEASUREMENT),
     "battery": (SensorDeviceClass.BATTERY, "%", SensorStateClass.MEASUREMENT),
     "illuminance": (SensorDeviceClass.ILLUMINANCE, "lx", SensorStateClass.MEASUREMENT),
+    "no_motion_seconds": (SensorDeviceClass.DURATION, "s", SensorStateClass.MEASUREMENT),
+    "action": (None, None, None),
 }
 
 
@@ -27,13 +29,13 @@ async def async_setup_entry(
     entities: list[SensorEntity] = [XiaomiMeshProxyStatusSensor(coordinator, entry.entry_id)]
     for mac, meta in coordinator._mibeacon_keys.items():  # noqa: SLF001
         name = str(meta.get("name") or f"MiBeacon {mac[-5:]}")
-        for key in ("temperature", "humidity", "battery", "illuminance"):
+        for key in _SENSOR_META:
             entities.append(XiaomiMiBeaconSensor(coordinator, mac, name, key))
     async_add_entities(entities)
 
 
 class XiaomiMeshProxyStatusSensor(SensorEntity):
-    """Shows currently connected Xiaomi Mesh GATT Proxy node MAC."""
+    """Shows currently connected Xiaomi Mesh GATT Proxy node MAC & full network diagnostics."""
 
     _attr_should_poll = False
     _attr_icon = "mdi:bluetooth-connect"
@@ -46,6 +48,24 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
     @property
     def native_value(self) -> str:
         return self._coordinator.active_proxy_mac or "disconnected"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object]:
+        mesh = self._coordinator.mesh
+        return {
+            "keys_ready": mesh.keys_ready,
+            "network_id": mesh.network_id.hex() if mesh.keys_ready else "",
+            "iv_index": mesh.iv_index,
+            "seq": mesh.seq,
+            "next_free_address": f"0x{self._coordinator.suggest_next_unicast_address():04X}",
+            "discovered_addresses": [
+                f"0x{d.pri_address:04X} ({d.category})"
+                for d in self._coordinator.discovered_unsaved_devices
+            ],
+            "mismatched_network_ids": sorted(self._coordinator.nearby_mismatched_network_ids),
+            "nearby_unprov_sig_macs": sorted(self._coordinator.nearby_unprov_sig.keys()),
+            "nearby_mibeacon_macs": sorted(self._coordinator.nearby_mibeacon.keys()),
+        }
 
     async def async_added_to_hass(self) -> None:
         self.async_on_remove(self._coordinator.async_add_listener(self.async_write_ha_state))
@@ -61,9 +81,12 @@ class XiaomiMiBeaconSensor(SensorEntity):
         self._mac = mac
         self._key = key
         dc, unit, sc = _SENSOR_META[key]
-        self._attr_device_class = dc
-        self._attr_native_unit_of_measurement = unit
-        self._attr_state_class = sc
+        if dc is not None:
+            self._attr_device_class = dc
+        if unit is not None:
+            self._attr_native_unit_of_measurement = unit
+        if sc is not None:
+            self._attr_state_class = sc
         self._attr_unique_id = f"{DOMAIN}_{mac.replace(':', '').lower()}_{key}"
         self._attr_name = f"{dev_name} {key}"
         self._attr_device_info = DeviceInfo(

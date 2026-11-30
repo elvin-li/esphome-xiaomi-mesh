@@ -3,13 +3,13 @@
     "step": {
       "user": {
         "title": "ESPHome Xiaomi BLE Mesh",
-        "description": "Enter your Xiaomi BLE Mesh NetKey & AppKey (32-char hex), paste a JSON export from XiaomiHub/Gateway3, or leave both blank to generate local offline keys. Automatically uses all ESPHome Bluetooth Proxies already configured in Home Assistant.",
+        "description": "For existing Xiaomi BLE Mesh 1.0/2.0 devices: enter your Xiaomi home's real NetKey & AppKey (32-char hex) or paste a JSON export from XiaomiHub/Gateway3.\n\nFor a pure local offline SIG Mesh network (standard 0x1827 PB-GATT or open-firmware devices): leave NetKey and AppKey blank to auto-generate local keys, then use Configure → Offline Provision (PB-GATT). Note: factory Xiaomi 0xFE95 devices require initial Mi Home / XiaomiHub cloud pairing before local key import.\n\nAutomatically reuses all ESPHome Bluetooth Proxies already configured in Home Assistant.",
         "data": {
-          "net_key": "NetKey (32 hex chars, optional)",
-          "app_key": "AppKey (32 hex chars, optional)",
-          "iv_index": "IV Index",
-          "unicast_address": "Gateway Unicast Address",
-          "import_json": "Import JSON Bundle (optional)"
+          "net_key": "NetKey (32 hex chars; leave blank for local offline keys)",
+          "app_key": "AppKey (32 hex chars; leave blank for local offline keys)",
+          "iv_index": "IV Index (default 0)",
+          "unicast_address": "Gateway Unicast Address (default 1 / 0x0001)",
+          "import_json": "One-Click Import JSON Bundle (optional)"
         }
       }
     },
@@ -20,17 +20,71 @@
   "options": {
     "step": {
       "init": {
-        "title": "Add Xiaomi Mesh Device",
+        "title": "Manage ESPHome Xiaomi BLE Mesh",
+        "menu_options": {
+          "add_mesh_device": "Add / Edit Mesh Device",
+          "provision_sig_device": "Offline Provision Standard SIG Mesh Device (0x1827 PB-GATT)",
+          "remove_mesh_device": "Remove Mesh Device",
+          "add_mibeacon": "Add / Update MiBeacon (0xFE95) Sensor & Bindkey",
+          "update_keys": "Update Mesh Keys / Import JSON Bundle"
+        }
+      },
+      "add_mesh_device": {
+        "title": "Add / Edit Mesh Device",
+        "description": "Unicast Address (pri_address) uniquely identifies a node in SIG Mesh (range 0x0001–0x7FFF, hex like 0x0010 or decimal like 16; 0x0001 is reserved for the gateway). For multi-gang switches, enter the 1st channel address only.\n\nAuto-discovered addresses on your network: {discovered}\nSuggested next free address: {suggested_addr}",
         "data": {
           "device_name": "Device Name",
           "pri_address": "Primary Unicast Address (e.g. 0x0010 or 16)",
           "category": "Device Category",
           "ele_num": "Element Count (e.g. 2 for 2-gang switch)"
         }
+      },
+      "provision_sig_device": {
+        "title": "Offline Provision SIG Mesh Device (PB-GATT 0x1827)",
+        "description": "Pairs a standard unprovisioned SIG Mesh (0x1827) device directly via your ESPHome Bluetooth Proxies with zero cloud, assigns a unicast address, and auto-binds AppKey & models.\n\nNearby 0x1827 devices: {nearby_sig}\nSuggested free address: {suggested_addr}",
+        "data": {
+          "mac": "Device BLE MAC (AA:BB:CC:DD:EE:FF)",
+          "device_name": "Device Name (optional)",
+          "pri_address": "Assign Unicast Address (e.g. 0x0010)",
+          "category": "Default Device Category"
+        }
+      },
+      "remove_mesh_device": {
+        "title": "Remove Mesh Device",
+        "data": {
+          "did": "Select Device to Remove"
+        }
+      },
+      "add_mibeacon": {
+        "title": "Add MiBeacon (0xFE95) Sensor",
+        "description": "Enter the BLE MAC and optional 24/32-hex BeaconKey/Bindkey (leave blank for unencrypted sensors).\n\nNearby MiBeacon sensors: {nearby_mibeacon}",
+        "data": {
+          "mac": "Sensor BLE MAC (AA:BB:CC:DD:EE:FF)",
+          "device_name": "Sensor Name (optional)",
+          "beaconkey": "BeaconKey / Bindkey (24 or 32 hex chars, optional)"
+        }
+      },
+      "update_keys": {
+        "title": "Update Mesh Keys or Import JSON",
+        "description": "Paste a JSON bundle (from XiaomiHub, Gateway 3, or Docker Web UI Export) or fill NetKey/AppKey manually (leave blank to keep unchanged).",
+        "data": {
+          "net_key": "NetKey (32 hex chars, optional)",
+          "app_key": "AppKey (32 hex chars, optional)",
+          "iv_index": "IV Index",
+          "unicast_address": "Gateway Unicast Address",
+          "import_json": "Import JSON Bundle (optional)"
+        }
       }
     },
     "error": {
-      "invalid_device": "Invalid unicast address or device parameters."
+      "invalid_device": "Invalid unicast address (must be 0x0001–0x7FFF) or missing device name.",
+      "address_conflict": "Unicast address conflicts with the gateway (0x0001) or an existing device's element range.",
+      "provision_failed": "PB-GATT provisioning failed. Ensure the device is in standard 0x1827 unprovisioned mode and in range of an ESPHome Bluetooth Proxy.",
+      "invalid_mibeacon": "Invalid MAC address or BeaconKey (must be 24 or 32 hex chars).",
+      "invalid_keys": "Invalid NetKey/AppKey or malformed JSON bundle."
+    },
+    "abort": {
+      "no_devices": "No Mesh devices are currently saved."
     }
   }
 }

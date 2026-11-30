@@ -42,6 +42,8 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(code, 200)
                 j = json.loads(body)
                 self.assertEqual(len(j["network_id"]), 16)
+                self.assertEqual(len(j["net_key"]), 32)
+                self.assertEqual(len(j["app_key"]), 32)
 
                 code, _ = await asyncio.to_thread(
                     req,
@@ -51,12 +53,23 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(code, 200)
 
+                # Safe export omits secrets; explicit secret export includes them
+                code, exp_safe = await asyncio.to_thread(req, "POST", "/api/export", {"include_secrets": False})
+                self.assertEqual(code, 200)
+                self.assertNotIn(app.store.config["mesh"]["net_key"], exp_safe)
+                code, exp_full = await asyncio.to_thread(req, "POST", "/api/export", {"include_secrets": True})
+                self.assertEqual(code, 200)
+                self.assertIn(app.store.config["mesh"]["net_key"], exp_full)
+
                 code, status_txt = await asyncio.to_thread(req, "GET", "/api/status")
                 self.assertEqual(code, 200)
                 st = json.loads(status_txt)
                 self.assertTrue(st["mesh"]["keys_ready"])
                 self.assertEqual(st["mesh"]["devices"][0]["pri_address"], 0x0015)
-                # Raw secrets must never leak
+                self.assertEqual(st["mesh"]["next_free_address"], 0x0010)
+                self.assertIn("diagnostics", st)
+                self.assertIn("nearby", st["pool"])
+                # Raw secrets must never leak on /api/status
                 self.assertNotIn(app.store.config["mesh"]["net_key"], status_txt)
                 self.assertNotIn(app.store.config["mesh"]["app_key"], status_txt)
             finally:

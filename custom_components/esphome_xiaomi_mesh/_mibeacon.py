@@ -29,6 +29,7 @@ class ParsedBleAdv:
     service_data_16: dict[int, bytes] = field(default_factory=dict)
     mesh_pdus: list[bytes] = field(default_factory=list)  # AD Type 0x2B
     mesh_beacons: list[bytes] = field(default_factory=list)  # AD Type 0x2A
+    service_uuids_16: tuple[int, ...] = ()
 
     @property
     def mibeacon_raw(self) -> bytes | None:
@@ -37,6 +38,38 @@ class ParsedBleAdv:
     @property
     def mesh_proxy_data(self) -> bytes | None:
         return self.service_data_16.get(0x1828)
+
+    @property
+    def mesh_proxy_id_type(self) -> int | None:
+        d = self.service_data_16.get(0x1828)
+        return d[0] if d else None
+
+    @property
+    def mesh_proxy_network_id(self) -> str:
+        d = self.service_data_16.get(0x1828)
+        if d and len(d) >= 9 and d[0] == 0x00:
+            return d[1:9].hex()
+        return ""
+
+    @property
+    def mesh_prov_data(self) -> bytes | None:
+        return self.service_data_16.get(0x1827)
+
+    @property
+    def mesh_prov_uuid(self) -> str:
+        d = self.service_data_16.get(0x1827)
+        if d and len(d) >= 16:
+            return d[:16].hex()
+        for b in self.mesh_beacons:
+            if len(b) >= 17 and b[0] == 0x00:
+                return b[1:17].hex()
+        return ""
+
+    @property
+    def is_sig_unprovisioned(self) -> bool:
+        if 0x1827 in self.service_data_16 or 0x1827 in self.service_uuids_16:
+            return True
+        return any(len(b) >= 17 and b[0] == 0x00 for b in self.mesh_beacons)
 
 
 def mac_int_to_str(address: int) -> str:
@@ -62,6 +95,7 @@ def parse_raw_ble_adv(
 ) -> ParsedBleAdv:
     """Parse Bluetooth Core Spec LTV AD structures from a raw advertisement payload."""
     svc16: dict[int, bytes] = {}
+    uuids16: list[int] = []
     mesh_pdus: list[bytes] = []
     mesh_beacons: list[bytes] = []
     local_name = ""
@@ -80,6 +114,11 @@ def parse_raw_ble_adv(
         if ad_type == 0x16 and len(ad_val) >= 2:
             uuid16 = struct.unpack_from("<H", ad_val, 0)[0]
             svc16[uuid16] = ad_val[2:]
+        elif ad_type in (0x02, 0x03) and len(ad_val) >= 2:
+            for off in range(0, len(ad_val) - 1, 2):
+                u16 = struct.unpack_from("<H", ad_val, off)[0]
+                if u16 not in uuids16:
+                    uuids16.append(u16)
         elif ad_type == 0x2B and len(ad_val) >= 14:
             mesh_pdus.append(ad_val)
         elif ad_type == 0x2A and len(ad_val) >= 2:
@@ -95,6 +134,7 @@ def parse_raw_ble_adv(
         service_data_16=svc16,
         mesh_pdus=mesh_pdus,
         mesh_beacons=mesh_beacons,
+        service_uuids_16=tuple(uuids16),
     )
 
 

@@ -1,4 +1,4 @@
-"""Binary sensor entities for Xiaomi MiBeacon occupancy/door/moisture sensors."""
+"""Binary sensor entities for Xiaomi MiBeacon occupancy/door/moisture/smoke/gas sensors."""
 from __future__ import annotations
 
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
@@ -14,6 +14,8 @@ _BINARY_META = {
     "occupancy": BinarySensorDeviceClass.OCCUPANCY,
     "opening": BinarySensorDeviceClass.DOOR,
     "moisture": BinarySensorDeviceClass.MOISTURE,
+    "smoke": BinarySensorDeviceClass.SMOKE,
+    "gas": BinarySensorDeviceClass.GAS,
 }
 
 

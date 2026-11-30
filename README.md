@@ -17,6 +17,11 @@
   1. **GATT Proxy (`0x1828` / `0x2ADD` / `0x2ADE`)**：自动匹配属于你自家网络的 `NetworkID = k3(NetKey)`，在多个 ESP32 代理间按 RSSI 选优并自动故障切换，通过家中任意一个常电小米 Mesh 灯/开关/插座实现全屋 Mesh 双向高速控制与状态回传。
   2. **被动 `AD Type 0x2B` Mesh 广播实时解密 + `0x2A` IV Index 追踪**：所有 ESPHome 代理收到的原始 `0x2B` Mesh 广播帧实时汇总、去重、本地解密，电池/单火设备状态无需 GATT 连接也能毫秒级上报。
   3. **可选 `0x2B` ADV-Bearer 主动发包组件 (`esphome/components/xiaomi_mesh_adv`)**：针对「全屋 0 个常电 Mesh 代理节点，只有电池/单火设备」的极端场景，只需在 ESPHome YAML 引入该外部组件即可直发 `0x2B` Mesh 控制广播。
+- **内置标准 SIG Mesh PB-GATT (`0x1827`) 纯本地离线配网器 + `DeviceKey` 自动配置**：针对支持标准 SIG Mesh / 开源固件的设备，无需任何云端或手机 App，直接通过 ESPHome 蓝牙代理完成 ECDH P-256 离线入网、自动分配空闲单播地址，并用 `DeviceKey` 自动执行 `Config Composition Data Get` → `Config AppKey Add` → `Config Model App Bind`。
+- **实时扫描发现、自动寻址与防重放持久化**：
+  - 自动扫描附近 `0x1828`（含 `NetworkID` 匹配 / 密钥不匹配诊断）、`0x1827` 待配网 SIG Mesh 设备、`0xFE95` 小米待入网设备与 MiBeacon 传感器；
+  - 导入现有小米密钥后，按键或操作一次设备即可**自动发现其真实单播地址**并一键持久化保存；
+  - 网关上线自动拉取设备初始状态，持久化 `SEQ` 并在重启时自动步进，避免重放保护导致重启后控制静默丢包。
 - **同时内置 MiBeacon (`0xFE95` v2–v5) 本地解密**：温湿度、光照、门窗、人体、水浸、烟雾、燃气、无线开关按键事件一次搞定。
 - **完整协议栈，极简依赖**：
   - 纯 Python 实现 ESPHome Native API (`:6053`) — 同时支持 **明文** 与 **Noise 加密 (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`)**、mDNS 自动发现 (`_esphomelib._tcp.local.`)。
@@ -132,17 +137,43 @@ api:
 
 ---
 
-## 关于密钥（为什么不能像纯明文 BTHome 那样完全零密钥？）
+## 关于密钥、两种使用模式与「设备单播地址」填写说明
 
 与开放明文广播的 BTHome 不同，小米蓝牙 Mesh 1.0 / 2.0 与新版 MiBeacon 强制采用 **AES-128-CCM** 端到端加密：
 - **Mesh 控制与解密** 需要网络的 `NetKey`（16 字节）+ `AppKey`（16 字节）以及设备单播地址 `pri_address`。
-- **MiBeacon 加密传感器** 需要设备对应的 `beaconkey` / `bindkey`（16 字节）。
+- **MiBeacon 加密传感器** 需要设备对应的 `beaconkey` / `bindkey`（16 字节，老版 v2/v3 为 12 字节）。
 
-你可以通过以下任意一种方式获取并导入：
-1. **已有 [XiaomiHub](https://github.com/elvin-li/xiaomihub) / Xiaomi Gateway 3 / 已 Root 网关**：直接将导出的 JSON 粘贴到 Web UI 或 HACS 配置向导中一键导入（自动兼容 `_sync.ble_mesh_ctl_info` 与标准 JSON 格式）。
-2. **纯本地离线模式（零云端）**：点击「生成本地离线密钥」，完全脱离小米云组建私有 SIG Mesh 网络。
+请根据你的设备类型选择对应的接入模式：
 
-> **隐私与安全**：所有密钥仅以 `0600` 权限原子写入本地 `/data/config.json`（或 HA ConfigEntry），Web UI、状态接口与日志均自动脱敏，不向任何第三方上传。
+### 模式 1：接入已有的小米原厂 Mesh 1.0/2.0 设备（米家 / 领普 / 易来等）
+
+> **注意**：市面上的小米原厂 Mesh 设备在初始入网阶段强制校验小米云证书（`0xFE95` Secure Auth），**请不要点击「生成本地离线密钥」**，否则随机生成的新密钥与设备内部已写入的小米家庭密钥不匹配，永远无法连接和解密。
+
+1. 从已有的 **[XiaomiHub](https://github.com/elvin-li/xiaomihub) / Xiaomi Gateway 3 / 已 Root 网关** 导出 `NetKey`、`AppKey`（或完整 JSON，自动兼容 `_sync.ble_mesh_ctl_info` 与标准 JSON 格式）。
+2. 在 Web UI 的 **Mesh 网络密钥**（或 HACS 添加集成向导）中粘贴导入。
+3. 观察 **附近蓝牙 / Mesh 扫描发现 → 已入网 Mesh 节点 (`0x1828`)**：若显示绿色「已匹配当前网络」且顶部 `GATT Proxy` 已连接，即说明密钥完全正确（若显示红色「密钥不匹配」，页面会直接提示扫到的 `NetworkID` 与当前密钥不一致）。
+4. **无需手动查表填地址**：即使导入的 JSON 中没有设备列表，只要实体按一下开关或在米家操作一次，设备就会自动出现在「Mesh 设备控制」并标出它的真实单播地址（如 `0x0010`），点击 **「保存」** 即可持久化并同步到 Home Assistant。之后日常控制 100% 本地断网可用。
+
+### 模式 2：纯本地离线模式（零云端私有 SIG Mesh 网络）
+
+适用于 **支持标准 Bluetooth SIG Mesh PB-GATT (`0x1827`) 的通用设备 / 开源固件设备（如 ESP-BLE-MESH、Telink 开源固件等）**：
+
+1. 在 Web UI 点击 **「生成本地离线密钥」**（或在 HACS 配置向导中将 `NetKey`/`AppKey` 留空）。弹窗会一次性展示刚生成的明文密钥 JSON（随时也可点「导出配置包」备份或迁移到 HACS / 手机 nRF Mesh）。
+2. 将设备复位进入待配网状态，它会自动出现在 **附近蓝牙 / Mesh 扫描发现 → 待配网标准 SIG Mesh (`0x1827` PB-GATT)** 列表中。
+3. 点击 **「一键离线配网」**（HACS 中点击 **配置 → 离线配网标准 SIG Mesh 设备**）：系统会自动填入建议的下一个空闲单播地址（如 `0x0010`），通过 ESPHome 蓝牙代理完成 ECDH P-256 离线入网，并在设备切入 `0x1828` 后自动用 `DeviceKey` 下发 `AppKey` 并绑定开关/调光/色温模型。
+4. 如果你是用手机上的 **nRF Mesh** 等外部配网器将这组本地密钥写入设备的，则在添加设备时填入你在 nRF Mesh 里给该设备分配的**同一个单播地址**即可。
+
+### 「设备单播地址 (`pri_address`)」填写规则
+
+| 项目 | 说明 |
+| :--- | :--- |
+| **含义** | SIG Mesh 网络中每台设备的唯一寻址 ID（类似局域网 IP），控制指令与状态回传都靠它定位目标节点。 |
+| **有效范围** | `0x0001` ～ `0x7FFF`（十进制 `1` ～ `32767`）。`0x0001`（`1`）默认留给网关自身，设备不可占用。 |
+| **填写格式** | 十六进制（带 `0x` 前缀，如 `0x0010`）或十进制（如 `16`）均可，系统自动解析。 |
+| **多路设备** | 双键 / 三键开关（路数 `ele_num` 填 `2` 或 `3`）**只填第 1 路主地址**；其余路会自动按 `pri_address + 1`、`pri_address + 2` 顺延。例如双键开关填 `0x0010` 会占用 `0x0010` 和 `0x0011`，下一台设备应从 `0x0012` 起。 |
+| **自动防冲突** | Web UI 与 HACS 都会自动计算并展示 **建议空闲地址**，保存时自动拦截与网关或已有设备地址段重叠的输入。 |
+
+> **隐私与安全**：所有密钥（`net_key`、`app_key`、`dev_key`、`noise_psk`、`beaconkey`、MQTT 密码）仅以 `0600` 权限原子写入本地 `/data/config.json`（或 HA ConfigEntry），`/api/status` 与日志均自动脱敏，不向任何第三方上传。
 
 ---
 

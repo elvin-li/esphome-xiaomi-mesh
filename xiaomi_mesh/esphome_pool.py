@@ -24,14 +24,26 @@ from typing import Callable
 
 from .esphome_api import EspHomeApiError, EspHomeProxyClient
 from .mesh_crypto import (
+    GATT_PROV_DATA_IN_UUID,
+    GATT_PROV_DATA_OUT_UUID,
+    GATT_PROV_SERVICE_UUID,
     GATT_PROXY_DATA_IN_UUID,
     GATT_PROXY_DATA_OUT_UUID,
     GATT_PROXY_SERVICE_UUID,
     PROXY_MSG_NETWORK,
+    PROXY_MSG_PROV,
     MeshEngine,
+    ProxySarAssembler,
     sar_encode,
 )
-from .mibeacon import ParsedBleAdv, mac_int_to_str, mac_str_to_int
+from .mesh_provisioner import (
+    PbGattProvisioner,
+    ProvisioningError,
+    ProvisioningResult,
+    frame_prov_pdu,
+    make_prov_sar_assembler,
+)
+from .mibeacon import ParsedBleAdv, mac_int_to_str, mac_str_to_int, parse_mibeacon
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -216,13 +228,17 @@ class EspHomeProxyPool:
         on_mesh_event: Callable[[dict], None] | None = None,
         on_mibeacon_adv: Callable[[str, ParsedBleAdv], None] | None = None,
         on_raw_adv: Callable[[str, ParsedBleAdv], None] | None = None,
+        on_gatt_connected: Callable[[ActiveGattSession], None] | None = None,
         candidate_ttl_s: float = 45.0,
+        nearby_ttl_s: float = 120.0,
     ) -> None:
         self.mesh = mesh_engine
         self._on_mesh_event = on_mesh_event
         self._on_mibeacon_adv = on_mibeacon_adv
         self._on_raw_adv = on_raw_adv
+        self._on_gatt_connected = on_gatt_connected
         self._candidate_ttl_s = candidate_ttl_s
+        self._nearby_ttl_s = nearby_ttl_s
 
         self._configs: dict[str, ProxyConfig] = {}
         self._clients: dict[str, EspHomeProxyClient] = {}
@@ -230,9 +246,19 @@ class EspHomeProxyPool:
         self._candidates: dict[tuple[str, str], ProxyCandidate] = {}  # (proxy_key, ble_mac) -> candidate
         self._session: ActiveGattSession | None = None
         self._connect_lock = asyncio.Lock()
+        self._prov_lock = asyncio.Lock()
+        self._provisioning = False
+        self._prov_hook: tuple[str, int, int, asyncio.Queue[bytes], ProxySarAssembler] | None = None
+        self._event_waiters: list[tuple[str, int, asyncio.Future[dict]]] = []
         self._running = False
         self._manager_task: asyncio.Task | None = None
         self._tx_lock = asyncio.Lock()
+
+        # Live nearby BLE / Mesh discovery & diagnostics (bounded to 128 entries each)
+        self._nearby_proxies: dict[str, dict] = {}
+        self._nearby_unprov_sig: dict[str, dict] = {}
+        self._nearby_unprov_xiaomi: dict[str, dict] = {}
+        self._nearby_mibeacon: dict[str, dict] = {}
 
         # Stats
         self.adv_total: int = 0
@@ -332,6 +358,38 @@ class EspHomeProxyPool:
         if self._session is not None and self._session.proxy_key == proxy_key:
             self._session = None
 
+    @staticmethod
+    def _cap_dict(store: dict[str, dict], limit: int = 128) -> None:
+        if len(store) > limit:
+            oldest = sorted(store.items(), key=lambda kv: float(kv[1].get("last_seen", 0.0)))
+            for k, _ in oldest[: len(store) - limit]:
+                store.pop(k, None)
+
+    def recheck_nearby_network_matches(self) -> None:
+        """Re-evaluate nearby `0x1828` nodes after NetKey/AppKey changes."""
+        now = time.monotonic()
+        self._candidates.clear()
+        self._session = None
+        for mac, rec in list(self._nearby_proxies.items()):
+            raw_svc = rec.get("_raw_svc")
+            if isinstance(raw_svc, bytes) and self.mesh.keys_ready:
+                matched, matched_addr = self.mesh.match_proxy_adv(raw_svc)
+            else:
+                matched, matched_addr = False, None
+            rec["matches_network"] = bool(matched)
+            rec["matched_addr"] = matched_addr
+            if matched and now - float(rec.get("last_seen", 0.0)) <= self._candidate_ttl_s:
+                pk = str(rec.get("proxy") or "")
+                if pk:
+                    self._candidates[(pk, mac)] = ProxyCandidate(
+                        proxy_key=pk,
+                        ble_mac=mac,
+                        address_type=int(rec.get("address_type", 0)),
+                        rssi=int(rec.get("rssi", -75)),
+                        last_seen=float(rec.get("last_seen", now)),
+                        matched_addr=matched_addr,
+                    )
+
     def _handle_raw_adv(self, proxy_key: str, adv: ParsedBleAdv) -> None:
         now = time.monotonic()
         self.adv_total += 1
@@ -355,9 +413,30 @@ class EspHomeProxyPool:
                     self.mesh_adv_total += 1
                     self._emit_mesh_event(evt, proxy_key)
 
-        # 3. 0x1828 GATT Proxy Service Data -> track candidates for active Mesh connection
-        if self.mesh.keys_ready and adv.mesh_proxy_data:
-            matched, matched_addr = self.mesh.match_proxy_adv(adv.mesh_proxy_data)
+        # 3. 0x1828 GATT Proxy Service Data -> record ALL nearby proxies & match our NetworkID
+        if adv.mesh_proxy_data:
+            matched, matched_addr = (
+                self.mesh.match_proxy_adv(adv.mesh_proxy_data) if self.mesh.keys_ready else (False, None)
+            )
+            prev = self._nearby_proxies.get(adv.mac)
+            keep_proxy = proxy_key
+            keep_rssi = adv.rssi
+            if prev is not None and (now - float(prev.get("last_seen", 0.0)) < 15.0) and int(prev.get("rssi", -127)) > adv.rssi:
+                keep_proxy = str(prev.get("proxy") or proxy_key)
+                keep_rssi = int(prev.get("rssi", adv.rssi))
+            self._nearby_proxies[adv.mac] = {
+                "mac": adv.mac,
+                "proxy": keep_proxy,
+                "rssi": keep_rssi,
+                "address_type": adv.address_type,
+                "id_type": adv.mesh_proxy_id_type,
+                "network_id": adv.mesh_proxy_network_id or (str(prev.get("network_id") or "") if prev else ""),
+                "matches_network": bool(matched),
+                "matched_addr": matched_addr,
+                "last_seen": now,
+                "_raw_svc": adv.mesh_proxy_data,
+            }
+            self._cap_dict(self._nearby_proxies)
             if matched:
                 self._candidates[(proxy_key, adv.mac)] = ProxyCandidate(
                     proxy_key=proxy_key,
@@ -368,9 +447,55 @@ class EspHomeProxyPool:
                     matched_addr=matched_addr,
                 )
 
-        # 4. 0xFE95 Xiaomi MiBeacon advertisement
+        # 4. 0x1827 PB-GATT / 0x2A Unprovisioned Standard SIG Mesh device
+        if adv.is_sig_unprovisioned:
+            prev_u = self._nearby_unprov_sig.get(adv.mac)
+            keep_proxy = proxy_key
+            keep_rssi = adv.rssi
+            if prev_u is not None and (now - float(prev_u.get("last_seen", 0.0)) < 15.0) and int(prev_u.get("rssi", -127)) > adv.rssi:
+                keep_proxy = str(prev_u.get("proxy") or proxy_key)
+                keep_rssi = int(prev_u.get("rssi", adv.rssi))
+            self._nearby_unprov_sig[adv.mac] = {
+                "mac": adv.mac,
+                "proxy": keep_proxy,
+                "rssi": keep_rssi,
+                "address_type": adv.address_type,
+                "uuid": adv.mesh_prov_uuid or (str(prev_u.get("uuid") or "") if prev_u else ""),
+                "local_name": adv.local_name or (str(prev_u.get("local_name") or "") if prev_u else ""),
+                "last_seen": now,
+            }
+            self._cap_dict(self._nearby_unprov_sig)
+
+        # 5. 0xFE95 Xiaomi MiBeacon / Unprovisioned Xiaomi Mesh advertisement
         if adv.mibeacon_raw is not None:
             self.mibeacon_total += 1
+            frame = parse_mibeacon(adv.mibeacon_raw, rssi=adv.rssi, fallback_mac=adv.mac)
+            if frame is not None:
+                if frame.is_mesh and frame.is_unprov:
+                    self._nearby_unprov_xiaomi[frame.mac] = {
+                        "mac": frame.mac,
+                        "proxy": proxy_key,
+                        "rssi": adv.rssi,
+                        "pdid": frame.pdid,
+                        "mesh_ver": frame.mesh_ver,
+                        "pb_type": frame.pb_type,
+                        "local_name": adv.local_name,
+                        "last_seen": now,
+                    }
+                    self._cap_dict(self._nearby_unprov_xiaomi)
+                else:
+                    self._nearby_mibeacon[frame.mac] = {
+                        "mac": frame.mac,
+                        "proxy": proxy_key,
+                        "rssi": adv.rssi,
+                        "pdid": frame.pdid,
+                        "version": frame.version,
+                        "encrypted": frame.is_encrypted,
+                        "has_object": frame.has_object,
+                        "local_name": adv.local_name,
+                        "last_seen": now,
+                    }
+                    self._cap_dict(self._nearby_mibeacon)
             if self._on_mibeacon_adv is not None:
                 try:
                     self._on_mibeacon_adv(proxy_key, adv)
@@ -378,6 +503,26 @@ class EspHomeProxyPool:
                     pass
 
     def _handle_gatt_notify(self, proxy_key: str, addr: int, handle: int, data: bytes) -> None:
+        # 1. Check active PB-GATT provisioning hook first
+        hook = self._prov_hook
+        if hook is not None and hook[0] == proxy_key and hook[1] == addr:
+            _pk, _addr, h_out, q, asm = hook
+            if handle == 0 and not data:
+                try:
+                    q.put_nowait(b"")  # signal disconnect
+                except asyncio.QueueFull:
+                    pass
+                return
+            if handle == h_out and data:
+                assembled = asm.feed(data)
+                if assembled is not None and assembled[0] == PROXY_MSG_PROV:
+                    try:
+                        q.put_nowait(assembled[1])
+                    except asyncio.QueueFull:
+                        pass
+                return
+
+        # 2. Active 0x1828 Mesh GATT Proxy session
         sess = self._session
         if sess is None or sess.proxy_key != proxy_key or sess.ble_addr_int != addr:
             return
@@ -395,11 +540,37 @@ class EspHomeProxyPool:
 
     def _emit_mesh_event(self, evt: dict, proxy_key: str) -> None:
         evt["proxy"] = proxy_key
+        kind = str(evt.get("kind") or "")
+        src = evt.get("src")
+        if self._event_waiters:
+            remaining: list[tuple[str, int, asyncio.Future[dict]]] = []
+            for w_kind, w_src, fut in self._event_waiters:
+                if fut.done():
+                    continue
+                if w_kind == kind and (w_src == 0 or w_src == src):
+                    fut.set_result(evt)
+                else:
+                    remaining.append((w_kind, w_src, fut))
+            self._event_waiters = remaining
         if self._on_mesh_event is not None:
             try:
                 self._on_mesh_event(evt)
             except Exception:  # noqa: BLE001
                 pass
+
+    async def wait_mesh_event(self, kind: str, src: int = 0, timeout: float = 4.0) -> dict | None:
+        """Await the next decoded Mesh event matching `(kind, src)`."""
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict] = loop.create_future()
+        waiter = (kind, int(src), fut)
+        self._event_waiters.append(waiter)
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            if waiter in self._event_waiters:
+                self._event_waiters.remove(waiter)
 
     def select_best_candidate(self, now: float | None = None) -> ProxyCandidate | None:
         """Select the strongest-RSSI fresh `0x1828` candidate on an online proxy with free slots."""
@@ -422,7 +593,7 @@ class EspHomeProxyPool:
         while self._running:
             try:
                 await asyncio.sleep(1.5)
-                if not self.mesh.keys_ready:
+                if not self.mesh.keys_ready or self._provisioning:
                     continue
                 if self._session is not None:
                     client = self._clients.get(self._session.proxy_key)
@@ -437,6 +608,122 @@ class EspHomeProxyPool:
                 return
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.debug("GATT manager loop error: %s", exc)
+
+    async def wait_for_gatt_ready(self, timeout: float = 12.0, *, prefer_mac: str = "") -> bool:
+        """Wait for (or actively establish) a `0x1828` GATT Proxy session."""
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        pref = prefer_mac.strip().upper()
+        while time.monotonic() < deadline:
+            if self._session is not None:
+                client = self._clients.get(self._session.proxy_key)
+                if client is not None and client.connected:
+                    return True
+                self._session = None
+            cand: ProxyCandidate | None = None
+            if pref:
+                for (_pk, mac), c in list(self._candidates.items()):
+                    if mac == pref:
+                        cl = self._clients.get(c.proxy_key)
+                        if cl is not None and cl.connected and cl.connections_free > 0:
+                            cand = c
+                            break
+            if cand is None:
+                cand = self.select_best_candidate()
+            if cand is not None:
+                if await self.connect_gatt_candidate(cand):
+                    return True
+            await asyncio.sleep(0.35)
+        return self._session is not None
+
+    async def provision_pb_gatt(
+        self,
+        ble_mac: str,
+        *,
+        pri_address: int,
+        proxy_key: str = "",
+        address_type: int | None = None,
+        step_timeout: float = 10.0,
+    ) -> ProvisioningResult:
+        """Provision a standard SIG Mesh `0x1827` PB-GATT device via an online ESPHome proxy."""
+        if not self.mesh.keys_ready:
+            raise ProvisioningError("Mesh NetKey / AppKey 未就绪，请先生成本地离线密钥或导入密钥")
+        mac = ble_mac.strip().upper()
+        if not mac:
+            raise ProvisioningError("BLE MAC 不能为空")
+        addr_int = mac_str_to_int(mac)
+
+        async with self._prov_lock:
+            self._provisioning = True
+            try:
+                seen = self._nearby_unprov_sig.get(mac)
+                chosen_key = proxy_key.strip() or (str(seen.get("proxy") or "") if seen else "")
+                atype = int(address_type) if address_type is not None else (int(seen.get("address_type", 0)) if seen else 0)
+
+                client = self._clients.get(chosen_key) if chosen_key else None
+                if client is None or not client.connected:
+                    # Fallback to any online proxy with free BLE slot
+                    for k, cl in self._clients.items():
+                        if cl.connected and cl.connections_free > 0:
+                            chosen_key = k
+                            client = cl
+                            break
+                if client is None or not client.connected:
+                    raise ProvisioningError("当前没有在线且有空闲 BLE 连接槽的 ESPHome 蓝牙代理")
+
+                mtu = await client.ble_connect(addr_int, address_type=atype, timeout=15.0)
+                try:
+                    services = await client.ble_get_services(addr_int, timeout=10.0)
+                    h_in = 0
+                    h_out = 0
+                    for svc in services:
+                        if svc.uuid.lower() == GATT_PROV_SERVICE_UUID:
+                            for ch in svc.characteristics:
+                                u = ch.uuid.lower()
+                                if u == GATT_PROV_DATA_IN_UUID:
+                                    h_in = ch.handle
+                                elif u == GATT_PROV_DATA_OUT_UUID:
+                                    h_out = ch.handle
+                    if not h_in or not h_out:
+                        raise ProvisioningError(
+                            "该设备未暴露标准 SIG Mesh PB-GATT (0x1827 / 0x2ADB / 0x2ADC) 服务；"
+                            "如果是小米原厂 Mesh 设备，请先用米家 App / XiaomiHub 入网后再导入密钥"
+                        )
+
+                    q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=32)
+                    self._prov_hook = (chosen_key, addr_int, h_out, q, make_prov_sar_assembler())
+                    await client.ble_start_notify(addr_int, h_out, enable=True, timeout=6.0)
+                    eff_mtu = max(23, int(mtu or 23))
+
+                    async def _write_pdu(pdu: bytes) -> None:
+                        for chunk in frame_prov_pdu(pdu, mtu=eff_mtu):
+                            await client.ble_write_gatt(addr_int, h_in, chunk, response=False)
+
+                    async def _recv_pdu(tmo: float) -> bytes:
+                        try:
+                            data = await asyncio.wait_for(q.get(), timeout=tmo)
+                        except asyncio.TimeoutError as exc:
+                            raise ProvisioningError(f"等待设备 PB-GATT 响应超时 ({tmo:.0f}s)") from exc
+                        if not data:
+                            raise ProvisioningError("配网过程中蓝牙连接意外断开")
+                        return data
+
+                    prov = PbGattProvisioner(
+                        net_key=self.mesh.net_key,
+                        iv_index=self.mesh.iv_index,
+                        pri_address=pri_address,
+                        step_timeout=step_timeout,
+                    )
+                    res = await prov.run(_write_pdu, _recv_pdu)
+                    self._nearby_unprov_sig.pop(mac, None)
+                    return res
+                finally:
+                    self._prov_hook = None
+                    try:
+                        await client.ble_disconnect(addr_int)
+                    except Exception:  # noqa: BLE001
+                        pass
+            finally:
+                self._provisioning = False
 
     async def connect_gatt_candidate(self, cand: ProxyCandidate) -> bool:
         """Establish SIG Mesh GATT Proxy (`0x1828`) session through an ESPHome proxy."""
@@ -482,6 +769,11 @@ class EspHomeProxyPool:
                     cand.rssi,
                     self._session.mtu,
                 )
+                if self._on_gatt_connected is not None:
+                    try:
+                        self._on_gatt_connected(self._session)
+                    except Exception:  # noqa: BLE001
+                        pass
                 return True
             except (EspHomeApiError, asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
                 _LOGGER.debug("GATT Proxy connect failed (%s -> %s): %s", cand.proxy_key, cand.ble_mac, exc)
@@ -529,8 +821,23 @@ class EspHomeProxyPool:
                     return True
             return False
 
+    def _fresh_nearby(self, store: dict[str, dict], now: float) -> list[dict]:
+        cutoff = now - self._nearby_ttl_s
+        out: list[dict] = []
+        for k, rec in list(store.items()):
+            ts = float(rec.get("last_seen", 0.0))
+            if ts < cutoff:
+                store.pop(k, None)
+                continue
+            item = {fk: fv for fk, fv in rec.items() if not fk.startswith("_")}
+            item["age_s"] = round(max(0.0, now - ts), 1)
+            out.append(item)
+        out.sort(key=lambda x: int(x.get("rssi", -127)), reverse=True)
+        return out
+
     def snapshot(self) -> dict:
         """Public diagnostics snapshot (never contains Noise PSKs or Mesh keys)."""
+        now = time.monotonic()
         proxies_out = []
         for key, cfg in self._configs.items():
             client = self._clients.get(key)
@@ -551,6 +858,14 @@ class EspHomeProxyPool:
                 }
             )
         sess = self._session
+        nearby_proxies = self._fresh_nearby(self._nearby_proxies, now)
+        mismatched_net_ids = sorted(
+            {
+                str(p["network_id"])
+                for p in nearby_proxies
+                if p.get("network_id") and not p.get("matches_network")
+            }
+        )
         return {
             "proxies": proxies_out,
             "gatt_session": (
@@ -558,16 +873,25 @@ class EspHomeProxyPool:
                     "proxy": sess.proxy_key,
                     "ble_mac": sess.ble_mac,
                     "mtu": sess.mtu,
-                    "uptime_s": round(time.monotonic() - sess.connected_at, 1),
+                    "uptime_s": round(now - sess.connected_at, 1),
                 }
                 if sess is not None
                 else None
             ),
             "candidates": len(self._candidates),
+            "provisioning": self._provisioning,
+            "nearby": {
+                "mesh_proxies": nearby_proxies,
+                "unprov_sig": self._fresh_nearby(self._nearby_unprov_sig, now),
+                "unprov_xiaomi": self._fresh_nearby(self._nearby_unprov_xiaomi, now),
+                "mibeacon": self._fresh_nearby(self._nearby_mibeacon, now),
+            },
+            "mismatched_network_ids": mismatched_net_ids,
             "stats": {
                 "adv_total": self.adv_total,
                 "mibeacon_total": self.mibeacon_total,
                 "mesh_adv_rx": self.mesh_adv_total,
+                "mesh_adv_rx_unmatched": self.mesh.rx_adv_unmatched,
                 "mesh_gatt_rx": self.mesh_gatt_rx_total,
                 "mesh_tx": self.mesh_tx_total,
             },
