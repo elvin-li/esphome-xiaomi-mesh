@@ -4,8 +4,9 @@ Parses raw BLE Advertisement data (`BluetoothLERawAdvertisement.data` from
 ESPHome proxies or local BLE scanners) into structured AD elements:
   - `0x16` Service Data `0xFE95`: Xiaomi MiBeacon v2-v5 (decrypted via AES-CCM)
   - `0x16` Service Data `0x1828`: SIG BLE Mesh GATT Proxy advertisement
-  - `0x2B` Mesh Message: Raw encrypted SIG BLE Mesh Network PDU
-  - `0x2A` Mesh Beacon: SIG BLE Mesh Secure Network Beacon / Unprovisioned Beacon
+  - `0x16` Service Data `0x1827`: SIG BLE Mesh PB-GATT Provisioning advertisement
+  - `0x2A` Mesh Message: Raw encrypted SIG BLE Mesh Network PDU (Bluetooth Assigned Numbers)
+  - `0x2B` Mesh Beacon: SIG BLE Mesh Secure Network Beacon / Unprovisioned Beacon
   - `0x08`/`0x09` Complete/Shortened Local Name
 """
 from __future__ import annotations
@@ -27,8 +28,8 @@ class ParsedBleAdv:
     address_type: int = 0
     local_name: str = ""
     service_data_16: dict[int, bytes] = field(default_factory=dict)
-    mesh_pdus: list[bytes] = field(default_factory=list)  # AD Type 0x2B
-    mesh_beacons: list[bytes] = field(default_factory=list)  # AD Type 0x2A
+    mesh_pdus: list[bytes] = field(default_factory=list)  # AD Type 0x2A (Mesh Message)
+    mesh_beacons: list[bytes] = field(default_factory=list)  # AD Type 0x2B (Mesh Beacon)
     service_uuids_16: tuple[int, ...] = ()
 
     @property
@@ -119,10 +120,20 @@ def parse_raw_ble_adv(
                 u16 = struct.unpack_from("<H", ad_val, off)[0]
                 if u16 not in uuids16:
                     uuids16.append(u16)
-        elif ad_type == 0x2B and len(ad_val) >= 14:
-            mesh_pdus.append(ad_val)
-        elif ad_type == 0x2A and len(ad_val) >= 2:
-            mesh_beacons.append(ad_val)
+        elif ad_type == 0x2A:
+            # Bluetooth Assigned Numbers: 0x2A = Mesh Message (encrypted Network PDU)
+            if len(ad_val) >= 14:
+                mesh_pdus.append(ad_val)
+        elif ad_type == 0x2B:
+            # Bluetooth Assigned Numbers: 0x2B = Mesh Beacon (0x00 Unprovisioned / 0x01 Secure Network)
+            v0 = ad_val[0] if ad_val else 0xFF
+            if v0 == 0x00 and len(ad_val) >= 17:
+                mesh_beacons.append(ad_val)
+            elif v0 == 0x01 and len(ad_val) >= 22 and ad_val[1] <= 0x03:
+                mesh_beacons.append(ad_val)
+            elif len(ad_val) >= 14:
+                # Backwards-compat fallback for legacy non-standard 0x2B Mesh PDU transmitters
+                mesh_pdus.append(ad_val)
         elif ad_type in (0x08, 0x09) and not local_name:
             local_name = ad_val.decode("utf-8", errors="replace").strip("\x00 ")
 

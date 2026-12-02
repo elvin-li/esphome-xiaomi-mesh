@@ -63,13 +63,16 @@ class TestEspHomeProxyPool(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(connected)
             self.assertIsNotNone(pool.active_session)
             await asyncio.sleep(0.05)
-            # Proxy Filter Blacklist must have been written to handle 11 on srv2
+            # CCCD 0x2902 (handle 15) must have been enabled with 0x0100 AND Proxy Filter written to handle 11
+            self.assertGreaterEqual(len(srv2.written_descriptors), 1)
+            self.assertEqual(srv2.written_descriptors[0][1:], (15, b"\x01\x00"))
             self.assertGreaterEqual(len(srv2.written_gatt), 1)
 
             # Send Mesh command -> should write to srv2 GATT Data In (handle 11)
             pdus = gw.build_set_property_pdus("lamp1", 2, 1, True)
-            ok = await pool.send_mesh_pdus(pdus)
+            ok, bearer, _detail = await pool.send_mesh_pdus_detailed(pdus)
             self.assertTrue(ok)
+            self.assertEqual(bearer, "gatt_proxy")
             await asyncio.sleep(0.05)
             self.assertGreaterEqual(len(srv2.written_gatt), 2)
 
@@ -80,23 +83,24 @@ class TestEspHomeProxyPool(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.1)
             self.assertTrue(any(e.get("kind") == "gen_onoff_status" for e in mesh_events))
 
-            # Simulate passive 0x2B broadcast received by BOTH proxies -> decrypted once (dedup!)
+            # Simulate passive 0x2A Mesh Message broadcast received by BOTH proxies -> decrypted once (dedup!)
             mesh_events.clear()
             adv_pdus = node.build_network_pdus_for_access(0x0001, OP_GEN_ONOFF_STATUS + b"\x00")
-            raw_2b = bytes([1 + len(adv_pdus[0]), 0x2B]) + adv_pdus[0]
-            await srv1.push_raw_adv("AA:BB:CC:00:00:10", -80, raw_2b)
-            await srv2.push_raw_adv("AA:BB:CC:00:00:10", -50, raw_2b)
+            raw_2a = bytes([1 + len(adv_pdus[0]), 0x2A]) + adv_pdus[0]
+            await srv1.push_raw_adv("AA:BB:CC:00:00:10", -80, raw_2a)
+            await srv2.push_raw_adv("AA:BB:CC:00:00:10", -50, raw_2a)
             await asyncio.sleep(0.1)
             onoff_evts = [e for e in mesh_events if e.get("kind") == "gen_onoff_status"]
             self.assertEqual(len(onoff_evts), 1)
             self.assertEqual(onoff_evts[0]["present_onoff"], 0)
-            self.assertEqual(onoff_evts[0]["bearer"], "adv_0x2b")
+            self.assertEqual(onoff_evts[0]["bearer"], "adv_0x2a")
 
-            # Fallback to 0x2B ADV TX when GATT session drops
+            # Fallback to 0x2A ADV TX when GATT session drops
             pool._session = None
             tx_pdus = gw.build_set_property_pdus("lamp1", 2, 1, False)
-            ok_adv = await pool.send_mesh_pdus(tx_pdus, prefer_adv_fallback=True)
+            ok_adv, bearer_adv, _detail_adv = await pool.send_mesh_pdus_detailed(tx_pdus, prefer_adv_fallback=True)
             self.assertTrue(ok_adv)
+            self.assertEqual(bearer_adv, "adv_0x2a")
             await asyncio.sleep(0.05)
             self.assertTrue(len(srv1.executed_services) > 0 or len(srv2.executed_services) > 0)
         finally:

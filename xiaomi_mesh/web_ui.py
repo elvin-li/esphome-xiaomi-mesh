@@ -20,6 +20,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 
+from .key_store import parse_address
+
 if TYPE_CHECKING:
     from .app import BridgeApp
 
@@ -124,7 +126,7 @@ dialog h1{margin:0;font-size:16px}
 </head>
 <body>
 <header>
-  <h1>ESPHome Xiaomi Mesh Bridge <span class="pill" id="ver">v0.3.0</span></h1>
+  <h1>ESPHome Xiaomi Mesh Bridge <span class="pill" id="ver">v0.3.1</span></h1>
   <div class="btn-group">
     <span class="pill" id="gattBadge">GATT Proxy: --</span>
     <span class="pill" id="mqttBadge">MQTT: --</span>
@@ -143,10 +145,9 @@ dialog h1{margin:0;font-size:16px}
       <summary>没刷 xiaomi_mesh_adv，只用标准 ESPHome 蓝牙代理能控领普开关吗？</summary>
       <div class="guide-body">
         <ul>
-          <li><strong>可以，绝大多数家庭完全不用刷 adv！</strong></li>
-          <li><strong>读状态（开关 → HA）</strong>：标准 ESPHome <code>bluetooth_proxy</code> 原生转发 <code>0x1828</code> 与 <code>0x2B</code> 广播，<strong>零火/单火领普开关状态都能直接读</strong>。</li>
-          <li><strong>双向控制（HA → 开关）</strong>：只要家里有 <strong>≥ 1 个常电 Mesh 节点</strong>（例如任意 1 个零火版领普开关、Mesh 灯泡或 Mesh 插座），标准 ESPHome 代理连接它的 <code>0x1828</code> GATT Proxy 后，即可自动中继控制全屋所有零火与单火开关。</li>
-          <li>仅在「全屋 0 个常电 Mesh 设备、全部是单火开关」时，才需要任选其一：加插 1 个常电 Mesh 设备，或给 1 个 ESP32 编译加入 <code>xiaomi_mesh_adv</code>。</li>
+          <li><strong>读状态（开关 → HA）</strong>：标准 ESPHome <code>bluetooth_proxy</code> 原生转发 <code>0x2A</code> Mesh Message 广播与 <code>0x2B</code> Beacon，<strong>零火/单火领普开关状态都能直接读</strong>。</li>
+          <li><strong>双向控制（HA → 开关）</strong>：需要任一发送通道——① 附近有广播 <code>0x1828</code> GATT Proxy 的常电 Mesh 节点（标准 ESPHome 代理连上即可中继控全屋）；或 ② 给 1 台 ESP32 刷入 <code>esphome/components/xiaomi_mesh_adv</code> 直接发射 <code>0x2A</code> 广播（适用于部分不广播 <code>0x1828</code> 的单火/Mesh 2.0 开关）。</li>
+          <li><strong>能看状态却点不动开关？</strong>请看页面顶部诊断横幅，常见原因已自动处理或可一键修复：① 导入在用小米网关密钥时点「切换独立控制地址 (防重放)」避开 <code>0x0001</code> 低 SEQ 重放丢包；② 协议已支持自动识别/双发 <code>MIoT 0x038F</code> 与 <code>SIG 0x8202</code>。</li>
         </ul>
       </div>
     </details>
@@ -242,11 +243,15 @@ dialog h1{margin:0;font-size:16px}
           <input id="ivIndex" name="iv_index" inputmode="numeric" value="0">
         </div>
         <div class="field">
-          <label for="uniAddr">网关单播地址（默认 1）</label>
-          <input id="uniAddr" name="unicast_address" inputmode="numeric" value="1">
+          <label for="uniAddr">控制端单播地址（支持 1 或 0x7E88）</label>
+          <input id="uniAddr" name="unicast_address" aria-describedby="uniAddrHelp" autocorrect="off" autocapitalize="none" spellcheck="false" value="1">
+          <span id="uniAddrHelp" class="hint">导入在用小米网关密钥时，点下方「切换独立控制地址」改用高位地址，可避免与原网关 0x0001 的防重放冲突。</span>
         </div>
       </div>
-      <button type="submit" class="primary">保存密钥</button>
+      <div class="btn-group">
+        <button type="submit" class="primary">保存密钥</button>
+        <button type="button" id="btnRotateAddr">切换独立控制地址 (防重放)</button>
+      </div>
     </form>
     <form id="importForm" aria-label="导入 JSON 配置包" style="margin-top:12px" novalidate>
       <div class="field">
@@ -347,15 +352,23 @@ dialog h1{margin:0;font-size:16px}
         </div>
         <div class="field">
           <details id="advAddrDetails" style="border:1px solid var(--border);border-radius:8px;padding:8px 10px;background:var(--card-2)">
-            <summary style="cursor:pointer;font-size:12px;color:var(--muted)">高级选项：手动指定底层单播地址（可留空自动识别）</summary>
-            <div class="field" style="margin-top:8px;margin-bottom:0">
+            <summary style="cursor:pointer;font-size:12px;color:var(--muted)">高级选项：底层单播地址 &amp; 控制协议（可留空自动识别）</summary>
+            <div class="field" style="margin-top:8px">
               <label for="dAddr">
                 单播地址 (pri_address)
                 <button type="button" class="sm" id="btnFillNextAddr" style="margin-inline-start:6px">填入建议地址</button>
                 <span class="pill info" id="nextAddrPill" style="margin-inline-start:4px">建议: 0x0010</span>
               </label>
               <input id="dAddr" name="pri_address" aria-describedby="dAddrHelp" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="留空自动识别，或填 0x0010 / 16">
-              <span id="dAddrHelp" class="hint">范围 0x0001～0x7FFF（不可与网关 0x0001 冲突）。只填 MAC 时请留空，按键后系统自动绑定。</span>
+              <span id="dAddrHelp" class="hint">范围 0x0001～0x7FFF（不可与控制端地址冲突）。只填 MAC 时请留空，按键后系统自动绑定。</span>
+            </div>
+            <div class="field" style="margin-bottom:0">
+              <label for="dProto">控制协议</label>
+              <select id="dProto" name="proto">
+                <option value="auto">自动识别 / SIG+MIoT 双协议（推荐）</option>
+                <option value="miot">小米 MIoT 0x038F (0xC3 / 0xC5)</option>
+                <option value="sig">标准 SIG Mesh (0x8202 / 0x8204)</option>
+              </select>
             </div>
           </details>
         </div>
@@ -429,7 +442,7 @@ dialog h1{margin:0;font-size:16px}
   </section>
 
   <section class="card wide">
-    <h2>实时解密事件流 (GATT 0x1828 + 被动 0x2B + PB-GATT + MiBeacon 0xFE95)</h2>
+    <h2>实时解密事件流 (GATT 0x1828 + 被动 0x2A + PB-GATT + MiBeacon 0xFE95)</h2>
     <div class="log" id="evtLog">等待 BLE 广播或 Mesh 事件...</div>
   </section>
 </main>
@@ -632,16 +645,18 @@ async function refresh(){
     state.devicesByDid = {};
     for(const d of (s.mesh.devices || [])) state.devicesByDid[d.did] = d;
 
-    document.getElementById('ver').textContent = 'v' + (s.version || '0.2.0');
+    document.getElementById('ver').textContent = 'v' + (s.version || '0.3.1');
     document.getElementById('nextAddrPill').textContent = `建议空闲地址: ${state.nextAddrHex} (${s.mesh.next_free_address || 16})`;
 
     const gb = document.getElementById('gattBadge');
     if(s.pool.gatt_session){
       gb.className = 'pill ok';
       gb.textContent = `GATT Proxy: ${s.pool.gatt_session.ble_mac} (${s.pool.gatt_session.proxy})`;
+      gb.title = '';
     }else{
       gb.className = 'pill warn';
       gb.textContent = `GATT Proxy: 未连接 (匹配候选 ${s.pool.candidates})`;
+      gb.title = s.pool.last_gatt_error || '';
     }
 
     const mb = document.getElementById('mqttBadge');
@@ -661,7 +676,7 @@ async function refresh(){
     // Proxies table
     document.getElementById('proxyList').innerHTML = (s.pool.proxies || []).map(p => `
       <tr>
-        <td>${esc(p.name)}${p.supports_adv_tx ? ' <span class="pill ok">0x2B TX</span>' : ''}</td>
+        <td>${esc(p.name)}${p.supports_adv_tx ? ' <span class="pill ok">0x2A TX</span>' : ''}</td>
         <td class="mono">${esc(p.host)}:${p.port}</td>
         <td><span class="pill ${p.connected ? 'ok' : 'warn'}">${p.connected ? `在线 · 广播 ${p.adv_count} · 槽 ${p.connections_free}/${p.connections_limit}` : esc(p.last_error || '连接中')}</span></td>
         <td><button type="button" class="sm danger" data-act="del-proxy" data-host="${esc(p.host)}" data-port="${p.port}">删</button></td>
@@ -670,11 +685,12 @@ async function refresh(){
     // Mesh key summary
     const m = s.mesh;
     const st = s.pool.stats || {};
+    const ctlHex = '0x' + Number(m.unicast_address || 1).toString(16).toUpperCase().padStart(4, '0');
     document.getElementById('meshSummary').innerHTML = m.keys_ready
-      ? `状态: <b style="color:var(--ok)">已就绪</b> · NetworkID: <span class="mono">${esc(m.network_id)}</span> · NID: <span class="mono">0x${m.nid.toString(16)}</span> · IV: ${m.iv_index} · SEQ: ${m.seq} · 收包 GATT:${st.mesh_gatt_rx || 0} / 0x2B:${st.mesh_adv_rx || 0}${st.mesh_adv_rx_unmatched ? ` (<span style="color:var(--warn)">未解密:${st.mesh_adv_rx_unmatched}</span>)` : ''}`
+      ? `状态: <b style="color:var(--ok)">已就绪</b> · 控制地址: <span class="mono">${ctlHex}</span> · NetworkID: <span class="mono">${esc(m.network_id)}</span> · NID: <span class="mono">0x${m.nid.toString(16)}</span> · IV: ${m.iv_index} · SEQ: ${m.seq} · 收包 GATT:${st.mesh_gatt_rx || 0} / 0x2A:${st.mesh_adv_rx || 0}${st.mesh_adv_rx_unmatched ? ` (<span style="color:var(--warn)">未解密:${st.mesh_adv_rx_unmatched}</span>)` : ''}`
       : '状态: <b style="color:var(--warn)">未配置 NetKey / AppKey</b>';
     if(document.activeElement !== document.getElementById('ivIndex')) document.getElementById('ivIndex').value = m.iv_index;
-    if(document.activeElement !== document.getElementById('uniAddr')) document.getElementById('uniAddr').value = m.unicast_address;
+    if(document.activeElement !== document.getElementById('uniAddr')) document.getElementById('uniAddr').value = m.unicast_address > 1 ? ctlHex : String(m.unicast_address);
 
     // Nearby discovery tables
     const nb = s.pool.nearby || {};
@@ -722,6 +738,9 @@ async function refresh(){
       const badges = [];
       if(!d.saved) badges.push('<span class="pill warn">自动发现·未保存</span>');
       if(pending) badges.push('<span class="pill warn">待按键绑定</span>');
+      const effProto = (d.proto && d.proto !== 'auto') ? d.proto : (d.learned_proto || '');
+      if(effProto === 'miot') badges.push('<span class="pill info">MIoT 0x038F</span>');
+      else if(effProto === 'sig') badges.push('<span class="pill info">SIG</span>');
       if(d.has_dev_key) badges.push('<span class="pill info">DevKey</span>');
       const macLine = d.mac ? `<div class="mono muted">${esc(d.mac)}</div>` : '';
       const addrCol = pending
@@ -856,13 +875,19 @@ document.getElementById('proxyForm').addEventListener('submit', async e => {
 document.getElementById('meshKeyForm').addEventListener('submit', async e => {
   e.preventDefault();
   try{
+    const uniVal = parseAddrClient(document.getElementById('uniAddr').value);
+    if(uniVal === null){
+      setMsg('meshMsg', '控制端单播地址格式无效（请输入 1～32767 或 0x0001～0x7FFF）', true);
+      document.getElementById('uniAddr').focus();
+      return;
+    }
     const r = await api('/api/mesh/keys', {
       method: 'POST',
       body: JSON.stringify({
         net_key: document.getElementById('netKey').value,
         app_key: document.getElementById('appKey').value,
         iv_index: +document.getElementById('ivIndex').value || 0,
-        unicast_address: +document.getElementById('uniAddr').value || 1,
+        unicast_address: uniVal,
       }),
     });
     document.getElementById('netKey').value = '';
@@ -870,6 +895,14 @@ document.getElementById('meshKeyForm').addEventListener('submit', async e => {
     setMsg('meshMsg', `Mesh 密钥已更新 (NetworkID: ${r.network_id})`);
     refresh();
   }catch(err){ setMsg('meshMsg', '错误: ' + err.message, true); }
+});
+
+document.getElementById('btnRotateAddr').addEventListener('click', async () => {
+  try{
+    const r = await api('/api/mesh/rotate-addr', { method: 'POST', body: '{}' });
+    setMsg('meshMsg', `已切换为独立控制地址 ${r.unicast_address_hex}（SEQ 已重置为 ${r.seq}，可避免与原小米网关 0x0001 发生防重放冲突）`);
+    refresh();
+  }catch(err){ setMsg('meshMsg', '切换失败: ' + err.message, true); }
 });
 
 document.getElementById('importForm').addEventListener('submit', async e => {
@@ -954,6 +987,7 @@ function resetDevForm(){
   document.getElementById('dCat').value = 'switch';
   document.getElementById('dEle').value = '1';
   document.getElementById('dMac').value = '';
+  document.getElementById('dProto').value = 'auto';
   document.getElementById('btnSaveDev').textContent = '添加设备';
   document.getElementById('btnCancelEdit').hidden = true;
 }
@@ -996,6 +1030,7 @@ document.getElementById('meshDevForm').addEventListener('submit', async e => {
     pri_address: addrRaw || 0,
     category: document.getElementById('dCat').value,
     ele_num: +document.getElementById('dEle').value || 1,
+    proto: document.getElementById('dProto').value || 'auto',
   };
   const editDid = document.getElementById('dEditDid').value.trim();
   if(editDid) payload.did = editDid;
@@ -1048,6 +1083,7 @@ document.getElementById('mqttForm').addEventListener('submit', async e => {
 const learnDialog = document.getElementById('learnDialog');
 let learnPollTimer = null;
 let learnHadHit = false;
+let learnProto = 'auto';
 
 function renderLearnState(learn){
   if(!learnDialog.open || !learn) return;
@@ -1063,8 +1099,9 @@ function renderLearnState(learn){
     log.textContent = learn.active ? `正在监听... 剩余 ${Math.ceil(learn.remaining_s)} 秒（请按一下开关或在米家点一下该设备）` : '尚未收到按键信号，可关闭后重新开启或检查上方密钥是否匹配。';
   }
   if(sug){
+    learnProto = sug.proto || 'auto';
     banner.className = 'banner ok';
-    banner.textContent = `已识别到设备！${sug.mac ? `MAC: ${sug.mac} · ` : ''}检测到 ${sug.ele_num} 路 (${(sug.channels_seen||[]).join(', ')})。如果是多键开关，可继续按其他按键自动累加路数，确认后起名保存即可。`;
+    banner.textContent = `已识别到设备！${sug.mac ? `MAC: ${sug.mac} · ` : ''}检测到 ${sug.ele_num} 路 (${(sug.channels_seen||[]).join(', ')})${learnProto !== 'auto' ? ` · 协议 ${learnProto.toUpperCase()}` : ''}。如果是多键开关，可继续按其他按键自动累加路数，确认后起名保存即可。`;
     document.getElementById('learnAddr').value = String(sug.pri_address);
     if(sug.mac && document.activeElement !== document.getElementById('learnMac')){
       document.getElementById('learnMac').value = sug.mac;
@@ -1093,6 +1130,7 @@ function renderLearnState(learn){
 
 async function openLearnDialog(targetDid='', targetName=''){
   learnHadHit = false;
+  learnProto = 'auto';
   document.getElementById('learnAddr').value = '';
   document.getElementById('learnName').value = targetName || '';
   document.getElementById('learnMac').value = '';
@@ -1133,6 +1171,7 @@ document.getElementById('learnSaveForm').addEventListener('submit', async e => {
         pri_address: Number(pri),
         category: document.getElementById('learnCat').value,
         ele_num: +document.getElementById('learnEle').value || 1,
+        proto: learnProto || 'auto',
       }),
     });
     setMsg('devMsg', `已保存设备「${name}」`);
@@ -1194,13 +1233,19 @@ document.addEventListener('click', async e => {
         method: 'POST',
         body: JSON.stringify({ did: btn.dataset.did, siid: +btn.dataset.siid, piid: +btn.dataset.piid, value }),
       });
-      setMsg('devMsg', r.sent ? `已下发 ${btn.dataset.did} (${btn.dataset.siid}:${btn.dataset.piid}=${value})` : '下发失败: 当前无可用的 GATT Proxy 或 0x2B TX 代理', !r.sent);
+      setMsg(
+        'devMsg',
+        r.sent
+          ? `已下发 ${btn.dataset.did} (${btn.dataset.siid}:${btn.dataset.piid}=${value}) · 通道 ${r.bearer || 'ok'} · 协议 ${r.proto || 'auto'} · src=${r.src || ''} seq=${r.seq || ''}`
+          : `下发失败: ${r.detail || '当前无可用的 GATT Proxy 或 0x2A TX 代理'}`,
+        !r.sent
+      );
     }else if(act === 'save-disc'){
       const d = state.devicesByDid[btn.dataset.did];
       if(!d) return;
       await api('/api/mesh/devices', {
         method: 'POST',
-        body: JSON.stringify({ did: d.did, name: d.name, pri_address: d.pri_address, category: d.category, ele_num: d.ele_num, mac: d.mac }),
+        body: JSON.stringify({ did: d.did, name: d.name, pri_address: d.pri_address, category: d.category, ele_num: d.ele_num, mac: d.mac, proto: d.learned_proto || d.proto || 'auto' }),
       });
       setMsg('devMsg', `已将自动发现的设备 0x${Number(d.pri_address).toString(16).toUpperCase().padStart(4,'0')} 持久化保存`);
       refresh();
@@ -1221,6 +1266,7 @@ document.addEventListener('click', async e => {
       document.getElementById('dCat').value = d.category || 'switch';
       document.getElementById('dEle').value = String(d.ele_num || 1);
       document.getElementById('dMac').value = d.mac || '';
+      document.getElementById('dProto').value = d.proto || 'auto';
       document.getElementById('btnSaveDev').textContent = '更新设备';
       document.getElementById('btnCancelEdit').hidden = false;
       document.getElementById('dName').focus();
@@ -1339,12 +1385,29 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     nk = str(body.get("net_key") or "").strip() or str(cur.get("net_key") or "")
                     ak = str(body.get("app_key") or "").strip() or str(cur.get("app_key") or "")
                     iv = int(body.get("iv_index", cur.get("iv_index", 0)))
-                    uni = int(body.get("unicast_address", cur.get("unicast_address", 1)))
+                    uni_raw = body.get("unicast_address", cur.get("unicast_address", 1))
+                    uni = parse_address(uni_raw)
                     app.store.import_bundle({"net_key": nk, "app_key": ak, "iv_index": iv, "unicast_address": uni})
                     ok = app.reload_mesh_config()
                     if not ok:
                         raise ValueError(app.mesh.last_error or "invalid mesh keys")
                     self._send_json(200, {"ok": True, "network_id": app.mesh.network_id.hex()})
+                    return
+                if path == "/api/mesh/rotate-addr":
+                    new_addr = app.store.rotate_controller_address(
+                        body.get("unicast_address"),
+                        extra_used=set(app.mesh.addr_to_dev.keys()),
+                    )
+                    app.reload_mesh_config()
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "unicast_address": new_addr,
+                            "unicast_address_hex": f"0x{new_addr:04X}",
+                            "seq": app.mesh.seq,
+                        },
+                    )
                     return
                 if path == "/api/mesh/generate":
                     keys = app.store.generate_offline_mesh()
@@ -1382,8 +1445,8 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     siid = int(body.get("siid", 2))
                     piid = int(body.get("piid", 1))
                     val = body.get("value")
-                    sent = _run_coro_sync(loop, app.send_mesh_property(did, siid, piid, val))
-                    self._send_json(200, {"ok": True, "sent": bool(sent)})
+                    res = _run_coro_sync(loop, app.send_mesh_property_detailed(did, siid, piid, val))
+                    self._send_json(200, {"ok": True, **res})
                     return
                 if path == "/api/mesh/learn/start":
                     dur = float(body.get("duration_s", 45.0))

@@ -18,6 +18,7 @@ from xiaomi_mesh.esphome_api import (
     MSG_BLE_GATT_SERVICES_DONE,
     MSG_BLE_GATT_SERVICES_REQ,
     MSG_BLE_GATT_SERVICES_RESP,
+    MSG_BLE_GATT_WRITE_DESC_REQ,
     MSG_BLE_GATT_WRITE_REQ,
     MSG_BLE_GATT_WRITE_RESP,
     MSG_BLE_RAW_ADV_RESP,
@@ -57,15 +58,18 @@ class FakeEspHomeServer:
         noise_psk: bytes | None = None,
         name: str = "esp-livingroom",
         expose_prov_service: bool = False,
+        expose_adv_tx_service: bool = True,
         on_gatt_write=None,
     ) -> None:
         self.noise_psk = noise_psk
         self.name = name
         self.expose_prov_service = expose_prov_service
+        self.expose_adv_tx_service = expose_adv_tx_service
         self.on_gatt_write = on_gatt_write
         self._server: asyncio.Server | None = None
         self.port: int = 0
         self.written_gatt: list[tuple[int, int, bytes]] = []
+        self.written_descriptors: list[tuple[int, int, bytes]] = []
         self.executed_services: list[tuple[int, str]] = []
         self._client_send = None
 
@@ -180,8 +184,9 @@ class FakeEspHomeServer:
                     )
                     await send_pkt(MSG_DEVICE_INFO_RESP, resp)
                 elif mtype == MSG_LIST_ENTITIES_REQ:
-                    svc = pb_field_str(1, "send_mesh_pdu") + pb_field_fixed32(2, 0x11223344)
-                    await send_pkt(MSG_LIST_ENTITIES_SERVICE_RESP, svc)
+                    if self.expose_adv_tx_service:
+                        svc = pb_field_str(1, "send_mesh_pdu") + pb_field_fixed32(2, 0x11223344)
+                        await send_pkt(MSG_LIST_ENTITIES_SERVICE_RESP, svc)
                     await send_pkt(MSG_LIST_ENTITIES_DONE, b"")
                 elif mtype == MSG_BLE_CONN_FREE_SUB_REQ:
                     await send_pkt(MSG_BLE_CONN_FREE_RESP, pb_field_varint(1, 3) + pb_field_varint(2, 3))
@@ -199,8 +204,9 @@ class FakeEspHomeServer:
                     await send_pkt(MSG_BLE_DEVICE_CONN_RESP, resp)
                 elif mtype == MSG_BLE_GATT_SERVICES_REQ:
                     addr = next(int(v) for f, w, v in pb_iter_fields(payload) if f == 1 and w == 0)
+                    cccd_14 = pb_field_varint(2, 15) + pb_field_varint(3, 0x2902)
                     ch_in = pb_field_varint(2, 11) + pb_field_varint(5, 0x2ADD)
-                    ch_out = pb_field_varint(2, 14) + pb_field_varint(5, 0x2ADE)
+                    ch_out = pb_field_varint(2, 14) + pb_field_bytes(4, cccd_14) + pb_field_varint(5, 0x2ADE)
                     svc = (
                         pb_field_varint(2, 10)
                         + pb_field_bytes(3, ch_in)
@@ -209,8 +215,9 @@ class FakeEspHomeServer:
                     )
                     resp_svcs = pb_field_varint(1, addr) + pb_field_bytes(2, svc)
                     if self.expose_prov_service:
+                        cccd_24 = pb_field_varint(2, 25) + pb_field_varint(3, 0x2902)
                         p_in = pb_field_varint(2, 21) + pb_field_varint(5, 0x2ADB)
-                        p_out = pb_field_varint(2, 24) + pb_field_varint(5, 0x2ADC)
+                        p_out = pb_field_varint(2, 24) + pb_field_bytes(4, cccd_24) + pb_field_varint(5, 0x2ADC)
                         psvc = (
                             pb_field_varint(2, 20)
                             + pb_field_bytes(3, p_in)
@@ -228,6 +235,17 @@ class FakeEspHomeServer:
                         elif f == 2:
                             handle = int(v)  # type: ignore[arg-type]
                     await send_pkt(MSG_BLE_GATT_NOTIFY_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle))
+                elif mtype == MSG_BLE_GATT_WRITE_DESC_REQ:
+                    addr, handle, data = 0, 0, b""
+                    for f, w, v in pb_iter_fields(payload):
+                        if f == 1:
+                            addr = int(v)  # type: ignore[arg-type]
+                        elif f == 2:
+                            handle = int(v)  # type: ignore[arg-type]
+                        elif f == 3:
+                            data = v  # type: ignore[assignment]
+                    self.written_descriptors.append((addr, handle, data))
+                    await send_pkt(MSG_BLE_GATT_WRITE_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle))
                 elif mtype == MSG_BLE_GATT_WRITE_REQ:
                     addr, handle, resp_req, data = 0, 0, False, b""
                     for f, w, v in pb_iter_fields(payload):
@@ -306,11 +324,14 @@ class TestEspHomeApiLoopback(unittest.IsolatedAsyncioTestCase):
             svcs = await client.ble_get_services(addr_int)
             self.assertEqual(len(svcs), 1)
             self.assertEqual(svcs[0].uuid, GATT_PROXY_SERVICE_UUID)
-            ch_map = {c.uuid: c.handle for c in svcs[0].characteristics}
-            self.assertEqual(ch_map[GATT_PROXY_DATA_IN_UUID], 11)
-            self.assertEqual(ch_map[GATT_PROXY_DATA_OUT_UUID], 14)
+            ch_map = {c.uuid: c for c in svcs[0].characteristics}
+            self.assertEqual(ch_map[GATT_PROXY_DATA_IN_UUID].handle, 11)
+            self.assertEqual(ch_map[GATT_PROXY_DATA_OUT_UUID].handle, 14)
+            self.assertEqual(ch_map[GATT_PROXY_DATA_OUT_UUID].cccd_handle, 15)
 
             await client.ble_start_notify(addr_int, 14)
+            await client.ble_write_descriptor(addr_int, 15, b"\x01\x00")
+            self.assertEqual(srv.written_descriptors[-1], (addr_int, 15, b"\x01\x00"))
             await client.ble_write_gatt(addr_int, 11, b"\x00\xde\xad\xbe\xef", response=True)
             self.assertEqual(srv.written_gatt[-1], (addr_int, 11, b"\x00\xde\xad\xbe\xef"))
 
@@ -318,7 +339,7 @@ class TestEspHomeApiLoopback(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
             self.assertEqual(notifies[-1], (addr_int, 14, b"\x00\xca\xfe"))
 
-            # Optional 0x2B ADV-Bearer TX service invocation
+            # Optional 0x2A ADV-Bearer TX service invocation
             ok = await client.send_adv_mesh_pdu(bytes(range(16)))
             self.assertTrue(ok)
             await asyncio.sleep(0.05)

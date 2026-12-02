@@ -66,6 +66,7 @@ MSG_BLE_GATT_SERVICES_DONE = 72
 MSG_BLE_GATT_READ_REQ = 73
 MSG_BLE_GATT_READ_RESP = 74
 MSG_BLE_GATT_WRITE_REQ = 75
+MSG_BLE_GATT_WRITE_DESC_REQ = 77
 MSG_BLE_GATT_NOTIFY_REQ = 78
 MSG_BLE_GATT_NOTIFY_DATA_RESP = 79
 MSG_BLE_CONN_FREE_SUB_REQ = 80
@@ -405,10 +406,24 @@ def _decode_esphome_uuid(parts: list[int], short_uuid: int) -> str:
 
 
 @dataclass(frozen=True)
+class GattDescriptor:
+    uuid: str
+    handle: int
+
+
+@dataclass(frozen=True)
 class GattCharacteristic:
     uuid: str
     handle: int
     properties: int = 0
+    descriptors: list[GattDescriptor] = field(default_factory=list)
+
+    @property
+    def cccd_handle(self) -> int:
+        for d in self.descriptors:
+            if d.uuid.lower().startswith("00002902-"):
+                return d.handle
+        return 0
 
 
 @dataclass(frozen=True)
@@ -435,10 +450,31 @@ class EspHomeServiceDef:
     key: int
 
 
+def _parse_gatt_descriptor(raw: bytes) -> GattDescriptor:
+    uuids: list[int] = []
+    handle = 0
+    short_uuid = 0
+    for fnum, wtype, val in pb_iter_fields(raw):
+        if fnum == 1 and wtype == 0:
+            uuids.append(int(val))  # type: ignore[arg-type]
+        elif fnum == 1 and wtype == 2:
+            sub = val  # type: ignore[assignment]
+            p = 0
+            while p < len(sub):
+                v, p = pb_decode_varint(sub, p)
+                uuids.append(v)
+        elif fnum == 2 and wtype == 0:
+            handle = int(val)  # type: ignore[arg-type]
+        elif fnum == 3 and wtype == 0:
+            short_uuid = int(val)  # type: ignore[arg-type]
+    return GattDescriptor(uuid=_decode_esphome_uuid(uuids, short_uuid), handle=handle)
+
+
 def _parse_gatt_characteristic(raw: bytes) -> GattCharacteristic:
     uuids: list[int] = []
     handle = 0
     props = 0
+    descs: list[GattDescriptor] = []
     short_uuid = 0
     for fnum, wtype, val in pb_iter_fields(raw):
         if fnum == 1 and wtype == 0:
@@ -454,9 +490,16 @@ def _parse_gatt_characteristic(raw: bytes) -> GattCharacteristic:
             handle = int(val)  # type: ignore[arg-type]
         elif fnum == 3 and wtype == 0:
             props = int(val)  # type: ignore[arg-type]
+        elif fnum == 4 and wtype == 2:
+            descs.append(_parse_gatt_descriptor(val))  # type: ignore[arg-type]
         elif fnum == 5 and wtype == 0:
             short_uuid = int(val)  # type: ignore[arg-type]
-    return GattCharacteristic(uuid=_decode_esphome_uuid(uuids, short_uuid), handle=handle, properties=props)
+    return GattCharacteristic(
+        uuid=_decode_esphome_uuid(uuids, short_uuid),
+        handle=handle,
+        properties=props,
+        descriptors=descs,
+    )
 
 
 def _parse_gatt_service(raw: bytes) -> GattService:
@@ -563,7 +606,7 @@ class EspHomeProxyClient:
 
     @property
     def supports_adv_tx(self) -> bool:
-        """True if ESPHome node exposes `send_mesh_pdu` service (optional 0x2B ADV component)."""
+        """True if ESPHome node exposes `send_mesh_pdu` service (optional 0x2A ADV component)."""
         return "send_mesh_pdu" in self.services
 
     async def connect(self, timeout: float = 10.0) -> EspHomeDeviceInfo:
@@ -865,8 +908,34 @@ class EspHomeProxyClient:
         finally:
             self._pending_write.pop(key, None)
 
+    async def ble_write_descriptor(
+        self,
+        address: int,
+        handle: int,
+        data: bytes,
+        *,
+        timeout: float = 6.0,
+    ) -> None:
+        """Write bytes to a GATT descriptor handle (e.g. `0x2902` CCCD)."""
+        payload = (
+            pb_field_varint(1, address)
+            + pb_field_varint(2, handle)
+            + pb_field_bytes(3, data, force=True)
+        )
+        loop = asyncio.get_running_loop()
+        key = (address, handle)
+        fut: asyncio.Future[None] = loop.create_future()
+        self._pending_write[key] = fut
+        try:
+            self._send_packet(MSG_BLE_GATT_WRITE_DESC_REQ, payload)
+            assert self._writer is not None
+            await self._writer.drain()
+            await asyncio.wait_for(fut, timeout=timeout)
+        finally:
+            self._pending_write.pop(key, None)
+
     async def send_adv_mesh_pdu(self, net_pdu: bytes) -> bool:
-        """Invoke optional ESPHome `send_mesh_pdu` service to transmit raw `0x2B` Mesh ADV."""
+        """Invoke optional ESPHome `send_mesh_pdu` service to transmit raw `0x2A` Mesh ADV."""
         svc = self.services.get("send_mesh_pdu")
         if svc is None or not self._connected:
             return False

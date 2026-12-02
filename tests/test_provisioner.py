@@ -19,6 +19,7 @@ from xiaomi_mesh.mesh_crypto import (
     OP_CFG_MODEL_APP_STATUS,
     OP_GEN_ONOFF_SET,
     OP_GEN_ONOFF_STATUS,
+    OP_MIOT_STATUS,
     PROXY_MSG_NETWORK,
     PROXY_MSG_PROV,
     SIG_MODEL_GEN_ONOFF_SERVER,
@@ -417,12 +418,12 @@ class TestProvisionerAndDiagnostics(unittest.IsolatedAsyncioTestCase):
             try:
                 await asyncio.sleep(0.25)
 
-                # Switch broadcasts passive 0x2B status from its real BLE MAC -> auto-binds pri_address=0x0024!
+                # Switch broadcasts passive 0x2A status from its real BLE MAC -> auto-binds pri_address=0x0024!
                 sw_node = MeshEngine()
                 sw_node.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x0024)
                 pdus = sw_node.build_network_pdus_for_access(0x0001, OP_GEN_ONOFF_STATUS + b"\x01")
-                raw_2b = bytes([1 + len(pdus[0]), 0x2B]) + pdus[0]
-                await srv.push_raw_adv("AA:BB:CC:DD:EE:44", -55, raw_2b)
+                raw_2a = bytes([1 + len(pdus[0]), 0x2A]) + pdus[0]
+                await srv.push_raw_adv("AA:BB:CC:DD:EE:44", -55, raw_2a)
                 await asyncio.sleep(0.15)
 
                 bound = app.mesh.devices_by_mac.get("AA:BB:CC:DD:EE:44")
@@ -439,7 +440,7 @@ class TestProvisionerAndDiagnostics(unittest.IsolatedAsyncioTestCase):
                     ch_node = MeshEngine()
                     ch_node.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=ch_addr)
                     p_ch = ch_node.build_network_pdus_for_access(0x0001, OP_GEN_ONOFF_STATUS + b"\x01")
-                    raw_ch = bytes([1 + len(p_ch[0]), 0x2B]) + p_ch[0]
+                    raw_ch = bytes([1 + len(p_ch[0]), 0x2A]) + p_ch[0]
                     await srv.push_raw_adv("AA:BB:CC:DD:EE:30", -50, raw_ch)
                     await asyncio.sleep(0.05)
 
@@ -452,6 +453,61 @@ class TestProvisionerAndDiagnostics(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sug["mac"], "AA:BB:CC:DD:EE:30")
                 app.stop_learn_mode()
                 self.assertFalse(app.learn_snapshot()["active"])
+            finally:
+                await app.stop()
+                await srv.stop()
+
+    async def test_no_tx_channel_and_replay_addr_diagnostics_with_miot_switch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app = BridgeApp(Path(td) / "config.json")
+            nk = "00112233445566778899aabbccddeeff"
+            ak = "ffeeddccbbaa99887766554433221100"
+            app.store.import_bundle({"net_key": nk, "app_key": ak, "unicast_address": 1})
+            app.reload_mesh_config()
+
+            # Stock ESPHome proxy WITHOUT xiaomi_mesh_adv (no send_mesh_pdu service)
+            srv = FakeEspHomeServer(name="esp-stock", expose_adv_tx_service=False)
+            port = await srv.start()
+            app.store.upsert_proxy("127.0.0.1", port, name="esp-stock")
+            await app.start(enable_web=False)
+            try:
+                await asyncio.sleep(0.25)
+
+                # Linptech switch broadcasts passive 0x2A MIoT 0xC5 status (no 0x1828 GATT Proxy!)
+                sw_node = MeshEngine()
+                sw_node.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x0040)
+                pdus = sw_node.build_network_pdus_for_access(0x0001, OP_MIOT_STATUS + bytes([3, 1, 1]))
+                raw_2a = bytes([1 + len(pdus[0]), 0x2A]) + pdus[0]
+                await srv.push_raw_adv("AA:BB:CC:DD:EE:40", -58, raw_2a)
+                await asyncio.sleep(0.15)
+
+                dev = app.mesh.devices_by_did.get("mesh_0040")
+                self.assertIsNotNone(dev)
+                assert dev is not None
+                self.assertEqual(dev.learned_proto, "miot")
+                self.assertEqual(dev.ele_num, 2)
+                self.assertIs(dev.last_values[(3, 1)], True)
+
+                # Diagnostics must clearly explain BOTH missing TX channel AND replay risk at 0x0001
+                snap = app.status_snapshot()
+                diag_codes = {d["code"] for d in snap["diagnostics"]}
+                self.assertIn("no_tx_channel", diag_codes)
+                self.assertIn("replay_addr_risk", diag_codes)
+                self.assertEqual(snap["pool"]["stats"]["mesh_adv_rx"], 1)
+                self.assertEqual(snap["pool"]["stats"]["mesh_adv_rx_unmatched"], 0)
+
+                # Control returns actionable Chinese error detail
+                res = await app.send_mesh_property_detailed("mesh_0040", 3, 1, False)
+                self.assertFalse(res["sent"])
+                self.assertEqual(res["bearer"], "none")
+                self.assertIn("xiaomi_mesh_adv", res["detail"])
+
+                # Rotating controller address to 0x7E88 clears replay_addr_risk!
+                app.store.rotate_controller_address()
+                app.reload_mesh_config()
+                snap2 = app.status_snapshot()
+                diag_codes2 = {d["code"] for d in snap2["diagnostics"]}
+                self.assertNotIn("replay_addr_risk", diag_codes2)
             finally:
                 await app.stop()
                 await srv.stop()

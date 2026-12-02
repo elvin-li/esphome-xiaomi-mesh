@@ -71,6 +71,25 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(code, 200)
                 self.assertFalse(json.loads(le)["learn"]["active"])
 
+                # Rotate controller unicast address & test detailed control failure diagnostics
+                code, rot_txt = await asyncio.to_thread(req, "POST", "/api/mesh/rotate-addr", {})
+                self.assertEqual(code, 200)
+                rot = json.loads(rot_txt)
+                self.assertEqual(rot["unicast_address"], 0x7E88)
+                self.assertEqual(rot["unicast_address_hex"], "0x7E88")
+
+                code, ctrl_txt = await asyncio.to_thread(
+                    req,
+                    "POST",
+                    "/api/mesh/control",
+                    {"did": "mesh_0015", "siid": 2, "piid": 1, "value": True},
+                )
+                self.assertEqual(code, 200)
+                ctrl = json.loads(ctrl_txt)
+                self.assertFalse(ctrl["sent"])
+                self.assertEqual(ctrl["bearer"], "none")
+                self.assertIn("0x1828", ctrl["detail"])
+
                 # Safe export omits secrets; explicit secret export includes them
                 code, exp_safe = await asyncio.to_thread(req, "POST", "/api/export", {"include_secrets": False})
                 self.assertEqual(code, 200)

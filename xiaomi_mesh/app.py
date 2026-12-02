@@ -90,6 +90,8 @@ class BridgeApp:
         prev_unsaved = [d for d in self.mesh.devices_by_did.values() if not d.saved]
         prev_values = {did: dict(d.last_values) for did, d in self.mesh.devices_by_did.items()}
         prev_seen = {did: d.last_seen for did, d in self.mesh.devices_by_did.items()}
+        prev_learned_proto = {did: d.learned_proto for did, d in self.mesh.devices_by_did.items()}
+        prev_learned_rules = {did: dict(d.learned_rules) for did, d in self.mesh.devices_by_did.items()}
         prev_net_id = self._last_net_id
 
         self.mesh.devices_by_did.clear()
@@ -113,10 +115,15 @@ class BridgeApp:
         self._last_net_id = new_net_id
 
         for dev in self.store.mesh_devices():
-            if dev.did in prev_values:
-                dev.last_values = prev_values[dev.did]
-            if dev.did in prev_seen:
-                dev.last_seen = prev_seen[dev.did]
+            if not network_changed:
+                if dev.did in prev_values:
+                    dev.last_values = prev_values[dev.did]
+                if dev.did in prev_seen:
+                    dev.last_seen = prev_seen[dev.did]
+                if dev.did in prev_learned_proto:
+                    dev.learned_proto = prev_learned_proto[dev.did]
+                if dev.did in prev_learned_rules:
+                    dev.learned_rules = prev_learned_rules[dev.did]
             self.mesh.register_device(dev)
             self.mqtt.register_mesh_device(dev)
 
@@ -191,18 +198,28 @@ class BridgeApp:
                 if hi - lo <= 3:
                     mac = ""
                     cat = str(last.get("category") or "switch")
-                    for h in reversed(self._learn_hits):
-                        if lo <= int(h["src"]) <= hi:
-                            if not mac and h.get("mac"):
-                                mac = str(h["mac"])
-                            if h.get("category") in ("cct_light", "light"):
-                                cat = str(h["category"])
+                    cluster_hits = [h for h in self._learn_hits if lo <= int(h["src"]) <= hi]
+                    miot_gangs = 1
+                    proto = "auto"
+                    for h in reversed(cluster_hits):
+                        if not mac and h.get("mac"):
+                            mac = str(h["mac"])
+                        if h.get("category") in ("cct_light", "light"):
+                            cat = str(h["category"])
+                        if h.get("kind") == "miot_status":
+                            proto = "miot"
+                        elif h.get("kind") == "gen_onoff_status" and proto == "auto":
+                            proto = "sig"
+                        for s_id in h.get("siids") or ():
+                            if isinstance(s_id, int) and 2 <= s_id <= 9:
+                                miot_gangs = max(miot_gangs, s_id - 1)
                     suggested = {
                         "pri_address": lo,
                         "pri_address_hex": f"0x{lo:04X}",
-                        "ele_num": max(1, hi - lo + 1),
+                        "ele_num": max(1, hi - lo + 1, miot_gangs if cat == "switch" else 1),
                         "mac": mac,
                         "category": cat,
+                        "proto": proto,
                         "channels_seen": [f"0x{s:04X}" for s in cluster],
                     }
         return {
@@ -252,12 +269,15 @@ class BridgeApp:
                 self._log_event("bind", f"已自动将 MAC {dev.mac} 绑定到设备地址 0x{dev.pri_address:04X}")
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.debug("auto-bind persist failed: %s", exc)
+            self.pool.recheck_node_identity_matches()
         elif not existed:
             mac_txt = f" MAC={dev.mac}" if dev.mac else ""
+            proto_txt = f", {dev.learned_proto.upper()}" if dev.learned_proto else ""
             self._log_event(
                 "discover",
-                f"自动发现同网设备{mac_txt} (0x{dev.pri_address:04X}, {dev.category}) via {proxy} — 可一键保存",
+                f"自动发现同网设备{mac_txt} (0x{dev.pri_address:04X}, {dev.category}{proto_txt}) via {proxy} — 可一键保存",
             )
+            self.pool.recheck_node_identity_matches()
 
         # Record hit when interactive Learn Mode is active
         if now < self._learn_until and isinstance(src, int):
@@ -268,6 +288,7 @@ class BridgeApp:
             else:
                 inferred_cat = dev.category or "switch"
             prop_txt = ", ".join(f"{p['siid']}:{p['piid']}={p['value']}" for p in props) if props else kind
+            hit_siids = [int(p["siid"]) for p in props if int(p.get("piid", 0)) == 1]
             self._learn_hits.append(
                 {
                     "ts": datetime.now().strftime("%H:%M:%S"),
@@ -276,6 +297,7 @@ class BridgeApp:
                     "mac": adv_mac or dev.mac,
                     "kind": kind,
                     "category": inferred_cat,
+                    "siids": hit_siids,
                     "summary": prop_txt,
                     "bearer": bearer,
                 }
@@ -352,21 +374,62 @@ class BridgeApp:
             return
         asyncio.run_coroutine_threadsafe(self.send_mesh_property(did, siid, piid, value), self._loop)
 
-    async def send_mesh_property(self, did: str, siid: int, piid: int, value: object) -> bool:
-        pdus = self.mesh.build_set_property_pdus(did, siid, piid, value, ack=True)
+    async def send_mesh_property_detailed(self, did: str, siid: int, piid: int, value: object) -> dict:
+        """Send a Mesh SET command (auto-learning SIG/MIoT + dual-protocol fallback) with full TX diagnostics."""
+        if not self.mesh.keys_ready:
+            return {"sent": False, "bearer": "none", "detail": "Mesh 密钥尚未就绪，请先配置 NetKey / AppKey"}
+        dev = self.mesh.devices_by_did.get(did)
+        if dev is None:
+            return {"sent": False, "bearer": "none", "detail": f"未找到设备: {did}"}
+        if dev.pri_address <= 0:
+            return {
+                "sent": False,
+                "bearer": "none",
+                "detail": "该设备尚未绑定底层单播地址，请先按一下实体开关或点「按键绑定」",
+            }
+        pdus = self.mesh.build_set_property_pdus(did, siid, piid, value, ack=True, dual_fallback=True)
         if not pdus:
-            return False
-        sent = await self.pool.send_mesh_pdus(pdus)
+            return {"sent": False, "bearer": "none", "detail": f"无法编码控制指令 ({siid}:{piid}={value})"}
+
+        sent, bearer, detail = await self.pool.send_mesh_pdus_detailed(pdus)
         if not sent and self.local_ble is not None:
-            sent = await self.local_ble.send_mesh_pdus(pdus)
+            if await self.local_ble.send_mesh_pdus(pdus):
+                sent, bearer, detail = True, "local_ble", "Local Bleak GATT Proxy"
+
+        if dev.proto in ("sig", "miot"):
+            proto_label = dev.proto.upper()
+        elif dev.learned_proto:
+            proto_label = f"auto→{dev.learned_proto.upper()}"
+        else:
+            proto_label = "SIG+MIoT 双协议"
+
+        last_seq = max(1, (self.mesh.seq - 1) & 0xFFFFFF)
         if sent:
             self._maybe_persist_mesh_state()
-            dev = self.mesh.devices_by_did.get(did)
-            if dev is not None:
-                dev.last_values[(siid, piid)] = value
-                self.mqtt.publish_mesh_state(dev, siid, piid, value)
-            self._log_event("tx", f"set {did} {siid}:{piid}={value}")
-        return sent
+            dev.last_values[(siid, piid)] = value
+            self.mqtt.publish_mesh_state(dev, siid, piid, value)
+            self._log_event(
+                "tx",
+                f"set {dev.name} (0x{dev.pri_address:04X}) {siid}:{piid}={value} "
+                f"[{proto_label}] via {bearer} (src=0x{self.mesh.unicast_address:04X} seq={last_seq})",
+            )
+        else:
+            self._log_event("tx_err", f"下发失败 {dev.name} (0x{dev.pri_address:04X}): {detail}")
+
+        return {
+            "sent": bool(sent),
+            "bearer": bearer,
+            "detail": detail,
+            "proto": proto_label,
+            "src": f"0x{self.mesh.unicast_address:04X}",
+            "dst": f"0x{dev.pri_address:04X}",
+            "seq": last_seq,
+            "pdu_count": len(pdus),
+        }
+
+    async def send_mesh_property(self, did: str, siid: int, piid: int, value: object) -> bool:
+        res = await self.send_mesh_property_detailed(did, siid, piid, value)
+        return bool(res["sent"])
 
     async def query_device_state(self, did: str) -> bool:
         """Send SIG Mesh / MIoT `GET` requests for a registered device's primary properties."""
@@ -383,7 +446,7 @@ class BridgeApp:
 
         sent_any = False
         for siid, piid in props_to_get:
-            pdus = self.mesh.build_get_property_pdus(did, siid, piid)
+            pdus = self.mesh.build_get_property_pdus(did, siid, piid, dual_fallback=True)
             if not pdus:
                 continue
             ok = await self.pool.send_mesh_pdus(pdus)
@@ -560,7 +623,15 @@ class BridgeApp:
             )
         else:
             mismatched = pool_snap.get("mismatched_network_ids") or []
-            if mismatched and pool_snap.get("gatt_session") is None and pool_snap.get("candidates", 0) == 0:
+            stats = pool_snap.get("stats") or {}
+            mesh_adv_rx = int(stats.get("mesh_adv_rx", 0))
+            mesh_adv_unmatched = int(stats.get("mesh_adv_rx_unmatched", 0))
+            candidates = int(pool_snap.get("candidates", 0))
+            has_gatt = pool_snap.get("gatt_session") is not None
+            has_adv_tx = any(bool(p.get("supports_adv_tx")) for p in online)
+            last_gatt_err = str(pool_snap.get("last_gatt_error") or "")
+
+            if mismatched and not has_gatt and candidates == 0:
                 items.append(
                     {
                         "level": "err",
@@ -572,25 +643,68 @@ class BridgeApp:
                         ),
                     }
                 )
-            elif pool_snap["stats"].get("mesh_adv_rx_unmatched", 0) > 0 and pool_snap["stats"].get("mesh_adv_rx", 0) == 0:
+            elif mesh_adv_unmatched > 0 and mesh_adv_rx == 0:
                 items.append(
                     {
                         "level": "warn",
                         "code": "adv_key_mismatch",
                         "message": (
-                            f"已收到 {pool_snap['stats']['mesh_adv_rx_unmatched']} 条附近 0x2B Mesh 广播，但当前 NetKey/IV Index 无法解密。"
+                            f"已收到 {mesh_adv_unmatched} 条附近 0x2A Mesh 广播，但当前 NetKey/IV Index 无法解密。"
                             "请核对 NetKey 与 IV Index 是否来自当前家庭网络。"
                         ),
                     }
                 )
-            elif online and pool_snap.get("gatt_session") is not None:
+            elif online and not has_gatt and not has_adv_tx:
+                if candidates > 0 and last_gatt_err:
+                    items.append(
+                        {
+                            "level": "warn",
+                            "code": "gatt_connect_error",
+                            "message": (
+                                f"已发现 {candidates} 个同网 0x1828 GATT Proxy 节点，但连接失败（{last_gatt_err}）。"
+                                "请确认 ESPHome 代理仍有空闲 BLE 连接槽、信号强度足够，且未被手机/其他网关占满。"
+                            ),
+                        }
+                    )
+                elif candidates == 0 and (mesh_adv_rx > 0 or len(self.mesh.devices_by_did) > 0):
+                    items.append(
+                        {
+                            "level": "err",
+                            "code": "no_tx_channel",
+                            "message": (
+                                "已通过标准 ESPHome 代理被动收到 0x2A 设备状态，但当前没有可用的发送（控制）通道："
+                                "附近未扫到广播 0x1828 GATT Proxy 的常电节点，且 ESP32 未刷入 xiaomi_mesh_adv 组件，"
+                                "因此「能看状态但不能控制」。解决（二选一）：① 附近接入至少 1 个广播 0x1828 的常电 Mesh 设备；"
+                                "② 给 1 台 ESP32 刷入 esphome/components/xiaomi_mesh_adv 直接发 0x2A 广播控全屋。"
+                            ),
+                        }
+                    )
+            elif online and (has_gatt or has_adv_tx):
+                tx_desc = "GATT Proxy (0x1828)" if has_gatt else "ESPHome 0x2A ADV TX"
                 items.append(
                     {
                         "level": "ok",
                         "code": "ready",
                         "message": (
-                            f"Mesh 通道已就绪（NetworkID: {self.mesh.network_id.hex()}）。"
-                            "如果还没添加设备，实体按一下开关或在米家操作一次即可自动发现单播地址。"
+                            f"Mesh 双向控制通道已就绪（{tx_desc} · NetworkID: {self.mesh.network_id.hex()}）。"
+                            "如果还没添加设备，实体按一下开关或在米家操作一次即可自动发现。"
+                        ),
+                    }
+                )
+
+            if (
+                self.mesh.unicast_address == 1
+                and self.mesh.seq < 5000
+                and (mesh_adv_rx > 0 or has_gatt or has_adv_tx)
+            ):
+                items.append(
+                    {
+                        "level": "warn",
+                        "code": "replay_addr_risk",
+                        "message": (
+                            f"防重放提醒：当前控制端地址为 0x0001 且本机 SEQ 较低（{self.mesh.seq}）。"
+                            "若密钥是从正在运行的小米网关（同样占用 0x0001）导出的，Mesh 开关会把低 SEQ 控制包当成重放攻击直接丢弃"
+                            "（表现为能看状态、点控制无反应）。建议在「Mesh 网络密钥」点击「切换独立控制地址 (防重放)」。"
                         ),
                     }
                 )

@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import stat
 import tempfile
 from pathlib import Path
@@ -29,6 +30,7 @@ _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _HEX24_OR_32_RE = re.compile(r"^[0-9a-fA-F]{24}$|^[0-9a-fA-F]{32}$")
 _MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
 _VALID_CATEGORIES = frozenset({"switch", "plug", "light", "dimmer", "cct_light", "sensor", "curtain"})
+_VALID_PROTOS = frozenset({"auto", "sig", "miot"})
 
 
 def default_config() -> dict:
@@ -236,6 +238,9 @@ def parse_import_bundle(payload: dict) -> dict:
         dkey = str(item.get("dev_key") or item.get("device_key") or "").strip().lower()
         if dkey and not _HEX32_RE.fullmatch(dkey):
             dkey = ""
+        proto = str(item.get("proto") or "auto").strip().lower()
+        if proto not in _VALID_PROTOS:
+            proto = "auto"
         parsed_mesh_devs.append(
             {
                 "did": did,
@@ -247,6 +252,7 @@ def parse_import_bundle(payload: dict) -> dict:
                 "ele_num": ele_num,
                 "mesh_type": int(item.get("mesh_type") or 0),
                 "category": cat,
+                "proto": proto,
                 "dev_key": dkey,
             }
         )
@@ -400,6 +406,59 @@ class KeyStore:
             return bumped
         return cur
 
+    def rotate_controller_address(
+        self,
+        addr: int | None = None,
+        *,
+        extra_used: set[int] | None = None,
+    ) -> int:
+        """Switch controller unicast address to an unused high slot (`0x7E00..0x7EFE`) and reset SEQ=1.
+
+        Avoids Replay Protection List (RPL) collisions when importing keys from an active
+        Xiaomi gateway whose `uni_address=0x0001` already has a much higher SEQ counter.
+        """
+        used: set[int] = set(extra_used or ())
+        cur_addr = int(self.config["mesh"].get("unicast_address") or 1)
+        for d in self.config["mesh"].get("devices", []):
+            if not isinstance(d, dict):
+                continue
+            p = int(d.get("pri_address") or 0)
+            n = max(1, min(16, int(d.get("ele_num") or 1)))
+            if 1 <= p <= 0x7FFF:
+                for off in range(n):
+                    used.add(p + off)
+
+        if addr is not None:
+            chosen = parse_address(addr)
+            if not (1 <= chosen <= 0x7FFF):
+                raise ValueError("unicast_address must be in 0x0001..0x7FFF")
+            if chosen in used:
+                raise ValueError(f"单播地址 0x{chosen:04X} 已被已有设备占用")
+        else:
+            avoid = used | {cur_addr}
+            preferred = 0x7E88
+            if preferred not in avoid:
+                chosen = preferred
+            else:
+                chosen = 0
+                for _ in range(32):
+                    cand = 0x7E00 + secrets.randbelow(0xEF)
+                    if cand not in avoid:
+                        chosen = cand
+                        break
+                if chosen == 0:
+                    for cand in range(0x7E00, 0x7EFF):
+                        if cand not in avoid:
+                            chosen = cand
+                            break
+                if chosen == 0:
+                    chosen = 0x7EFE
+
+        self.config["mesh"]["unicast_address"] = chosen
+        self.config["mesh"]["seq"] = 1
+        self.save()
+        return chosen
+
     def next_free_unicast_address(
         self,
         *,
@@ -504,6 +563,13 @@ class KeyStore:
         cat = str(dev.get("category") or (existing.get("category") if existing else "switch") or "switch").strip().lower()
         if cat not in _VALID_CATEGORIES:
             cat = "switch"
+        proto_raw = dev.get("proto")
+        if proto_raw is None or (isinstance(proto_raw, str) and not proto_raw.strip()):
+            proto = str((existing.get("proto") if existing else "auto") or "auto").strip().lower()
+        else:
+            proto = str(proto_raw).strip().lower()
+        if proto not in _VALID_PROTOS:
+            proto = "auto"
         dkey = str(dev.get("dev_key") or dev.get("device_key") or "").strip().lower()
         if dkey and not _HEX32_RE.fullmatch(dkey):
             raise ValueError("dev_key must be 32 hex characters")
@@ -520,6 +586,7 @@ class KeyStore:
             "ele_num": ele_num,
             "mesh_type": int(dev.get("mesh_type") or (existing.get("mesh_type") if existing else 0) or 0),
             "category": cat,
+            "proto": proto,
             "dev_key": dkey,
         }
         devs = [d for d in self.config["mesh"].get("devices", []) if isinstance(d, dict) and d.get("did") != did]
@@ -570,6 +637,7 @@ class KeyStore:
                 "ele_num": int(d.get("ele_num") or 1),
                 "mesh_type": int(d.get("mesh_type") or 0),
                 "category": d.get("category", "switch"),
+                "proto": str(d.get("proto") or "auto"),
             }
             if include_secrets and d.get("dev_key"):
                 item["dev_key"] = d["dev_key"]
@@ -646,6 +714,7 @@ class KeyStore:
                     ele_num=int(d.get("ele_num") or 1),
                     mesh_type=int(d.get("mesh_type") or 0),
                     category=str(d.get("category") or "switch"),
+                    proto=str(d.get("proto") or "auto"),
                     dev_key=str(d.get("dev_key") or "").strip().lower(),
                     saved=True,
                 )

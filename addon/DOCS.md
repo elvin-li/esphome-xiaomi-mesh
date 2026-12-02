@@ -12,4 +12,7 @@
 4. **添加设备（不用懂单播地址）**：
    - 点击 **「按键识别添加开关 / 灯（推荐）」**，把领普开关的各路按键各按一遍，系统自动识别 **MAC 地址与 1/2/3 路数**，填个名字保存即可；
    - 或直接只填 **名称 + MAC** 保存，按一下实体开关即自动绑定底层 Mesh 地址。
-5. 在 **Home Assistant MQTT 自动发现** 中填入 Mosquitto Broker 地址，设备秒级出现在 Home Assistant 中。
+5. **如能看状态但不能控制**：
+   - 查看页面顶部诊断横幅：如果附近没有广播 `0x1828` GATT Proxy 的常电 Mesh 节点，请给 1 台 ESP32 刷入 `esphome/components/xiaomi_mesh_adv`（直接发 `0x2A` 广播控全屋）；
+   - 如果密钥是从在用小米网关导出的，请点击 **「切换独立控制地址 (防重放)」** 改用 `0x7E88` 等高位地址，避开与原网关 `0x0001` 的 SEQ 重放保护冲突。
+6. 在 **Home Assistant MQTT 自动发现** 中填入 Mosquitto Broker 地址，设备秒级出现在 Home Assistant 中。

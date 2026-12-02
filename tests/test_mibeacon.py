@@ -25,6 +25,8 @@ class TestMiBeaconAndRawAdv(unittest.TestCase):
 
     def test_parse_raw_ble_adv_multi_ad_types(self) -> None:
         mesh_pdu = bytes(range(1, 18))
+        sec_beacon = b"\x01\x00" + bytes(range(8)) + b"\x00\x00\x00\x05" + bytes(range(8))
+        unprov_beacon = b"\x00" + bytes(range(16)) + b"\x00\x00"
         svc_1828 = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08"
         svc_fe95 = b"\x58\x58\x5b\x05\x01\x11\x22\x33\x44\x55\x66"
         ad_name = b"LYWSD03MMC"
@@ -32,14 +34,25 @@ class TestMiBeaconAndRawAdv(unittest.TestCase):
             bytes([1 + len(ad_name), 0x09]) + ad_name
             + bytes([1 + 2 + len(svc_1828), 0x16]) + struct.pack("<H", 0x1828) + svc_1828
             + bytes([1 + 2 + len(svc_fe95), 0x16]) + struct.pack("<H", 0xFE95) + svc_fe95
-            + bytes([1 + len(mesh_pdu), 0x2B]) + mesh_pdu
+            + bytes([1 + len(mesh_pdu), 0x2A]) + mesh_pdu
+            + bytes([1 + len(sec_beacon), 0x2B]) + sec_beacon
+            + bytes([1 + len(unprov_beacon), 0x2B]) + unprov_beacon
         )
         parsed = parse_raw_ble_adv("AA:BB:CC:DD:EE:FF", -62, raw_ad, address_type=1)
         self.assertEqual(parsed.local_name, "LYWSD03MMC")
         self.assertEqual(parsed.mesh_proxy_data, svc_1828)
         self.assertEqual(parsed.mibeacon_raw, svc_fe95)
         self.assertEqual(parsed.mesh_pdus, [mesh_pdu])
+        self.assertEqual(parsed.mesh_beacons, [sec_beacon, unprov_beacon])
         self.assertEqual(parsed.rssi, -62)
+
+    def test_parse_raw_ble_adv_legacy_0x2b_mesh_pdu_compat(self) -> None:
+        # Legacy non-beacon 0x2B payload (not starting with 0x00/0x01 beacon layout) still routes to mesh_pdus
+        legacy_pdu = b"\x7f" + bytes(range(2, 18))
+        raw_ad = bytes([1 + len(legacy_pdu), 0x2B]) + legacy_pdu
+        parsed = parse_raw_ble_adv("AA:BB:CC:DD:EE:01", -60, raw_ad)
+        self.assertEqual(parsed.mesh_pdus, [legacy_pdu])
+        self.assertEqual(parsed.mesh_beacons, [])
 
     def test_mibeacon_v5_encrypt_decrypt_temp_hum_battery(self) -> None:
         mac = "A4:C1:38:AB:CD:EF"

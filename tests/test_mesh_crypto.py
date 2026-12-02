@@ -7,9 +7,11 @@ import unittest
 from pathlib import Path
 
 from xiaomi_mesh.mesh_crypto import (
+    OP_GEN_ONOFF_SET,
     OP_GEN_ONOFF_STATUS,
     OP_LIGHTNESS_STATUS,
     OP_MIOT_EVENT,
+    OP_MIOT_SET,
     OP_MIOT_STATUS,
     PROXY_MSG_BEACON,
     PROXY_MSG_NETWORK,
@@ -124,7 +126,7 @@ class TestMeshEngineRoundtrip(unittest.TestCase):
         self.assertEqual(dec.src, 0x0001)
         self.assertEqual(dec.dst, 0x0021)
 
-        # Node sends OnOff Status (0x8204) via passive AD Type 0x2B broadcast
+        # Node sends OnOff Status (0x8204) via passive AD Type 0x2A broadcast
         status_access = OP_GEN_ONOFF_STATUS + b"\x01"
         node_pdus = self.node.build_network_pdus_for_access(0x0001, status_access)
         self.assertEqual(len(node_pdus), 1)
@@ -132,9 +134,9 @@ class TestMeshEngineRoundtrip(unittest.TestCase):
         self.assertEqual(len(evts), 1)
         self.assertEqual(evts[0]["kind"], "gen_onoff_status")
         self.assertEqual(evts[0]["present_onoff"], 1)
-        self.assertEqual(evts[0]["bearer"], "adv_0x2b")
+        self.assertEqual(evts[0]["bearer"], "adv_0x2a")
 
-        # Duplicate 0x2B packet received by a second ESP32 proxy is deduplicated
+        # Duplicate 0x2A packet received by a second ESP32 proxy is deduplicated
         dup = self.gw.ingest_adv_mesh_pdu(node_pdus[0])
         self.assertEqual(dup, [])
 
@@ -191,6 +193,72 @@ class TestMeshEngineRoundtrip(unittest.TestCase):
         self.assertEqual(dev.did, "mesh_0055")
         self.assertEqual(dev.category, "light")
         self.assertEqual(props[0]["value"], 50)
+
+    def test_miot_auto_learning_and_dual_protocol_fallback(self) -> None:
+        # Unlearned switch with dual_fallback=True emits BOTH SIG (0x8202) and Xiaomi MIoT (0xC3 0x8F 0x03)
+        sw = MeshDevice(did="linp_30", name="Linptech 2-Gang", pri_address=0x0030, ele_num=2, category="switch")
+        self.gw.register_device(sw)
+        dual_pdus = self.gw.build_set_property_pdus("linp_30", 3, 1, True, dual_fallback=True)
+        self.assertEqual(len(dual_pdus), 2)
+
+        decoded_ops = []
+        for pdu in dual_pdus:
+            dec = decrypt_network_pdu(
+                pdu,
+                nid=self.node.nid,
+                enc_key=self.node.enc_key,
+                priv_key=self.node.priv_key,
+                iv_index=0x12345678,
+            )
+            self.assertIsNotNone(dec)
+            assert dec is not None
+            acc = decrypt_access_payload(
+                app_key=self.node.app_key,
+                iv_index=0x12345678,
+                seq=dec.seq,
+                src=dec.src,
+                dst=dec.dst,
+                enc_access=dec.transport_pdu[1:],
+            )
+            self.assertIsNotNone(acc)
+            assert acc is not None
+            decoded_ops.append((dec.dst, acc))
+        self.assertEqual(decoded_ops[0][0], 0x0031)
+        self.assertTrue(decoded_ops[0][1].startswith(OP_GEN_ONOFF_SET))
+        self.assertEqual(decoded_ops[1][0], 0x0030)
+        self.assertTrue(decoded_ops[1][1].startswith(OP_MIOT_SET + bytes([3, 1, 1])))
+
+        # Once switch reports MIoT 0xC5 status, gateway auto-learns MIoT and emits ONLY 0xC3 to pri_address
+        sw_node = MeshEngine()
+        sw_node.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0030)
+        miot_stat = sw_node.build_network_pdus_for_access(0x0001, OP_MIOT_STATUS + bytes([3, 1, 1]))
+        evts = self.gw.ingest_adv_mesh_pdu(miot_stat[0])
+        rdev, props, _ = self.gw.resolve_decoded_event(evts[0], now=400.0)
+        self.assertIs(rdev, sw)
+        self.assertEqual(sw.learned_proto, "miot")
+        self.assertIs(props[0]["value"], True)
+
+        learned_pdus = self.gw.build_set_property_pdus("linp_30", 3, 1, False, dual_fallback=True)
+        self.assertEqual(len(learned_pdus), 1)
+        dec2 = decrypt_network_pdu(
+            learned_pdus[0],
+            nid=self.node.nid,
+            enc_key=self.node.enc_key,
+            priv_key=self.node.priv_key,
+            iv_index=0x12345678,
+        )
+        assert dec2 is not None
+        acc2 = decrypt_access_payload(
+            app_key=self.node.app_key,
+            iv_index=0x12345678,
+            seq=dec2.seq,
+            src=dec2.src,
+            dst=dec2.dst,
+            enc_access=dec2.transport_pdu[1:],
+        )
+        assert acc2 is not None
+        self.assertEqual(dec2.dst, 0x0030)
+        self.assertTrue(acc2.startswith(OP_MIOT_SET + bytes([3, 1, 0])))
 
 
 if __name__ == "__main__":

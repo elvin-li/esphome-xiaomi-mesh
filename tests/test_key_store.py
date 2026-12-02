@@ -91,6 +91,19 @@ class TestKeyStore(unittest.TestCase):
             self.assertTrue(ks.remove_mibeacon_device("11:22:33:44:55:66"))
             self.assertEqual(ks.mibeacon_keys_by_mac(), {})
 
+            # Controller address rotation avoids RPL conflict with 0x0001 and resets SEQ=1
+            new_ctl = ks.rotate_controller_address()
+            self.assertEqual(new_ctl, 0x7E88)
+            self.assertEqual(ks.config["mesh"]["unicast_address"], 0x7E88)
+            self.assertEqual(ks.config["mesh"]["seq"], 1)
+            new_ctl2 = ks.rotate_controller_address()
+            self.assertNotEqual(new_ctl2, 0x7E88)
+            self.assertTrue(0x7E00 <= new_ctl2 <= 0x7EFE)
+
+            # Device proto persistence
+            ks.upsert_mesh_device({"did": "mesh_0010", "name": "Hall Switch", "pri_address": "0x0010", "ele_num": 2, "proto": "miot"})
+            self.assertEqual(ks.mesh_devices()[0].proto, "miot")
+
     def test_import_xiaomihub_ctl_info_format(self) -> None:
         bundle = {
             "primary_netkey": {"key": "00112233445566778899aabbccddeeff"},

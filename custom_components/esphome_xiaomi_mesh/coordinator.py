@@ -39,6 +39,7 @@ from ._mibeacon import (
     decrypt_mibeacon,
     parse_mibeacon,
     parse_mibeacon_objects,
+    parse_raw_ble_adv,
 )
 from .const import (
     CONF_APP_KEY,
@@ -132,6 +133,7 @@ class XiaomiMeshCoordinator:
                     ele_num=int(item.get("ele_num") or 1),
                     mesh_type=int(item.get("mesh_type") or 0),
                     category=str(item.get("category") or "switch"),
+                    proto=str(item.get("proto") or "auto"),
                     dev_key=str(item.get("dev_key") or "").strip().lower(),
                     saved=True,
                 )
@@ -264,6 +266,27 @@ class XiaomiMeshCoordinator:
         mb_bytes = svc_data.get("0000fe95-0000-1000-8000-00805f9b34fb")
         if mb_bytes:
             self._handle_mibeacon(mac, rssi, bytes(mb_bytes), now)
+
+        # 4. Passive raw AD Type 0x2A Mesh Message & 0x2B Secure Network Beacon (when HA exposes raw adv)
+        raw_adv = getattr(service_info, "raw", None)
+        if self.mesh.keys_ready and isinstance(raw_adv, (bytes, bytearray)) and raw_adv:
+            parsed = parse_raw_ble_adv(mac, rssi, bytes(raw_adv))
+            if parsed.mesh_beacons:
+                prev_iv = self.mesh.iv_index
+                for beacon in parsed.mesh_beacons:
+                    self.mesh.ingest_adv_beacon(beacon)
+                if self.mesh.iv_index != prev_iv:
+                    self._persist_seq_if_needed()
+            if parsed.mesh_pdus:
+                changed = False
+                for net_pdu in parsed.mesh_pdus:
+                    for evt in self.mesh.ingest_adv_mesh_pdu(net_pdu):
+                        evt["adv_mac"] = mac
+                        dev, props, _ev = self.mesh.resolve_decoded_event(evt, now)
+                        if dev is not None and (props or not dev.saved):
+                            changed = True
+                if changed:
+                    self._notify_listeners()
 
     def _handle_mibeacon(self, mac: str, rssi: int, raw: bytes, now: float) -> None:
         frame = parse_mibeacon(raw, rssi=rssi, fallback_mac=mac)
@@ -412,7 +435,7 @@ class XiaomiMeshCoordinator:
 
     async def async_set_property(self, did: str, siid: int, piid: int, value: object) -> bool:
         """Send an encrypted SIG Mesh / Xiaomi 0x038F property write through HA's ESPHome proxy."""
-        pdus = self.mesh.build_set_property_pdus(did, siid, piid, value, ack=True)
+        pdus = self.mesh.build_set_property_pdus(did, siid, piid, value, ack=True, dual_fallback=True)
         if not await self._send_raw_mesh_pdus(pdus):
             return False
         dev = self.mesh.devices_by_did.get(did)
@@ -434,7 +457,7 @@ class XiaomiMeshCoordinator:
             props = [(2 + off, 1) for off in range(max(1, min(16, dev.ele_num)))]
         sent_any = False
         for siid, piid in props:
-            pdus = self.mesh.build_get_property_pdus(did, siid, piid)
+            pdus = self.mesh.build_get_property_pdus(did, siid, piid, dual_fallback=True)
             if await self._send_raw_mesh_pdus(pdus):
                 sent_any = True
         return sent_any

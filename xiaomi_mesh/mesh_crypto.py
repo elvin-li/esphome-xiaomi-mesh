@@ -1,4 +1,4 @@
-"""SIG BLE Mesh 1.0 & Xiaomi Mesh 2.0 Cryptography, GATT Proxy & 0x2B ADV Engine.
+"""SIG BLE Mesh 1.0 & Xiaomi Mesh 2.0 Cryptography, GATT Proxy & 0x2A ADV Engine.
 
 Implements standard Bluetooth SIG Mesh Profile v1.0.1 cryptography and Xiaomi
 Vendor Model (`0x038F`) MIoT-Spec encoding/decoding:
@@ -7,10 +7,10 @@ Vendor Model (`0x038F`) MIoT-Spec encoding/decoding:
     `k3` (NetworkID), `k4` (AID).
   - Proxy advertisement matching: verifies `0x1828` Service Data Network ID
     against `k3(NetKey)` (and Node Identity hash when available).
-  - Passive `AD Type 0x2B` (Mesh Message) Network PDU decryption & `AD Type 0x2A`
+  - Passive `AD Type 0x2A` (Mesh Message) Network PDU decryption & `AD Type 0x2B`
     Secure Network Beacon IV-index tracking directly from raw BLE advertisements
     forwarded by any ESPHome `bluetooth_proxy`.
-  - Active `AD Type 0x2B` Network PDU construction (for optional ESPHome
+  - Active `AD Type 0x2A` Network PDU construction (for optional ESPHome
     `xiaomi_mesh_adv` ADV-Bearer TX component).
   - GATT Proxy (`0x1828` / `0x2ADD` / `0x2ADE`) SAR framing & reassembly,
     encrypted Proxy Configuration Blacklist filter, and segmented/unsegmented
@@ -522,11 +522,14 @@ class MeshDevice:
     ele_num: int = 1
     mesh_type: int = 0  # 0 = Mesh 1.0, 1 = Mesh 2.0
     category: str = "switch"  # light | switch | dimmer | cct_light | sensor | plug | curtain
+    proto: str = "auto"  # auto | sig | miot (0x038F Vendor Model)
+    learned_proto: str = ""  # "" | sig | miot (auto-detected from device reports)
     dev_key: str = ""  # Optional 32-hex DeviceKey (never leaked in to_dict)
     saved: bool = True  # False when auto-discovered from live traffic before user saves
     last_rssi: int = -75
     last_seen: float = 0.0
     last_values: dict[tuple[int, int], object] = field(default_factory=dict)
+    learned_rules: dict[tuple[int, int], MeshSpecRule] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -539,6 +542,8 @@ class MeshDevice:
             "ele_num": self.ele_num,
             "mesh_type": self.mesh_type,
             "category": self.category,
+            "proto": self.proto,
+            "learned_proto": self.learned_proto,
             "saved": self.saved,
             "has_dev_key": bool(self.dev_key),
             "last_rssi": self.last_rssi,
@@ -992,10 +997,10 @@ class MeshEngine:
 
     Handles BOTH:
       1. GATT Proxy (`0x1828` / `0x2ADD` / `0x2ADE`) SAR bidirectional PDUs.
-      2. Passive `AD Type 0x2B` (Mesh Message) & `AD Type 0x2A` (Secure Network
+      2. Passive `AD Type 0x2A` (Mesh Message) & `AD Type 0x2B` (Secure Network
          Beacon) broadcasts forwarded from any number of ESPHome BLE proxies,
          with `(src, iv_index, seq)` replay deduplication across proxies.
-      3. Active `AD Type 0x2B` Network PDU encoding for optional ESPHome ADV-TX.
+      3. Active `AD Type 0x2A` Network PDU encoding for optional ESPHome ADV-TX.
       4. `DeviceKey`-encrypted SIG Mesh Foundation Configuration Client PDUs.
     """
 
@@ -1157,6 +1162,16 @@ class MeshEngine:
         rule = self.rules_by_pdid.get(dev.pdid, {}).get((siid, piid))
         if rule is not None:
             return rule
+        eff_proto = dev.proto if dev.proto in ("sig", "miot") else (dev.learned_proto or "auto")
+        if eff_proto == "miot":
+            lrule = dev.learned_rules.get((siid, piid))
+            if lrule is not None and lrule.notify.upper() == "C5":
+                return lrule
+            fmt = "bool" if piid == 1 else ("uint16" if piid == 3 else "uint8")
+            return MeshSpecRule(siid=siid, piid=piid, fmt=fmt, index=0, notify="C5")
+        lrule = dev.learned_rules.get((siid, piid))
+        if lrule is not None and (eff_proto == "auto" or lrule.notify.upper() != "C5"):
+            return lrule
         # Multi-gang switches: siid 2..5 map to element index 0..3 with SIG OnOff 8204
         if dev.category == "switch" and piid == 1 and 2 <= siid < 2 + max(1, dev.ele_num):
             return MeshSpecRule(siid=siid, piid=1, fmt="bool", index=siid - 2, notify="8204", name="on")
@@ -1234,7 +1249,7 @@ class MeshEngine:
         is_dev_key: bool = False,
         dev_key: bytes = b"",
     ) -> list[bytes]:
-        """Encrypt an Access PDU into one or more raw Mesh Network PDUs (usable over GATT Proxy OR `0x2B` ADV)."""
+        """Encrypt an Access PDU into one or more raw Mesh Network PDUs (usable over GATT Proxy OR `0x2A` ADV)."""
         if not self.keys_ready or not access_payload or not (1 <= dst <= 0xFFFF):
             return []
         key_bytes = (dev_key or self.dev_keys_by_addr.get(dst, b"")) if is_dev_key else self.app_key
@@ -1326,17 +1341,44 @@ class MeshEngine:
         *,
         ack: bool = True,
         ttl: int = 7,
+        dual_fallback: bool = False,
     ) -> list[bytes]:
-        """Build raw encrypted Mesh Network PDUs for `set_property` (works over GATT Proxy or 0x2B ADV)."""
+        """Build raw encrypted Mesh Network PDUs for `set_property` (works over GATT Proxy or 0x2A ADV).
+
+        When `dual_fallback=True` and a device's protocol (`sig` vs Xiaomi `0x038F` `miot`) has
+        not yet been learned from status reports, emits BOTH SIG and Xiaomi `0x038F` PDUs so
+        both Mesh 1.0 SIG switches and Mesh 2.0 MIoT-only (e.g. Linptech) switches respond
+        immediately on first click.
+        """
         dev = self.devices_by_did.get(did)
-        if dev is None or not self.keys_ready:
+        if dev is None or not self.keys_ready or dev.pri_address <= 0:
             return []
         rule = self.get_rule(dev, siid, piid)
         access = encode_property_set(rule, siid, piid, value, self.next_tid(), ack=ack)
         if not access:
             return []
         dst = dev.pri_address + (rule.index if rule is not None else 0)
-        return self.build_network_pdus_for_access(dst, access, ttl=ttl)
+        pdus = self.build_network_pdus_for_access(dst, access, ttl=ttl)
+
+        if (
+            dual_fallback
+            and dev.proto == "auto"
+            and not dev.learned_proto
+            and (siid, piid) not in self.rules_by_pdid.get(dev.pdid, {})
+            and rule is not None
+            and rule.notify.upper() != "C5"
+        ):
+            miot_rule = MeshSpecRule(
+                siid=siid,
+                piid=piid,
+                fmt=rule.fmt or ("bool" if piid == 1 else "uint8"),
+                index=0,
+                notify="C5",
+            )
+            miot_access = encode_property_set(miot_rule, siid, piid, value, self.next_tid(), ack=ack)
+            if miot_access:
+                pdus.extend(self.build_network_pdus_for_access(dev.pri_address, miot_access, ttl=ttl))
+        return pdus
 
     def build_get_property_pdus(
         self,
@@ -1345,14 +1387,30 @@ class MeshEngine:
         piid: int,
         *,
         ttl: int = 7,
+        dual_fallback: bool = False,
     ) -> list[bytes]:
         dev = self.devices_by_did.get(did)
-        if dev is None or not self.keys_ready:
+        if dev is None or not self.keys_ready or dev.pri_address <= 0:
             return []
         rule = self.get_rule(dev, siid, piid)
         access = encode_property_get(rule, siid, piid)
         dst = dev.pri_address + (rule.index if rule is not None else 0)
-        return self.build_network_pdus_for_access(dst, access, ttl=ttl)
+        pdus = self.build_network_pdus_for_access(dst, access, ttl=ttl)
+        if (
+            dual_fallback
+            and dev.proto == "auto"
+            and not dev.learned_proto
+            and rule is not None
+            and rule.notify.upper() != "C5"
+        ):
+            pdus.extend(
+                self.build_network_pdus_for_access(
+                    dev.pri_address,
+                    encode_miot_get_property(siid, piid),
+                    ttl=ttl,
+                )
+            )
+        return pdus
 
     def _check_replay(self, src: int, iv_index: int, seq: int) -> bool:
         """Return True if packet is fresh (not a duplicate across multiple ESP32 proxies)."""
@@ -1374,7 +1432,7 @@ class MeshEngine:
             iv_index=self.iv_index,
         )
         if dec is None:
-            if source_bearer == "adv_0x2b":
+            if source_bearer in ("adv_0x2a", "adv_0x2b"):
                 self.rx_adv_unmatched += 1
             return []
         if dec.ctl or not dec.transport_pdu:
@@ -1479,14 +1537,14 @@ class MeshEngine:
         return []
 
     def ingest_adv_mesh_pdu(self, net_pdu: bytes) -> list[dict]:
-        """Decrypt a passive `AD Type 0x2B` Mesh Message broadcast received via ESPHome proxy."""
+        """Decrypt a passive `AD Type 0x2A` Mesh Message broadcast received via ESPHome proxy."""
         if not self.keys_ready or not net_pdu:
             return []
         self.rx_adv_pdus += 1
-        return self._process_network_pdu(net_pdu, source_bearer="adv_0x2b")
+        return self._process_network_pdu(net_pdu, source_bearer="adv_0x2a")
 
     def ingest_adv_beacon(self, beacon: bytes) -> dict | None:
-        """Process a passive `AD Type 0x2A` Secure Network Beacon to track IV Index."""
+        """Process a passive `AD Type 0x2B` Secure Network Beacon to track IV Index."""
         if not self.keys_ready:
             return None
         info = verify_secure_network_beacon(beacon, self.network_id, self.beacon_key)
@@ -1591,39 +1649,89 @@ class MeshEngine:
             piid = evt.get("piid")
             raw = bytes.fromhex(str(evt.get("data_hex") or ""))
             if isinstance(siid, int) and isinstance(piid, int):
+                dev.learned_proto = "miot"
+                known_rule = self.rules_by_pdid.get(dev.pdid, {}).get((siid, piid))
+                if known_rule is None:
+                    if len(raw) == 1:
+                        inferred_fmt = "bool" if (piid == 1 and raw[0] in (0, 1)) else "uint8"
+                    elif len(raw) == 2:
+                        inferred_fmt = "uint16"
+                    elif len(raw) == 4:
+                        inferred_fmt = (
+                            "bool" if (piid == 1 and raw[0] in (0, 1) and raw[1:] == b"\x00\x00\x00") else "uint32"
+                        )
+                    else:
+                        inferred_fmt = "bool" if piid == 1 else ""
+                    dev.learned_rules[(siid, piid)] = MeshSpecRule(
+                        siid=siid,
+                        piid=piid,
+                        fmt=inferred_fmt,
+                        index=elem_idx,
+                        notify="C5",
+                    )
+                if not dev.saved and dev.category == "switch" and piid == 1 and 2 <= siid <= 9:
+                    dev.ele_num = max(dev.ele_num, siid - 1)
                 rule = self.get_rule(dev, siid, piid)
                 val = decode_miot_value(rule.fmt if rule else "", raw)
                 if val is not None:
                     dev.last_values[(siid, piid)] = val
                     props.append({"did": dev.did, "siid": siid, "piid": piid, "value": val, "src": src})
         elif kind == "gen_onoff_status":
+            if not dev.learned_proto:
+                dev.learned_proto = "sig"
             rule = self.rules_by_notify.get((dev.pdid, elem_idx, "8204"))
             siid = rule.siid if rule is not None else (2 + elem_idx)
             piid = rule.piid if rule is not None else 1
+            if rule is None:
+                dev.learned_rules[(siid, piid)] = MeshSpecRule(
+                    siid=siid, piid=piid, fmt="bool", index=elem_idx, notify="8204", name="on"
+                )
             val = bool(evt.get("present_onoff"))
             dev.last_values[(siid, piid)] = val
             props.append({"did": dev.did, "siid": siid, "piid": piid, "value": val, "src": src})
         elif kind == "lightness_status":
+            if not dev.learned_proto:
+                dev.learned_proto = "sig"
             rule = self.rules_by_notify.get((dev.pdid, elem_idx, "824E"))
             siid = rule.siid if rule is not None else (2 + elem_idx)
             piid = rule.piid if rule is not None else 2
+            if rule is None:
+                dev.learned_rules[(siid, piid)] = MeshSpecRule(
+                    siid=siid, piid=piid, fmt="uint8", index=elem_idx, notify="824E", name="brightness"
+                )
             val = _lightness_to_spec(int(evt.get("present_lightness") or 0), rule.fmt if rule else "uint8")
             dev.last_values[(siid, piid)] = val
             props.append({"did": dev.did, "siid": siid, "piid": piid, "value": val, "src": src})
         elif kind == "ctl_temp_status":
+            if not dev.learned_proto:
+                dev.learned_proto = "sig"
             rule = self.rules_by_notify.get((dev.pdid, elem_idx, "8266"))
             siid = rule.siid if rule is not None else (2 + elem_idx)
             piid = rule.piid if rule is not None else 3
+            if rule is None:
+                dev.learned_rules[(siid, piid)] = MeshSpecRule(
+                    siid=siid, piid=piid, fmt="uint16", index=elem_idx, notify="8266", name="color_temp"
+                )
             val = int(evt.get("present_temperature") or 0)
             dev.last_values[(siid, piid)] = val
             props.append({"did": dev.did, "siid": siid, "piid": piid, "value": val, "src": src})
         elif kind == "ctl_status":
+            if not dev.learned_proto:
+                dev.learned_proto = "sig"
             r_l = self.rules_by_notify.get((dev.pdid, elem_idx, "824E"))
             r_t = self.rules_by_notify.get((dev.pdid, elem_idx, "8266")) or self.rules_by_notify.get(
                 (dev.pdid, elem_idx, "8260")
             )
             siid_l, piid_l = (r_l.siid, r_l.piid) if r_l else (2 + elem_idx, 2)
             siid_t, piid_t = (r_t.siid, r_t.piid) if r_t else (2 + elem_idx, 3)
+            if r_l is None:
+                dev.learned_rules[(siid_l, piid_l)] = MeshSpecRule(
+                    siid=siid_l, piid=piid_l, fmt="uint8", index=elem_idx, notify="824E", name="brightness"
+                )
+            if r_t is None:
+                dev.learned_rules[(siid_t, piid_t)] = MeshSpecRule(
+                    siid=siid_t, piid=piid_t, fmt="uint16", index=elem_idx, notify="8266", name="color_temp"
+                )
             lv = _lightness_to_spec(int(evt.get("present_lightness") or 0), r_l.fmt if r_l else "uint8")
             tv = int(evt.get("present_temperature") or 0)
             dev.last_values[(siid_l, piid_l)] = lv
@@ -1631,9 +1739,15 @@ class MeshEngine:
             props.append({"did": dev.did, "siid": siid_l, "piid": piid_l, "value": lv, "src": src})
             props.append({"did": dev.did, "siid": siid_t, "piid": piid_t, "value": tv, "src": src})
         elif kind == "gen_level_status":
+            if not dev.learned_proto:
+                dev.learned_proto = "sig"
             rule = self.rules_by_notify.get((dev.pdid, elem_idx, "8208"))
             siid = rule.siid if rule else (2 + elem_idx)
             piid = rule.piid if rule else 2
+            if rule is None:
+                dev.learned_rules[(siid, piid)] = MeshSpecRule(
+                    siid=siid, piid=piid, fmt="int16", index=elem_idx, notify="8208", name="level"
+                )
             lv = int(evt.get("present_level") or 0)
             dev.last_values[(siid, piid)] = lv
             props.append({"did": dev.did, "siid": siid, "piid": piid, "value": lv, "src": src})

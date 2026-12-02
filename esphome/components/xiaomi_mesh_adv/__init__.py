@@ -1,4 +1,4 @@
-"""Optional ESPHome external component for raw SIG BLE Mesh AD Type 0x2B TX."""
+"""Optional ESPHome external component for raw SIG BLE Mesh AD Type 0x2A (Mesh Message) TX."""
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.const import CONF_ID
@@ -14,7 +14,7 @@ XiaomiMeshAdvComponent = xiaomi_mesh_adv_ns.class_("XiaomiMeshAdvComponent", cg.
 CONFIG_SCHEMA = cv.Schema(
     {
         cv.GenerateID(): cv.declare_id(XiaomiMeshAdvComponent),
-        cv.Optional(CONF_TX_DURATION_MS, default=80): cv.int_range(min=20, max=500),
+        cv.Optional(CONF_TX_DURATION_MS, default=120): cv.int_range(min=20, max=500),
     }
 ).extend(cv.COMPONENT_SCHEMA)
 

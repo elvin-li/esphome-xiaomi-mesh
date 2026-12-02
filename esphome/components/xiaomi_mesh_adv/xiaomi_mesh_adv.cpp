@@ -11,7 +11,7 @@ namespace xiaomi_mesh_adv {
 
 static const char *const TAG = "xiaomi_mesh_adv";
 static constexpr size_t MAX_QUEUE_LEN = 16;
-static constexpr size_t MAX_MESH_PDU_LEN = 29;  // 31-byte BLE ADV cap minus [len][0x2B]
+static constexpr size_t MAX_MESH_PDU_LEN = 29;  // 31-byte BLE ADV cap minus [len][0x2A]
 
 static int hex_nibble(char c) {
   if (c >= '0' && c <= '9') return c - '0';
@@ -23,7 +23,7 @@ static int hex_nibble(char c) {
 void XiaomiMeshAdvComponent::setup() {}
 
 void XiaomiMeshAdvComponent::dump_config() {
-  ESP_LOGCONFIG(TAG, "Xiaomi Mesh ADV-Bearer TX (AD Type 0x2B):");
+  ESP_LOGCONFIG(TAG, "Xiaomi Mesh ADV-Bearer TX (AD Type 0x2A Mesh Message):");
   ESP_LOGCONFIG(TAG, "  Burst duration: %u ms", this->tx_duration_ms_);
 }
 
@@ -76,10 +76,10 @@ bool XiaomiMeshAdvComponent::start_next_tx_() {
   auto pdu = std::move(this->queue_.front());
   this->queue_.erase(this->queue_.begin());
 
-  // Build BLE Advertising LTV structure: [len = 1 + pdu.size()][0x2B (Mesh Message)][net_pdu...]
+  // Build BLE Advertising LTV structure: [len = 1 + pdu.size()][0x2A (SIG Mesh Message)][net_pdu...]
   uint8_t adv_raw[31];
   adv_raw[0] = static_cast<uint8_t>(1 + pdu.size());
-  adv_raw[1] = 0x2B;
+  adv_raw[1] = 0x2A;
   for (size_t i = 0; i < pdu.size(); i++) {
     adv_raw[2 + i] = pdu[i];
   }
@@ -107,7 +107,7 @@ bool XiaomiMeshAdvComponent::start_next_tx_() {
 
   this->tx_active_ = true;
   this->tx_stop_at_ms_ = millis() + this->tx_duration_ms_;
-  ESP_LOGD(TAG, "Transmitting 0x2B Mesh PDU (%u bytes, %u ms)", static_cast<unsigned>(pdu.size()),
+  ESP_LOGD(TAG, "Transmitting 0x2A Mesh Message PDU (%u bytes, %u ms)", static_cast<unsigned>(pdu.size()),
            this->tx_duration_ms_);
   return true;
 #else
