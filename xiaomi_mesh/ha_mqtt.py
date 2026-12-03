@@ -111,12 +111,12 @@ def parse_mqtt_packets(buf: bytearray) -> list[tuple[int, int, bytes]]:
             mult *= 128
             if mult > 128 * 128 * 128:
                 buf.clear()
-                return frames
+                raise ValueError("malformed MQTT remaining length")
         if not complete:
             break
         if rem_len > _MAX_PACKET_BYTES:
             buf.clear()
-            return frames
+            raise ValueError(f"MQTT packet too large: {rem_len}")
         total = idx + rem_len
         if len(buf) < total:
             break
@@ -134,12 +134,20 @@ class HaMqttBridge:
         config: dict,
         *,
         on_mesh_command: Callable[[str, int, int, object], None] | None = None,
+        on_connect: Callable[[], None] | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self._cfg = dict(config)
         self._on_mesh_command = on_mesh_command
+        self._on_connect = on_connect
         self._queue: collections.deque[tuple[str, bytes, bool]] = collections.deque(maxlen=512)
-        self._discovered: set[tuple[str, str]] = set()
+        # Dedicated discovery stores immune to state queue maxlen eviction:
+        #   _discovered: (node, ent_key) -> cfg_topic
+        #   _discovery_docs: cfg_topic -> payload_bytes
+        #   _pending_discovery: cfg_topic -> payload_bytes (empty bytes clears retained config in HA)
+        self._discovered: dict[tuple[str, str], str] = {}
+        self._discovery_docs: dict[str, bytes] = {}
+        self._pending_discovery: dict[str, bytes] = {}
         self._node_to_did: dict[str, str] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -152,8 +160,11 @@ class HaMqttBridge:
         with self._lock:
             self._cfg = dict(config)
             self._discovered.clear()
+            self._discovery_docs.clear()
+            self._pending_discovery.clear()
+            enabled = bool(self._cfg.get("enabled") and self._cfg.get("host"))
         self.stop()
-        if self._cfg.get("enabled") and self._cfg.get("host"):
+        if enabled:
             self.start()
 
     def start(self) -> None:
@@ -179,6 +190,11 @@ class HaMqttBridge:
         with self._lock:
             self._queue.append((topic, raw, retain))
 
+    def _requeue_all_discovery(self) -> None:
+        with self._lock:
+            for topic, raw in self._discovery_docs.items():
+                self._pending_discovery[topic] = raw
+
     def publish_mibeacon_reading(
         self,
         did: str,
@@ -190,42 +206,47 @@ class HaMqttBridge:
         *,
         model: str = "Xiaomi MiBeacon",
     ) -> None:
-        if not self._cfg.get("enabled"):
-            return
-        node = node_id_for_did(did)
-        disc_prefix = self._cfg.get("discovery_prefix", "homeassistant")
-        topic_prefix = self._cfg.get("topic_prefix", "esphome_xiaomi_mesh")
-        avail_topic = f"{topic_prefix}/bridge/status"
-        state_topic = f"{topic_prefix}/ble/{node}/{key}"
+        with self._lock:
+            if not self._cfg.get("enabled"):
+                return
+            node = node_id_for_did(did)
+            disc_prefix = str(self._cfg.get("discovery_prefix") or "homeassistant")
+            topic_prefix = str(self._cfg.get("topic_prefix") or "esphome_xiaomi_mesh")
+            avail_topic = f"{topic_prefix}/bridge/status"
+            state_topic = f"{topic_prefix}/ble/{node}/{key}"
+            is_event = key == "action"
 
-        disc_key = (node, f"ble_{key}")
-        if disc_key not in self._discovered:
-            self._discovered.add(disc_key)
-            cfg_topic = f"{disc_prefix}/{component}/{node}/{key}/config"
-            doc = {
-                "name": f"{name} {key}",
-                "unique_id": f"{node}_{key}",
-                "state_topic": state_topic,
-                "availability_topic": avail_topic,
-                "device": {
-                    "identifiers": [node],
-                    "name": name,
-                    "manufacturer": "Xiaomi",
-                    "model": model or "MiBeacon BLE",
-                },
-            }
-            doc.update(meta)
-            self._enqueue(cfg_topic, json.dumps(doc, separators=(",", ":")), retain=True)
-        self._enqueue(state_topic, str(value), retain=True)
+            disc_key = (node, f"ble_{key}")
+            if disc_key not in self._discovered:
+                cfg_topic = f"{disc_prefix}/{component}/{node}/{key}/config"
+                doc = {
+                    "name": f"{name} {key}",
+                    "unique_id": f"{node}_{key}",
+                    "state_topic": state_topic,
+                    "availability_topic": avail_topic,
+                    "device": {
+                        "identifiers": [node],
+                        "name": name,
+                        "manufacturer": "Xiaomi",
+                        "model": model or "MiBeacon BLE",
+                    },
+                }
+                if is_event:
+                    doc["force_update"] = True
+                doc.update(meta)
+                raw_doc = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+                self._discovered[disc_key] = cfg_topic
+                self._discovery_docs[cfg_topic] = raw_doc
+                self._pending_discovery[cfg_topic] = raw_doc
+            self._queue.append((state_topic, str(value).encode("utf-8"), not is_event))
 
-    def register_mesh_device(self, dev: MeshDevice) -> None:
-        """Publish HA Auto-Discovery entity config for a Xiaomi BLE Mesh device."""
-        if not self._cfg.get("enabled") or dev.pri_address <= 0:
+    def _register_mesh_device_locked(self, dev: MeshDevice, *, force: bool = False) -> None:
+        if not self._cfg.get("enabled") or not dev.saved or dev.pri_address <= 0:
             return
         node = node_id_for_did(dev.did)
         self._node_to_did[node] = dev.did
-        disc_prefix = self._cfg.get("discovery_prefix", "homeassistant")
-        topic_prefix = self._cfg.get("topic_prefix", "esphome_xiaomi_mesh")
+        disc_prefix = str(self._cfg.get("discovery_prefix") or "homeassistant")
+        topic_prefix = str(self._cfg.get("topic_prefix") or "esphome_xiaomi_mesh")
         avail_topic = f"{topic_prefix}/bridge/status"
         device_obj = {
             "identifiers": [node],
@@ -234,10 +255,8 @@ class HaMqttBridge:
             "model": dev.model or f"BLE Mesh ({dev.category})",
         }
 
+        desired: dict[tuple[str, str], tuple[str, bytes]] = {}
         if dev.category in ("light", "dimmer", "cct_light"):
-            if (node, "mesh_light") in self._discovered:
-                return
-            self._discovered.add((node, "mesh_light"))
             state_topic = f"{topic_prefix}/mesh/{node}/state"
             cmd_topic = f"{topic_prefix}/mesh/{node}/set"
             doc: dict = {
@@ -258,158 +277,222 @@ class HaMqttBridge:
                 doc["max_kelvin"] = 6500
             else:
                 doc["supported_color_modes"] = ["brightness"]
-            self._enqueue(f"{disc_prefix}/light/{node}/light/config", json.dumps(doc, separators=(",", ":")), retain=True)
-            return
-
-        if dev.category == "sensor":
-            if (node, "mesh_occupancy") not in self._discovered:
-                self._discovered.add((node, "mesh_occupancy"))
-                state_topic = f"{topic_prefix}/mesh/{node}/occupancy"
-                doc = {
-                    "name": f"{dev.name or dev.did} Occupancy",
-                    "unique_id": f"{node}_occupancy",
-                    "device_class": "occupancy",
-                    "state_topic": state_topic,
-                    "availability_topic": avail_topic,
-                    "payload_on": "ON",
-                    "payload_off": "OFF",
-                    "device": device_obj,
-                }
-                self._enqueue(
-                    f"{disc_prefix}/binary_sensor/{node}/occupancy/config",
-                    json.dumps(doc, separators=(",", ":")),
-                    retain=True,
-                )
-            return
-
-        # Default: 1..N gang switch/plug (including any learned non-consecutive MIoT siids)
-        channels = dev.switch_siids()
-        for idx, siid in enumerate(channels):
-            ent_key = f"switch_{siid}"
-            if (node, ent_key) in self._discovered:
-                continue
-            self._discovered.add((node, ent_key))
-            state_topic = f"{topic_prefix}/mesh/{node}/ch{siid}/state"
-            cmd_topic = f"{topic_prefix}/mesh/{node}/ch{siid}/set"
-            suffix = f" Ch{idx + 1}" if len(channels) > 1 else ""
+            desired[(node, "mesh_light")] = (
+                f"{disc_prefix}/light/{node}/light/config",
+                json.dumps(doc, separators=(",", ":")).encode("utf-8"),
+            )
+        elif dev.category == "sensor":
+            state_topic = f"{topic_prefix}/mesh/{node}/occupancy"
             doc = {
-                "name": f"{dev.name or dev.did}{suffix}",
-                "unique_id": f"{node}_{ent_key}",
+                "name": f"{dev.name or dev.did} Occupancy",
+                "unique_id": f"{node}_occupancy",
+                "device_class": "occupancy",
                 "state_topic": state_topic,
-                "command_topic": cmd_topic,
                 "availability_topic": avail_topic,
                 "payload_on": "ON",
                 "payload_off": "OFF",
                 "device": device_obj,
             }
-            self._enqueue(f"{disc_prefix}/switch/{node}/{ent_key}/config", json.dumps(doc, separators=(",", ":")), retain=True)
-
-    def publish_mesh_state(self, dev: MeshDevice, siid: int, piid: int, value: object) -> None:
-        if not self._cfg.get("enabled"):
-            return
-        self.register_mesh_device(dev)
-        node = node_id_for_did(dev.did)
-        disc_prefix = self._cfg.get("discovery_prefix", "homeassistant")
-        topic_prefix = self._cfg.get("topic_prefix", "esphome_xiaomi_mesh")
-        avail_topic = f"{topic_prefix}/bridge/status"
-
-        if dev.category in ("light", "dimmer", "cct_light"):
-            state_doc: dict = {
-                "state": "ON" if bool(dev.last_values.get((2, 1), True)) else "OFF",
-            }
-            if (2, 2) in dev.last_values:
-                state_doc["brightness"] = int(dev.last_values[(2, 2)])  # type: ignore[arg-type]
-            if dev.category == "cct_light" and (2, 3) in dev.last_values:
-                state_doc["color_temp"] = int(dev.last_values[(2, 3)])  # type: ignore[arg-type]
-            self._enqueue(f"{topic_prefix}/mesh/{node}/state", json.dumps(state_doc, separators=(",", ":")), retain=True)
-            return
-
-        if dev.category == "sensor":
-            if siid == 2 and piid == 1:
-                payload = "ON" if bool(value) else "OFF"
-                self._enqueue(f"{topic_prefix}/mesh/{node}/occupancy", payload, retain=True)
-                return
-            ent_key = f"prop_{siid}_{piid}"
-            state_topic = f"{topic_prefix}/mesh/{node}/{ent_key}"
-            if (node, ent_key) not in self._discovered:
-                self._discovered.add((node, ent_key))
-                device_obj = {
-                    "identifiers": [node],
-                    "name": dev.name or dev.did,
-                    "manufacturer": "Xiaomi",
-                    "model": dev.model or "BLE Mesh (sensor)",
-                }
-                meta: dict = {}
-                label = f"Prop {siid}:{piid}"
-                if siid == 3 and piid == 1 and isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 100:
-                    label = "Battery"
-                    meta = {"device_class": "battery", "unit_of_measurement": "%", "state_class": "measurement"}
-                elif isinstance(value, (int, float)) and not isinstance(value, bool):
-                    meta = {"state_class": "measurement"}
+            desired[(node, "mesh_occupancy")] = (
+                f"{disc_prefix}/binary_sensor/{node}/occupancy/config",
+                json.dumps(doc, separators=(",", ":")).encode("utf-8"),
+            )
+        else:
+            channels = dev.switch_siids()
+            for idx, siid in enumerate(channels):
+                ent_key = f"switch_{siid}"
+                state_topic = f"{topic_prefix}/mesh/{node}/ch{siid}/state"
+                cmd_topic = f"{topic_prefix}/mesh/{node}/ch{siid}/set"
+                suffix = f" Ch{idx + 1}" if len(channels) > 1 else ""
                 doc = {
-                    "name": f"{dev.name or dev.did} {label}",
+                    "name": f"{dev.name or dev.did}{suffix}",
                     "unique_id": f"{node}_{ent_key}",
                     "state_topic": state_topic,
+                    "command_topic": cmd_topic,
                     "availability_topic": avail_topic,
+                    "payload_on": "ON",
+                    "payload_off": "OFF",
                     "device": device_obj,
-                    **meta,
                 }
-                self._enqueue(
-                    f"{disc_prefix}/sensor/{node}/{ent_key}/config",
-                    json.dumps(doc, separators=(",", ":")),
-                    retain=True,
+                desired[(node, ent_key)] = (
+                    f"{disc_prefix}/switch/{node}/{ent_key}/config",
+                    json.dumps(doc, separators=(",", ":")).encode("utf-8"),
                 )
-            self._enqueue(state_topic, str(value), retain=True)
-            return
 
-        if piid == 1:
-            payload = "ON" if bool(value) else "OFF"
-            self._enqueue(f"{topic_prefix}/mesh/{node}/ch{siid}/state", payload, retain=True)
+        if force:
+            # Clear stale primary entities if device category or channel count changed
+            for old_key in list(self._discovered.keys()):
+                if old_key[0] != node:
+                    continue
+                if old_key[1].startswith(("mesh_light", "mesh_occupancy", "switch_")) and old_key not in desired:
+                    old_topic = self._discovered.pop(old_key)
+                    self._discovery_docs.pop(old_topic, None)
+                    self._pending_discovery[old_topic] = b""
+
+        for dkey, (cfg_topic, raw_doc) in desired.items():
+            if force or dkey not in self._discovered or self._discovery_docs.get(cfg_topic) != raw_doc:
+                self._discovered[dkey] = cfg_topic
+                self._discovery_docs[cfg_topic] = raw_doc
+                self._pending_discovery[cfg_topic] = raw_doc
+
+    def register_mesh_device(self, dev: MeshDevice, *, force: bool = False) -> None:
+        """Publish HA Auto-Discovery entity config for a Xiaomi BLE Mesh device."""
+        with self._lock:
+            self._register_mesh_device_locked(dev, force=force)
+
+    def unregister_mesh_device(self, did: str) -> None:
+        """Remove all Home Assistant MQTT discovery configs for a deleted Mesh device."""
+        node = node_id_for_did(did)
+        with self._lock:
+            self._node_to_did.pop(node, None)
+            for key in [k for k in self._discovered if k[0] == node]:
+                cfg_topic = self._discovered.pop(key)
+                self._discovery_docs.pop(cfg_topic, None)
+                self._pending_discovery[cfg_topic] = b""
+
+    def unregister_mibeacon_device(self, did: str) -> None:
+        """Remove all Home Assistant MQTT discovery configs for a deleted MiBeacon device."""
+        node = node_id_for_did(did)
+        with self._lock:
+            for key in [k for k in self._discovered if k[0] == node]:
+                cfg_topic = self._discovered.pop(key)
+                self._discovery_docs.pop(cfg_topic, None)
+                self._pending_discovery[cfg_topic] = b""
+
+    def publish_mesh_state(self, dev: MeshDevice, siid: int, piid: int, value: object) -> None:
+        with self._lock:
+            if not self._cfg.get("enabled") or not dev.saved or dev.pri_address <= 0:
+                return
+            self._register_mesh_device_locked(dev, force=False)
+            node = node_id_for_did(dev.did)
+            disc_prefix = str(self._cfg.get("discovery_prefix") or "homeassistant")
+            topic_prefix = str(self._cfg.get("topic_prefix") or "esphome_xiaomi_mesh")
+            avail_topic = f"{topic_prefix}/bridge/status"
+
+            if dev.category in ("light", "dimmer", "cct_light"):
+                state_doc: dict = {
+                    "state": "ON" if bool(dev.last_values.get((2, 1), True)) else "OFF",
+                    "color_mode": "color_temp" if dev.category == "cct_light" else "brightness",
+                }
+                if (2, 2) in dev.last_values:
+                    try:
+                        state_doc["brightness"] = max(0, min(100, int(round(float(dev.last_values[(2, 2)])))))  # type: ignore[arg-type]
+                    except (ValueError, TypeError):
+                        pass
+                if dev.category == "cct_light" and (2, 3) in dev.last_values:
+                    try:
+                        state_doc["color_temp"] = max(2700, min(6500, int(round(float(dev.last_values[(2, 3)])))))  # type: ignore[arg-type]
+                    except (ValueError, TypeError):
+                        pass
+                self._queue.append(
+                    (
+                        f"{topic_prefix}/mesh/{node}/state",
+                        json.dumps(state_doc, separators=(",", ":")).encode("utf-8"),
+                        True,
+                    )
+                )
+                return
+
+            if dev.category == "sensor":
+                if siid == 2 and piid == 1:
+                    payload = b"ON" if bool(value) else b"OFF"
+                    self._queue.append((f"{topic_prefix}/mesh/{node}/occupancy", payload, True))
+                    return
+                ent_key = f"prop_{siid}_{piid}"
+                state_topic = f"{topic_prefix}/mesh/{node}/{ent_key}"
+                if (node, ent_key) not in self._discovered:
+                    cfg_topic = f"{disc_prefix}/sensor/{node}/{ent_key}/config"
+                    device_obj = {
+                        "identifiers": [node],
+                        "name": dev.name or dev.did,
+                        "manufacturer": "Xiaomi",
+                        "model": dev.model or "BLE Mesh (sensor)",
+                    }
+                    meta: dict = {}
+                    label = f"Prop {siid}:{piid}"
+                    if siid == 3 and piid == 1 and isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 100:
+                        label = "Battery"
+                        meta = {"device_class": "battery", "unit_of_measurement": "%", "state_class": "measurement"}
+                    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                        meta = {"state_class": "measurement"}
+                    doc = {
+                        "name": f"{dev.name or dev.did} {label}",
+                        "unique_id": f"{node}_{ent_key}",
+                        "state_topic": state_topic,
+                        "availability_topic": avail_topic,
+                        "device": device_obj,
+                        **meta,
+                    }
+                    raw_doc = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+                    self._discovered[(node, ent_key)] = cfg_topic
+                    self._discovery_docs[cfg_topic] = raw_doc
+                    self._pending_discovery[cfg_topic] = raw_doc
+                self._queue.append((state_topic, str(value).encode("utf-8"), True))
+                return
+
+            if piid == 1 and siid in dev.switch_siids():
+                payload = b"ON" if bool(value) else b"OFF"
+                self._queue.append((f"{topic_prefix}/mesh/{node}/ch{siid}/state", payload, True))
 
     def publish_mesh_event(self, dev: MeshDevice, siid: int, eiid: int, data_hex: str = "") -> None:
         """Publish a Mesh MIoT event (`0xC8`/`0xCB`, e.g. presence approach/away or wireless switch click)."""
-        if not self._cfg.get("enabled") or dev.pri_address <= 0:
-            return
-        self.register_mesh_device(dev)
-        node = node_id_for_did(dev.did)
-        disc_prefix = self._cfg.get("discovery_prefix", "homeassistant")
-        topic_prefix = self._cfg.get("topic_prefix", "esphome_xiaomi_mesh")
-        avail_topic = f"{topic_prefix}/bridge/status"
-        state_topic = f"{topic_prefix}/mesh/{node}/event"
-        if (node, "mesh_event") not in self._discovered:
-            self._discovered.add((node, "mesh_event"))
-            doc = {
-                "name": f"{dev.name or dev.did} Event",
-                "unique_id": f"{node}_event",
-                "state_topic": state_topic,
-                "availability_topic": avail_topic,
-                "icon": "mdi:gesture-tap-button",
-                "force_update": True,
-                "device": {
-                    "identifiers": [node],
-                    "name": dev.name or dev.did,
-                    "manufacturer": "Xiaomi",
-                    "model": dev.model or f"BLE Mesh ({dev.category})",
-                },
-            }
-            self._enqueue(
-                f"{disc_prefix}/sensor/{node}/event/config",
-                json.dumps(doc, separators=(",", ":")),
-                retain=True,
-            )
-        val = f"{siid}:{eiid}:{data_hex}" if data_hex else f"{siid}:{eiid}"
-        self._enqueue(state_topic, val, retain=False)
+        with self._lock:
+            if not self._cfg.get("enabled") or not dev.saved or dev.pri_address <= 0:
+                return
+            self._register_mesh_device_locked(dev, force=False)
+            node = node_id_for_did(dev.did)
+            disc_prefix = str(self._cfg.get("discovery_prefix") or "homeassistant")
+            topic_prefix = str(self._cfg.get("topic_prefix") or "esphome_xiaomi_mesh")
+            avail_topic = f"{topic_prefix}/bridge/status"
+            state_topic = f"{topic_prefix}/mesh/{node}/event"
+            if (node, "mesh_event") not in self._discovered:
+                cfg_topic = f"{disc_prefix}/sensor/{node}/event/config"
+                doc = {
+                    "name": f"{dev.name or dev.did} Event",
+                    "unique_id": f"{node}_event",
+                    "state_topic": state_topic,
+                    "availability_topic": avail_topic,
+                    "icon": "mdi:gesture-tap-button",
+                    "force_update": True,
+                    "device": {
+                        "identifiers": [node],
+                        "name": dev.name or dev.did,
+                        "manufacturer": "Xiaomi",
+                        "model": dev.model or f"BLE Mesh ({dev.category})",
+                    },
+                }
+                raw_doc = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+                self._discovered[(node, "mesh_event")] = cfg_topic
+                self._discovery_docs[cfg_topic] = raw_doc
+                self._pending_discovery[cfg_topic] = raw_doc
+            val = f"{siid}:{eiid}:{data_hex}" if data_hex else f"{siid}:{eiid}"
+            self._queue.append((state_topic, val.encode("utf-8"), False))
 
     def _handle_incoming_publish(self, topic: str, payload: bytes) -> None:
+        with self._lock:
+            disc_prefix = str(self._cfg.get("discovery_prefix") or "homeassistant")
+            topic_prefix = str(self._cfg.get("topic_prefix") or "esphome_xiaomi_mesh")
+            node_map = dict(self._node_to_did)
+
+        # Home Assistant birth message -> re-announce all discovery docs & states
+        if topic == f"{disc_prefix}/status":
+            if payload.decode("utf-8", errors="replace").strip().lower() == "online":
+                self._requeue_all_discovery()
+                if self._on_connect is not None:
+                    try:
+                        self._on_connect()
+                    except Exception:  # noqa: BLE001
+                        pass
+            return
+
         if self._on_mesh_command is None:
             return
-        topic_prefix = self._cfg.get("topic_prefix", "esphome_xiaomi_mesh")
         prefix = f"{topic_prefix}/mesh/"
         if not topic.startswith(prefix) or not topic.endswith("/set"):
             return
         rest = topic[len(prefix) : -len("/set")].split("/")
         node = rest[0]
-        did = self._node_to_did.get(node)
+        did = node_map.get(node)
         if not did:
             return
         text = payload.decode("utf-8", errors="replace").strip()
@@ -436,15 +519,33 @@ class HaMqttBridge:
             if "state" in obj:
                 self._on_mesh_command(did, 2, 1, str(obj["state"]).upper() == "ON")
             if "brightness" in obj:
-                self._on_mesh_command(did, 2, 2, int(obj["brightness"]))
-            if "color_temp" in obj:
-                self._on_mesh_command(did, 2, 3, int(obj["color_temp"]))
+                try:
+                    self._on_mesh_command(did, 2, 2, int(round(float(obj["brightness"]))))
+                except (ValueError, TypeError):
+                    pass
+            ct_val = obj.get("color_temp_kelvin")
+            if ct_val is None:
+                ct_val = obj.get("color_temp")
+            if ct_val is not None:
+                try:
+                    self._on_mesh_command(did, 2, 3, int(round(float(ct_val))))
+                except (ValueError, TypeError):
+                    pass
         else:
             self._on_mesh_command(did, 2, 1, text.upper() in ("ON", "1", "TRUE"))
 
+    @staticmethod
+    def _recv_nonblocking(sock: socket.socket) -> bytes | None:
+        """Read available bytes from non-blocking TCP/TLS socket (`None` = EAGAIN/WantRead, `b''` = EOF)."""
+        try:
+            return sock.recv(4096)
+        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            return None
+
     def _run_loop(self) -> None:
         while not self._stop.is_set():
-            cfg = dict(self._cfg)
+            with self._lock:
+                cfg = dict(self._cfg)
             host = str(cfg.get("host") or "").strip()
             port = int(cfg.get("port") or 1883)
             if not cfg.get("enabled") or not host:
@@ -459,10 +560,12 @@ class HaMqttBridge:
                 else:
                     sock = raw_sock
                 sock.setblocking(False)
+                disc_prefix = str(cfg.get("discovery_prefix") or "homeassistant")
                 topic_prefix = str(cfg.get("topic_prefix") or "esphome_xiaomi_mesh")
                 avail_topic = f"{topic_prefix}/bridge/status"
+                client_id = f"exm_{os.getpid()}_{id(self) & 0xFFFF:04x}"
                 conn_pkt = build_mqtt_connect(
-                    f"esphome_xiaomi_mesh_{os.getpid()}",
+                    client_id,
                     username=str(cfg.get("username") or ""),
                     password=str(cfg.get("password") or ""),
                     will_topic=avail_topic,
@@ -475,9 +578,12 @@ class HaMqttBridge:
                 connack_ok = False
                 deadline = time.monotonic() + 5.0
                 while not connack_ok and time.monotonic() < deadline and not self._stop.is_set():
-                    if not sel.select(timeout=0.2):
+                    has_pending = isinstance(sock, ssl.SSLSocket) and sock.pending() > 0
+                    if not has_pending and not sel.select(timeout=0.2):
                         continue
-                    chunk = sock.recv(4096)
+                    chunk = self._recv_nonblocking(sock)
+                    if chunk is None:
+                        continue
                     if not chunk:
                         raise ConnectionError("broker closed before CONNACK")
                     rx_buf.extend(chunk)
@@ -494,36 +600,71 @@ class HaMqttBridge:
                 self._send_all_blocking(sock, build_mqtt_publish(avail_topic, b"online", retain=True))
                 self._send_all_blocking(sock, build_mqtt_subscribe(1, f"{topic_prefix}/mesh/+/set"))
                 self._send_all_blocking(sock, build_mqtt_subscribe(2, f"{topic_prefix}/mesh/+/+/set"))
+                self._send_all_blocking(sock, build_mqtt_subscribe(3, f"{disc_prefix}/status"))
+                self._requeue_all_discovery()
+                if self._on_connect is not None:
+                    try:
+                        self._on_connect()
+                    except Exception:  # noqa: BLE001
+                        pass
 
-                last_ping = time.monotonic()
+                now = time.monotonic()
+                last_ping = now
+                last_rx = now
                 while not self._stop.is_set():
-                    # Flush outgoing queue
+                    # 1. Flush retained discovery configs first (pop only AFTER send succeeds)
+                    while True:
+                        with self._lock:
+                            if not self._pending_discovery:
+                                break
+                            d_topic = next(iter(self._pending_discovery))
+                            d_payload = self._pending_discovery[d_topic]
+                        self._send_all_blocking(sock, build_mqtt_publish(d_topic, d_payload, retain=True))
+                        with self._lock:
+                            if self._pending_discovery.get(d_topic) == d_payload:
+                                self._pending_discovery.pop(d_topic, None)
+                        self.published += 1
+
+                    # 2. Flush state/event queue (pop only AFTER send succeeds)
                     while True:
                         with self._lock:
                             if not self._queue:
                                 break
-                            topic, payload, retain = self._queue.popleft()
+                            item = self._queue[0]
+                        topic, payload, retain = item
                         self._send_all_blocking(sock, build_mqtt_publish(topic, payload, retain=retain))
+                        with self._lock:
+                            if self._queue and self._queue[0] == item:
+                                self._queue.popleft()
                         self.published += 1
 
                     now = time.monotonic()
+                    if now - last_rx > _KEEPALIVE_S * 1.5:
+                        raise TimeoutError("MQTT keepalive timeout (no PINGRESP)")
                     if now - last_ping >= _PING_INTERVAL_S:
                         self._send_all_blocking(sock, b"\xc0\x00")  # PINGREQ
                         last_ping = now
 
-                    if sel.select(timeout=0.15):
-                        chunk = sock.recv(4096)
-                        if not chunk:
-                            raise ConnectionError("broker closed connection")
-                        rx_buf.extend(chunk)
-                        for ptype, flags, body in parse_mqtt_packets(rx_buf):
-                            if ptype == 3 and len(body) >= 2:  # PUBLISH
-                                tlen = struct.unpack_from(">H", body, 0)[0]
-                                if 2 + tlen <= len(body):
-                                    topic_s = body[2 : 2 + tlen].decode("utf-8", errors="replace")
-                                    qos = (flags >> 1) & 0x03
-                                    p_start = 2 + tlen + (2 if qos > 0 else 0)
-                                    self._handle_incoming_publish(topic_s, body[p_start:])
+                    has_pending = isinstance(sock, ssl.SSLSocket) and sock.pending() > 0
+                    if has_pending or sel.select(timeout=0.1):
+                        while True:
+                            chunk = self._recv_nonblocking(sock)
+                            if chunk is None:
+                                break
+                            if not chunk:
+                                raise ConnectionError("broker closed connection")
+                            last_rx = time.monotonic()
+                            rx_buf.extend(chunk)
+                            for ptype, flags, body in parse_mqtt_packets(rx_buf):
+                                if ptype == 3 and len(body) >= 2:  # PUBLISH
+                                    tlen = struct.unpack_from(">H", body, 0)[0]
+                                    if 2 + tlen <= len(body):
+                                        topic_s = body[2 : 2 + tlen].decode("utf-8", errors="replace")
+                                        qos = (flags >> 1) & 0x03
+                                        p_start = 2 + tlen + (2 if qos > 0 else 0)
+                                        self._handle_incoming_publish(topic_s, body[p_start:])
+                            if not (isinstance(sock, ssl.SSLSocket) and sock.pending() > 0):
+                                break
             except Exception as exc:  # noqa: BLE001
                 self.connected = False
                 self.last_error = str(exc)
@@ -540,7 +681,7 @@ class HaMqttBridge:
 
     @staticmethod
     def _send_all_blocking(sock: socket.socket, data: bytes) -> None:
-        sock.setblocking(True)
+        sock.settimeout(5.0)
         try:
             sock.sendall(data)
         finally:

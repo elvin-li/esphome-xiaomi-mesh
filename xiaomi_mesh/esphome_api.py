@@ -239,6 +239,8 @@ def decode_noise_psk(psk_b64: str) -> bytes:
 class NoiseCipherState:
     """Noise ChaChaPoly CipherState with 64-bit little-endian counter nonce."""
 
+    _MAX_NONCE = (1 << 64) - 1
+
     def __init__(self, key: bytes | None = None) -> None:
         from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
@@ -255,6 +257,8 @@ class NoiseCipherState:
         self.n = 0
 
     def _nonce(self) -> bytes:
+        if self.n >= self._MAX_NONCE:
+            raise ValueError("Noise cipher nonce exhausted; reconnect required")
         return struct.pack("<IQ", 0, self.n)
 
     def encrypt_with_ad(self, ad: bytes, plaintext: bytes) -> bytes:
@@ -582,13 +586,14 @@ class EspHomeProxyClient:
         self._dec_cs: NoiseCipherState | None = None
         self._rx_task: asyncio.Task | None = None
         self._ping_task: asyncio.Task | None = None
+        self._write_lock = asyncio.Lock()
         self._connected = False
         self._closing = False
 
         self.device_info = EspHomeDeviceInfo(name=self.name)
         self.services: dict[str, EspHomeServiceDef] = {}
-        self.connections_free: int = 3
-        self.connections_limit: int = 3
+        self.connections_free: int = 0
+        self.connections_limit: int = 0
         self.adv_count: int = 0
         self.last_error: str = ""
 
@@ -674,6 +679,13 @@ class EspHomeProxyClient:
                 api_version_major=api_maj,
                 api_version_minor=api_min,
             )
+            # ESPHome BluetoothProxyFeature::FEATURE_ACTIVE_CONNECTIONS = 1 << 1 (0x02)
+            if bt_flags & 0x02:
+                self.connections_free = 3
+                self.connections_limit = 3
+            else:
+                self.connections_free = 0
+                self.connections_limit = 0
 
             # 3. Discover optional user-defined services (e.g. `send_mesh_pdu`)
             await self._discover_services(timeout=min(timeout, 5.0))
@@ -741,7 +753,10 @@ class EspHomeProxyClient:
             if len(plain) < 4:
                 raise EspHomeApiError("decrypted Noise frame too short")
             msg_type = (plain[0] << 8) | plain[1]
-            return msg_type, plain[4:]
+            msg_len = (plain[2] << 8) | plain[3]
+            if 4 + msg_len > len(plain):
+                raise EspHomeApiError(f"truncated Noise payload ({len(plain) - 4} < {msg_len})")
+            return msg_type, plain[4 : 4 + msg_len]
 
         preamble = (await self._reader.readexactly(1))[0]
         if preamble == 0x01:
@@ -758,6 +773,8 @@ class EspHomeProxyClient:
     def _send_packet(self, msg_type: int, payload: bytes) -> None:
         if not self._connected or self._writer is None:
             raise EspHomeApiError("not connected")
+        if len(payload) > 65500:
+            raise EspHomeApiError(f"payload too large: {len(payload)}")
         if self._enc_cs is not None:
             data_hdr = struct.pack(">HH", msg_type & 0xFFFF, len(payload) & 0xFFFF)
             ct = self._enc_cs.encrypt_with_ad(b"", data_hdr + payload)
@@ -767,38 +784,48 @@ class EspHomeProxyClient:
             frame = b"\x00" + pb_encode_varint(len(payload)) + pb_encode_varint(msg_type) + payload
             self._writer.write(frame)
 
+    async def _write_and_drain(self, packets: list[tuple[int, bytes]], *, timeout: float = 10.0) -> None:
+        async with self._write_lock:
+            if not self._connected or self._writer is None:
+                raise EspHomeApiError("not connected")
+            for msg_type, payload in packets:
+                self._send_packet(msg_type, payload)
+            await asyncio.wait_for(self._writer.drain(), timeout=timeout)
+
     async def _request_one(self, req_type: int, payload: bytes, resp_type: int, timeout: float = 5.0) -> bytes:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[bytes] = loop.create_future()
         self._pending_one[resp_type] = fut
         try:
-            self._send_packet(req_type, payload)
-            assert self._writer is not None
-            await self._writer.drain()
+            await self._write_and_drain([(req_type, payload)], timeout=timeout)
             return await asyncio.wait_for(fut, timeout=timeout)
         finally:
-            self._pending_one.pop(resp_type, None)
+            if self._pending_one.get(resp_type) is fut:
+                self._pending_one.pop(resp_type, None)
 
     async def _discover_services(self, timeout: float = 5.0) -> None:
         loop = asyncio.get_running_loop()
         self.services.clear()
-        self._pending_list_services = loop.create_future()
+        fut: asyncio.Future[bool] = loop.create_future()
+        self._pending_list_services = fut
         try:
-            self._send_packet(MSG_LIST_ENTITIES_REQ, b"")
-            assert self._writer is not None
-            await self._writer.drain()
-            await asyncio.wait_for(self._pending_list_services, timeout=timeout)
+            await self._write_and_drain([(MSG_LIST_ENTITIES_REQ, b"")], timeout=timeout)
+            await asyncio.wait_for(fut, timeout=timeout)
         except asyncio.TimeoutError:
             pass
         finally:
-            self._pending_list_services = None
+            if self._pending_list_services is fut:
+                self._pending_list_services = None
 
     async def subscribe_bluetooth(self) -> None:
         """Subscribe to raw BLE advertisements (`flags=1`) and connection slot counts."""
-        self._send_packet(MSG_BLE_CONN_FREE_SUB_REQ, b"")
-        self._send_packet(MSG_BLE_SUB_ADV_REQ, pb_field_varint(1, BLE_ADV_FLAG_RAW))
-        assert self._writer is not None
-        await self._writer.drain()
+        await self._write_and_drain(
+            [
+                (MSG_BLE_CONN_FREE_SUB_REQ, b""),
+                (MSG_BLE_SUB_ADV_REQ, pb_field_varint(1, BLE_ADV_FLAG_RAW)),
+            ],
+            timeout=10.0,
+        )
 
     async def ble_connect(
         self,
@@ -820,15 +847,14 @@ class EspHomeProxyClient:
             + pb_field_varint(4, address_type, force=True)
         )
         try:
-            self._send_packet(MSG_BLE_DEVICE_REQ, payload)
-            assert self._writer is not None
-            await self._writer.drain()
+            await self._write_and_drain([(MSG_BLE_DEVICE_REQ, payload)], timeout=min(timeout, 10.0))
             connected, mtu, err = await asyncio.wait_for(fut, timeout=timeout)
             if not connected or err != 0:
                 raise EspHomeApiError(f"BLE connect failed (connected={connected}, err={err})")
             return mtu or 23
         finally:
-            self._pending_conn.pop(address, None)
+            if self._pending_conn.get(address) is fut:
+                self._pending_conn.pop(address, None)
 
     async def ble_disconnect(self, address: int) -> None:
         """Disconnect a BLE peripheral on this proxy."""
@@ -836,9 +862,7 @@ class EspHomeProxyClient:
             return
         payload = pb_field_varint(1, address) + pb_field_varint(2, BLE_REQ_DISCONNECT)
         try:
-            self._send_packet(MSG_BLE_DEVICE_REQ, payload)
-            if self._writer is not None:
-                await self._writer.drain()
+            await self._write_and_drain([(MSG_BLE_DEVICE_REQ, payload)], timeout=5.0)
         except Exception:  # noqa: BLE001
             pass
 
@@ -848,12 +872,12 @@ class EspHomeProxyClient:
         fut: asyncio.Future[list[GattService]] = loop.create_future()
         self._pending_services[address] = ([], fut)
         try:
-            self._send_packet(MSG_BLE_GATT_SERVICES_REQ, pb_field_varint(1, address))
-            assert self._writer is not None
-            await self._writer.drain()
+            await self._write_and_drain([(MSG_BLE_GATT_SERVICES_REQ, pb_field_varint(1, address))], timeout=timeout)
             return await asyncio.wait_for(fut, timeout=timeout)
         finally:
-            self._pending_services.pop(address, None)
+            entry = self._pending_services.get(address)
+            if entry is not None and entry[1] is fut:
+                self._pending_services.pop(address, None)
 
     async def ble_start_notify(self, address: int, handle: int, *, enable: bool = True, timeout: float = 6.0) -> None:
         """Enable or disable GATT notifications on `handle`."""
@@ -867,12 +891,11 @@ class EspHomeProxyClient:
             + pb_field_varint(3, 1 if enable else 0)
         )
         try:
-            self._send_packet(MSG_BLE_GATT_NOTIFY_REQ, payload)
-            assert self._writer is not None
-            await self._writer.drain()
+            await self._write_and_drain([(MSG_BLE_GATT_NOTIFY_REQ, payload)], timeout=timeout)
             await asyncio.wait_for(fut, timeout=timeout)
         finally:
-            self._pending_notify.pop(key, None)
+            if self._pending_notify.get(key) is fut:
+                self._pending_notify.pop(key, None)
 
     async def ble_write_gatt(
         self,
@@ -891,9 +914,7 @@ class EspHomeProxyClient:
             + pb_field_bytes(4, data, force=True)
         )
         if not response:
-            self._send_packet(MSG_BLE_GATT_WRITE_REQ, payload)
-            assert self._writer is not None
-            await self._writer.drain()
+            await self._write_and_drain([(MSG_BLE_GATT_WRITE_REQ, payload)], timeout=timeout)
             return
 
         loop = asyncio.get_running_loop()
@@ -901,12 +922,11 @@ class EspHomeProxyClient:
         fut: asyncio.Future[None] = loop.create_future()
         self._pending_write[key] = fut
         try:
-            self._send_packet(MSG_BLE_GATT_WRITE_REQ, payload)
-            assert self._writer is not None
-            await self._writer.drain()
+            await self._write_and_drain([(MSG_BLE_GATT_WRITE_REQ, payload)], timeout=timeout)
             await asyncio.wait_for(fut, timeout=timeout)
         finally:
-            self._pending_write.pop(key, None)
+            if self._pending_write.get(key) is fut:
+                self._pending_write.pop(key, None)
 
     async def ble_write_descriptor(
         self,
@@ -927,12 +947,11 @@ class EspHomeProxyClient:
         fut: asyncio.Future[None] = loop.create_future()
         self._pending_write[key] = fut
         try:
-            self._send_packet(MSG_BLE_GATT_WRITE_DESC_REQ, payload)
-            assert self._writer is not None
-            await self._writer.drain()
+            await self._write_and_drain([(MSG_BLE_GATT_WRITE_DESC_REQ, payload)], timeout=timeout)
             await asyncio.wait_for(fut, timeout=timeout)
         finally:
-            self._pending_write.pop(key, None)
+            if self._pending_write.get(key) is fut:
+                self._pending_write.pop(key, None)
 
     async def send_adv_mesh_pdu(self, net_pdu: bytes) -> bool:
         """Invoke optional ESPHome `send_mesh_pdu` service to transmit raw `0x2A` Mesh ADV."""
@@ -941,9 +960,7 @@ class EspHomeProxyClient:
             return False
         arg_pb = pb_field_str(4, net_pdu.hex(), force=True)
         req_pb = pb_field_fixed32(1, svc.key, force=True) + pb_field_bytes(2, arg_pb)
-        self._send_packet(MSG_EXECUTE_SERVICE_REQ, req_pb)
-        assert self._writer is not None
-        await self._writer.drain()
+        await self._write_and_drain([(MSG_EXECUTE_SERVICE_REQ, req_pb)], timeout=5.0)
         return True
 
     async def _ping_loop(self) -> None:
@@ -956,7 +973,14 @@ class EspHomeProxyClient:
         except asyncio.CancelledError:
             return
         except Exception as exc:  # noqa: BLE001
-            self.last_error = f"ping timeout: {exc}"
+            reason = f"ping timeout: {exc}"
+            self.last_error = reason
+            self._connected = False
+            if self._on_disconnect is not None and not self._closing:
+                try:
+                    self._on_disconnect(self.name, reason)
+                except Exception:  # noqa: BLE001
+                    pass
             await self.close()
 
     async def _rx_loop(self) -> None:
@@ -1045,10 +1069,12 @@ class EspHomeProxyClient:
                 elif fnum == 3 and wtype == 0:
                     mtu = int(val)  # type: ignore[arg-type]
                 elif fnum == 4 and wtype == 0:
-                    err = int(val)  # type: ignore[arg-type]
+                    err = int(val) & 0xFFFFFFFF  # type: ignore[arg-type]
                     if err >= 0x80000000:
                         err -= 0x100000000
             fut = self._pending_conn.pop(addr, None)
+            if not conn:
+                self._fail_pending_addr(addr, EspHomeApiError(f"BLE peripheral disconnected (err={err})"))
             if fut is not None and not fut.done():
                 fut.set_result((conn, mtu, err))
             elif not conn and self._on_gatt_notify is not None:
@@ -1124,7 +1150,7 @@ class EspHomeProxyClient:
                 elif fnum == 2 and wtype == 0:
                     handle = int(val)  # type: ignore[arg-type]
                 elif fnum == 3 and wtype == 0:
-                    err = int(val)  # type: ignore[arg-type]
+                    err = int(val) & 0xFFFFFFFF  # type: ignore[arg-type]
                     if err >= 0x80000000:
                         err -= 0x100000000
             exc = EspHomeApiError(f"GATT error {err} on handle {handle}")
@@ -1135,6 +1161,16 @@ class EspHomeProxyClient:
             svc_entry = self._pending_services.pop(addr, None)
             if svc_entry is not None and not svc_entry[1].done():
                 svc_entry[1].set_exception(exc)
+
+    def _fail_pending_addr(self, addr: int, exc: Exception) -> None:
+        svc_entry = self._pending_services.pop(addr, None)
+        if svc_entry is not None and not svc_entry[1].done():
+            svc_entry[1].set_exception(exc)
+        for mapping in (self._pending_write, self._pending_notify):
+            for key in [k for k in mapping if k[0] == addr]:
+                fut = mapping.pop(key, None)
+                if fut is not None and not fut.done():
+                    fut.set_exception(exc)
 
     def _fail_pending(self, exc: Exception) -> None:
         for d in (self._pending_one, self._pending_conn, self._pending_write, self._pending_notify):
@@ -1152,17 +1188,18 @@ class EspHomeProxyClient:
     async def close(self) -> None:
         self._closing = True
         self._connected = False
+        self._fail_pending(EspHomeApiError("connection closed"))
         for task in (self._ping_task, self._rx_task):
             if task is not None and not task.done() and task is not asyncio.current_task():
                 task.cancel()
         self._ping_task = None
         self._rx_task = None
         if self._writer is not None:
+            writer = self._writer
+            self._writer = None
             try:
-                self._writer.close()
-                await self._writer.wait_closed()
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
             except Exception:  # noqa: BLE001
                 pass
-            self._writer = None
         self._reader = None
-        self._fail_pending(EspHomeApiError("connection closed"))

@@ -143,8 +143,11 @@ def _p256_ecdh(priv, peer_pub_xy: bytes) -> bytes:
         raise ProvisioningError(f"invalid P-256 public key length: {len(peer_pub_xy)}")
     x = int.from_bytes(peer_pub_xy[:32], "big")
     y = int.from_bytes(peer_pub_xy[32:64], "big")
-    peer_pub = ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1()).public_key()
-    return priv.exchange(ec.ECDH(), peer_pub)
+    try:
+        peer_pub = ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1()).public_key()
+        return priv.exchange(ec.ECDH(), peer_pub)
+    except ValueError as exc:
+        raise ProvisioningError(f"invalid P-256 peer public key: {exc}") from exc
 
 
 def _aes_ccm_encrypt_8(key: bytes, nonce13: bytes, plaintext: bytes) -> bytes:
@@ -164,8 +167,10 @@ def parse_capabilities(params: bytes) -> ProvisioningCapabilities:
         raise ProvisioningError(f"invalid Provisioning Capabilities length: {len(params)}")
     # 1 + 2 + 1 + 1 + 1 + 2 + 1 + 2 = 11 bytes (SIG Mesh Profile v1.0.1 Section 5.4.1.2)
     num_ele, algos, pk_type, soob, out_sz, out_act, in_sz, in_act = struct.unpack(">BHBBBHBH", params)
+    if num_ele == 0:
+        raise ProvisioningError("device reported prohibited num_elements=0 in Provisioning Capabilities")
     return ProvisioningCapabilities(
-        num_elements=max(1, num_ele),
+        num_elements=num_ele,
         algorithms=algos,
         pub_key_type=pk_type,
         static_oob_type=soob,
@@ -264,6 +269,7 @@ class PbGattProvisioner:
         step_timeout: float = 10.0,
         ephemeral_priv=None,
         rand_provisioner: bytes | None = None,
+        resolve_address: Callable[[int, int], int] | None = None,
     ) -> None:
         if len(net_key) != 16:
             raise ProvisioningError("net_key must be 16 bytes")
@@ -278,6 +284,7 @@ class PbGattProvisioner:
         self.step_timeout = max(2.0, float(step_timeout))
         self._ephemeral_priv = ephemeral_priv
         self._rand_p = rand_provisioner
+        self._resolve_address = resolve_address
 
     async def run(
         self,
@@ -290,6 +297,8 @@ class PbGattProvisioner:
         def _expect(pdu: bytes, expected_type: int, label: str) -> bytes:
             if not pdu:
                 raise ProvisioningError(f"empty PDU while waiting for {label}")
+            if (pdu[0] >> 6) != 0:
+                raise ProvisioningError(f"non-zero reserved Padding bits in {label} PDU header (0x{pdu[0]:02X})")
             ptype = pdu[0] & 0x3F
             if ptype == PROV_FAILED:
                 code = pdu[1] if len(pdu) >= 2 else 0
@@ -306,6 +315,12 @@ class PbGattProvisioner:
         caps = parse_capabilities(cap_params)
         if not (caps.algorithms & 0x0001):
             raise ProvisioningError(f"device does not support FIPS P-256 (algorithms=0x{caps.algorithms:04X})")
+        if self._resolve_address is not None:
+            self.pri_address = int(self._resolve_address(self.pri_address, caps.num_elements))
+        if not (1 <= self.pri_address <= 0x7FFF) or (self.pri_address + caps.num_elements - 1) > 0x7FFF:
+            raise ProvisioningError(
+                f"unicast block 0x{self.pri_address:04X}..0x{self.pri_address + caps.num_elements - 1:04X} exceeds 0x7FFF"
+            )
         steps.append(f"Capabilities OK ({caps.num_elements} element(s))")
 
         # 2. Start (FIPS P-256, No OOB Public Key, No OOB Auth)
@@ -322,6 +337,8 @@ class PbGattProvisioner:
 
         await write_pdu(bytes([PROV_PUBLIC_KEY]) + pub_p)
         pub_d = _expect(await recv_pdu(self.step_timeout), PROV_PUBLIC_KEY, "Public Key")
+        if hmac.compare_digest(pub_d, pub_p):
+            raise ProvisioningError("device reflected provisioner Public Key (CVE-2020-26557)")
         ecdh_secret = _p256_ecdh(priv, pub_d)
         steps.append("ECDH P-256 Public Key exchanged")
 
@@ -337,11 +354,15 @@ class PbGattProvisioner:
         conf_d = _expect(await recv_pdu(self.step_timeout), PROV_CONFIRMATION, "Confirmation")
         if len(conf_d) != 16:
             raise ProvisioningError(f"invalid device Confirmation length: {len(conf_d)}")
+        if hmac.compare_digest(conf_d, conf_p):
+            raise ProvisioningError("device reflected provisioner Confirmation (CVE-2020-26557)")
 
         await write_pdu(bytes([PROV_RANDOM]) + rand_p)
         rand_d = _expect(await recv_pdu(self.step_timeout), PROV_RANDOM, "Random")
         if len(rand_d) != 16:
             raise ProvisioningError(f"invalid device Random length: {len(rand_d)}")
+        if hmac.compare_digest(rand_d, rand_p):
+            raise ProvisioningError("device reflected provisioner Random (CVE-2020-26557)")
 
         expected_conf_d = aes_cmac(conf_key, rand_d + auth_val)
         if not hmac.compare_digest(expected_conf_d, conf_d):
@@ -401,12 +422,45 @@ async def configure_provisioned_node(
     send_pdus: Callable[[list[bytes]], Awaitable[bool]],
     wait_event: Callable[[str, int, float], Awaitable[dict | None]],
     step_timeout: float = 4.0,
+    net_key_idx: int = 0,
+    app_key_idx: int = 0,
 ) -> dict:
     """Run Foundation Configuration Client (`Composition -> AppKey Add -> Model App Bind`)."""
+    import time
+
+    from .mesh_crypto import pack_two_key_indexes
+
     mesh.set_device_key(pri_address, dev_key)
     steps: list[str] = []
     inferred_category = category
     bind_targets: list[tuple[int, int, int | None]] = []
+
+    async def _send_and_wait(
+        pdus: list[bytes],
+        kind: str,
+        match_fn: Callable[[dict], bool] | None = None,
+    ) -> dict | None:
+        if not pdus:
+            return None
+        deadline = time.monotonic() + step_timeout
+        # Arm waiter BEFORE sending so fast replies arriving during GATT write/drain are never missed
+        wait_task = asyncio.create_task(wait_event(kind, pri_address, step_timeout))
+        await asyncio.sleep(0)
+        ok = await send_pdus(pdus)
+        if not ok:
+            wait_task.cancel()
+            try:
+                await wait_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            return None
+        evt = await wait_task
+        while evt is not None and match_fn is not None and not match_fn(evt):
+            rem = deadline - time.monotonic()
+            if rem <= 0.05:
+                return None
+            evt = await wait_event(kind, pri_address, rem)
+        return evt
 
     # 1. Config Composition Data Get (best-effort; some simple nodes omit or delay)
     comp_pdus = mesh.build_network_pdus_for_access(
@@ -415,9 +469,11 @@ async def configure_provisioned_node(
         is_dev_key=True,
         dev_key=dev_key,
     )
-    comp_evt = None
-    if comp_pdus and await send_pdus(comp_pdus):
-        comp_evt = await wait_event("cfg_composition_data_status", pri_address, step_timeout)
+    comp_evt = await _send_and_wait(
+        comp_pdus,
+        "cfg_composition_data_status",
+        lambda e: int(e.get("page", 0)) == 0,
+    )
     if comp_evt and isinstance(comp_evt.get("composition"), dict):
         comp = comp_evt["composition"]
         inferred_category = str(comp.get("inferred_category") or category)
@@ -430,23 +486,28 @@ async def configure_provisioned_node(
                     bind_targets.append((off, int(sm), None))
             for vcid, vmid in el.get("vendor_models", []):
                 bind_targets.append((off, int(vmid), int(vcid)))
+        if not bind_targets:
+            bind_targets = fallback_models_for_category(inferred_category, ele_num)
         steps.append(f"Composition Data OK ({ele_num} element(s), inferred={inferred_category})")
     else:
         bind_targets = fallback_models_for_category(category, ele_num)
         steps.append("Composition Data skipped/timeout; using category default models")
 
     # 2. Config AppKey Add (retry once if first segmented transfer missed)
+    expected_idx_hex = pack_two_key_indexes(net_key_idx, app_key_idx).hex()
     appkey_ok = False
     for attempt in range(2):
         ak_pdus = mesh.build_network_pdus_for_access(
             pri_address,
-            encode_config_appkey_add(mesh.app_key, net_key_idx=0, app_key_idx=0),
+            encode_config_appkey_add(mesh.app_key, net_key_idx=net_key_idx, app_key_idx=app_key_idx),
             is_dev_key=True,
             dev_key=dev_key,
         )
-        if not ak_pdus or not await send_pdus(ak_pdus):
-            break
-        ak_evt = await wait_event("cfg_appkey_status", pri_address, step_timeout)
+        ak_evt = await _send_and_wait(
+            ak_pdus,
+            "cfg_appkey_status",
+            lambda e: not e.get("indexes_hex") or str(e.get("indexes_hex")).lower() == expected_idx_hex,
+        )
         if ak_evt is not None:
             st = int(ak_evt.get("status", 0xFF))
             if st in (0x00, 0x06):  # Success or Key Index Already Stored
@@ -467,28 +528,44 @@ async def configure_provisioned_node(
             "steps": steps,
         }
 
-    # 3. Config Model App Bind for every discovered/default model
+    # 3. Config Model App Bind for every discovered/default model (correlate by elem_addr/model_id/company_id)
     models_bound: list[str] = []
     for off, model_id, company_id in bind_targets:
         elem_addr = pri_address + off
-        bind_pdus = mesh.build_network_pdus_for_access(
-            pri_address,
-            encode_config_model_app_bind(elem_addr, model_id, app_key_idx=0, company_id=company_id),
-            is_dev_key=True,
-            dev_key=dev_key,
-        )
-        if not bind_pdus or not await send_pdus(bind_pdus):
-            continue
-        b_evt = await wait_event("cfg_model_app_status", pri_address, step_timeout)
         label = f"0x{elem_addr:04X}:0x{company_id:04X}:{model_id:04X}" if company_id is not None else f"0x{elem_addr:04X}:0x{model_id:04X}"
-        if b_evt is not None and int(b_evt.get("status", 0xFF)) in (0x00, 0x06):
-            models_bound.append(label)
-            steps.append(f"Bound {label}")
-        else:
+        bound_this = False
+        for attempt in range(2):
+            bind_pdus = mesh.build_network_pdus_for_access(
+                pri_address,
+                encode_config_model_app_bind(elem_addr, model_id, app_key_idx=app_key_idx, company_id=company_id),
+                is_dev_key=True,
+                dev_key=dev_key,
+            )
+            b_evt = await _send_and_wait(
+                bind_pdus,
+                "cfg_model_app_status",
+                lambda e, ea=elem_addr, mid=model_id, cid=company_id: (
+                    int(e.get("elem_addr", -1)) == ea
+                    and int(e.get("model_id", -1)) == mid
+                    and e.get("company_id") == cid
+                    and int(e.get("app_key_idx", app_key_idx)) == app_key_idx
+                ),
+            )
+            if b_evt is not None:
+                if int(b_evt.get("status", 0xFF)) in (0x00, 0x06):
+                    models_bound.append(label)
+                    steps.append(f"Bound {label}")
+                    bound_this = True
+                else:
+                    steps.append(f"Bind {label} status=0x{int(b_evt.get('status', 0xFF)):02X}")
+                break
+            if attempt == 0:
+                await asyncio.sleep(0.25)
+        if not bound_this and not any(s.startswith(f"Bind {label}") for s in steps):
             steps.append(f"Bind {label} unconfirmed")
 
     return {
-        "configured": bool(models_bound) or appkey_ok,
+        "configured": bool(models_bound) if bind_targets else appkey_ok,
         "ele_num": ele_num,
         "inferred_category": inferred_category,
         "models_bound": models_bound,

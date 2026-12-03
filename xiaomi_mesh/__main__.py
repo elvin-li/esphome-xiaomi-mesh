@@ -24,9 +24,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Path to 0600 JSON config file (default: $EXM_CONFIG or /data/config.json)",
     )
     p.add_argument("--web-host", default=os.environ.get("EXM_WEB_HOST", ""), help="Override Web UI host")
-    p.add_argument("--web-port", type=int, default=int(os.environ.get("EXM_WEB_PORT", "0")), help="Override Web UI port")
+    p.add_argument("--web-port", type=int, default=int(os.environ.get("EXM_WEB_PORT") or "0"), help="Override Web UI port")
     p.add_argument("--no-web", action="store_true", help="Disable built-in Web UI")
-    p.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
+    p.add_argument(
+        "--log-level",
+        default=os.environ.get("EXM_LOG_LEVEL", "info"),
+        choices=["debug", "info", "warning", "error"],
+        help="Logging level (default: $EXM_LOG_LEVEL or info)",
+    )
+    p.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging (alias for --log-level debug)")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return p.parse_args(argv)
 
@@ -55,8 +61,10 @@ async def _run(args: argparse.Namespace) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    lvl_name = "DEBUG" if args.verbose else str(args.log_level or "info").upper()
+    level = getattr(logging, lvl_name, logging.INFO)
     logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
+        level=level,
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
     try:

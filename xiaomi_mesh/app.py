@@ -46,18 +46,19 @@ class BridgeApp:
         self.mqtt = HaMqttBridge(
             self.store.config["mqtt"],
             on_mesh_command=self._on_mqtt_command,
+            on_connect=self._on_mqtt_connect,
         )
         self._web_server = None
         self._recent_events: collections.deque[dict] = collections.deque(maxlen=80)
-        self._mb_last_cnt: dict[str, int] = {}
-        self._mb_readings: dict[str, dict[str, object]] = {}
+        self._mb_last_cnt: collections.OrderedDict[str, int] = collections.OrderedDict()
+        self._mb_readings: collections.OrderedDict[str, dict[str, object]] = collections.OrderedDict()
         self._last_net_id: bytes = b""
         self._persisted_seq: int = int(self.store.config["mesh"].get("seq", 1))
         self._persisted_iv: int = int(self.store.config["mesh"].get("iv_index", 0))
         self._sync_task: asyncio.Task | None = None
         self._learn_until: float = 0.0
         self._learn_target_did: str = ""
-        self._learn_hits: list[dict] = []
+        self._learn_hits: collections.deque[dict] = collections.deque(maxlen=200)
 
         # Crash-safe startup SEQ stride bump so an abrupt reboot never triggers SIG Mesh replay drops
         if self.store.config["mesh"].get("net_key") and self.store.config["mesh"].get("app_key"):
@@ -85,7 +86,24 @@ class BridgeApp:
         except OSError:
             pass
 
-    def reload_mesh_config(self) -> bool:
+    def _republish_all_mqtt(self) -> None:
+        for dev in list(self.mesh.devices_by_did.values()):
+            if not dev.saved or dev.pri_address <= 0:
+                continue
+            self.mqtt.register_mesh_device(dev, force=False)
+            for (siid, piid), val in list(dev.last_values.items()):
+                self.mqtt.publish_mesh_state(dev, siid, piid, val)
+
+    def _on_mqtt_connect(self) -> None:
+        if self._loop is not None and self._loop.is_running():
+            try:
+                self._loop.call_soon_threadsafe(self._republish_all_mqtt)
+                return
+            except RuntimeError:
+                pass
+        self._republish_all_mqtt()
+
+    def reload_mesh_config(self, *, force_mqtt: bool = False) -> bool:
         m = self.store.config["mesh"]
         prev_unsaved = [d for d in self.mesh.devices_by_did.values() if not d.saved]
         prev_values = {did: dict(d.last_values) for did, d in self.mesh.devices_by_did.items()}
@@ -99,6 +117,7 @@ class BridgeApp:
         self.mesh.devices_by_mac.clear()
         self.mesh.addr_to_dev.clear()
         self.mesh.dev_keys_by_addr.clear()
+        self.mesh._registered_spans.clear()
         ok = False
         if m.get("net_key") and m.get("app_key"):
             ok = self.mesh.configure(
@@ -108,6 +127,9 @@ class BridgeApp:
                 unicast_address=int(m.get("unicast_address", 1)),
                 seq=int(m.get("seq", 1)),
             )
+            if ok:
+                self._persisted_seq = self.mesh.seq
+                self._persisted_iv = self.mesh.iv_index
         else:
             self.mesh.keys_ready = False
 
@@ -128,7 +150,7 @@ class BridgeApp:
                 if dev.did in prev_learned_rules:
                     dev.learned_rules = prev_learned_rules[dev.did]
             self.mesh.register_device(dev)
-            self.mqtt.register_mesh_device(dev)
+            self.mqtt.register_mesh_device(dev, force=force_mqtt)
 
         # Keep unsaved auto-discovered devices if we are still on the same Mesh network
         if not network_changed:
@@ -139,6 +161,8 @@ class BridgeApp:
         if network_changed:
             self.mesh.rx_adv_unmatched = 0
             self.pool.recheck_nearby_network_matches()
+            if self.local_ble is not None:
+                self.local_ble.reset_network()
         return ok
 
     async def reload_proxies(self) -> None:
@@ -156,6 +180,7 @@ class BridgeApp:
         self.pool.set_proxies(proxies)
 
     def _on_gatt_connected(self, sess: ActiveGattSession) -> None:
+        self._maybe_persist_mesh_state()
         self._log_event("gatt", f"GATT Proxy 已连接 {sess.ble_mac} (via {sess.proxy_key}, MTU {sess.mtu})")
         if self._loop is not None and self.mesh.devices_by_did:
             if self._sync_task is not None and not self._sync_task.done():
@@ -250,7 +275,7 @@ class BridgeApp:
             "active": active,
             "remaining_s": round(rem, 1),
             "target_did": self._learn_target_did,
-            "hits": list(self._learn_hits[-20:]),
+            "hits": list(self._learn_hits)[-20:],
             "suggested": suggested,
         }
 
@@ -341,11 +366,16 @@ class BridgeApp:
                     "bearer": bearer,
                 }
             )
-            # If user explicitly clicked "按键绑定" for a specific MAC-only device, bind immediately!
+            # If user explicitly clicked "按键绑定" for a specific MAC-only device, bind safely without hijacking!
             if self._learn_target_did:
                 target = self.mesh.devices_by_did.get(self._learn_target_did)
                 sug = self.learn_snapshot().get("suggested")
-                if target is not None and sug is not None:
+                hit_mac = adv_mac or dev.mac
+                mac_compatible = bool(
+                    target is not None
+                    and (not target.mac or not hit_mac or target.mac == hit_mac)
+                )
+                if target is not None and sug is not None and mac_compatible:
                     try:
                         self.store.upsert_mesh_device(
                             {
@@ -355,29 +385,33 @@ class BridgeApp:
                                 "pri_address": int(sug["pri_address"]),
                                 "ele_num": max(target.ele_num, int(sug["ele_num"])),
                                 "category": target.category,
+                                "proto": target.proto,
                             }
                         )
-                        self.reload_mesh_config()
+                        self.reload_mesh_config(force_mqtt=True)
                         self._log_event(
                             "bind",
                             f"按键绑定成功：{target.name} ({target.mac or target.did}) -> 0x{int(sug['pri_address']):04X}",
                         )
+                        self._learn_target_did = ""
                     except Exception as exc:  # noqa: BLE001
                         _LOGGER.debug("learn target bind failed: %s", exc)
 
         for prop in props:
-            self.mqtt.publish_mesh_state(dev, int(prop["siid"]), int(prop["piid"]), prop["value"])
+            if dev.saved:
+                self.mqtt.publish_mesh_state(dev, int(prop["siid"]), int(prop["piid"]), prop["value"])
             self._log_event(
                 bearer,
                 f"{dev.name} ({dev.mac or f'0x{dev.pri_address:04X}'}) {prop['siid']}:{prop['piid']}={prop['value']} via {proxy}",
             )
         if ev_out is not None:
-            self.mqtt.publish_mesh_event(
-                dev,
-                int(ev_out["siid"]),
-                int(ev_out["eiid"]),
-                str(ev_out.get("data_hex") or ""),
-            )
+            if dev.saved:
+                self.mqtt.publish_mesh_event(
+                    dev,
+                    int(ev_out["siid"]),
+                    int(ev_out["eiid"]),
+                    str(ev_out.get("data_hex") or ""),
+                )
             self._log_event(
                 bearer,
                 f"{dev.name} event {ev_out['siid']}:{ev_out['eiid']} ({ev_out['data_hex']}) via {proxy}",
@@ -390,7 +424,12 @@ class BridgeApp:
         if frame is None or not frame.has_object:
             return
         known = self.store.mibeacon_keys_by_mac().get(frame.mac)
-        bkey = bytes.fromhex(known["beaconkey"]) if (known and known.get("beaconkey")) else b""
+        bkey = b""
+        if known and known.get("beaconkey"):
+            try:
+                bkey = bytes.fromhex(str(known["beaconkey"]))
+            except ValueError:
+                bkey = b""
         if frame.is_encrypted and not bkey:
             return
         dec = decrypt_mibeacon(frame, bkey)
@@ -400,6 +439,9 @@ class BridgeApp:
         if self._mb_last_cnt.get(frame.mac) == full_cnt:
             return
         self._mb_last_cnt[frame.mac] = full_cnt
+        self._mb_last_cnt.move_to_end(frame.mac)
+        while len(self._mb_last_cnt) > 512:
+            self._mb_last_cnt.popitem(last=False)
 
         objs = parse_mibeacon_objects(plaintext)
         if not objs:
@@ -407,7 +449,13 @@ class BridgeApp:
         name = str(known.get("name")) if known else f"MiBeacon {frame.mac[-5:]}"
         did = str(known.get("did")) if known else f"ble_{frame.mac.replace(':', '').lower()}"
         model = str(known.get("model", "")) if known else f"pdid_{frame.pdid}"
-        bucket = self._mb_readings.setdefault(frame.mac, {})
+        bucket = self._mb_readings.get(frame.mac)
+        if bucket is None:
+            bucket = {}
+            self._mb_readings[frame.mac] = bucket
+        self._mb_readings.move_to_end(frame.mac)
+        while len(self._mb_readings) > 512:
+            self._mb_readings.popitem(last=False)
         for obj in objs:
             decoded = decode_mibeacon_eid(obj.eid, obj.edata)
             if not decoded:
@@ -540,7 +588,8 @@ class BridgeApp:
         if not mac:
             raise ProvisioningError(f"无效的 BLE MAC 地址: {ble_mac!r}")
 
-        if pri_address is None or str(pri_address).strip() == "":
+        auto_addr = pri_address is None or str(pri_address).strip() == ""
+        if auto_addr:
             addr = self.store.next_free_unicast_address(extra_used=set(self.mesh.addr_to_dev.keys()))
         else:
             addr = parse_address(pri_address)
@@ -548,8 +597,29 @@ class BridgeApp:
         if conflict:
             raise ProvisioningError(conflict)
 
+        def _resolve_addr(requested: int, num_elements: int) -> int:
+            err = self.store.find_address_conflict(requested, num_elements)
+            if not err:
+                return requested
+            if not auto_addr:
+                raise ProvisioningError(err)
+            chosen = self.store.next_free_unicast_address(
+                start=requested,
+                ele_num=num_elements,
+                extra_used=set(self.mesh.addr_to_dev.keys()),
+            )
+            err2 = self.store.find_address_conflict(chosen, num_elements)
+            if err2:
+                raise ProvisioningError(err2)
+            return chosen
+
         self._log_event("prov", f"开始 PB-GATT 离线配网 {mac} -> 分配单播地址 0x{addr:04X}")
-        res = await self.pool.provision_pb_gatt(mac, pri_address=addr, proxy_key=proxy_key)
+        res = await self.pool.provision_pb_gatt(
+            mac,
+            pri_address=addr,
+            proxy_key=proxy_key,
+            resolve_address=_resolve_addr,
+        )
         dev_key_hex = res.device_key.hex()
         did = f"mesh_{res.pri_address:04x}"
         dev_name = name.strip() or f"SIG Mesh 0x{res.pri_address:04X}"
@@ -566,8 +636,8 @@ class BridgeApp:
                 "dev_key": dev_key_hex,
             }
         )
-        self.reload_mesh_config()
-        self.pool.recheck_nearby_network_matches()
+        self.reload_mesh_config(force_mqtt=True)
+        self.pool.recheck_node_identity_matches()
         self._log_event("prov", f"PB-GATT 入网完成: {dev_name} (0x{res.pri_address:04X}, {res.ele_num} 路)")
 
         cfg_res: dict = {
@@ -651,7 +721,9 @@ class BridgeApp:
         items: list[dict] = []
         proxies = pool_snap.get("proxies") or []
         online = [p for p in proxies if p.get("connected")]
-        if not proxies:
+        local_ble_active = self.local_ble is not None
+        has_local_ble_gatt = bool(self.local_ble is not None and self.local_ble.connected)
+        if not proxies and not local_ble_active:
             items.append(
                 {
                     "level": "warn",
@@ -659,7 +731,7 @@ class BridgeApp:
                     "message": "尚未添加 ESPHome 蓝牙代理：请点击「mDNS 扫描」或填写 ESP32 的 IP 与 Noise 密钥。",
                 }
             )
-        elif not online:
+        elif proxies and not online and not local_ble_active:
             items.append(
                 {
                     "level": "warn",
@@ -681,11 +753,12 @@ class BridgeApp:
             mesh_adv_rx = int(stats.get("mesh_adv_rx", 0))
             mesh_adv_unmatched = int(stats.get("mesh_adv_rx_unmatched", 0))
             candidates = int(pool_snap.get("candidates", 0))
-            has_gatt = pool_snap.get("gatt_session") is not None
+            has_gatt = pool_snap.get("gatt_session") is not None or has_local_ble_gatt
             has_adv_tx = any(bool(p.get("supports_adv_tx")) for p in online)
+            has_any_proxy = bool(online) or local_ble_active
             last_gatt_err = str(pool_snap.get("last_gatt_error") or "")
 
-            if mismatched and not has_gatt and candidates == 0:
+            if mismatched and not has_gatt and candidates == 0 and mesh_adv_rx == 0:
                 items.append(
                     {
                         "level": "err",
@@ -697,7 +770,7 @@ class BridgeApp:
                         ),
                     }
                 )
-            elif mesh_adv_unmatched > 0 and mesh_adv_rx == 0:
+            elif mesh_adv_unmatched > 0 and mesh_adv_rx == 0 and not has_gatt:
                 items.append(
                     {
                         "level": "warn",
@@ -708,7 +781,7 @@ class BridgeApp:
                         ),
                     }
                 )
-            elif online and not has_gatt and not has_adv_tx:
+            elif has_any_proxy and not has_gatt and not has_adv_tx:
                 if candidates > 0 and last_gatt_err:
                     items.append(
                         {
@@ -733,8 +806,13 @@ class BridgeApp:
                             ),
                         }
                     )
-            elif online and (has_gatt or has_adv_tx):
-                tx_desc = "GATT Proxy (0x1828)" if has_gatt else "ESPHome 0x2A ADV TX"
+            elif has_any_proxy and (has_gatt or has_adv_tx):
+                if has_local_ble_gatt and pool_snap.get("gatt_session") is None:
+                    tx_desc = f"本机 BLE GATT Proxy ({self.local_ble.connected_mac})"  # type: ignore[union-attr]
+                elif has_gatt:
+                    tx_desc = "GATT Proxy (0x1828)"
+                else:
+                    tx_desc = "ESPHome 0x2A ADV TX"
                 items.append(
                     {
                         "level": "ok",
@@ -802,6 +880,12 @@ class BridgeApp:
                 "devices": [d.to_dict() for d in sorted(self.mesh.devices_by_did.values(), key=lambda x: (not x.saved, x.pri_address == 0, x.pri_address))],
             },
             "mibeacon": mb_list,
+            "local_ble": {
+                "enabled": bool(self.store.config.get("local_ble", {}).get("enabled", False)),
+                "active": self.local_ble is not None,
+                "connected": bool(self.local_ble is not None and self.local_ble.connected),
+                "ble_mac": self.local_ble.connected_mac if self.local_ble is not None else "",
+            },
             "mqtt": {
                 "connected": self.mqtt.connected,
                 "published": self.mqtt.published,
@@ -818,13 +902,20 @@ class BridgeApp:
 
         local_cfg = self.store.config.get("local_ble", {})
         if local_cfg.get("enabled"):
-            self.local_ble = LocalBleakBackend(
+            ble = LocalBleakBackend(
                 self.mesh,
                 adapter=str(local_cfg.get("adapter") or ""),
                 on_mesh_event=self._on_mesh_event,
                 on_mibeacon_adv=self._on_mibeacon_adv,
             )
-            await self.local_ble.start()
+            try:
+                if await ble.start():
+                    self.local_ble = ble
+                else:
+                    _LOGGER.warning("local_ble enabled in config, but bleak is not installed")
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("Failed to start local BLE adapter: %s", exc)
+                self.local_ble = None
 
         self.mqtt.start()
 
@@ -837,20 +928,39 @@ class BridgeApp:
             _LOGGER.info("Web UI listening on http://%s:%d", whost, wport)
 
     async def stop(self) -> None:
-        if self._sync_task is not None and not self._sync_task.done():
-            self._sync_task.cancel()
+        try:
+            if self._sync_task is not None and not self._sync_task.done():
+                self._sync_task.cancel()
+                try:
+                    await self._sync_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+                self._sync_task = None
+            if self._web_server is not None:
+                srv = self._web_server
+                self._web_server = None
+                try:
+                    await asyncio.wait_for(asyncio.to_thread(srv.shutdown), timeout=3.0)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    srv.server_close()
+                except Exception:  # noqa: BLE001
+                    pass
             try:
-                await self._sync_task
-            except (asyncio.CancelledError, Exception):
+                self.mqtt.stop()
+            except Exception:  # noqa: BLE001
                 pass
-            self._sync_task = None
-        if self._web_server is not None:
-            self._web_server.shutdown()
-            self._web_server.server_close()
-            self._web_server = None
-        self.mqtt.stop()
-        if self.local_ble is not None:
-            await self.local_ble.stop()
-            self.local_ble = None
-        await self.pool.stop()
-        self._maybe_persist_mesh_state(force=True)
+            if self.local_ble is not None:
+                ble = self.local_ble
+                self.local_ble = None
+                try:
+                    await ble.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                await self.pool.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            self._maybe_persist_mesh_state(force=True)

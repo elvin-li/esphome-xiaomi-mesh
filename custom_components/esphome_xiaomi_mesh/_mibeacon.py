@@ -233,7 +233,8 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
         end -= 2
         pb_type = mesh_info & 0x0003
         mesh_ver = (mesh_info >> 4) & 0x000F
-        is_unprov = (mesh_info & 0xFFFC) == 0
+        # Mesh state occupies bits 2..3 (0 = unprovisioned, 1 = provisioning, 2 = provisioned)
+        is_unprov = ((mesh_info >> 2) & 0x0003) == 0
 
     rval = int(rssi)
     if rval >= 0 or rval < -127:
@@ -295,15 +296,31 @@ def decrypt_mibeacon(frame: MiBeaconFrame, beaconkey: bytes) -> tuple[bytes, int
         except Exception:  # noqa: BLE001
             return None
 
-    # Legacy v2/v3
-    if len(payload) < 10:
+    # Legacy v2/v3: 4-byte trailer = 3B ext_cnt + 1B truncated MIC, AES-128-CTR stream
+    if len(payload) < 7:
         return None
     key16 = beaconkey[:6] + b"\x8d\x3d\x3c\x97" + beaconkey[6:12] if len(beaconkey) == 12 else beaconkey
     try:
-        c4, ext4, mic4 = payload[:-7], payload[-7:-4], payload[-4:]
-        nonce = struct.pack("<HHB", frame.frame_ctrl, frame.pdid, frame.frame_cnt) + ext4 + frame.mac_le[:-1]
-        full_cnt = frame.frame_cnt | (ext4[0] << 8) | (ext4[1] << 16) | (ext4[2] << 24)
-        return aesccm(key16, tag_length=4).decrypt(nonce, c4 + mic4, b"\x11"), full_cnt
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        ct = payload[:-4]
+        ext = payload[-4:-1]
+        nonce = struct.pack("<HHB", frame.frame_ctrl, frame.pdid, frame.frame_cnt) + ext + frame.mac_le[:-1]
+        full_cnt = frame.frame_cnt | (ext[0] << 8) | (ext[1] << 16) | (ext[2] << 24)
+        # AES-CCM CTR counter block A_1: [flags=0x01][13-byte nonce][counter=0x0001]
+        iv = b"\x01" + nonce + b"\x00\x01"
+        dec_ctx = Cipher(algorithms.AES(key16), modes.CTR(iv)).decryptor()
+        plain = dec_ctx.update(ct) + dec_ctx.finalize()
+        # Sanity-check TLV structure cleanly consumes all decrypted bytes (rejects wrong keys!)
+        pos = 0
+        objs_ok = 0
+        while pos + 3 <= len(plain):
+            _eid, elen = struct.unpack_from("<HB", plain, pos)
+            pos += 3 + elen
+            objs_ok += 1
+        if objs_ok == 0 or pos != len(plain):
+            return None
+        return plain, full_cnt
     except Exception:  # noqa: BLE001
         return None
 
@@ -369,13 +386,15 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
                 out.append(("illuminance", lux_f, "sensor", {"device_class": "illuminance", "unit_of_measurement": "lx", "state_class": "measurement"}))
         else:
             out.append(("occupancy", "ON" if edata[0] != 0 else "OFF", "binary_sensor", {"device_class": "occupancy"}))
-    elif eid in (0x000F, 0x100F, 0x4A01) and n >= 1:
+    elif eid == 0x000F and n >= 3:
+        # Motion detected with 24-bit LE lux (lux=0 or multiple of 256 has edata[0]==0 -> MUST still report ON!)
+        lux = int.from_bytes(edata[:3], "little")
+        out.append(("occupancy", "ON", "binary_sensor", {"device_class": "occupancy"}))
+        out.append(("illuminance", lux, "sensor", {"device_class": "illuminance", "unit_of_measurement": "lx", "state_class": "measurement"}))
+    elif eid in (0x100F, 0x4A01) and n >= 1:
         occ = edata[0] != 0
         out.append(("occupancy", "ON" if occ else "OFF", "binary_sensor", {"device_class": "occupancy"}))
-        if eid == 0x000F and n >= 3:
-            lux = int.from_bytes(edata[:3], "little")
-            out.append(("illuminance", lux, "sensor", {"device_class": "illuminance", "unit_of_measurement": "lx", "state_class": "measurement"}))
-        elif eid == 0x100F and n >= 4:
+        if eid == 0x100F and n >= 4:
             lux = int.from_bytes(edata[1:4], "little")
             out.append(("illuminance", lux, "sensor", {"device_class": "illuminance", "unit_of_measurement": "lx", "state_class": "measurement"}))
     elif eid == 0x4818 and n >= 2:

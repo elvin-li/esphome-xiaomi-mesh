@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import RestoreEntity
 
 from ._mesh_crypto import MeshDevice
 from .const import DOMAIN
@@ -29,16 +31,16 @@ async def async_setup_entry(
     coordinator: XiaomiMeshCoordinator = hass.data[DOMAIN][entry.entry_id]
     entities: list[BinarySensorEntity] = []
     for dev in coordinator.mesh.devices_by_did.values():
-        if dev.category == "sensor":
+        if dev.saved and dev.category == "sensor":
             entities.append(XiaomiMeshOccupancyBinarySensor(coordinator, dev))
-    for mac, meta in coordinator._mibeacon_keys.items():  # noqa: SLF001
+    for mac, meta in coordinator.mibeacon_keys.items():
         name = str(meta.get("name") or f"MiBeacon {mac[-5:]}")
         for key, dc in _BINARY_META.items():
             entities.append(XiaomiMiBeaconBinarySensor(coordinator, mac, name, key, dc))
     async_add_entities(entities)
 
 
-class XiaomiMeshOccupancyBinarySensor(BinarySensorEntity):
+class XiaomiMeshOccupancyBinarySensor(RestoreEntity, BinarySensorEntity):
     """BLE Mesh presence/occupancy sensor (`category='sensor'`, primary property `2:1`)."""
 
     _attr_should_poll = False
@@ -74,10 +76,16 @@ class XiaomiMeshOccupancyBinarySensor(BinarySensorEntity):
         }
 
     async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        dev = self._coordinator.mesh.devices_by_did.get(self._did)
+        if dev is not None and (2, 1) not in dev.last_values:
+            last = await self.async_get_last_state()
+            if last is not None and last.state in (STATE_ON, STATE_OFF):
+                dev.last_values[(2, 1)] = last.state == STATE_ON
         self.async_on_remove(self._coordinator.async_add_listener(self.async_write_ha_state))
 
 
-class XiaomiMiBeaconBinarySensor(BinarySensorEntity):
+class XiaomiMiBeaconBinarySensor(RestoreEntity, BinarySensorEntity):
     """Passive MiBeacon 0xFE95 binary sensor entity."""
 
     _attr_should_poll = False
@@ -93,6 +101,7 @@ class XiaomiMiBeaconBinarySensor(BinarySensorEntity):
         self._coordinator = coordinator
         self._mac = mac
         self._key = key
+        self._restored: bool | None = None
         self._attr_device_class = device_class
         self._attr_unique_id = f"{DOMAIN}_{mac.replace(':', '').lower()}_{key}"
         self._attr_name = f"{dev_name} {key}"
@@ -106,9 +115,13 @@ class XiaomiMiBeaconBinarySensor(BinarySensorEntity):
     @property
     def is_on(self) -> bool | None:
         val = self._coordinator.mibeacon_states.get(self._mac, {}).get(self._key)
-        if val is None:
-            return None
-        return str(val).upper() == "ON"
+        if val is not None:
+            return str(val).upper() == "ON"
+        return self._restored
 
     async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last = await self.async_get_last_state()
+        if last is not None and last.state in (STATE_ON, STATE_OFF):
+            self._restored = last.state == STATE_ON
         self.async_on_remove(self._coordinator.async_add_listener(self.async_write_ha_state))

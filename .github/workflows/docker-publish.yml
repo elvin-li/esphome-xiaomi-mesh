@@ -11,12 +11,39 @@ permissions:
   packages: write
 
 jobs:
+  test-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Verify bytecode compilation
+        run: python -m compileall -q xiaomi_mesh custom_components tests
+
   docker-standalone:
+    needs: test-gate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
+      - name: Smoke test standalone container (amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: esphome-xiaomi-mesh:smoke
+      - name: Verify runtime crypto & CLI inside container
+        run: |
+          docker run --rm esphome-xiaomi-mesh:smoke --version
+          docker run --rm --entrypoint python3 esphome-xiaomi-mesh:smoke -c "import xiaomi_mesh.mesh_crypto as m; assert m.generate_local_mesh_keys()['net_key']"
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -40,6 +67,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
 
   haos-addon:
+    needs: test-gate
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -47,27 +75,50 @@ jobs:
         include:
           - arch: amd64
             platform: linux/amd64
-            base: ghcr.io/home-assistant/amd64-base-python:3.12-alpine3.20
+            base: ghcr.io/home-assistant/amd64-base:3.20
           - arch: aarch64
             platform: linux/arm64
-            base: ghcr.io/home-assistant/aarch64-base-python:3.12-alpine3.20
+            base: ghcr.io/home-assistant/aarch64-base:3.20
           - arch: armv7
             platform: linux/arm/v7
-            base: ghcr.io/home-assistant/armv7-base-python:3.12-alpine3.20
+            base: ghcr.io/home-assistant/armv7-base:3.20
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
+      - name: Smoke test HAOS Add-on image (amd64)
+        if: matrix.arch == 'amd64'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: addon/Dockerfile
+          platforms: linux/amd64
+          load: true
+          build-args: |
+            BUILD_FROM=${{ matrix.base }}
+          tags: esphome-xiaomi-mesh-addon:smoke
+      - name: Verify runtime crypto inside HAOS Add-on
+        if: matrix.arch == 'amd64'
+        run: |
+          docker run --rm --entrypoint python3 esphome-xiaomi-mesh-addon:smoke -m xiaomi_mesh --version
+          docker run --rm --entrypoint python3 esphome-xiaomi-mesh-addon:smoke -c "import xiaomi_mesh.mesh_crypto as m; assert m.generate_local_mesh_keys()['net_key']"
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Extract addon version
+      - name: Compute image tags
         id: ver
         run: |
-          V=$(python3 -c 'import re; t=open("addon/config.yaml").read(); print(re.search(r"version:\s*\"?([^\"\n]+)", t).group(1).strip())')
-          echo "version=$V" >> "$GITHUB_OUTPUT"
+          REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          V=$(python3 -c 'import re; t=open("addon/config.yaml").read(); print(re.search(r"^version:\s*\"?([^\"\n]+)", t, re.M).group(1).strip())')
+          IMG="ghcr.io/${REPO}-addon-${{ matrix.arch }}"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAGS="${IMG}:${V},${IMG}:latest"
+          else
+            TAGS="${IMG}:edge,${IMG}:latest"
+          fi
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -76,6 +127,4 @@ jobs:
           push: true
           build-args: |
             BUILD_FROM=${{ matrix.base }}
-          tags: |
-            ghcr.io/${{ github.repository }}-addon-${{ matrix.arch }}:${{ steps.ver.outputs.version }}
-            ghcr.io/${{ github.repository }}-addon-${{ matrix.arch }}:latest
+          tags: ${{ steps.ver.outputs.tags }}

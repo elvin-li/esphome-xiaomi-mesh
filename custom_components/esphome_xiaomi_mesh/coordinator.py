@@ -4,17 +4,24 @@ Automatically leverages ALL of Home Assistant's configured ESPHome
 `bluetooth_proxy` devices and local Bluetooth adapters via HA's built-in
 `homeassistant.components.bluetooth` and `bleak_retry_connector` — no duplicate
 `:6053` connections or ESPHome encryption keys required!
+
+Runtime mutable state (SEQ counter, IV Index, auto-bound MAC -> unicast addresses,
+and learned MIoT/SIG channel rules) is persisted in Home Assistant's JSON `Store`
+so updating SEQ never triggers `ConfigEntry` reload loops.
 """
 from __future__ import annotations
 
 import asyncio
+import collections
+import hashlib
 import logging
 import time
-from typing import Callable
+from typing import Any, Callable
 
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.storage import Store
 
 from ._mesh_crypto import (
     GATT_PROV_DATA_IN_UUID,
@@ -25,6 +32,8 @@ from ._mesh_crypto import (
     PROXY_MSG_PROV,
     MeshDevice,
     MeshEngine,
+    PropertyRule,
+    ProxySarAssembler,
     sar_encode,
 )
 from ._mesh_provisioner import (
@@ -49,11 +58,17 @@ from .const import (
     CONF_NET_KEY,
     CONF_SEQ,
     CONF_UNICAST_ADDRESS,
+    DOMAIN,
 )
 
 _LOGGER = logging.getLogger(__name__)
 _SEQ_STARTUP_STRIDE = 64
-_SEQ_PERSIST_STEP = 32
+_SEQ_PERSIST_STEP = 16
+RUNTIME_STORE_VERSION = 1
+
+
+def runtime_store_key(entry_id: str) -> str:
+    return f"{DOMAIN}_{entry_id}_runtime"
 
 
 class XiaomiMeshCoordinator:
@@ -63,9 +78,13 @@ class XiaomiMeshCoordinator:
         self.hass = hass
         self.entry = entry
         self.mesh = MeshEngine()
+        self._store: Store[dict[str, Any]] = Store(
+            hass, RUNTIME_STORE_VERSION, runtime_store_key(entry.entry_id)
+        )
         self._listeners: list[Callable[[], None]] = []
         self._unsub_bt: Callable[[], None] | None = None
         self._gatt_task: asyncio.Task | None = None
+        self._sync_task: asyncio.Task | None = None
         self._client = None
         self._tx_lock = asyncio.Lock()
         self._prov_lock = asyncio.Lock()
@@ -75,6 +94,8 @@ class XiaomiMeshCoordinator:
 
         # Candidate 0x1828 proxy nodes: mac -> (ble_device, rssi, last_seen)
         self._proxy_candidates: dict[str, tuple[object, int, float]] = {}
+        self._cand_backoff: dict[str, tuple[int, float]] = {}  # mac -> (fails, retry_after)
+        self._src_best_ttl: dict[int, tuple[int, str, float]] = {}  # src -> (ttl, mac, last_seen)
         self.active_proxy_mac: str = ""
         self.active_proxy_source: str = ""
 
@@ -85,35 +106,47 @@ class XiaomiMeshCoordinator:
 
         # MiBeacon state: mac -> {key: value}
         self._mibeacon_keys: dict[str, dict] = {}
-        self._mibeacon_last_cnt: dict[str, int] = {}
-        self.mibeacon_states: dict[str, dict[str, object]] = {}
+        self._mibeacon_last_cnt: collections.OrderedDict[str, int] = collections.OrderedDict()
+        self.mibeacon_states: collections.OrderedDict[str, dict[str, object]] = collections.OrderedDict()
 
+        self._scope_fingerprint: str = ""
         self._persisted_seq: int = 1
         self._persisted_iv: int = 0
+        self._runtime_dirty: bool = False
 
         self._load_config()
 
+    @property
+    def mibeacon_keys(self) -> dict[str, dict]:
+        return self._mibeacon_keys
+
+    def _merged_entry_config(self) -> dict[str, Any]:
+        # Strip any legacy CONF_SEQ from entry.options so it can never freeze SEQ
+        opts = {k: v for k, v in self.entry.options.items() if k != CONF_SEQ}
+        return {**self.entry.data, **opts}
+
+    def _compute_scope_fingerprint(self, nk: str, uni: int) -> str:
+        digest = hashlib.sha256(f"{nk.lower()}:{uni}".encode("ascii")).hexdigest()[:16]
+        return digest
+
     def _load_config(self) -> None:
-        data = {**self.entry.data, **self.entry.options}
+        data = self._merged_entry_config()
         nk = str(data.get(CONF_NET_KEY) or "").strip()
         ak = str(data.get(CONF_APP_KEY) or "").strip()
-        iv = int(data.get(CONF_IV_INDEX, 0))
-        uni = int(data.get(CONF_UNICAST_ADDRESS, 1))
+        iv = max(0, int(data.get(CONF_IV_INDEX, 0)))
+        uni = max(1, min(0x7FFF, int(data.get(CONF_UNICAST_ADDRESS, 1))))
         seq = max(1, int(data.get(CONF_SEQ, 1)))
+        self._scope_fingerprint = self._compute_scope_fingerprint(nk, uni) if nk else ""
         if nk and ak:
-            # Startup SEQ stride jump so unclean HA restarts never trigger SIG Mesh replay drops
-            bumped = (seq + _SEQ_STARTUP_STRIDE) & 0xFFFFFF
-            if bumped == 0:
-                bumped = 1
             self.mesh.configure(
                 net_key_hex=nk,
                 app_key_hex=ak,
                 iv_index=iv,
                 unicast_address=uni,
-                seq=bumped,
+                seq=seq,
             )
-            self._persisted_seq = bumped
-            self._persisted_iv = iv
+            self._persisted_seq = self.mesh.seq
+            self._persisted_iv = self.mesh.iv_index
         for item in data.get(CONF_DEVICES, []):
             if not isinstance(item, dict):
                 continue
@@ -130,7 +163,7 @@ class XiaomiMeshCoordinator:
                     pdid=int(item.get("pdid") or 0),
                     model=str(item.get("model") or ""),
                     pri_address=pri,
-                    ele_num=int(item.get("ele_num") or 1),
+                    ele_num=max(1, min(16, int(item.get("ele_num") or 1))),
                     mesh_type=int(item.get("mesh_type") or 0),
                     category=str(item.get("category") or "switch"),
                     proto=str(item.get("proto") or "auto"),
@@ -143,20 +176,122 @@ class XiaomiMeshCoordinator:
                 mac = str(mb["mac"]).strip().upper()
                 self._mibeacon_keys[mac] = mb
 
-    def _persist_seq_if_needed(self, *, force: bool = False) -> None:
+    def _serialize_runtime_state(self) -> dict[str, Any]:
+        dev_meta: dict[str, dict[str, Any]] = {}
+        for dev in self.mesh.devices_by_did.values():
+            if not dev.saved:
+                continue
+            rules_out: dict[str, dict[str, Any]] = {}
+            for (siid, piid), rule in dev.learned_rules.items():
+                rules_out[f"{siid}:{piid}"] = {
+                    "proto": rule.proto,
+                    "dst_addr": rule.dst_addr,
+                    "fmt": rule.fmt,
+                    "sig_kind": rule.sig_kind,
+                }
+            if dev.pri_address > 0 or dev.learned_proto or rules_out:
+                dev_meta[dev.did] = {
+                    "pri_address": dev.pri_address,
+                    "ele_num": dev.ele_num,
+                    "mac": dev.mac,
+                    "learned_proto": dev.learned_proto,
+                    "learned_rules": rules_out,
+                }
+        return {
+            "scope": self._scope_fingerprint,
+            "seq": self.mesh.seq,
+            "iv_index": self.mesh.iv_index,
+            "devices": dev_meta,
+        }
+
+    async def _async_load_runtime_state(self) -> None:
+        stored = await self._store.async_load()
+        data = self._merged_entry_config()
+        nk = str(data.get(CONF_NET_KEY) or "").strip()
+        ak = str(data.get(CONF_APP_KEY) or "").strip()
+        if not (nk and ak and self.mesh.keys_ready):
+            return
+
+        base_seq = max(1, int(self.mesh.seq))
+        base_iv = int(self.mesh.iv_index)
+        if isinstance(stored, dict) and stored.get("scope") == self._scope_fingerprint:
+            stored_iv = max(0, int(stored.get("iv_index") or 0))
+            stored_seq = max(1, int(stored.get("seq") or 1))
+            if stored_iv > base_iv:
+                base_iv = stored_iv
+                base_seq = stored_seq
+            elif stored_iv == base_iv:
+                base_seq = max(base_seq, stored_seq)
+
+            # Restore auto-bound addresses & learned MIoT/SIG channel rules for saved devices
+            saved_devs = stored.get("devices")
+            if isinstance(saved_devs, dict):
+                for did, meta in saved_devs.items():
+                    if not isinstance(meta, dict):
+                        continue
+                    dev = self.mesh.devices_by_did.get(str(did))
+                    if dev is None or not dev.saved:
+                        continue
+                    changed_dev = False
+                    s_pri = int(meta.get("pri_address") or 0)
+                    s_ele = max(1, min(16, int(meta.get("ele_num") or 1)))
+                    if dev.pri_address == 0 and 1 <= s_pri <= 0x7FFF:
+                        dev.pri_address = s_pri
+                        changed_dev = True
+                    if s_ele > dev.ele_num:
+                        dev.ele_num = s_ele
+                        changed_dev = True
+                    s_mac = str(meta.get("mac") or "").strip().upper()
+                    if not dev.mac and s_mac:
+                        dev.mac = s_mac
+                        changed_dev = True
+                    lp = str(meta.get("learned_proto") or "").strip().lower()
+                    if lp in ("sig", "miot"):
+                        dev.learned_proto = lp
+                    raw_rules = meta.get("learned_rules")
+                    if isinstance(raw_rules, dict):
+                        for k_str, rdict in raw_rules.items():
+                            if not isinstance(rdict, dict) or ":" not in str(k_str):
+                                continue
+                            try:
+                                s_str, p_str = str(k_str).split(":", 1)
+                                siid, piid = int(s_str), int(p_str)
+                                dst_a = int(rdict.get("dst_addr") or 0)
+                                proto = str(rdict.get("proto") or "")
+                                if proto in ("sig", "miot") and 1 <= dst_a <= 0x7FFF:
+                                    dev.learned_rules[(siid, piid)] = PropertyRule(
+                                        proto=proto,
+                                        dst_addr=dst_a,
+                                        fmt=str(rdict.get("fmt") or ""),
+                                        sig_kind=str(rdict.get("sig_kind") or ""),
+                                    )
+                            except (ValueError, TypeError):
+                                continue
+                    if changed_dev:
+                        self.mesh.register_device(dev)
+
+        # Startup SEQ stride jump so unclean HA restarts never trigger SIG Mesh replay drops
+        bumped = base_seq + _SEQ_STARTUP_STRIDE
+        if bumped > 0xFFFFFF:
+            bumped = 0xFFFFFF
+        self.mesh.iv_index = base_iv
+        self.mesh.seq = max(1, bumped)
+        self._persisted_seq = self.mesh.seq
+        self._persisted_iv = self.mesh.iv_index
+        await self._store.async_save(self._serialize_runtime_state())
+
+    @callback
+    def _schedule_runtime_save(self, *, force: bool = False) -> None:
         if not self.mesh.keys_ready:
             return
         delta = (self.mesh.seq - self._persisted_seq) & 0xFFFFFF
         iv_changed = self.mesh.iv_index != self._persisted_iv
-        if not force and not iv_changed and delta < _SEQ_PERSIST_STEP:
+        if not force and not iv_changed and not self._runtime_dirty and delta < _SEQ_PERSIST_STEP:
             return
         self._persisted_seq = self.mesh.seq
         self._persisted_iv = self.mesh.iv_index
-        try:
-            new_data = {**self.entry.data, CONF_SEQ: self.mesh.seq, CONF_IV_INDEX: self.mesh.iv_index}
-            self.hass.config_entries.async_update_entry(self.entry, data=new_data)
-        except Exception:  # noqa: BLE001
-            pass
+        self._runtime_dirty = False
+        self._store.async_delay_save(self._serialize_runtime_state, delay=5.0)
 
     @property
     def discovered_unsaved_devices(self) -> list[MeshDevice]:
@@ -187,8 +322,10 @@ class XiaomiMeshCoordinator:
                 _LOGGER.exception("Error notifying entity listener")
 
     async def async_start(self) -> None:
+        if self._running:
+            return
         self._running = True
-        self._persist_seq_if_needed(force=True)
+        await self._async_load_runtime_state()
         self._unsub_bt = bluetooth.async_register_callback(
             self.hass,
             self._handle_bt_adv,
@@ -205,20 +342,39 @@ class XiaomiMeshCoordinator:
         if self._unsub_bt is not None:
             self._unsub_bt()
             self._unsub_bt = None
-        if self._gatt_task is not None:
-            self._gatt_task.cancel()
-            try:
-                await self._gatt_task
-            except (asyncio.CancelledError, Exception):
-                pass
-            self._gatt_task = None
+        for task_attr in ("_sync_task", "_gatt_task"):
+            task = getattr(self, task_attr, None)
+            if task is not None:
+                setattr(self, task_attr, None)
+                if not task.done():
+                    task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
         if self._client is not None:
+            client = self._client
+            self._client = None
+            self.active_proxy_mac = ""
             try:
-                await self._client.disconnect()
+                await client.disconnect()
             except Exception:  # noqa: BLE001
                 pass
-            self._client = None
-        self._persist_seq_if_needed(force=True)
+        if self.mesh.keys_ready:
+            try:
+                await self._store.async_save(self._serialize_runtime_state())
+                self._persisted_seq = self.mesh.seq
+                self._persisted_iv = self.mesh.iv_index
+                self._runtime_dirty = False
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _record_cand_failure(self, mac: str) -> None:
+        now = time.monotonic()
+        fails, _ = self._cand_backoff.get(mac, (0, 0.0))
+        fails += 1
+        delay = min(120.0, 5.0 * (2 ** min(fails - 1, 5)))
+        self._cand_backoff[mac] = (fails, now + delay)
 
     @callback
     def _handle_bt_adv(
@@ -237,12 +393,20 @@ class XiaomiMeshCoordinator:
         if proxy_bytes:
             raw_p = bytes(proxy_bytes)
             if self.mesh.keys_ready:
-                matched, _ = self.mesh.match_proxy_adv(raw_p)
+                matched, matched_addr = self.mesh.match_proxy_adv(raw_p)
                 if matched:
                     self._proxy_candidates[mac] = (service_info.device, rssi, now)
+                    if matched_addr is not None:
+                        entry = self.mesh.addr_to_dev.get(matched_addr)
+                        if entry is not None and not entry[0].mac and mac not in self.mesh.devices_by_mac:
+                            entry[0].mac = mac
+                            self.mesh.devices_by_mac[mac] = entry[0]
+                            if entry[0].saved:
+                                self._runtime_dirty = True
+                                self._schedule_runtime_save()
                 elif len(raw_p) >= 9 and raw_p[0] == 0x00:
                     nid_hex = raw_p[1:9].hex()
-                    if nid_hex not in self.nearby_mismatched_network_ids and len(self.nearby_mismatched_network_ids) < 16:
+                    if nid_hex != self.mesh.network_id.hex() and nid_hex not in self.nearby_mismatched_network_ids and len(self.nearby_mismatched_network_ids) < 16:
                         self.nearby_mismatched_network_ids.add(nid_hex)
                         self._notify_listeners()
 
@@ -276,17 +440,45 @@ class XiaomiMeshCoordinator:
                 for beacon in parsed.mesh_beacons:
                     self.mesh.ingest_adv_beacon(beacon)
                 if self.mesh.iv_index != prev_iv:
-                    self._persist_seq_if_needed()
+                    self._schedule_runtime_save(force=True)
             if parsed.mesh_pdus:
                 changed = False
                 for net_pdu in parsed.mesh_pdus:
                     for evt in self.mesh.ingest_adv_mesh_pdu(net_pdu):
-                        evt["adv_mac"] = mac
-                        dev, props, ev_out = self.mesh.resolve_decoded_event(evt, now)
-                        if dev is not None and (props or ev_out is not None or not dev.saved):
+                        src = evt.get("src")
+                        ttl = int(evt.get("ttl", 0))
+                        if isinstance(src, int):
+                            prev_t = self._src_best_ttl.get(src)
+                            if prev_t is None or (now - prev_t[2] > 600.0) or ttl >= prev_t[0]:
+                                self._src_best_ttl[src] = (ttl, mac, now)
+                                if len(self._src_best_ttl) > 512:
+                                    oldest_sk = min(self._src_best_ttl.items(), key=lambda kv: kv[1][2])[0]
+                                    self._src_best_ttl.pop(oldest_sk, None)
+                                evt["adv_mac"] = mac
+                        if self._apply_resolved_event(evt, now):
                             changed = True
                 if changed:
                     self._notify_listeners()
+
+    def _apply_resolved_event(self, evt: dict, now: float) -> bool:
+        adv_mac = str(evt.get("adv_mac") or "").strip().upper()
+        pending_dev = self.mesh.devices_by_mac.get(adv_mac) if adv_mac else None
+        prev_pri = pending_dev.pri_address if pending_dev is not None else 0
+        prev_ele = pending_dev.ele_num if pending_dev is not None else 0
+        prev_proto = pending_dev.learned_proto if pending_dev is not None else ""
+        prev_rules = len(pending_dev.learned_rules) if pending_dev is not None else 0
+
+        dev, props, ev_out = self.mesh.resolve_decoded_event(evt, now)
+        if dev is None:
+            return False
+        if dev.saved and (
+            (pending_dev is dev and (dev.pri_address != prev_pri or dev.ele_num != prev_ele))
+            or (pending_dev is dev and (dev.learned_proto != prev_proto or len(dev.learned_rules) != prev_rules))
+            or (pending_dev is None and bool(dev.learned_rules))
+        ):
+            self._runtime_dirty = True
+            self._schedule_runtime_save()
+        return bool(props or ev_out is not None or not dev.saved)
 
     def _handle_mibeacon(self, mac: str, rssi: int, raw: bytes, now: float) -> None:
         frame = parse_mibeacon(raw, rssi=rssi, fallback_mac=mac)
@@ -306,7 +498,12 @@ class XiaomiMeshCoordinator:
         if not frame.has_object:
             return
         meta = self._mibeacon_keys.get(frame.mac)
-        bkey = bytes.fromhex(meta["beaconkey"]) if (meta and meta.get("beaconkey")) else b""
+        bkey = b""
+        if meta and meta.get("beaconkey"):
+            try:
+                bkey = bytes.fromhex(str(meta["beaconkey"]))
+            except ValueError:
+                bkey = b""
         if frame.is_encrypted and not bkey:
             return
         dec = decrypt_mibeacon(frame, bkey)
@@ -316,7 +513,18 @@ class XiaomiMeshCoordinator:
         if self._mibeacon_last_cnt.get(frame.mac) == full_cnt:
             return
         self._mibeacon_last_cnt[frame.mac] = full_cnt
-        bucket = self.mibeacon_states.setdefault(frame.mac, {})
+        self._mibeacon_last_cnt.move_to_end(frame.mac)
+        while len(self._mibeacon_last_cnt) > 512:
+            self._mibeacon_last_cnt.popitem(last=False)
+
+        bucket = self.mibeacon_states.get(frame.mac)
+        if bucket is None:
+            bucket = {}
+            self.mibeacon_states[frame.mac] = bucket
+        self.mibeacon_states.move_to_end(frame.mac)
+        while len(self.mibeacon_states) > 512:
+            self.mibeacon_states.popitem(last=False)
+
         changed = False
         for obj in parse_mibeacon_objects(plaintext):
             for key, val, _comp, _m in decode_mibeacon_eid(obj.eid, obj.edata):
@@ -330,7 +538,10 @@ class XiaomiMeshCoordinator:
         from bleak_retry_connector import establish_connection
 
         while self._running:
-            await asyncio.sleep(2.0)
+            try:
+                await asyncio.sleep(2.0)
+            except asyncio.CancelledError:
+                return
             if not self.mesh.keys_ready or self._provisioning:
                 continue
             if self._client is not None and getattr(self._client, "is_connected", False):
@@ -338,52 +549,101 @@ class XiaomiMeshCoordinator:
 
             self.active_proxy_mac = ""
             now = time.monotonic()
-            fresh = [
-                (mac, dev, rssi)
-                for mac, (dev, rssi, ts) in list(self._proxy_candidates.items())
-                if now - ts <= 60.0
-            ]
+            fresh = []
+            for mac, (dev, rssi, ts) in list(self._proxy_candidates.items()):
+                if now - ts > 60.0:
+                    self._proxy_candidates.pop(mac, None)
+                    continue
+                bo = self._cand_backoff.get(mac)
+                if bo is not None and bo[1] > now:
+                    continue
+                fresh.append((mac, dev, rssi))
             if not fresh:
                 continue
             fresh.sort(key=lambda item: item[2], reverse=True)
             mac, ble_dev, rssi = fresh[0]
+            client = None
+            connected = False
             try:
                 fresh_dev = bluetooth.async_ble_device_from_address(self.hass, mac, connectable=True) or ble_dev
-                client = await establish_connection(BleakClient, fresh_dev, f"xiaomi_mesh_{mac}")
+                sar = ProxySarAssembler()
+
+                def _on_disc(cl) -> None:
+                    def _clear() -> None:
+                        if self._client is cl:
+                            self._client = None
+                            self.active_proxy_mac = ""
+                            self._notify_listeners()
+                    self.hass.loop.call_soon_threadsafe(_clear)
+
+                client = await establish_connection(
+                    BleakClient,
+                    fresh_dev,
+                    f"xiaomi_mesh_{mac}",
+                    disconnected_callback=_on_disc,
+                )
+                connected = True
 
                 def _on_notify(_sender, data: bytearray) -> None:
-                    self.hass.loop.call_soon_threadsafe(self._process_gatt_chunk, bytes(data))
+                    self.hass.loop.call_soon_threadsafe(self._process_gatt_chunk, sar, bytes(data))
 
                 await client.start_notify(GATT_PROXY_DATA_OUT_UUID, _on_notify)
                 mtu = int(getattr(client, "mtu_size", 23) or 23)
-                for chunk in self.mesh.build_proxy_set_filter_blacklist(mtu=mtu):
-                    await client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False)
+                async with self._tx_lock:
+                    for chunk in self.mesh.build_proxy_set_filter_blacklist(mtu=mtu):
+                        await client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False)
                 self._client = client
                 self.active_proxy_mac = mac
+                self._cand_backoff.pop(mac, None)
+                self._schedule_runtime_save()
                 _LOGGER.info("Connected to Xiaomi Mesh GATT Proxy %s (RSSI %d dBm, MTU %d)", mac, rssi, mtu)
                 self._notify_listeners()
                 # Gently query registered devices so HA entities populate real state right away
-                self.hass.async_create_task(self._async_initial_sync())
+                if self._sync_task is not None and not self._sync_task.done():
+                    self._sync_task.cancel()
+                self._sync_task = self.hass.async_create_task(self._async_initial_sync())
             except asyncio.CancelledError:
+                if connected and client is not None:
+                    try:
+                        await client.disconnect()
+                    except Exception:  # noqa: BLE001
+                        pass
                 return
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.debug("Xiaomi Mesh GATT Proxy connect to %s failed: %s", mac, exc)
-                self._client = None
-                await asyncio.sleep(3.0)
+                self._record_cand_failure(mac)
+                if self._client is client:
+                    self._client = None
+                if connected and client is not None:
+                    try:
+                        await client.disconnect()
+                    except Exception:  # noqa: BLE001
+                        pass
+                await asyncio.sleep(2.0)
 
     async def _async_initial_sync(self) -> None:
-        await asyncio.sleep(0.5)
-        for did in list(self.mesh.devices_by_did.keys()):
-            if not self._running or self._client is None:
-                break
-            await self.async_query_device_state(did)
-            await asyncio.sleep(0.15)
+        try:
+            await asyncio.sleep(0.5)
+            for did in list(self.mesh.devices_by_did.keys()):
+                if not self._running or self._client is None:
+                    break
+                dev = self.mesh.devices_by_did.get(did)
+                if dev is None or not dev.saved or dev.pri_address <= 0:
+                    continue
+                await self.async_query_device_state(did)
+                await asyncio.sleep(0.15)
+        except asyncio.CancelledError:
+            return
 
     @callback
-    def _process_gatt_chunk(self, data: bytes) -> None:
+    def _process_gatt_chunk(self, sar: ProxySarAssembler, data: bytes) -> None:
+        assembled = sar.feed(data)
+        if assembled is None:
+            return
+        mtype, payload = assembled
         changed = False
         now = time.monotonic()
-        for evt in self.mesh.ingest_proxy_chunk(data):
+        for evt in self.mesh.ingest_proxy_pdu(mtype, payload):
             kind = str(evt.get("kind") or "")
             src = evt.get("src")
             if self._event_waiters:
@@ -397,10 +657,9 @@ class XiaomiMeshCoordinator:
                         rem.append((w_kind, w_src, fut))
                 self._event_waiters = rem
             if kind == "mesh_beacon":
-                self._persist_seq_if_needed()
+                self._schedule_runtime_save(force=True)
                 continue
-            dev, props, ev_out = self.mesh.resolve_decoded_event(evt, now)
-            if dev is not None and (props or ev_out is not None or not dev.saved):
+            if self._apply_resolved_event(evt, now):
                 changed = True
         if changed:
             self._notify_listeners()
@@ -421,16 +680,29 @@ class XiaomiMeshCoordinator:
         if not pdus or self._client is None or not getattr(self._client, "is_connected", False):
             return False
         async with self._tx_lock:
+            client = self._client
+            if client is None or not getattr(client, "is_connected", False):
+                return False
             try:
-                mtu = int(getattr(self._client, "mtu_size", 23) or 23)
+                mtu = int(getattr(client, "mtu_size", 23) or 23)
                 for net_pdu in pdus:
                     for chunk in sar_encode(PROXY_MSG_NETWORK, net_pdu, mtu=mtu):
-                        await self._client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False)
-                self._persist_seq_if_needed()
+                        await client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False)
+                self._schedule_runtime_save()
                 return True
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.warning("Failed writing Mesh GATT Proxy command: %s", exc)
-                self._client = None
+                if self._client is client:
+                    mac = self.active_proxy_mac
+                    self._client = None
+                    self.active_proxy_mac = ""
+                    if mac:
+                        self._record_cand_failure(mac)
+                    self._notify_listeners()
+                try:
+                    await client.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
                 return False
 
     async def async_set_property(self, did: str, siid: int, piid: int, value: object) -> bool:
@@ -447,14 +719,16 @@ class XiaomiMeshCoordinator:
     async def async_query_device_state(self, did: str) -> bool:
         """Send `GET` queries for a device's primary properties."""
         dev = self.mesh.devices_by_did.get(did)
-        if dev is None or not self.mesh.keys_ready:
+        if dev is None or not self.mesh.keys_ready or dev.pri_address <= 0:
             return False
         if dev.category in ("light", "dimmer"):
             props = [(2, 1), (2, 2)]
         elif dev.category == "cct_light":
             props = [(2, 1), (2, 2), (2, 3)]
+        elif dev.category == "sensor":
+            props = [(2, 1)]
         else:
-            props = [(2 + off, 1) for off in range(max(1, min(16, dev.ele_num)))]
+            props = [(siid, 1) for siid in dev.switch_siids()]
         sent_any = False
         for siid, piid in props:
             pdus = self.mesh.build_get_property_pdus(did, siid, piid, dual_fallback=True)
@@ -485,15 +759,34 @@ class XiaomiMeshCoordinator:
         async with self._prov_lock:
             self._provisioning = True
             try:
-                client = await establish_connection(BleakClient, ble_dev, f"sig_prov_{norm_mac}")
+                q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=32)
+
+                def _on_prov_disc(_cl) -> None:
+                    def _sig() -> None:
+                        try:
+                            q.put_nowait(b"")
+                        except asyncio.QueueFull:
+                            pass
+                    self.hass.loop.call_soon_threadsafe(_sig)
+
+                client = await establish_connection(
+                    BleakClient,
+                    ble_dev,
+                    f"sig_prov_{norm_mac}",
+                    disconnected_callback=_on_prov_disc,
+                )
                 try:
-                    q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=32)
                     asm = make_prov_sar_assembler()
 
                     def _on_prov_notify(_sender, data: bytearray) -> None:
                         assembled = asm.feed(bytes(data))
                         if assembled is not None and assembled[0] == PROXY_MSG_PROV:
-                            self.hass.loop.call_soon_threadsafe(q.put_nowait, assembled[1])
+                            def _put(item: bytes = assembled[1]) -> None:
+                                try:
+                                    q.put_nowait(item)
+                                except asyncio.QueueFull:
+                                    pass
+                            self.hass.loop.call_soon_threadsafe(_put)
 
                     await client.start_notify(GATT_PROV_DATA_OUT_UUID, _on_prov_notify)
                     mtu = int(getattr(client, "mtu_size", 23) or 23)
@@ -504,14 +797,28 @@ class XiaomiMeshCoordinator:
 
                     async def _recv_pdu(tmo: float) -> bytes:
                         try:
-                            return await asyncio.wait_for(q.get(), timeout=tmo)
+                            data = await asyncio.wait_for(q.get(), timeout=tmo)
                         except asyncio.TimeoutError as exc:
                             raise ProvisioningError(f"PB-GATT timeout ({tmo:.0f}s)") from exc
+                        if not data:
+                            raise ProvisioningError("PB-GATT disconnected during provisioning")
+                        return data
+
+                    def _resolve_addr(requested: int, num_elements: int) -> int:
+                        if all(
+                            (requested + off) not in self.mesh.addr_to_dev
+                            and (requested + off) != self.mesh.unicast_address
+                            for off in range(num_elements)
+                        ) and requested + num_elements - 1 <= 0x7FFF:
+                            return requested
+                        return self.mesh.suggest_next_unicast_address(start=requested, ele_num=num_elements)
 
                     prov = PbGattProvisioner(
                         net_key=self.mesh.net_key,
                         iv_index=self.mesh.iv_index,
                         pri_address=pri_address,
+                        flags=0x02 if self.mesh.iv_update_in_progress else 0x00,
+                        resolve_address=_resolve_addr,
                     )
                     res = await prov.run(_write_pdu, _recv_pdu)
                 finally:
@@ -542,6 +849,7 @@ class XiaomiMeshCoordinator:
                 send_pdus=self._send_raw_mesh_pdus,
                 wait_event=self._wait_mesh_event,
             )
+            self._schedule_runtime_save(force=True)
             configured = bool(cfg.get("configured"))
             inferred_cat = str(cfg.get("inferred_category") or category)
             ele_num = int(cfg.get("ele_num") or res.ele_num)

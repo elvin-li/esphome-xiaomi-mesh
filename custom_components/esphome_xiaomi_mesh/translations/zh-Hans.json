@@ -8,13 +8,13 @@
           "net_key": "NetKey（32 位 Hex；留空则生成本地离线密钥）",
           "app_key": "AppKey（32 位 Hex；留空则生成本地离线密钥）",
           "iv_index": "IV Index（默认 0）",
-          "unicast_address": "网关单播地址（默认 1 / 0x0001）",
+          "unicast_address": "网关单播地址（支持 1 或 0x7E88）",
           "import_json": "一键导入 JSON 导出包（可选）"
         }
       }
     },
     "error": {
-      "invalid_keys": "NetKey/AppKey 格式错误或导入 JSON 无法解析。"
+      "invalid_keys": "NetKey/AppKey、单播地址格式错误或导入 JSON 无法解析。"
     }
   },
   "options": {
@@ -26,6 +26,8 @@
           "provision_sig_device": "离线配网标准 SIG Mesh 设备 (0x1827 PB-GATT)",
           "remove_mesh_device": "删除 Mesh 设备",
           "add_mibeacon": "添加 / 更新 MiBeacon (0xFE95) 传感器密钥",
+          "remove_mibeacon": "删除 MiBeacon (0xFE95) 传感器",
+          "rotate_controller_address": "切换独立控制地址（解决 0x0001 防重放冲突）",
           "update_keys": "更新 Mesh 密钥 / 一键导入 JSON"
         }
       },
@@ -37,7 +39,8 @@
           "mac": "设备 BLE MAC 地址（推荐，如 AA:BB:CC:DD:EE:FF）",
           "category": "设备类型",
           "ele_num": "开关路数 / 按键数（如双键开关填 2）",
-          "pri_address": "高级：底层单播地址（可留空自动识别，或填如 0x0010）"
+          "pri_address": "高级：底层单播地址（可留空自动识别，或填如 0x0010）",
+          "proto": "高级：控制协议（推荐 auto 自动识别/双协议）"
         }
       },
       "provision_sig_device": {
@@ -57,12 +60,25 @@
         }
       },
       "add_mibeacon": {
-        "title": "添加 MiBeacon (0xFE95) 传感器",
-        "description": "填写传感器的 BLE MAC 与可选 24/32 位十六进制 BeaconKey/Bindkey（明文传感器可留空）。\n\n附近扫描到的 MiBeacon 传感器：{nearby_mibeacon}",
+        "title": "添加 / 更新 MiBeacon (0xFE95) 传感器",
+        "description": "填写传感器的 BLE MAC 与可选 24/32 位十六进制 BeaconKey/Bindkey（明文传感器或保持原密钥可留空）。\n\n附近扫描到的 MiBeacon 传感器：{nearby_mibeacon}",
         "data": {
           "mac": "传感器 BLE MAC（AA:BB:CC:DD:EE:FF）",
           "device_name": "传感器名称（可选）",
           "beaconkey": "BeaconKey / Bindkey（24 或 32 位 Hex，可选）"
+        }
+      },
+      "remove_mibeacon": {
+        "title": "删除 MiBeacon (0xFE95) 传感器",
+        "data": {
+          "mac": "选择要删除的传感器"
+        }
+      },
+      "rotate_controller_address": {
+        "title": "切换独立控制地址（防重放）",
+        "description": "若从正在运行的小米网关（占用 0x0001）导出密钥，改用高位独立控制地址可避免开关因低 SEQ 重放保护丢弃控制指令。\n\n当前控制地址：{current_addr}\n建议新地址：{suggested_addr}",
+        "data": {
+          "unicast_address": "新的控制端单播地址（如 0x7E88）"
         }
       },
       "update_keys": {
@@ -72,20 +88,21 @@
           "net_key": "NetKey（32 位 Hex，留空保持不变）",
           "app_key": "AppKey（32 位 Hex，留空保持不变）",
           "iv_index": "IV Index",
-          "unicast_address": "网关单播地址",
+          "unicast_address": "网关单播地址（支持 1 或 0x7E88）",
           "import_json": "一键导入 JSON 导出包（可选）"
         }
       }
     },
     "error": {
-      "invalid_device": "设备单播地址无效（需在 0x0001～0x7FFF 内）或未填写设备名称。",
-      "address_conflict": "单播地址与网关（0x0001）或已有设备的连续地址段冲突。",
+      "invalid_device": "设备单播地址无效（需在 0x0001～0x7FFF 内）、MAC 格式错误或未填写设备名称。",
+      "address_conflict": "单播地址与控制端地址或已有设备的连续地址段冲突。",
       "provision_failed": "PB-GATT 离线配网失败：请确认设备支持标准 0x1827 且处于待配网状态并靠近 ESPHome 蓝牙代理。",
       "invalid_mibeacon": "MAC 地址或 BeaconKey 格式错误（密钥需为 24 或 32 位十六进制）。",
-      "invalid_keys": "NetKey/AppKey 格式错误或导入 JSON 无法解析。"
+      "invalid_keys": "NetKey/AppKey、单播地址格式错误或导入 JSON 无法解析。"
     },
     "abort": {
-      "no_devices": "当前没有已保存的 Mesh 设备。"
+      "no_devices": "当前没有已保存的 Mesh 设备。",
+      "no_mibeacon": "当前没有已保存的 MiBeacon 传感器。"
     }
   }
 }

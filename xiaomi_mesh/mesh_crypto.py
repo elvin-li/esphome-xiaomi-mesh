@@ -23,10 +23,13 @@ Vendor Model (`0x038F`) MIoT-Spec encoding/decoding:
 """
 from __future__ import annotations
 
+import collections
+import hmac
 import math
 import os
 import re
 import struct
+import time
 from dataclasses import dataclass, field
 
 GATT_PROV_SERVICE_UUID = "00001827-0000-1000-8000-00805f9b34fb"
@@ -239,16 +242,15 @@ def match_proxy_service_data(
 
 def verify_secure_network_beacon(beacon: bytes, network_id: bytes, beacon_key: bytes) -> dict | None:
     """Verify a 22-byte Secure Network Beacon (`0x01 | flags | net_id[8] | iv_index[4] | auth[8]`)."""
-    if len(beacon) < 22 or beacon[0] != 0x01:
+    if len(beacon) < 22 or beacon[0] != 0x01 or len(beacon_key) != 16:
         return None
-    if beacon[2:10] != network_id:
+    if not hmac.compare_digest(beacon[2:10], network_id):
         return None
     body = beacon[1:14]
     auth = beacon[14:22]
-    if len(beacon_key) == 16:
-        calc = aes_cmac(beacon_key, body)[:8]
-        if calc != auth:
-            return None
+    calc = aes_cmac(beacon_key, body)[:8]
+    if not hmac.compare_digest(calc, auth):
+        return None
     flags = beacon[1]
     iv_index = struct.unpack(">I", beacon[10:14])[0]
     return {
@@ -283,19 +285,26 @@ def sar_encode(msg_type: int, payload: bytes, mtu: int = 23) -> list[bytes]:
 
 
 class ProxySarAssembler:
-    """Reassemble incoming `0x2ADE` GATT Proxy SAR notifications."""
+    """Reassemble incoming `0x2ADE` GATT Proxy SAR notifications (with SIG Mesh 20s SAR timeout)."""
+
+    _SAR_TIMEOUT_S = 20.0
 
     def __init__(self) -> None:
         self._msg_type: int | None = None
         self._buf = bytearray()
+        self._started_at: float = 0.0
 
     def reset(self) -> None:
         self._msg_type = None
         self._buf.clear()
+        self._started_at = 0.0
 
     def feed(self, chunk: bytes) -> tuple[int, bytes] | None:
         if not chunk:
             return None
+        now = time.monotonic()
+        if self._msg_type is not None and self._started_at > 0.0 and (now - self._started_at) > self._SAR_TIMEOUT_S:
+            self.reset()
         sar = (chunk[0] >> 6) & 0x03
         mtype = chunk[0] & 0x3F
         body = chunk[1:]
@@ -305,6 +314,7 @@ class ProxySarAssembler:
         if sar == 0b01:
             self._msg_type = mtype
             self._buf = bytearray(body)
+            self._started_at = now
             return None
         if self._msg_type != mtype:
             self.reset()
@@ -401,8 +411,13 @@ def decrypt_network_pdu(
     if pdu_nid != (nid & 0x7F):
         return None
 
-    # SIG Mesh Profile 3.4.6.3: IVI matches current IV Index or IV Index - 1
-    eff_iv = iv_index if (iv_index & 1) == ivi else max(0, iv_index - 1)
+    # SIG Mesh Profile 3.4.6.3: IVI matches current IV Index or IV Index - 1 (reject IVI=1 at IV=0)
+    if (iv_index & 1) == ivi:
+        eff_iv = iv_index
+    elif iv_index > 0:
+        eff_iv = iv_index - 1
+    else:
+        return None
     iv_b = struct.pack(">I", eff_iv & 0xFFFFFFFF)
     obf6 = pdu[1:7]
     enc_payload = pdu[7:]
@@ -598,6 +613,20 @@ CATEGORY_DEFAULT_RULES: dict[str, list[MeshSpecRule]] = {
 }
 
 
+def _parse_bool(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if s in ("0", "false", "off", "no", ""):
+            return False
+        if s in ("1", "true", "on", "yes"):
+            return True
+    return bool(value)
+
+
 def encode_miot_value(fmt: str, value: object) -> bytes | None:
     """Encode a Python/JSON MIoT-Spec property value to Xiaomi little-endian wire bytes."""
     f = (fmt or "").strip().lower()
@@ -605,14 +634,21 @@ def encode_miot_value(fmt: str, value: object) -> bytes | None:
         if isinstance(value, bool):
             f = "bool"
         elif isinstance(value, int):
-            f = "uint8" if 0 <= value <= 255 else ("uint16" if 0 <= value <= 65535 else "int32")
+            if 0 <= value <= 255:
+                f = "uint8"
+            elif 0 <= value <= 65535:
+                f = "uint16"
+            elif 0 <= value <= 0xFFFFFFFF:
+                f = "uint32"
+            else:
+                f = "int32"
         elif isinstance(value, float):
             f = "float"
         elif isinstance(value, str):
             f = "string"
     try:
         if f == "bool":
-            return b"\x01" if bool(value) else b"\x00"
+            return b"\x01" if _parse_bool(value) else b"\x00"
         if f == "uint8":
             return struct.pack("<B", max(0, min(255, int(value))))  # type: ignore[arg-type]
         if f == "int8":
@@ -753,7 +789,7 @@ def encode_property_set(
     try:
         if notify == "8204":
             op = OP_GEN_ONOFF_SET if ack else OP_GEN_ONOFF_SET_UNACK
-            return op + bytes([1 if bool(value) else 0, t])
+            return op + bytes([1 if _parse_bool(value) else 0, t])
         if notify == "8208":
             op = OP_GEN_LEVEL_SET if ack else OP_GEN_LEVEL_SET_UNACK
             lvl = max(-32768, min(32767, int(value)))  # type: ignore[arg-type]
@@ -762,14 +798,10 @@ def encode_property_set(
             op = OP_LIGHTNESS_SET if ack else OP_LIGHTNESS_SET_UNACK
             u16 = _pct_to_lightness(int(value), fmt)  # type: ignore[arg-type]
             return op + struct.pack("<HB", u16, t)
-        if notify == "8266":
+        if notify in ("8266", "8260"):
             op = OP_CTL_TEMP_SET if ack else OP_CTL_TEMP_SET_UNACK
             kelvin = max(800, min(20000, int(value)))  # type: ignore[arg-type]
             return op + struct.pack("<HhB", kelvin, 0, t)
-        if notify == "8260":
-            op = OP_CTL_SET if ack else OP_CTL_SET_UNACK
-            kelvin = max(800, min(20000, int(value)))  # type: ignore[arg-type]
-            return op + struct.pack("<HHhB", 0xFFFF, kelvin, 0, t)
     except (TypeError, ValueError, struct.error):
         return None
 
@@ -1023,6 +1055,7 @@ class _SegBuffer:
     seg_n: int
     ttl: int = 0
     is_dev_key: bool = False
+    created_at: float = field(default_factory=time.monotonic)
     parts: dict[int, bytes] = field(default_factory=dict)
 
 
@@ -1053,6 +1086,7 @@ class MeshEngine:
         self.beacon_key: bytes = b""
         self.aid: int = 0
         self.iv_index: int = 0
+        self.iv_update_in_progress: bool = False
         self.unicast_address: int = 0x0001
         self.seq: int = 1
         self._tid: int = 1
@@ -1063,13 +1097,25 @@ class MeshEngine:
         self.last_error: str = ""
         self._sar = ProxySarAssembler()
         self._segs: dict[tuple[int, int], _SegBuffer] = {}
-        self._replay: dict[int, tuple[int, int]] = {}  # src -> (iv_index, max_seq)
+        self._net_dedup: collections.OrderedDict[tuple[int, int, int, bytes], None] = collections.OrderedDict()
+        self._replay: collections.OrderedDict[int, tuple[int, int]] = collections.OrderedDict()  # src -> (iv_index, max_seq_auth)
+        self._registered_spans: dict[str, tuple[int, int, str]] = {}  # did -> (pri_address, ele_num, mac)
         self.devices_by_did: dict[str, MeshDevice] = {}
         self.devices_by_mac: dict[str, MeshDevice] = {}
         self.addr_to_dev: dict[int, tuple[MeshDevice, int]] = {}
         self.dev_keys_by_addr: dict[int, bytes] = {}
         self.rules_by_pdid: dict[int, dict[tuple[int, int], MeshSpecRule]] = {}
         self.rules_by_notify: dict[tuple[int, int, str], MeshSpecRule] = {}
+
+    @property
+    def tx_iv_index(self) -> int:
+        """Effective IV Index for outbound TX (SIG Mesh 3.10.5.1: IV-1 while IV Update in Progress)."""
+        if self.iv_update_in_progress and self.iv_index > 0:
+            return self.iv_index - 1
+        return self.iv_index
+
+    def reset_sar(self) -> None:
+        self._sar.reset()
 
     def configure(
         self,
@@ -1097,6 +1143,11 @@ class MeshEngine:
             self.last_error = "unicast_address must be in 0x0001..0x7FFF"
             return False
 
+        new_uni = int(unicast_address) & 0x7FFF
+        new_iv = int(iv_index) & 0xFFFFFFFF
+        new_seq = max(1, int(seq) & 0xFFFFFF)
+        identity_changed = (not self.keys_ready) or (nk != self.net_key) or (new_uni != self.unicast_address)
+
         nid, enc_k, priv_k = k2(nk, b"\x00")
         self.net_key = nk
         self.app_key = ak
@@ -1107,20 +1158,29 @@ class MeshEngine:
         self.identity_key = derive_identity_key(nk)
         self.beacon_key = derive_beacon_key(nk)
         self.aid = k4(ak)
-        self.iv_index = int(iv_index) & 0xFFFFFFFF
-        self.unicast_address = int(unicast_address) & 0x7FFF
-        if seq > self.seq:
-            self.seq = int(seq) & 0xFFFFFF
+        self.iv_index = new_iv
+        self.iv_update_in_progress = False
+        self.unicast_address = new_uni
+        if identity_changed or new_seq > self.seq:
+            self.seq = new_seq
         self._replay.clear()
+        self._net_dedup.clear()
+        self._segs.clear()
+        self._sar.reset()
         self.keys_ready = True
         self.last_error = ""
         return True
 
-    def next_seq(self) -> int:
+    def next_seq(self, count: int = 1) -> int:
+        """Reserve `count` contiguous 24-bit SEQ numbers without wrapping across 0xFFFFFF on the same IV."""
+        n = max(1, int(count))
         val = self.seq & 0xFFFFFF
-        self.seq = (val + 1) & 0xFFFFFF
-        if self.seq == 0:
-            self.seq = 1
+        if val == 0:
+            val = 1
+        if val + n > 0xFFFFFF:
+            # SIG Mesh forbids reusing SEQ on the same IV Index; cap at 0xFFFFFF - n until IV Update
+            val = max(1, 0xFFFFFF - n)
+        self.seq = min(0xFFFFFF, val + n)
         return val
 
     def next_tid(self) -> int:
@@ -1150,23 +1210,34 @@ class MeshEngine:
             cand += 1
         return 0x0010
 
+    def _unlink_device_indexes(self, dev: MeshDevice, span: tuple[int, int, str] | None) -> None:
+        old_pri, old_ele, old_mac = span if span is not None else (dev.pri_address, dev.ele_num, dev.mac.upper())
+        if 1 <= old_pri <= 0x7FFF:
+            for off in range(max(1, min(16, old_ele))):
+                addr = old_pri + off
+                occ = self.addr_to_dev.get(addr)
+                if occ is not None and occ[0] is dev:
+                    self.addr_to_dev.pop(addr, None)
+            if not any(d is not dev and d.pri_address == old_pri for d in self.devices_by_did.values()):
+                self.dev_keys_by_addr.pop(old_pri, None)
+        if old_mac and self.devices_by_mac.get(old_mac) is dev:
+            self.devices_by_mac.pop(old_mac, None)
+
     def register_device(self, dev: MeshDevice) -> MeshDevice:
-        """Register or update a Mesh device in all lookup tables."""
+        """Register or update a Mesh device in all lookup tables (safe across in-place address shifts)."""
         prev = self.devices_by_did.get(dev.did)
+        prev_span = self._registered_spans.pop(dev.did, None)
         if prev is not None:
-            for off in range(prev.ele_num):
-                self.addr_to_dev.pop(prev.pri_address + off, None)
-            self.dev_keys_by_addr.pop(prev.pri_address, None)
-            if prev.mac:
-                self.devices_by_mac.pop(prev.mac.upper(), None)
+            self._unlink_device_indexes(prev, prev_span)
         dev.mac = dev.mac.strip().upper()
         self.devices_by_did[dev.did] = dev
         if dev.mac and _MAC_RE.fullmatch(dev.mac):
             existing_mac = self.devices_by_mac.get(dev.mac)
             if existing_mac is None or existing_mac.did == dev.did or dev.saved or not existing_mac.saved:
                 self.devices_by_mac[dev.mac] = dev
+        eff_ele = max(1, min(16, dev.ele_num))
         if 1 <= dev.pri_address <= 0x7FFF:
-            for off in range(max(1, min(16, dev.ele_num))):
+            for off in range(eff_ele):
                 addr = dev.pri_address + off
                 if addr <= 0x7FFF:
                     self.addr_to_dev[addr] = (dev, off)
@@ -1175,17 +1246,15 @@ class MeshEngine:
                     self.set_device_key(dev.pri_address, dev.dev_key)
                 except ValueError:
                     pass
+        self._registered_spans[dev.did] = (dev.pri_address, eff_ele, dev.mac)
         return dev
 
     def remove_device(self, did: str) -> bool:
         old = self.devices_by_did.pop(did, None)
+        span = self._registered_spans.pop(did, None)
         if old is None:
             return False
-        if old.mac:
-            self.devices_by_mac.pop(old.mac, None)
-        self.dev_keys_by_addr.pop(old.pri_address, None)
-        for off in range(old.ele_num):
-            self.addr_to_dev.pop(old.pri_address + off, None)
+        self._unlink_device_indexes(old, span)
         return True
 
     def add_rule(self, pdid: int, rule: MeshSpecRule) -> None:
@@ -1245,7 +1314,7 @@ class MeshEngine:
             nid=self.nid,
             enc_key=self.enc_key,
             priv_key=self.priv_key,
-            iv_index=self.iv_index,
+            iv_index=self.tx_iv_index,
             ctl=True,
             ttl=0,
             seq=self.next_seq(),
@@ -1274,7 +1343,7 @@ class MeshEngine:
             nid=self.nid,
             enc_key=self.enc_key,
             priv_key=self.priv_key,
-            iv_index=self.iv_index,
+            iv_index=self.tx_iv_index,
             ctl=True,
             ttl=ttl,
             seq=self.next_seq(),
@@ -1300,10 +1369,15 @@ class MeshEngine:
         key_bytes = (dev_key or self.dev_keys_by_addr.get(dst, b"")) if is_dev_key else self.app_key
         if len(key_bytes) != 16:
             return []
-        seq0 = self.next_seq()
+        tx_iv = self.tx_iv_index
+        est_len = len(access_payload) + 4
+        seg_count = 1 if est_len <= 15 else (est_len + 11) // 12
+        if seg_count > 32:
+            return []
+        seq0 = self.next_seq(seg_count)
         enc_access = encrypt_access_payload(
             app_key=key_bytes,
-            iv_index=self.iv_index,
+            iv_index=tx_iv,
             seq=seq0,
             src=self.unicast_address,
             dst=dst,
@@ -1318,7 +1392,7 @@ class MeshEngine:
                 nid=self.nid,
                 enc_key=self.enc_key,
                 priv_key=self.priv_key,
-                iv_index=self.iv_index,
+                iv_index=tx_iv,
                 ctl=False,
                 ttl=ttl,
                 seq=seq0,
@@ -1336,14 +1410,14 @@ class MeshEngine:
         seq_zero = seq0 & 0x1FFF
         pdus: list[bytes] = []
         for seg_o, seg_body in enumerate(segs):
-            seg_seq = seq0 if seg_o == 0 else self.next_seq()
+            seg_seq = (seq0 + seg_o) & 0xFFFFFF
             hdr24 = (0 << 23) | (seq_zero << 10) | ((seg_o & 0x1F) << 5) | (seg_n & 0x1F)
             lt_pdu = bytes([0x80 | akf_aid]) + _pack_u24(hdr24) + seg_body
             net_pdu = encrypt_network_pdu(
                 nid=self.nid,
                 enc_key=self.enc_key,
                 priv_key=self.priv_key,
-                iv_index=self.iv_index,
+                iv_index=tx_iv,
                 ctl=False,
                 ttl=ttl,
                 seq=seg_seq,
@@ -1426,6 +1500,13 @@ class MeshEngine:
                     sig_access = encode_property_set(sig_rule, siid, piid, value, self.next_tid(), ack=ack)
                     if sig_access:
                         pdus.extend(self.build_network_pdus_for_access(sig_dst, sig_access, ttl=ttl))
+            else:
+                for cr in CATEGORY_DEFAULT_RULES.get(dev.category, ()):
+                    if cr.siid == siid and cr.piid == piid and cr.notify.upper() != "C5":
+                        sig_access = encode_property_set(cr, siid, piid, value, self.next_tid(), ack=ack)
+                        if sig_access:
+                            pdus.extend(self.build_network_pdus_for_access(dev.pri_address + cr.index, sig_access, ttl=ttl))
+                        break
         return pdus
 
     def build_get_property_pdus(
@@ -1459,18 +1540,46 @@ class MeshEngine:
                 owner = self.addr_to_dev.get(sig_dst)
                 if sig_dst <= 0x7FFF and (owner is None or owner[0].did == dev.did):
                     pdus.extend(self.build_network_pdus_for_access(sig_dst, OP_GEN_ONOFF_GET, ttl=ttl))
+            else:
+                for cr in CATEGORY_DEFAULT_RULES.get(dev.category, ()):
+                    if cr.siid == siid and cr.piid == piid and cr.notify.upper() != "C5":
+                        pdus.extend(
+                            self.build_network_pdus_for_access(
+                                dev.pri_address + cr.index,
+                                encode_property_get(cr, siid, piid),
+                                ttl=ttl,
+                            )
+                        )
+                        break
         return pdus
 
-    def _check_replay(self, src: int, iv_index: int, seq: int) -> bool:
-        """Return True if packet is fresh (not a duplicate across multiple ESP32 proxies)."""
+    def _check_net_dedup(self, src: int, iv_index: int, seq: int, transport_pdu: bytes) -> bool:
+        """Short LRU exact-duplicate filter across multiple ESP32 proxies (immune to tampered PDU poisoning)."""
+        k = (iv_index, seq, src, transport_pdu)
+        if k in self._net_dedup:
+            return False
+        self._net_dedup[k] = None
+        if len(self._net_dedup) > _MAX_REPLAY_CACHE:
+            self._net_dedup.popitem(last=False)
+        return True
+
+    def _check_replay(self, src: int, iv_index: int, seq_auth: int) -> bool:
+        """Upper Transport RPL check with LRU eviction (called after MIC verification)."""
         prev = self._replay.get(src)
-        cur = (iv_index, seq)
+        cur = (iv_index, seq_auth)
         if prev is not None and cur <= prev:
             return False
-        if len(self._replay) >= _MAX_REPLAY_CACHE:
-            self._replay.clear()
         self._replay[src] = cur
+        self._replay.move_to_end(src)
+        if len(self._replay) > _MAX_REPLAY_CACHE:
+            self._replay.popitem(last=False)
         return True
+
+    def _prune_stale_segments(self, now: float) -> None:
+        # SIG Mesh 3.5.3.3 Incomplete Timer >= 10s
+        expired = [k for k, b in self._segs.items() if (now - b.created_at) > 15.0]
+        for k in expired:
+            self._segs.pop(k, None)
 
     def _process_network_pdu(self, payload: bytes, *, source_bearer: str) -> list[dict]:
         dec = decrypt_network_pdu(
@@ -1488,7 +1597,7 @@ class MeshEngine:
             return []
         if dec.src == self.unicast_address:
             return []
-        if not self._check_replay(dec.src, dec.iv_index, dec.seq):
+        if not self._check_net_dedup(dec.src, dec.iv_index, dec.seq, dec.transport_pdu):
             return []
 
         lt0 = dec.transport_pdu[0]
@@ -1510,6 +1619,9 @@ class MeshEngine:
             upper_key = dkey
 
         if not seg:
+            prev_rpl = self._replay.get(dec.src)
+            if prev_rpl is not None and (dec.iv_index, dec.seq) <= prev_rpl:
+                return []
             access = decrypt_access_payload(
                 app_key=upper_key,
                 iv_index=dec.iv_index,
@@ -1521,6 +1633,8 @@ class MeshEngine:
                 is_dev_key=is_dev_key,
             )
             if access is None:
+                return []
+            if not self._check_replay(dec.src, dec.iv_index, dec.seq):
                 return []
             decoded = decode_access_message(dec.src, dec.dst, access)
             if decoded is not None:
@@ -1538,14 +1652,22 @@ class MeshEngine:
         seg_n = hdr24 & 0x1F
         if seg_o > seg_n:
             return []
+        now = time.monotonic()
+        self._prune_stale_segments(now)
         key = (dec.src, seq_zero)
         buf = self._segs.get(key)
         if buf is None:
-            if len(self._segs) >= _MAX_SEG_SESSIONS:
-                self._segs.clear()
             seq_auth = (dec.seq & ~0x1FFF) | seq_zero
             if seq_auth > dec.seq:
-                seq_auth = max(0, seq_auth - 0x2000)
+                seq_auth -= 0x2000
+                if seq_auth < 0:
+                    return []
+            prev_rpl = self._replay.get(dec.src)
+            if prev_rpl is not None and (dec.iv_index, seq_auth) <= prev_rpl:
+                return []
+            if len(self._segs) >= _MAX_SEG_SESSIONS:
+                oldest_k = min(self._segs.items(), key=lambda kv: kv[1].created_at)[0]
+                self._segs.pop(oldest_k, None)
             buf = _SegBuffer(
                 src=dec.src,
                 dst=dec.dst,
@@ -1556,10 +1678,22 @@ class MeshEngine:
                 seg_n=seg_n,
                 ttl=dec.ttl,
                 is_dev_key=is_dev_key,
+                created_at=now,
             )
             self._segs[key] = buf
+        else:
+            if (
+                buf.iv_index != dec.iv_index
+                or buf.dst != dec.dst
+                or buf.seg_n != seg_n
+                or buf.szmic != szmic
+                or buf.aid != aid
+                or buf.is_dev_key != is_dev_key
+                or seg_o > buf.seg_n
+            ):
+                return []
         buf.parts[seg_o] = dec.transport_pdu[4:]
-        if len(buf.parts) < buf.seg_n + 1:
+        if len(buf.parts) < buf.seg_n + 1 or not all(i in buf.parts for i in range(buf.seg_n + 1)):
             return []
         self._segs.pop(key, None)
         full_enc = b"".join(buf.parts[i] for i in range(buf.seg_n + 1))
@@ -1578,6 +1712,8 @@ class MeshEngine:
         )
         if access is None:
             return []
+        if not self._check_replay(buf.src, buf.iv_index, buf.seq_auth):
+            return []
         decoded = decode_access_message(buf.src, buf.dst, access)
         if decoded is not None:
             decoded["bearer"] = source_bearer
@@ -1593,28 +1729,40 @@ class MeshEngine:
         return self._process_network_pdu(net_pdu, source_bearer="adv_0x2a")
 
     def ingest_adv_beacon(self, beacon: bytes) -> dict | None:
-        """Process a passive `AD Type 0x2B` Secure Network Beacon to track IV Index."""
+        """Process a passive `AD Type 0x2B` Secure Network Beacon to track IV Index & IV Update state."""
         if not self.keys_ready:
             return None
         info = verify_secure_network_beacon(beacon, self.network_id, self.beacon_key)
-        if info is not None and info["iv_index"] >= self.iv_index:
-            self.iv_index = info["iv_index"]
+        if info is None:
+            return None
+        new_iv = int(info["iv_index"])
+        iv_upd = bool(info["iv_update"])
+        # SIG Mesh 3.10.5.1: ignore beacons behind current IV or >42 steps ahead (IV Recovery bound)
+        if new_iv < self.iv_index or new_iv > self.iv_index + 42:
+            return info
+        if new_iv > self.iv_index:
+            self.iv_index = new_iv
+            self.iv_update_in_progress = iv_upd
+            if not iv_upd:
+                self.seq = 1
+        elif self.iv_update_in_progress and not iv_upd:
+            # Transition IV Update in Progress -> Normal Operation resets SEQ on new IV Index
+            self.iv_update_in_progress = False
+            self.seq = 1
+        elif iv_upd:
+            self.iv_update_in_progress = True
         return info
 
-    def ingest_proxy_chunk(self, chunk: bytes) -> list[dict]:
-        """Process one incoming `0x2ADE` GATT Proxy notification chunk."""
-        if not self.keys_ready:
+    def ingest_proxy_pdu(self, mtype: int, payload: bytes) -> list[dict]:
+        """Process one complete reassembled GATT Proxy PDU `(mtype, payload)`."""
+        if not self.keys_ready or not payload:
             return []
-        assembled = self._sar.feed(chunk)
-        if assembled is None:
-            return []
-        mtype, payload = assembled
         self.rx_pdus += 1
 
         if mtype == PROXY_MSG_BEACON:
             info = self.ingest_adv_beacon(payload)
             if info is not None:
-                return [{"kind": "mesh_beacon", "iv_index": self.iv_index}]
+                return [{"kind": "mesh_beacon", "iv_index": self.iv_index, "iv_update": self.iv_update_in_progress}]
             return []
 
         if mtype == PROXY_MSG_CONFIG:
@@ -1639,6 +1787,16 @@ class MeshEngine:
         if mtype != PROXY_MSG_NETWORK:
             return []
         return self._process_network_pdu(payload, source_bearer="gatt_proxy")
+
+    def ingest_proxy_chunk(self, chunk: bytes) -> list[dict]:
+        """Process one incoming `0x2ADE` GATT Proxy notification chunk via default SAR assembler."""
+        if not self.keys_ready:
+            return []
+        assembled = self._sar.feed(chunk)
+        if assembled is None:
+            return []
+        mtype, payload = assembled
+        return self.ingest_proxy_pdu(mtype, payload)
 
     def resolve_decoded_event(self, evt: dict, now: float) -> tuple[MeshDevice | None, list[dict], dict | None]:
         """Translate a decoded Mesh Access event into `(device, property_updates, event_dict)`."""
@@ -1688,22 +1846,30 @@ class MeshEngine:
                         if occ is not None and occ[0].did != mac_dev.did and not occ[0].saved:
                             self.remove_device(occ[0].did)
                     shift = cur_lo - new_lo
-                    if shift > 0 and mac_dev.learned_rules:
-                        shifted_rules: dict[tuple[int, int], MeshSpecRule] = {}
-                        for (rs, rp), rr in mac_dev.learned_rules.items():
-                            if rr.notify.upper() != "C5":
-                                ns = rs + shift
-                                shifted_rules[(ns, rp)] = MeshSpecRule(
-                                    siid=ns,
-                                    piid=rp,
-                                    fmt=rr.fmt,
-                                    index=rr.index + shift,
-                                    notify=rr.notify,
-                                    name=rr.name,
-                                )
-                            else:
-                                shifted_rules[(rs, rp)] = rr
-                        mac_dev.learned_rules = shifted_rules
+                    if shift > 0:
+                        if mac_dev.learned_rules:
+                            c5_rules = {k: rr for k, rr in mac_dev.learned_rules.items() if rr.notify.upper() == "C5"}
+                            shifted_rules: dict[tuple[int, int], MeshSpecRule] = dict(c5_rules)
+                            shifted_sig_keys: dict[tuple[int, int], tuple[int, int]] = {}
+                            for (rs, rp), rr in mac_dev.learned_rules.items():
+                                if rr.notify.upper() != "C5":
+                                    ns = rs + shift
+                                    if (ns, rp) not in c5_rules:
+                                        shifted_rules[(ns, rp)] = MeshSpecRule(
+                                            siid=ns,
+                                            piid=rp,
+                                            fmt=rr.fmt,
+                                            index=rr.index + shift,
+                                            notify=rr.notify,
+                                            name=rr.name,
+                                        )
+                                        shifted_sig_keys[(rs, rp)] = (ns, rp)
+                            mac_dev.learned_rules = shifted_rules
+                            if shifted_sig_keys and mac_dev.last_values:
+                                new_vals: dict[tuple[int, int], object] = {}
+                                for vk, vv in mac_dev.last_values.items():
+                                    new_vals[shifted_sig_keys.get(vk, vk)] = vv
+                                mac_dev.last_values = new_vals
                     mac_dev.pri_address = new_lo
                     mac_dev.ele_num = max(mac_dev.ele_num, new_ele)
                     mac_dev.last_seen = now
@@ -1751,7 +1917,7 @@ class MeshEngine:
             siid = evt.get("siid")
             piid = evt.get("piid")
             raw = bytes.fromhex(str(evt.get("data_hex") or ""))
-            if isinstance(siid, int) and isinstance(piid, int):
+            if isinstance(siid, int) and isinstance(piid, int) and raw:
                 # Only mark device-wide learned_proto='miot' on primary switch/light/sensor properties;
                 # never let an auxiliary MIoT property (e.g. LED/mode) poison a SIG multi-gang switch!
                 if (piid == 1 and 2 <= siid <= 9 and dev.learned_proto != "sig") or (
@@ -1759,13 +1925,17 @@ class MeshEngine:
                 ):
                     dev.learned_proto = "miot"
                 known_rule = self.rules_by_pdid.get(dev.pdid, {}).get((siid, piid))
+                prev_learned = dev.learned_rules.get((siid, piid))
+                inferred_fmt = ""
                 if known_rule is None:
                     if len(raw) == 1:
                         inferred_fmt = "bool" if (piid == 1 and raw[0] in (0, 1)) else "uint8"
                     elif len(raw) == 2:
                         inferred_fmt = "uint16"
                     elif len(raw) == 4:
-                        if piid == 1 and raw[0] in (0, 1) and raw[1:] == b"\x00\x00\x00":
+                        if prev_learned is not None and prev_learned.fmt == "float" and raw == b"\x00\x00\x00\x00":
+                            inferred_fmt = "float"
+                        elif piid == 1 and raw[0] in (0, 1) and raw[1:] == b"\x00\x00\x00":
                             inferred_fmt = "bool"
                         elif _looks_like_ieee_float(raw):
                             inferred_fmt = "float"
@@ -1780,10 +1950,10 @@ class MeshEngine:
                         index=elem_idx,
                         notify="C5",
                     )
-                if not dev.saved and dev.category == "switch" and piid == 1 and 2 <= siid <= 9:
+                if not dev.saved and dev.category == "switch" and piid == 1 and inferred_fmt == "bool" and 2 <= siid <= 9:
                     dev.ele_num = max(dev.ele_num, siid - 1)
-                rule = self.get_rule(dev, siid, piid)
-                val = decode_miot_value(rule.fmt if rule else "", raw)
+                decode_fmt = known_rule.fmt if known_rule is not None else inferred_fmt
+                val = decode_miot_value(decode_fmt, raw)
                 if val is not None:
                     dev.last_values[(siid, piid)] = val
                     props.append({"did": dev.did, "siid": siid, "piid": piid, "value": val, "src": src})

@@ -16,9 +16,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      - name: Install dependencies & package
+        run: |
+          pip install -r requirements.txt
+          pip install --no-deps .
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
       - name: Verify Python bytecode compilation
         run: python -m compileall -q xiaomi_mesh custom_components tests
+      - name: Validate HACS JSON & Web UI JavaScript syntax
+        run: |
+          python -c 'import glob, json; [json.load(open(p)) for p in glob.glob("custom_components/**/*.json", recursive=True) + ["hacs.json"]]'
+          python -c 'import re; s=open("xiaomi_mesh/web_ui.py").read(); open("/tmp/web_ui_check.js","w").write(re.search(r"<script>(.*?)</script>", s, re.S).group(1))'
+          node --check /tmp/web_ui_check.js

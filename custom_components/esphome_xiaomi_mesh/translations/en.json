@@ -8,13 +8,13 @@
           "net_key": "NetKey (32 hex chars; leave blank for local offline keys)",
           "app_key": "AppKey (32 hex chars; leave blank for local offline keys)",
           "iv_index": "IV Index (default 0)",
-          "unicast_address": "Gateway Unicast Address (default 1 / 0x0001)",
+          "unicast_address": "Gateway Unicast Address (e.g. 1 or 0x7E88)",
           "import_json": "One-Click Import JSON Bundle (optional)"
         }
       }
     },
     "error": {
-      "invalid_keys": "Invalid NetKey/AppKey or malformed JSON bundle."
+      "invalid_keys": "Invalid NetKey/AppKey, unicast address, or malformed JSON bundle."
     }
   },
   "options": {
@@ -26,6 +26,8 @@
           "provision_sig_device": "Offline Provision Standard SIG Mesh Device (0x1827 PB-GATT)",
           "remove_mesh_device": "Remove Mesh Device",
           "add_mibeacon": "Add / Update MiBeacon (0xFE95) Sensor & Bindkey",
+          "remove_mibeacon": "Remove MiBeacon (0xFE95) Sensor",
+          "rotate_controller_address": "Rotate Controller Unicast Address (Anti-Replay)",
           "update_keys": "Update Mesh Keys / Import JSON Bundle"
         }
       },
@@ -37,7 +39,8 @@
           "mac": "Device BLE MAC Address (recommended, e.g. AA:BB:CC:DD:EE:FF)",
           "category": "Device Category",
           "ele_num": "Switch Channels / Element Count (e.g. 2 for 2-gang)",
-          "pri_address": "Advanced: Primary Unicast Address (optional, e.g. 0x0010)"
+          "pri_address": "Advanced: Primary Unicast Address (optional, e.g. 0x0010)",
+          "proto": "Advanced: Control Protocol (auto recommended)"
         }
       },
       "provision_sig_device": {
@@ -57,12 +60,25 @@
         }
       },
       "add_mibeacon": {
-        "title": "Add MiBeacon (0xFE95) Sensor",
-        "description": "Enter the BLE MAC and optional 24/32-hex BeaconKey/Bindkey (leave blank for unencrypted sensors).\n\nNearby MiBeacon sensors: {nearby_mibeacon}",
+        "title": "Add / Update MiBeacon (0xFE95) Sensor",
+        "description": "Enter the BLE MAC and optional 24/32-hex BeaconKey/Bindkey (leave blank for unencrypted sensors or to keep existing key).\n\nNearby MiBeacon sensors: {nearby_mibeacon}",
         "data": {
           "mac": "Sensor BLE MAC (AA:BB:CC:DD:EE:FF)",
           "device_name": "Sensor Name (optional)",
           "beaconkey": "BeaconKey / Bindkey (24 or 32 hex chars, optional)"
+        }
+      },
+      "remove_mibeacon": {
+        "title": "Remove MiBeacon (0xFE95) Sensor",
+        "data": {
+          "mac": "Select Sensor to Remove"
+        }
+      },
+      "rotate_controller_address": {
+        "title": "Rotate Controller Unicast Address (Anti-Replay)",
+        "description": "Switch the controller unicast address to an unused high address so commands are never dropped as replays when sharing keys with an active Xiaomi gateway (0x0001).\n\nCurrent address: {current_addr}\nSuggested address: {suggested_addr}",
+        "data": {
+          "unicast_address": "New Controller Unicast Address (e.g. 0x7E88)"
         }
       },
       "update_keys": {
@@ -72,20 +88,21 @@
           "net_key": "NetKey (32 hex chars, optional)",
           "app_key": "AppKey (32 hex chars, optional)",
           "iv_index": "IV Index",
-          "unicast_address": "Gateway Unicast Address",
+          "unicast_address": "Gateway Unicast Address (e.g. 1 or 0x7E88)",
           "import_json": "Import JSON Bundle (optional)"
         }
       }
     },
     "error": {
-      "invalid_device": "Invalid unicast address (must be 0x0001–0x7FFF) or missing device name.",
-      "address_conflict": "Unicast address conflicts with the gateway (0x0001) or an existing device's element range.",
+      "invalid_device": "Invalid unicast address (must be 0x0001–0x7FFF), invalid MAC, or missing device name.",
+      "address_conflict": "Unicast address conflicts with the controller address or an existing device's element range.",
       "provision_failed": "PB-GATT provisioning failed. Ensure the device is in standard 0x1827 unprovisioned mode and in range of an ESPHome Bluetooth Proxy.",
       "invalid_mibeacon": "Invalid MAC address or BeaconKey (must be 24 or 32 hex chars).",
-      "invalid_keys": "Invalid NetKey/AppKey or malformed JSON bundle."
+      "invalid_keys": "Invalid NetKey/AppKey, unicast address, or malformed JSON bundle."
     },
     "abort": {
-      "no_devices": "No Mesh devices are currently saved."
+      "no_devices": "No Mesh devices are currently saved.",
+      "no_mibeacon": "No MiBeacon sensors are currently saved."
     }
   }
 }

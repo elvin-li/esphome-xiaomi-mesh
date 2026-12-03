@@ -5,9 +5,12 @@ from typing import Any
 
 from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.const import STATE_OFF, STATE_ON
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import RestoreEntity
 
 from ._mesh_crypto import MeshDevice
 from .const import DOMAIN
@@ -20,16 +23,29 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     coordinator: XiaomiMeshCoordinator = hass.data[DOMAIN][entry.entry_id]
-    entities: list[XiaomiMeshSwitch] = []
-    for dev in coordinator.mesh.devices_by_did.values():
-        if dev.category in ("switch", "plug"):
+    created: set[tuple[str, int]] = set()
+
+    @callback
+    def _discover_switches() -> None:
+        new_entities: list[XiaomiMeshSwitch] = []
+        for dev in list(coordinator.mesh.devices_by_did.values()):
+            if not dev.saved or dev.category not in ("switch", "plug"):
+                continue
             channels = dev.switch_siids()
             for idx, siid in enumerate(channels):
-                entities.append(XiaomiMeshSwitch(coordinator, dev, idx, siid, len(channels)))
-    async_add_entities(entities)
+                key = (dev.did, siid)
+                if key in created:
+                    continue
+                created.add(key)
+                new_entities.append(XiaomiMeshSwitch(coordinator, dev, idx, siid, len(channels)))
+        if new_entities:
+            async_add_entities(new_entities)
+
+    _discover_switches()
+    entry.async_on_unload(coordinator.async_add_listener(_discover_switches))
 
 
-class XiaomiMeshSwitch(SwitchEntity):
+class XiaomiMeshSwitch(RestoreEntity, SwitchEntity):
     """Single channel of a Xiaomi BLE Mesh switch or smart plug."""
 
     _attr_should_poll = False
@@ -65,10 +81,18 @@ class XiaomiMeshSwitch(SwitchEntity):
         return bool(dev.last_values[(self._siid, 1)])
 
     async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        dev = self._coordinator.mesh.devices_by_did.get(self._did)
+        if dev is not None and (self._siid, 1) not in dev.last_values:
+            last = await self.async_get_last_state()
+            if last is not None and last.state in (STATE_ON, STATE_OFF):
+                dev.last_values[(self._siid, 1)] = last.state == STATE_ON
         self.async_on_remove(self._coordinator.async_add_listener(self.async_write_ha_state))
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self._coordinator.async_set_property(self._did, self._siid, 1, True)
+        if not await self._coordinator.async_set_property(self._did, self._siid, 1, True):
+            raise HomeAssistantError(f"Failed to turn on {self._attr_name}: no active Mesh GATT Proxy connection")
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self._coordinator.async_set_property(self._did, self._siid, 1, False)
+        if not await self._coordinator.async_set_property(self._did, self._siid, 1, False):
+            raise HomeAssistantError(f"Failed to turn off {self._attr_name}: no active Mesh GATT Proxy connection")

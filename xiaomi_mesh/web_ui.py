@@ -14,13 +14,15 @@ dark-mode dashboard (zero external CDN resources) and JSON APIs to:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import logging
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
+from urllib.parse import urlparse
 
-from .key_store import parse_address
+from .key_store import normalize_mac, parse_address
 
 if TYPE_CHECKING:
     from .app import BridgeApp
@@ -126,7 +128,7 @@ dialog h1{margin:0;font-size:16px}
 </head>
 <body>
 <header>
-  <h1>ESPHome Xiaomi Mesh Bridge <span class="pill" id="ver">v0.3.2</span></h1>
+  <h1>ESPHome Xiaomi Mesh Bridge <span class="pill" id="ver">v0.4.0</span></h1>
   <div class="btn-group">
     <span class="pill" id="gattBadge">GATT Proxy: --</span>
     <span class="pill" id="mqttBadge">MQTT: --</span>
@@ -135,6 +137,10 @@ dialog h1{margin:0;font-size:16px}
 </header>
 
 <main>
+  <section class="card wide" id="connCard" hidden>
+    <div class="banner err" id="connBanner" role="alert">与后端服务通信失败，正在重试...</div>
+  </section>
+
   <section class="card wide" id="diagCard" hidden>
     <div class="diag-list" id="diagList" role="status" aria-live="polite"></div>
   </section>
@@ -360,6 +366,7 @@ dialog h1{margin:0;font-size:16px}
             <option value="plug">插座 (plug)</option>
             <option value="dimmer">调光器 (dimmer)</option>
             <option value="sensor">传感器 / 人在传感器 (sensor)</option>
+            <option value="curtain">窗帘 (curtain)</option>
           </select>
         </div>
       </div>
@@ -455,6 +462,10 @@ dialog h1{margin:0;font-size:16px}
         <input id="mEn" name="enabled" type="checkbox">
         <label for="mEn">启用 Home Assistant MQTT 自动发现</label>
       </div>
+      <div class="check-line">
+        <input id="mTls" name="tls" type="checkbox">
+        <label for="mTls">启用 TLS 加密连接（常见端口 8883）</label>
+      </div>
       <button type="submit" class="primary">保存并重连</button>
       <div class="msg" id="mqttMsg" role="status" aria-live="polite"></div>
     </form>
@@ -492,6 +503,7 @@ dialog h1{margin:0;font-size:16px}
   <div class="log" id="learnHitsLog" style="max-height:130px">正在监听 ESPHome 蓝牙代理上报...</div>
   <form id="learnSaveForm" aria-labelledby="learnDialogTitle" novalidate>
     <input type="hidden" id="learnAddr" value="">
+    <input type="hidden" id="learnTargetDid" value="">
     <div class="row">
       <div class="field">
         <label for="learnName">给设备起个名字 *</label>
@@ -510,7 +522,9 @@ dialog h1{margin:0;font-size:16px}
           <option value="light">调光灯 (light)</option>
           <option value="cct_light">色温吸顶灯 (cct_light)</option>
           <option value="plug">插座 (plug)</option>
+          <option value="dimmer">调光器 (dimmer)</option>
           <option value="sensor">传感器 / 人在传感器 (sensor)</option>
+          <option value="curtain">窗帘 (curtain)</option>
         </select>
       </div>
       <div class="field">
@@ -555,7 +569,9 @@ dialog h1{margin:0;font-size:16px}
           <option value="light">调光灯 (light)</option>
           <option value="cct_light">色温吸顶灯 (cct_light)</option>
           <option value="plug">插座 (plug)</option>
+          <option value="dimmer">调光器 (dimmer)</option>
           <option value="sensor">传感器 / 人在传感器 (sensor)</option>
+          <option value="curtain">窗帘 (curtain)</option>
         </select>
       </div>
     </div>
@@ -569,13 +585,47 @@ dialog h1{margin:0;font-size:16px}
 </dialog>
 
 <script>
-const state = { status: null, nextAddrHex: '0x0010', devicesByDid: {} };
+const state = {
+  status: null,
+  nextAddrHex: '0x0010',
+  devicesByDid: {},
+  refreshInFlight: false,
+  dirty: { meshKeys: false, mqtt: false },
+  lastHtml: {},
+  provRunning: false,
+};
+
+function apiUrl(p){
+  const clean = String(p || '').replace(/^\/+/, '');
+  const hrefNoQuery = window.location.href.split(/[?#]/)[0];
+  const base = window.location.pathname.endsWith('.html')
+    ? hrefNoQuery
+    : (hrefNoQuery.endsWith('/') ? hrefNoQuery : (hrefNoQuery + '/'));
+  return new URL(clean, base).toString();
+}
 
 async function api(url, opts={}){
-  const r = await fetch(url, {headers:{'Content-Type':'application/json'}, ...opts});
-  const j = await r.json();
-  if(!r.ok) throw new Error(j.error || ('HTTP '+r.status));
+  const r = await fetch(apiUrl(url), {
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts,
+  });
+  const text = await r.text();
+  let j = null;
+  try{
+    j = text ? JSON.parse(text) : {};
+  }catch(_err){
+    throw new Error(`HTTP ${r.status}: ${text.slice(0, 120) || r.statusText || '非 JSON 响应'}`);
+  }
+  if(!r.ok) throw new Error((j && j.error) || ('HTTP ' + r.status));
   return j;
+}
+
+function setHtmlIfChanged(id, html){
+  if(state.lastHtml[id] === html) return;
+  const el = document.getElementById(id);
+  if(!el) return;
+  el.innerHTML = html;
+  state.lastHtml[id] = html;
 }
 
 function esc(s){
@@ -683,20 +733,27 @@ function setMsg(id, text, isErr=false){
 }
 
 async function refresh(){
+  if(state.refreshInFlight) return;
+  state.refreshInFlight = true;
   try{
-    const s = await api('/api/status');
+    const s = await api('api/status');
+    document.getElementById('connCard').hidden = true;
     state.status = s;
     state.nextAddrHex = s.mesh.next_free_address_hex || '0x0010';
     state.devicesByDid = {};
     for(const d of (s.mesh.devices || [])) state.devicesByDid[d.did] = d;
 
-    document.getElementById('ver').textContent = 'v' + (s.version || '0.3.2');
+    document.getElementById('ver').textContent = 'v' + (s.version || '0.4.0');
     document.getElementById('nextAddrPill').textContent = `建议空闲地址: ${state.nextAddrHex} (${s.mesh.next_free_address || 16})`;
 
     const gb = document.getElementById('gattBadge');
     if(s.pool.gatt_session){
       gb.className = 'pill ok';
       gb.textContent = `GATT Proxy: ${s.pool.gatt_session.ble_mac} (${s.pool.gatt_session.proxy})`;
+      gb.title = '';
+    }else if(s.local_ble && s.local_ble.connected){
+      gb.className = 'pill ok';
+      gb.textContent = `GATT Proxy: ${s.local_ble.ble_mac || 'local'} (本机 BLE)`;
       gb.title = '';
     }else{
       gb.className = 'pill warn';
@@ -714,43 +771,45 @@ async function refresh(){
     const diagCard = document.getElementById('diagCard');
     const diags = s.diagnostics || [];
     diagCard.hidden = diags.length === 0;
-    document.getElementById('diagList').innerHTML = diags.map(d =>
+    setHtmlIfChanged('diagList', diags.map(d =>
       `<div class="banner ${esc(d.level)}">${esc(d.message)}</div>`
-    ).join('');
+    ).join(''));
 
     // Proxies table
-    document.getElementById('proxyList').innerHTML = (s.pool.proxies || []).map(p => `
+    setHtmlIfChanged('proxyList', (s.pool.proxies || []).map(p => `
       <tr>
         <td>${esc(p.name)}${p.supports_adv_tx ? ' <span class="pill ok">0x2A TX</span>' : ''}</td>
         <td class="mono">${esc(p.host)}:${p.port}</td>
         <td><span class="pill ${p.connected ? 'ok' : 'warn'}">${p.connected ? `在线 · 广播 ${p.adv_count} · 槽 ${p.connections_free}/${p.connections_limit}` : esc(p.last_error || '连接中')}</span></td>
         <td><button type="button" class="sm danger" data-act="del-proxy" data-host="${esc(p.host)}" data-port="${p.port}">删</button></td>
-      </tr>`).join('') || '<tr><td colspan="4" class="muted">尚未添加 ESPHome 代理</td></tr>';
+      </tr>`).join('') || '<tr><td colspan="4" class="muted">尚未添加 ESPHome 代理</td></tr>');
 
     // Mesh key summary
     const m = s.mesh;
     const st = s.pool.stats || {};
     const ctlHex = '0x' + Number(m.unicast_address || 1).toString(16).toUpperCase().padStart(4, '0');
-    document.getElementById('meshSummary').innerHTML = m.keys_ready
+    setHtmlIfChanged('meshSummary', m.keys_ready
       ? `状态: <b style="color:var(--ok)">已就绪</b> · 控制地址: <span class="mono">${ctlHex}</span> · NetworkID: <span class="mono">${esc(m.network_id)}</span> · NID: <span class="mono">0x${m.nid.toString(16)}</span> · IV: ${m.iv_index} · SEQ: ${m.seq} · 收包 GATT:${st.mesh_gatt_rx || 0} / 0x2A:${st.mesh_adv_rx || 0}${st.mesh_adv_rx_unmatched ? ` (<span style="color:var(--warn)">未解密:${st.mesh_adv_rx_unmatched}</span>)` : ''}`
-      : '状态: <b style="color:var(--warn)">未配置 NetKey / AppKey</b>';
-    if(document.activeElement !== document.getElementById('ivIndex')) document.getElementById('ivIndex').value = m.iv_index;
-    if(document.activeElement !== document.getElementById('uniAddr')) document.getElementById('uniAddr').value = m.unicast_address > 1 ? ctlHex : String(m.unicast_address);
+      : '状态: <b style="color:var(--warn)">未配置 NetKey / AppKey</b>');
+    if(!state.dirty.meshKeys){
+      if(document.activeElement !== document.getElementById('ivIndex')) document.getElementById('ivIndex').value = m.iv_index;
+      if(document.activeElement !== document.getElementById('uniAddr')) document.getElementById('uniAddr').value = m.unicast_address > 1 ? ctlHex : String(m.unicast_address);
+    }
 
     // Nearby discovery tables
     const nb = s.pool.nearby || {};
     document.getElementById('nearbyStats').textContent =
       `累计广播 ${st.adv_total || 0} · 0x1828:${(nb.mesh_proxies||[]).length} · 0x1827:${(nb.unprov_sig||[]).length} · MiBeacon:${(nb.mibeacon||[]).length}`;
 
-    document.getElementById('unprovSigList').innerHTML = (nb.unprov_sig || []).map(u => `
+    setHtmlIfChanged('unprovSigList', (nb.unprov_sig || []).map(u => `
       <tr>
         <td><div class="mono">${esc(u.mac)}</div><div class="muted">${esc(u.local_name || (u.uuid ? 'UUID:' + u.uuid.slice(0,12) + '…' : 'SIG PB-GATT'))}</div></td>
         <td class="mono">${u.rssi} dBm</td>
         <td class="muted">${esc(u.proxy)}</td>
         <td><button type="button" class="sm primary" data-act="open-prov" data-mac="${esc(u.mac)}" data-proxy="${esc(u.proxy)}" data-name="${esc(u.local_name || '')}">一键离线配网</button></td>
-      </tr>`).join('') || '<tr><td colspan="4" class="muted">暂未扫到待配网 0x1827 标准 SIG Mesh 设备</td></tr>';
+      </tr>`).join('') || '<tr><td colspan="4" class="muted">暂未扫到待配网 0x1827 标准 SIG Mesh 设备</td></tr>');
 
-    document.getElementById('nearbyProxyList').innerHTML = (nb.mesh_proxies || []).map(p => `
+    setHtmlIfChanged('nearbyProxyList', (nb.mesh_proxies || []).map(p => `
       <tr>
         <td class="mono">${esc(p.mac)}</td>
         <td class="mono">${esc(p.network_id || (p.id_type === 1 ? 'NodeIdentity' : '--'))}</td>
@@ -758,26 +817,26 @@ async function refresh(){
         <td><div class="btn-group">${p.matches_network
           ? `<span class="pill ok">已匹配</span><button type="button" class="sm" data-act="fill-mesh-mac" data-mac="${esc(p.mac)}">按 MAC 添加</button>`
           : (m.keys_ready ? '<span class="pill err">密钥不匹配</span>' : '<span class="pill warn">未配密钥</span>')}</div></td>
-      </tr>`).join('') || '<tr><td colspan="4" class="muted">暂未扫到 0x1828 Mesh Proxy 节点</td></tr>';
+      </tr>`).join('') || '<tr><td colspan="4" class="muted">暂未扫到 0x1828 Mesh Proxy 节点</td></tr>');
 
-    document.getElementById('unprovMiList').innerHTML = (nb.unprov_xiaomi || []).map(u => `
+    setHtmlIfChanged('unprovMiList', (nb.unprov_xiaomi || []).map(u => `
       <tr>
         <td class="mono">${esc(u.mac)}</td>
         <td class="mono">${u.pdid}</td>
         <td class="mono">${u.rssi} dBm</td>
         <td class="muted">小米原厂待入网（需先在米家/XiaomiHub 入网）</td>
-      </tr>`).join('') || '<tr><td colspan="4" class="muted">暂未扫到小米待入网设备</td></tr>';
+      </tr>`).join('') || '<tr><td colspan="4" class="muted">暂未扫到小米待入网设备</td></tr>');
 
-    document.getElementById('nearbyMbList').innerHTML = (nb.mibeacon || []).map(b => `
+    setHtmlIfChanged('nearbyMbList', (nb.mibeacon || []).map(b => `
       <tr>
         <td><div class="mono">${esc(b.mac)}</div><div class="muted">PDID ${b.pdid} · v${b.version}</div></td>
         <td class="mono">${b.rssi} dBm</td>
         <td>${b.saved ? '<span class="pill ok">已添加</span>' : (b.encrypted ? '<span class="pill warn">加密·缺Key</span>' : '<span class="pill info">明文</span>')}</td>
         <td><button type="button" class="sm" data-act="fill-mb" data-mac="${esc(b.mac)}" data-name="${esc(b.saved_name || b.local_name || ('MiBeacon ' + b.mac.slice(-5)))}">填入表单</button></td>
-      </tr>`).join('') || '<tr><td colspan="4" class="muted">暂未扫到 MiBeacon 传感器</td></tr>';
+      </tr>`).join('') || '<tr><td colspan="4" class="muted">暂未扫到 MiBeacon 传感器</td></tr>');
 
     // Mesh devices table (MAC-first display)
-    document.getElementById('meshDevs').innerHTML = (s.mesh.devices || []).map(d => {
+    setHtmlIfChanged('meshDevs', (s.mesh.devices || []).map(d => {
       const did = esc(d.did);
       const pending = !d.pri_address;
       const badges = [];
@@ -805,34 +864,53 @@ async function refresh(){
           <button type="button" class="sm danger" data-act="del-dev" data-did="${did}">删</button>
         </div></td>
       </tr>`;
-    }).join('') || '<tr><td colspan="6" class="muted">尚未添加 Mesh 设备：点右上角「按键识别添加开关 / 灯」，按一下领普开关即可自动识别保存！</td></tr>';
+    }).join('') || '<tr><td colspan="6" class="muted">尚未添加 Mesh 设备：点右上角「按键识别添加开关 / 灯」，按一下领普开关即可自动识别保存！</td></tr>');
 
     // Sync live Learn Mode dialog if open
     if(typeof renderLearnState === 'function') renderLearnState(s.mesh.learn);
 
     // Saved MiBeacon table
-    document.getElementById('mbDevs').innerHTML = (s.mibeacon || []).map(b => `
+    setHtmlIfChanged('mbDevs', (s.mibeacon || []).map(b => `
       <tr>
         <td>${esc(b.name)}</td>
         <td class="mono">${esc(b.mac)}</td>
         <td>${b.has_beaconkey ? '<span class="pill ok">已配Key</span>' : '<span class="pill">明文</span>'}</td>
         <td class="mono">${esc(JSON.stringify(b.readings || {}))}</td>
         <td><button type="button" class="sm danger" data-act="del-mb" data-mac="${esc(b.mac)}">删</button></td>
-      </tr>`).join('') || '<tr><td colspan="5" class="muted">暂无已保存的 MiBeacon 传感器</td></tr>';
+      </tr>`).join('') || '<tr><td colspan="5" class="muted">暂无已保存的 MiBeacon 传感器</td></tr>');
 
-    // Sync MQTT fields when not being edited
+    // Sync MQTT fields only when form is not dirty
     const mq = s.config.mqtt;
-    if(document.activeElement !== document.getElementById('mHost') && !document.getElementById('mHost').value) document.getElementById('mHost').value = mq.host || '';
-    if(document.activeElement !== document.getElementById('mPort')) document.getElementById('mPort').value = mq.port || 1883;
-    if(document.activeElement !== document.getElementById('mUser') && !document.getElementById('mUser').value) document.getElementById('mUser').value = mq.username || '';
-    if(document.activeElement !== document.getElementById('mEn')) document.getElementById('mEn').checked = !!mq.enabled;
+    if(!state.dirty.mqtt){
+      document.getElementById('mHost').value = mq.host || '';
+      document.getElementById('mPort').value = mq.port || 1883;
+      document.getElementById('mUser').value = mq.username || '';
+      document.getElementById('mEn').checked = !!mq.enabled;
+      document.getElementById('mTls').checked = !!mq.tls;
+    }
 
-    document.getElementById('evtLog').innerHTML = (s.recent_events || []).slice().reverse().map(e =>
+    setHtmlIfChanged('evtLog', (s.recent_events || []).slice().reverse().map(e =>
       `<div><span class="muted">${esc(e.ts)}</span> [${esc(e.kind)}] ${esc(e.summary)}</div>`
-    ).join('') || '等待 BLE 广播或 Mesh 事件...';
+    ).join('') || '等待 BLE 广播或 Mesh 事件...');
   }catch(e){
     console.error(e);
+    document.getElementById('connBanner').textContent = '与后端服务通信失败（' + (e.message || '网络异常') + '），将在下次轮询自动重试...';
+    document.getElementById('connCard').hidden = false;
+  }finally{
+    state.refreshInFlight = false;
   }
+}
+
+// Track unsaved edits in polled forms so 4s refresh never reverts user input
+for(const id of ['netKey', 'appKey', 'ivIndex', 'uniAddr']){
+  const el = document.getElementById(id);
+  el.addEventListener('input', () => { state.dirty.meshKeys = true; });
+  el.addEventListener('change', () => { state.dirty.meshKeys = true; });
+}
+for(const id of ['mHost', 'mPort', 'mUser', 'mPass', 'mEn', 'mTls']){
+  const el = document.getElementById(id);
+  el.addEventListener('input', () => { state.dirty.mqtt = true; });
+  el.addEventListener('change', () => { state.dirty.mqtt = true; });
 }
 
 // Dialog light-dismiss fallback for browsers without native HTMLDialogElement.closedBy
@@ -843,8 +921,13 @@ if(!('closedBy' in HTMLDialogElement.prototype)){
   };
   for(const dlg of document.querySelectorAll('dialog[closedby="any"]')){
     let pressedOutside = false;
-    dlg.addEventListener('pointerdown', e => { pressedOutside = outside(e, dlg); });
-    dlg.addEventListener('pointerup', e => { if(pressedOutside && outside(e, dlg)) dlg.close(); });
+    dlg.addEventListener('pointerdown', e => {
+      pressedOutside = (e.target === dlg) && outside(e, dlg);
+    });
+    dlg.addEventListener('pointerup', e => {
+      if(dlg.id === 'provDialog' && state.provRunning) return;
+      if(pressedOutside && e.target === dlg && outside(e, dlg)) dlg.close();
+    });
   }
 }
 for(const dlg of document.querySelectorAll('dialog')){
@@ -875,7 +958,7 @@ document.getElementById('btnScanMdns').addEventListener('click', async () => {
   const out = document.getElementById('mdnsOut');
   out.textContent = '正在扫描局域网 _esphomelib._tcp.local. ...';
   try{
-    const r = await api('/api/discover/esphome');
+    const r = await api('api/discover/esphome');
     if(!r.devices.length){
       out.textContent = '未扫描到 ESPHome 设备（Docker 环境需使用 host 网络，也可手动填 IP）';
       return;
@@ -902,7 +985,7 @@ document.getElementById('proxyForm').addEventListener('submit', async e => {
   const host = document.getElementById('pHost').value.trim();
   if(!host){ setMsg('proxyMsg', '请填写 ESP32 IP 或主机名', true); document.getElementById('pHost').focus(); return; }
   try{
-    await api('/api/proxies', {
+    await api('api/proxies', {
       method: 'POST',
       body: JSON.stringify({
         host,
@@ -926,7 +1009,7 @@ document.getElementById('meshKeyForm').addEventListener('submit', async e => {
       document.getElementById('uniAddr').focus();
       return;
     }
-    const r = await api('/api/mesh/keys', {
+    const r = await api('api/mesh/keys', {
       method: 'POST',
       body: JSON.stringify({
         net_key: document.getElementById('netKey').value,
@@ -937,6 +1020,7 @@ document.getElementById('meshKeyForm').addEventListener('submit', async e => {
     });
     document.getElementById('netKey').value = '';
     document.getElementById('appKey').value = '';
+    state.dirty.meshKeys = false;
     setMsg('meshMsg', `Mesh 密钥已更新 (NetworkID: ${r.network_id})`);
     refresh();
   }catch(err){ setMsg('meshMsg', '错误: ' + err.message, true); }
@@ -944,7 +1028,8 @@ document.getElementById('meshKeyForm').addEventListener('submit', async e => {
 
 document.getElementById('btnRotateAddr').addEventListener('click', async () => {
   try{
-    const r = await api('/api/mesh/rotate-addr', { method: 'POST', body: '{}' });
+    const r = await api('api/mesh/rotate-addr', { method: 'POST', body: '{}' });
+    state.dirty.meshKeys = false;
     setMsg('meshMsg', `已切换为独立控制地址 ${r.unicast_address_hex}（SEQ 已重置为 ${r.seq}，可避免与原小米网关 0x0001 发生防重放冲突）`);
     refresh();
   }catch(err){ setMsg('meshMsg', '切换失败: ' + err.message, true); }
@@ -954,8 +1039,9 @@ document.getElementById('importForm').addEventListener('submit', async e => {
   e.preventDefault();
   try{
     const obj = JSON.parse(document.getElementById('importJson').value);
-    const r = await api('/api/import', { method: 'POST', body: JSON.stringify(obj) });
+    const r = await api('api/import', { method: 'POST', body: JSON.stringify(obj) });
     document.getElementById('importJson').value = '';
+    state.dirty.meshKeys = false;
     setMsg('meshMsg', '导入成功: ' + (r.imported || []).join(', '));
     refresh();
   }catch(err){ setMsg('meshMsg', '导入失败: ' + err.message, true); }
@@ -965,13 +1051,19 @@ const keyDialog = document.getElementById('keyDialog');
 const exportIncludeSecrets = document.getElementById('exportIncludeSecrets');
 
 async function loadExportIntoDialog(includeSecrets){
-  const r = await api('/api/export', { method: 'POST', body: JSON.stringify({ include_secrets: !!includeSecrets }) });
+  const r = await api('api/export', { method: 'POST', body: JSON.stringify({ include_secrets: !!includeSecrets }) });
   document.getElementById('keyDialogText').value = JSON.stringify(r.bundle, null, 2);
 }
 
 document.getElementById('btnGenKeys').addEventListener('click', async () => {
+  const hasKeys = !!(state.status && state.status.mesh && state.status.mesh.keys_ready);
+  const warnText = hasKeys
+    ? '当前已配置 Mesh 密钥！生成新的本地离线密钥会覆盖现有 NetKey / AppKey，导致之前已导入的小米设备无法解密/控制。确定继续吗？'
+    : '将生成一组全新的纯本地私有 SIG Mesh 密钥（仅适用于标准 0x1827 设备或开源固件；米家已入网设备请改用导入密钥）。确定生成吗？';
+  if(!window.confirm(warnText)) return;
   try{
-    const r = await api('/api/mesh/generate', { method: 'POST', body: '{}' });
+    const r = await api('api/mesh/generate', { method: 'POST', body: '{}' });
+    state.dirty.meshKeys = false;
     setMsg('meshMsg', '已生成本地离线密钥 (NetworkID: ' + r.network_id + ')');
     document.getElementById('keyDialogTitle').textContent = '已生成本地离线 SIG Mesh 密钥（一次性展示）';
     document.getElementById('keyDialogDesc').textContent =
@@ -1012,16 +1104,19 @@ exportIncludeSecrets.addEventListener('change', async () => {
 });
 
 document.getElementById('btnCopyKeyJson').addEventListener('click', async () => {
-  const txt = document.getElementById('keyDialogText').value;
-  try{
-    await navigator.clipboard.writeText(txt);
-    setMsg('keyDialogMsg', '已复制到剪贴板');
-  }catch(_e){
-    const el = document.getElementById('keyDialogText');
-    el.select();
-    document.execCommand('copy');
-    setMsg('keyDialogMsg', '已复制');
+  const el = document.getElementById('keyDialogText');
+  const txt = el.value;
+  if(navigator.clipboard && window.isSecureContext){
+    try{
+      await navigator.clipboard.writeText(txt);
+      setMsg('keyDialogMsg', '已复制到剪贴板');
+      return;
+    }catch(_e){}
   }
+  el.focus();
+  el.select();
+  const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+  setMsg('keyDialogMsg', ok ? '已复制到剪贴板' : '浏览器禁止自动复制，请按 Ctrl+C / Cmd+C 手动复制上方文本', !ok);
 });
 
 // Device form: add / edit / fill next free address
@@ -1047,7 +1142,7 @@ document.getElementById('btnCancelEdit').addEventListener('click', resetDevForm)
 
 document.getElementById('btnQueryAll').addEventListener('click', async () => {
   try{
-    const r = await api('/api/mesh/query', { method: 'POST', body: '{}' });
+    const r = await api('api/mesh/query', { method: 'POST', body: '{}' });
     setMsg('devMsg', r.queried ? `已向 ${r.queried} 台设备发送状态查询` : '当前无可用 GATT Proxy 或无设备可查询', !r.queried);
   }catch(err){ setMsg('devMsg', '查询失败: ' + err.message, true); }
 });
@@ -1080,7 +1175,7 @@ document.getElementById('meshDevForm').addEventListener('submit', async e => {
   const editDid = document.getElementById('dEditDid').value.trim();
   if(editDid) payload.did = editDid;
   try{
-    const r = await api('/api/mesh/devices', { method: 'POST', body: JSON.stringify(payload) });
+    const r = await api('api/mesh/devices', { method: 'POST', body: JSON.stringify(payload) });
     resetDevForm();
     const pendingMsg = r.device && !r.device.pri_address ? '（按一下实体开关或点「按键绑定」即可自动完成地址绑定）' : '';
     setMsg('devMsg', (editDid ? '设备已更新' : '已保存设备') + pendingMsg);
@@ -1091,7 +1186,7 @@ document.getElementById('meshDevForm').addEventListener('submit', async e => {
 document.getElementById('mbForm').addEventListener('submit', async e => {
   e.preventDefault();
   try{
-    await api('/api/mibeacon/devices', {
+    await api('api/mibeacon/devices', {
       method: 'POST',
       body: JSON.stringify({
         mac: document.getElementById('mbMac').value,
@@ -1108,10 +1203,11 @@ document.getElementById('mbForm').addEventListener('submit', async e => {
 document.getElementById('mqttForm').addEventListener('submit', async e => {
   e.preventDefault();
   try{
-    await api('/api/mqtt', {
+    await api('api/mqtt', {
       method: 'POST',
       body: JSON.stringify({
         enabled: document.getElementById('mEn').checked,
+        tls: document.getElementById('mTls').checked,
         host: document.getElementById('mHost').value,
         port: +document.getElementById('mPort').value || 1883,
         username: document.getElementById('mUser').value,
@@ -1119,6 +1215,7 @@ document.getElementById('mqttForm').addEventListener('submit', async e => {
       }),
     });
     document.getElementById('mPass').value = '';
+    state.dirty.mqtt = false;
     setMsg('mqttMsg', 'MQTT 配置已更新');
     refresh();
   }catch(err){ setMsg('mqttMsg', '错误: ' + err.message, true); }
@@ -1148,13 +1245,14 @@ function renderLearnState(learn){
     banner.className = 'banner ok';
     banner.textContent = `已识别到设备！${sug.mac ? `MAC: ${sug.mac} · ` : ''}检测到 ${sug.ele_num} 路 (${(sug.channels_seen||[]).join(', ')})${learnProto !== 'auto' ? ` · 协议 ${learnProto.toUpperCase()}` : ''}。如果是多键开关，可继续按其他按键自动累加路数，确认后起名保存即可。`;
     document.getElementById('learnAddr').value = String(sug.pri_address);
-    if(sug.mac && document.activeElement !== document.getElementById('learnMac')){
+    if(sug.mac && document.activeElement !== document.getElementById('learnMac') && !document.getElementById('learnMac').value){
       document.getElementById('learnMac').value = sug.mac;
     }
     if(document.activeElement !== document.getElementById('learnEle')){
-      document.getElementById('learnEle').value = String(sug.ele_num);
+      const curEle = Number(document.getElementById('learnEle').value) || 1;
+      document.getElementById('learnEle').value = String(Math.max(curEle, Number(sug.ele_num) || 1));
     }
-    if(document.activeElement !== document.getElementById('learnCat')){
+    if(document.activeElement !== document.getElementById('learnCat') && !document.getElementById('learnTargetDid').value){
       document.getElementById('learnCat').value = sug.category || 'switch';
     }
     document.getElementById('btnSaveLearn').disabled = false;
@@ -1175,16 +1273,18 @@ function renderLearnState(learn){
 
 async function openLearnDialog(targetDid='', targetName=''){
   learnHadHit = false;
-  learnProto = 'auto';
+  const existing = targetDid ? state.devicesByDid[targetDid] : null;
+  learnProto = (existing && existing.proto) ? existing.proto : 'auto';
+  document.getElementById('learnTargetDid').value = targetDid || '';
   document.getElementById('learnAddr').value = '';
-  document.getElementById('learnName').value = targetName || '';
-  document.getElementById('learnMac').value = '';
-  document.getElementById('learnCat').value = 'switch';
-  document.getElementById('learnEle').value = '1';
+  document.getElementById('learnName').value = (existing && existing.name) || targetName || '';
+  document.getElementById('learnMac').value = (existing && existing.mac) || '';
+  document.getElementById('learnCat').value = (existing && existing.category) || 'switch';
+  document.getElementById('learnEle').value = String((existing && existing.ele_num) || 1);
   document.getElementById('btnSaveLearn').disabled = true;
   setMsg('learnMsg', '');
   try{
-    const r = await api('/api/mesh/learn/start', { method: 'POST', body: JSON.stringify({ duration_s: 45, target_did: targetDid }) });
+    const r = await api('api/mesh/learn/start', { method: 'POST', body: JSON.stringify({ duration_s: 45, target_did: targetDid }) });
     learnDialog.showModal();
     renderLearnState(r.learn);
     if(learnPollTimer) clearInterval(learnPollTimer);
@@ -1198,26 +1298,29 @@ document.getElementById('btnStartLearn').addEventListener('click', () => openLea
 document.getElementById('btnCloseLearn').addEventListener('click', () => learnDialog.close());
 learnDialog.addEventListener('close', () => {
   if(learnPollTimer){ clearInterval(learnPollTimer); learnPollTimer = null; }
-  api('/api/mesh/learn/stop', { method: 'POST', body: '{}' }).catch(() => {});
+  api('api/mesh/learn/stop', { method: 'POST', body: '{}' }).catch(() => {});
 });
 
 document.getElementById('learnSaveForm').addEventListener('submit', async e => {
   e.preventDefault();
   const name = document.getElementById('learnName').value.trim();
   const pri = document.getElementById('learnAddr').value.trim();
+  const tdid = document.getElementById('learnTargetDid').value.trim();
   if(!name){ setMsg('learnMsg', '请先给设备起个名字', true); document.getElementById('learnName').focus(); return; }
   if(!pri){ setMsg('learnMsg', '尚未收到设备按键信号', true); return; }
+  const payload = {
+    name,
+    mac: document.getElementById('learnMac').value.trim(),
+    pri_address: Number(pri),
+    category: document.getElementById('learnCat').value,
+    ele_num: +document.getElementById('learnEle').value || 1,
+    proto: learnProto || 'auto',
+  };
+  if(tdid) payload.did = tdid;
   try{
-    await api('/api/mesh/devices', {
+    await api('api/mesh/devices', {
       method: 'POST',
-      body: JSON.stringify({
-        name,
-        mac: document.getElementById('learnMac').value.trim(),
-        pri_address: Number(pri),
-        category: document.getElementById('learnCat').value,
-        ele_num: +document.getElementById('learnEle').value || 1,
-        proto: learnProto || 'auto',
-      }),
+      body: JSON.stringify(payload),
     });
     setMsg('devMsg', `已保存设备「${name}」`);
     learnDialog.close();
@@ -1227,18 +1330,24 @@ document.getElementById('learnSaveForm').addEventListener('submit', async e => {
 
 // PB-GATT Provisioning Dialog
 const provDialog = document.getElementById('provDialog');
-document.getElementById('btnCloseProv').addEventListener('click', () => provDialog.close());
+const btnCloseProv = document.getElementById('btnCloseProv');
+btnCloseProv.addEventListener('click', () => { if(!state.provRunning) provDialog.close(); });
+provDialog.addEventListener('cancel', e => { if(state.provRunning) e.preventDefault(); });
 
 document.getElementById('provForm').addEventListener('submit', async e => {
   e.preventDefault();
+  if(state.provRunning) return;
   const btn = document.getElementById('btnRunProv');
   const stepsEl = document.getElementById('provSteps');
+  state.provRunning = true;
   btn.disabled = true;
+  btnCloseProv.disabled = true;
+  provDialog.setAttribute('closedby', 'none');
   stepsEl.hidden = false;
   stepsEl.textContent = '正在通过 ESPHome 蓝牙代理连接 0x1827 并执行 ECDH 离线配网（最多约 25 秒）...';
   setMsg('provMsg', '配网中，请保持设备处于可配网状态...');
   try{
-    const r = await api('/api/mesh/provision', {
+    const r = await api('api/mesh/provision', {
       method: 'POST',
       body: JSON.stringify({
         mac: document.getElementById('provMac').value,
@@ -1258,7 +1367,10 @@ document.getElementById('provForm').addEventListener('submit', async e => {
     setMsg('provMsg', '配网失败: ' + err.message, true);
     stepsEl.textContent = '失败原因: ' + err.message;
   }finally{
+    state.provRunning = false;
     btn.disabled = false;
+    btnCloseProv.disabled = false;
+    provDialog.setAttribute('closedby', 'any');
   }
 });
 
@@ -1269,12 +1381,13 @@ document.addEventListener('click', async e => {
   const act = btn.dataset.act;
   try{
     if(act === 'del-proxy'){
-      await api('/api/proxies', { method: 'DELETE', body: JSON.stringify({ host: btn.dataset.host, port: +btn.dataset.port }) });
+      if(!window.confirm(`确定删除代理 ${btn.dataset.host}:${btn.dataset.port} 吗？`)) return;
+      await api('api/proxies', { method: 'DELETE', body: JSON.stringify({ host: btn.dataset.host, port: +btn.dataset.port }) });
       refresh();
     }else if(act === 'ctrl'){
       const valRaw = btn.dataset.val;
       const value = valRaw === 'true' ? true : (valRaw === 'false' ? false : Number(valRaw));
-      const r = await api('/api/mesh/control', {
+      const r = await api('api/mesh/control', {
         method: 'POST',
         body: JSON.stringify({ did: btn.dataset.did, siid: +btn.dataset.siid, piid: +btn.dataset.piid, value }),
       });
@@ -1288,7 +1401,7 @@ document.addEventListener('click', async e => {
     }else if(act === 'save-disc'){
       const d = state.devicesByDid[btn.dataset.did];
       if(!d) return;
-      await api('/api/mesh/devices', {
+      await api('api/mesh/devices', {
         method: 'POST',
         body: JSON.stringify({ did: d.did, name: d.name, pri_address: d.pri_address, category: d.category, ele_num: d.ele_num, mac: d.mac, proto: d.proto || 'auto' }),
       });
@@ -1316,15 +1429,17 @@ document.addEventListener('click', async e => {
       document.getElementById('btnCancelEdit').hidden = false;
       document.getElementById('dName').focus();
     }else if(act === 'query-dev'){
-      const r = await api('/api/mesh/query', { method: 'POST', body: JSON.stringify({ did: btn.dataset.did }) });
+      const r = await api('api/mesh/query', { method: 'POST', body: JSON.stringify({ did: btn.dataset.did }) });
       setMsg('devMsg', r.queried ? `已查询 ${btn.dataset.did} 状态` : '查询失败: 无可用 GATT Proxy', !r.queried);
     }else if(act === 'cfg-dev'){
       setMsg('devMsg', `正在为 ${btn.dataset.did} 下发 AppKey 并绑定模型...`);
-      const r = await api('/api/mesh/configure', { method: 'POST', body: JSON.stringify({ did: btn.dataset.did }) });
+      const r = await api('api/mesh/configure', { method: 'POST', body: JSON.stringify({ did: btn.dataset.did }) });
       setMsg('devMsg', r.configured ? `下发成功（已绑定 ${(r.models_bound||[]).length} 个模型）` : `未完成: ${(r.steps||[]).join(' / ')}`, !r.configured);
       refresh();
     }else if(act === 'del-dev'){
-      await api('/api/mesh/devices', { method: 'DELETE', body: JSON.stringify({ did: btn.dataset.did }) });
+      const d = state.devicesByDid[btn.dataset.did];
+      if(!window.confirm(`确定删除 Mesh 设备「${(d && d.name) || btn.dataset.did}」吗？`)) return;
+      await api('api/mesh/devices', { method: 'DELETE', body: JSON.stringify({ did: btn.dataset.did }) });
       if(document.getElementById('dEditDid').value === btn.dataset.did) resetDevForm();
       refresh();
     }else if(act === 'fill-mb'){
@@ -1332,7 +1447,8 @@ document.addEventListener('click', async e => {
       document.getElementById('mbName').value = btn.dataset.name || '';
       document.getElementById('mbKey').focus();
     }else if(act === 'del-mb'){
-      await api('/api/mibeacon/devices', { method: 'DELETE', body: JSON.stringify({ mac: btn.dataset.mac }) });
+      if(!window.confirm(`确定删除 MiBeacon 传感器 ${btn.dataset.mac} 吗？`)) return;
+      await api('api/mibeacon/devices', { method: 'DELETE', body: JSON.stringify({ mac: btn.dataset.mac }) });
       refresh();
     }else if(act === 'open-prov'){
       document.getElementById('provMac').value = btn.dataset.mac || '';
@@ -1349,8 +1465,11 @@ document.addEventListener('click', async e => {
   }
 });
 
+document.addEventListener('visibilitychange', () => {
+  if(!document.hidden) refresh();
+});
 refresh();
-setInterval(refresh, 4000);
+setInterval(() => { if(!document.hidden) refresh(); }, 4000);
 </script>
 </body>
 </html>
@@ -1362,10 +1481,59 @@ def _run_coro_sync(loop: asyncio.AbstractEventLoop, coro: Any, timeout: float = 
     return fut.result(timeout=timeout)
 
 
+def _call_in_loop(loop: asyncio.AbstractEventLoop, fn: Callable[[], Any], timeout: float = 10.0) -> Any:
+    """Execute a synchronous callable on the asyncio event loop thread for lock-free thread safety."""
+    if not loop.is_running():
+        return fn()
+    fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+
+    def _runner() -> None:
+        if fut.cancelled():
+            return
+        try:
+            fut.set_result(fn())
+        except BaseException as exc:  # noqa: BLE001
+            fut.set_exception(exc)
+
+    loop.call_soon_threadsafe(_runner)
+    return fut.result(timeout=timeout)
+
+
+def _normalize_req_path(raw_path: str) -> str:
+    path = raw_path.split("?", 1)[0]
+    while "//" in path:
+        path = path.replace("//", "/")
+    if "/api/" in path:
+        # Handle reverse-proxy / HAOS Ingress prefixes that do not strip the mount path
+        idx = path.rfind("/api/")
+        path = path[idx:]
+    return path or "/"
+
+
+def _origin_matches_host(origin: str, host_header: str) -> bool:
+    if not origin or not host_header:
+        return True
+    parsed = urlparse(origin)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    orig_host = parsed.netloc.lower()
+    req_host = host_header.split(",", 1)[0].strip().lower()
+    if orig_host == req_host:
+        return True
+    # Also tolerate default port elision (e.g. :80 / :443)
+    if (parsed.scheme == "http" and f"{orig_host}:80" == req_host) or (
+        parsed.scheme == "https" and f"{orig_host}:443" == req_host
+    ):
+        return True
+    return False
+
+
 def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str, port: int) -> ThreadingHTTPServer:
     """Create a `ThreadingHTTPServer` wired to `BridgeApp`."""
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 15.0
+
         def log_message(self, fmt: str, *args: object) -> None:  # noqa: A002
             _LOGGER.debug("web: " + fmt, *args)
 
@@ -1375,6 +1543,8 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(raw)
 
@@ -1383,107 +1553,191 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(raw)
 
+        def _check_mutation_security(self) -> bool:
+            """Guard state-changing POST/DELETE endpoints against browser CSRF attacks."""
+            ctype = str(self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self._send_json(415, {"error": "Content-Type must be application/json"})
+                return False
+            sec_site = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_site and sec_site not in ("same-origin", "same-site", "none"):
+                self._send_json(403, {"error": "cross-site request blocked"})
+                return False
+            origin = str(self.headers.get("Origin") or "").strip()
+            if origin:
+                allowed_hosts = [
+                    str(self.headers.get("Host") or "").strip(),
+                    str(self.headers.get("X-Forwarded-Host") or "").strip(),
+                ]
+                if not any(h and _origin_matches_host(origin, h) for h in allowed_hosts):
+                    self._send_json(403, {"error": "cross-origin request blocked"})
+                    return False
+            return True
+
+        def _read_chunked_body(self) -> bytes:
+            out = bytearray()
+            while True:
+                line = self.rfile.readline(128)
+                if not line:
+                    raise ValueError("unexpected EOF in chunked body")
+                size_str = line.split(b";", 1)[0].strip()
+                try:
+                    chunk_len = int(size_str, 16)
+                except ValueError as exc:
+                    raise ValueError("invalid chunked transfer size") from exc
+                if chunk_len < 0 or len(out) + chunk_len > _MAX_BODY_BYTES:
+                    raise ValueError("request body too large")
+                if chunk_len == 0:
+                    # Consume trailing CRLF / trailer headers up to empty line
+                    while True:
+                        trailer = self.rfile.readline(1024)
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    break
+                chunk = self.rfile.read(chunk_len)
+                if len(chunk) != chunk_len:
+                    raise ValueError("truncated chunked body")
+                out.extend(chunk)
+                crlf = self.rfile.readline(4)
+                if crlf not in (b"\r\n", b"\n"):
+                    raise ValueError("malformed chunked terminator")
+            return bytes(out)
+
         def _read_json(self) -> dict:
-            clen = int(self.headers.get("Content-Length") or "0")
-            if clen < 0 or clen > _MAX_BODY_BYTES:
-                raise ValueError("request body too large")
-            raw = self.rfile.read(clen) if clen else b"{}"
+            te = str(self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                raw = self._read_chunked_body() or b"{}"
+            else:
+                clen_raw = self.headers.get("Content-Length")
+                if clen_raw is None or not clen_raw.strip():
+                    raw = b"{}"
+                else:
+                    clen = int(clen_raw)
+                    if clen < 0 or clen > _MAX_BODY_BYTES:
+                        raise ValueError("request body too large")
+                    raw = self.rfile.read(clen) if clen else b"{}"
             obj = json.loads(raw.decode("utf-8"))
             if not isinstance(obj, dict):
                 raise ValueError("expected JSON object")
             return obj
 
         def do_GET(self) -> None:  # noqa: N802
-            path = self.path.split("?", 1)[0]
-            if path in ("/", "/index.html"):
-                self._send_html(_INDEX_HTML)
-                return
-            if path == "/api/status":
-                self._send_json(200, app.status_snapshot())
-                return
-            if path == "/api/discover/esphome":
-                devices = app.discover_esphome(timeout=1.8)
-                self._send_json(200, {"devices": devices})
-                return
-            self._send_json(404, {"error": "not found"})
+            path = _normalize_req_path(self.path)
+            try:
+                if path in ("/", "/index.html"):
+                    self._send_html(_INDEX_HTML)
+                    return
+                if path == "/api/status":
+                    snap = _call_in_loop(loop, app.status_snapshot)
+                    self._send_json(200, snap)
+                    return
+                if path == "/api/discover/esphome":
+                    devices = app.discover_esphome(timeout=1.8)
+                    self._send_json(200, {"devices": devices})
+                    return
+                self._send_json(404, {"error": "not found"})
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("GET %s error: %s", path, exc)
+                self._send_json(500, {"error": str(exc)})
 
         def do_POST(self) -> None:  # noqa: N802
-            path = self.path.split("?", 1)[0]
+            if not self._check_mutation_security():
+                return
+            path = _normalize_req_path(self.path)
             try:
                 body = self._read_json()
                 if path == "/api/proxies":
-                    entry = app.store.upsert_proxy(
-                        str(body.get("host") or ""),
-                        int(body.get("port") or 6053),
-                        noise_psk=str(body.get("noise_psk") or ""),
-                        name=str(body.get("name") or ""),
-                        enabled=bool(body.get("enabled", True)),
-                    )
+                    def _upsert_proxy() -> dict:
+                        return app.store.upsert_proxy(
+                            str(body.get("host") or ""),
+                            int(body.get("port") or 6053),
+                            noise_psk=str(body.get("noise_psk") or ""),
+                            name=str(body.get("name") or ""),
+                            enabled=bool(body.get("enabled", True)),
+                        )
+
+                    entry = _call_in_loop(loop, _upsert_proxy)
                     _run_coro_sync(loop, app.reload_proxies())
                     self._send_json(200, {"ok": True, "host": entry["host"], "port": entry["port"]})
                     return
                 if path == "/api/mesh/keys":
-                    cur = app.store.config["mesh"]
-                    nk = str(body.get("net_key") or "").strip() or str(cur.get("net_key") or "")
-                    ak = str(body.get("app_key") or "").strip() or str(cur.get("app_key") or "")
-                    iv = int(body.get("iv_index", cur.get("iv_index", 0)))
-                    uni_raw = body.get("unicast_address", cur.get("unicast_address", 1))
-                    uni = parse_address(uni_raw)
-                    app.store.import_bundle({"net_key": nk, "app_key": ak, "iv_index": iv, "unicast_address": uni})
-                    ok = app.reload_mesh_config()
-                    if not ok:
-                        raise ValueError(app.mesh.last_error or "invalid mesh keys")
-                    self._send_json(200, {"ok": True, "network_id": app.mesh.network_id.hex()})
+                    def _update_keys() -> dict:
+                        cur = dict(app.store.config["mesh"])
+                        nk = str(body.get("net_key") or "").strip() or str(cur.get("net_key") or "")
+                        ak = str(body.get("app_key") or "").strip() or str(cur.get("app_key") or "")
+                        if not nk or not ak:
+                            raise ValueError("net_key 和 app_key 均不能为空")
+                        iv = int(body.get("iv_index", cur.get("iv_index", 0)))
+                        uni_raw = body.get("unicast_address", cur.get("unicast_address", 1))
+                        uni = parse_address(uni_raw)
+                        app.store.import_bundle({"net_key": nk, "app_key": ak, "iv_index": iv, "unicast_address": uni})
+                        ok = app.reload_mesh_config(force_mqtt=True)
+                        if not ok:
+                            raise ValueError(app.mesh.last_error or "invalid mesh keys")
+                        return {"ok": True, "network_id": app.mesh.network_id.hex()}
+
+                    self._send_json(200, _call_in_loop(loop, _update_keys))
                     return
                 if path == "/api/mesh/rotate-addr":
-                    new_addr = app.store.rotate_controller_address(
-                        body.get("unicast_address"),
-                        extra_used=set(app.mesh.addr_to_dev.keys()),
-                    )
-                    app.reload_mesh_config()
-                    self._send_json(
-                        200,
-                        {
+                    def _rotate() -> dict:
+                        new_addr = app.store.rotate_controller_address(
+                            body.get("unicast_address"),
+                            extra_used=set(app.mesh.addr_to_dev.keys()),
+                        )
+                        app.reload_mesh_config()
+                        return {
                             "ok": True,
                             "unicast_address": new_addr,
                             "unicast_address_hex": f"0x{new_addr:04X}",
                             "seq": app.mesh.seq,
-                        },
-                    )
+                        }
+
+                    self._send_json(200, _call_in_loop(loop, _rotate))
                     return
                 if path == "/api/mesh/generate":
-                    keys = app.store.generate_offline_mesh()
-                    app.reload_mesh_config()
-                    self._send_json(
-                        200,
-                        {
+                    def _gen() -> dict:
+                        keys = app.store.generate_offline_mesh()
+                        app.reload_mesh_config(force_mqtt=True)
+                        return {
                             "ok": True,
                             "network_id": app.mesh.network_id.hex(),
                             "net_key": keys["net_key"],
                             "app_key": keys["app_key"],
                             "iv_index": keys["iv_index"],
                             "unicast_address": keys["unicast_address"],
-                        },
-                    )
+                        }
+
+                    self._send_json(200, _call_in_loop(loop, _gen))
                     return
                 if path == "/api/export":
                     inc = bool(body.get("include_secrets", False))
-                    self._send_json(200, {"ok": True, "bundle": app.store.export_bundle(include_secrets=inc)})
+                    bundle = _call_in_loop(loop, lambda: app.store.export_bundle(include_secrets=inc))
+                    self._send_json(200, {"ok": True, "bundle": bundle})
                     return
                 if path == "/api/import":
-                    parsed = app.store.import_bundle(body)
-                    app.reload_mesh_config()
-                    self._send_json(200, {"ok": True, "imported": list(parsed.keys())})
+                    def _do_import() -> list[str]:
+                        parsed = app.store.import_bundle(body)
+                        app.reload_mesh_config(force_mqtt=True)
+                        return list(parsed.keys())
+
+                    imported = _call_in_loop(loop, _do_import)
+                    self._send_json(200, {"ok": True, "imported": imported})
                     return
                 if path == "/api/mesh/devices":
-                    rec = app.store.upsert_mesh_device(body)
-                    app.reload_mesh_config()
-                    safe_rec = {k: v for k, v in rec.items() if k != "dev_key"}
-                    safe_rec["has_dev_key"] = bool(rec.get("dev_key"))
-                    self._send_json(200, {"ok": True, "device": safe_rec})
+                    def _upsert_dev() -> dict:
+                        rec = app.store.upsert_mesh_device(body)
+                        app.reload_mesh_config(force_mqtt=True)
+                        safe_rec = {k: v for k, v in rec.items() if k != "dev_key"}
+                        safe_rec["has_dev_key"] = bool(rec.get("dev_key"))
+                        return safe_rec
+
+                    self._send_json(200, {"ok": True, "device": _call_in_loop(loop, _upsert_dev)})
                     return
                 if path == "/api/mesh/control":
                     did = str(body.get("did") or "").strip()
@@ -1496,10 +1750,12 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                 if path == "/api/mesh/learn/start":
                     dur = float(body.get("duration_s", 45.0))
                     tdid = str(body.get("target_did") or "")
-                    self._send_json(200, {"ok": True, "learn": app.start_learn_mode(duration_s=dur, target_did=tdid)})
+                    learn = _call_in_loop(loop, lambda: app.start_learn_mode(duration_s=dur, target_did=tdid))
+                    self._send_json(200, {"ok": True, "learn": learn})
                     return
                 if path == "/api/mesh/learn/stop":
-                    self._send_json(200, {"ok": True, "learn": app.stop_learn_mode()})
+                    learn = _call_in_loop(loop, app.stop_learn_mode)
+                    self._send_json(200, {"ok": True, "learn": learn})
                     return
                 if path == "/api/mesh/query":
                     did = str(body.get("did") or "").strip()
@@ -1531,35 +1787,48 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     self._send_json(200, res)
                     return
                 if path == "/api/mibeacon/devices":
-                    rec = app.store.upsert_mibeacon_device(
-                        str(body.get("mac") or ""),
-                        name=str(body.get("name") or ""),
-                        beaconkey=str(body.get("beaconkey") or ""),
-                        model=str(body.get("model") or ""),
-                    )
+                    def _upsert_mb() -> dict:
+                        return app.store.upsert_mibeacon_device(
+                            str(body.get("mac") or ""),
+                            name=str(body.get("name") or ""),
+                            beaconkey=str(body.get("beaconkey") or ""),
+                            model=str(body.get("model") or ""),
+                        )
+
+                    rec = _call_in_loop(loop, _upsert_mb)
                     self._send_json(200, {"ok": True, "mac": rec["mac"]})
                     return
                 if path == "/api/mqtt":
-                    mq = app.store.config["mqtt"]
-                    mq["enabled"] = bool(body.get("enabled", mq.get("enabled", False)))
-                    if "host" in body:
-                        mq["host"] = str(body["host"] or "").strip()
-                    if "port" in body:
-                        mq["port"] = int(body["port"] or 1883)
-                    if "tls" in body:
-                        mq["tls"] = bool(body["tls"])
-                    if "username" in body:
-                        mq["username"] = str(body["username"] or "").strip()
-                    if str(body.get("password") or ""):
-                        mq["password"] = str(body["password"])
-                    if "discovery_prefix" in body and str(body["discovery_prefix"]).strip():
-                        mq["discovery_prefix"] = str(body["discovery_prefix"]).strip()
-                    if "topic_prefix" in body and str(body["topic_prefix"]).strip():
-                        mq["topic_prefix"] = str(body["topic_prefix"]).strip()
-                    app.store.save()
-                    app.mqtt.update_config(mq)
-                    for dev in app.mesh.devices_by_did.values():
-                        app.mqtt.register_mesh_device(dev)
+                    def _update_mqtt() -> None:
+                        new_mq = dict(app.store.config["mqtt"])
+                        new_mq["enabled"] = bool(body.get("enabled", new_mq.get("enabled", False)))
+                        if "host" in body:
+                            new_mq["host"] = str(body["host"] or "").strip()
+                        if "port" in body:
+                            port_val = int(body["port"] or 1883)
+                            if not (1 <= port_val <= 65535):
+                                raise ValueError("MQTT 端口必须在 1..65535 之间")
+                            new_mq["port"] = port_val
+                        if "tls" in body:
+                            new_mq["tls"] = bool(body["tls"])
+                        if "username" in body:
+                            new_mq["username"] = str(body["username"] or "").strip()
+                        if str(body.get("password") or ""):
+                            new_mq["password"] = str(body["password"])
+                        if "discovery_prefix" in body and str(body["discovery_prefix"]).strip():
+                            new_mq["discovery_prefix"] = str(body["discovery_prefix"]).strip()
+                        if "topic_prefix" in body and str(body["topic_prefix"]).strip():
+                            new_mq["topic_prefix"] = str(body["topic_prefix"]).strip()
+                        if new_mq["enabled"] and not new_mq.get("host"):
+                            raise ValueError("启用 MQTT 时必须填写 Broker 地址")
+                        app.store.config["mqtt"] = new_mq
+                        app.store.save()
+                        app.mqtt.update_config(new_mq)
+                        for dev in list(app.mesh.devices_by_did.values()):
+                            if dev.saved:
+                                app.mqtt.register_mesh_device(dev, force=True)
+
+                    _call_in_loop(loop, _update_mqtt)
                     self._send_json(200, {"ok": True})
                     return
                 self._send_json(404, {"error": "not found"})
@@ -1567,23 +1836,45 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                 self._send_json(400, {"error": str(exc)})
 
         def do_DELETE(self) -> None:  # noqa: N802
-            path = self.path.split("?", 1)[0]
+            if not self._check_mutation_security():
+                return
+            path = _normalize_req_path(self.path)
             try:
                 body = self._read_json()
                 if path == "/api/proxies":
-                    app.store.remove_proxy(str(body.get("host") or ""), int(body.get("port") or 6053))
+                    _call_in_loop(
+                        loop,
+                        lambda: app.store.remove_proxy(str(body.get("host") or ""), int(body.get("port") or 6053)),
+                    )
                     _run_coro_sync(loop, app.reload_proxies())
                     self._send_json(200, {"ok": True})
                     return
                 if path == "/api/mesh/devices":
-                    did = str(body.get("did") or "")
-                    app.store.remove_mesh_device(did)
-                    app.mesh.remove_device(did)
-                    app.reload_mesh_config()
+                    did = str(body.get("did") or "").strip()
+
+                    def _del_mesh() -> None:
+                        app.mqtt.unregister_mesh_device(did)
+                        app.store.remove_mesh_device(did)
+                        app.mesh.remove_device(did)
+                        app.reload_mesh_config()
+
+                    _call_in_loop(loop, _del_mesh)
                     self._send_json(200, {"ok": True})
                     return
                 if path == "/api/mibeacon/devices":
-                    app.store.remove_mibeacon_device(str(body.get("mac") or ""))
+                    raw_mac = str(body.get("mac") or "")
+
+                    def _del_mb() -> None:
+                        norm = normalize_mac(raw_mac)
+                        if norm:
+                            existing = app.store.mibeacon_keys_by_mac().get(norm)
+                            did = str(existing.get("did")) if existing and existing.get("did") else f"ble_{norm.replace(':', '').lower()}"
+                            app.mqtt.unregister_mibeacon_device(did)
+                            app._mb_readings.pop(norm, None)
+                            app._mb_last_cnt.pop(norm, None)
+                        app.store.remove_mibeacon_device(raw_mac)
+
+                    _call_in_loop(loop, _del_mb)
                     self._send_json(200, {"ok": True})
                     return
                 self._send_json(404, {"error": "not found"})

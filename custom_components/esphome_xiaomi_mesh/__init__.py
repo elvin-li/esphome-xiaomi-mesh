@@ -4,10 +4,13 @@ from __future__ import annotations
 import logging
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import Event, HomeAssistant
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN, PLATFORMS
-from .coordinator import XiaomiMeshCoordinator
+from .coordinator import RUNTIME_STORE_VERSION, XiaomiMeshCoordinator, runtime_store_key
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -17,7 +20,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = XiaomiMeshCoordinator(hass, entry)
     await coordinator.async_start()
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    async def _on_ha_stop(_event: Event) -> None:
+        await coordinator.async_stop()
+
+    entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _on_ha_stop))
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except Exception:
+        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+        await coordinator.async_stop()
+        raise
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
 
@@ -29,7 +42,30 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    coordinator: XiaomiMeshCoordinator | None = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
-    if coordinator is not None:
-        await coordinator.async_stop()
+    if unload_ok:
+        coordinator: XiaomiMeshCoordinator | None = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+        if coordinator is not None:
+            await coordinator.async_stop()
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Clean up runtime storage when the integration entry is deleted."""
+    store: Store[dict] = Store(hass, RUNTIME_STORE_VERSION, runtime_store_key(entry.entry_id))
+    await store.async_remove()
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry,
+    device_entry: dr.DeviceEntry,
+) -> bool:
+    """Allow users to remove stale devices from the Home Assistant Device Registry."""
+    coordinator: XiaomiMeshCoordinator | None = hass.data.get(DOMAIN, {}).get(config_entry.entry_id)
+    if coordinator is None:
+        return True
+    active_ids = {
+        *(dev.did for dev in coordinator.mesh.devices_by_did.values() if dev.saved),
+        *(f"ble_{mac.replace(':', '').lower()}" for mac in coordinator.mibeacon_keys),
+    }
+    return not any(domain == DOMAIN and ident in active_ids for domain, ident in device_entry.identifiers)

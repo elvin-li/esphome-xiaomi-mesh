@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 from typing import Any
 
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
+from homeassistant.helpers import device_registry as dr
 
 from ._mesh_crypto import generate_local_mesh_keys
 from .const import (
@@ -17,12 +19,15 @@ from .const import (
     CONF_IV_INDEX,
     CONF_MIBEACON_DEVICES,
     CONF_NET_KEY,
+    CONF_SEQ,
     CONF_UNICAST_ADDRESS,
     DOMAIN,
 )
 
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _HEX24_OR_32_RE = re.compile(r"^[0-9a-fA-F]{24}$|^[0-9a-fA-F]{32}$")
+_VALID_CATEGORIES = ("switch", "plug", "light", "dimmer", "cct_light", "sensor", "curtain")
+_VALID_PROTOS = ("auto", "miot", "sig")
 
 
 def _parse_hex32(val: str) -> str:
@@ -33,8 +38,11 @@ def _parse_hex32(val: str) -> str:
 
 
 def _normalize_mac(mac: str) -> str:
-    clean = re.sub(r"[^0-9A-Fa-f]", "", str(mac or "")).upper()
-    if len(clean) != 12:
+    raw = str(mac or "").strip()
+    if not raw:
+        raise ValueError("invalid MAC address")
+    clean = re.sub(r"[:\-\.\s]", "", raw).upper()
+    if not re.fullmatch(r"[0-9A-F]{12}", clean):
         raise ValueError("invalid MAC address")
     return ":".join(clean[i : i + 2] for i in range(0, 12, 2))
 
@@ -50,6 +58,10 @@ def _parse_unicast(raw: object) -> int:
     if not (1 <= val <= 0x7FFF):
         raise ValueError("unicast address out of 0x0001..0x7FFF")
     return val
+
+
+def _fmt_unicast(addr: int) -> str:
+    return f"0x{addr:04X}" if addr > 1 else str(addr)
 
 
 def _next_free_addr(cur: dict[str, Any], ele_num: int = 1) -> int:
@@ -68,7 +80,36 @@ def _next_free_addr(cur: dict[str, Any], ele_num: int = 1) -> int:
     return 0x0010
 
 
-def _has_addr_conflict(cur: dict[str, Any], pri: int, ele_num: int, *, exclude_did: str = "") -> bool:
+def _pick_rotated_controller_addr(cur: dict[str, Any], extra_used: set[int] | None = None) -> int:
+    cur_addr = int(cur.get(CONF_UNICAST_ADDRESS, 1))
+    used: set[int] = set(extra_used or ()) | {cur_addr}
+    for d in cur.get(CONF_DEVICES, []):
+        if isinstance(d, dict) and d.get("pri_address"):
+            p = int(d["pri_address"])
+            n = max(1, min(16, int(d.get("ele_num") or 1)))
+            if 1 <= p <= 0x7FFF:
+                for off in range(n):
+                    used.add(p + off)
+    if 0x7E88 not in used:
+        return 0x7E88
+    for _ in range(32):
+        cand = 0x7E00 + secrets.randbelow(0xEF)
+        if cand not in used:
+            return cand
+    for cand in range(0x7E00, 0x7EFF):
+        if cand not in used:
+            return cand
+    return 0x7EFE
+
+
+def _has_addr_conflict(
+    cur: dict[str, Any],
+    pri: int,
+    ele_num: int,
+    *,
+    exclude_did: str = "",
+    exclude_dids: set[str] | None = None,
+) -> bool:
     lo = pri
     hi = pri + ele_num - 1
     if lo < 1 or hi > 0x7FFF:
@@ -76,8 +117,11 @@ def _has_addr_conflict(cur: dict[str, Any], pri: int, ele_num: int, *, exclude_d
     gw = int(cur.get(CONF_UNICAST_ADDRESS, 1))
     if lo <= gw <= hi:
         return True
+    skip = set(exclude_dids or ())
+    if exclude_did:
+        skip.add(exclude_did)
     for d in cur.get(CONF_DEVICES, []):
-        if not isinstance(d, dict) or (exclude_did and d.get("did") == exclude_did):
+        if not isinstance(d, dict) or (skip and d.get("did") in skip):
             continue
         p = int(d.get("pri_address") or 0)
         n = max(1, min(16, int(d.get("ele_num") or 1)))
@@ -123,9 +167,12 @@ def _parse_json_bundle(raw_json: str) -> dict[str, Any]:
         iv_raw = src["iv_index"]
         if isinstance(iv_raw, str):
             s = iv_raw.strip()
-            out["iv_index"] = int(s, 16) if (s.lower().startswith("0x") or len(s) == 8) else int(s)
+            iv_val = int(s, 16) if (s.lower().startswith("0x") or len(s) == 8) else int(s)
         else:
-            out["iv_index"] = int(iv_raw)
+            iv_val = int(iv_raw)
+        if not (0 <= iv_val <= 0xFFFFFFFF):
+            raise ValueError("iv_index out of range")
+        out["iv_index"] = iv_val
     if "unicast_address" in src or "uni_address" in src:
         out["unicast_address"] = _parse_unicast(src.get("unicast_address", src.get("uni_address", 1)))
     if isinstance(src.get("devices"), list):
@@ -133,23 +180,47 @@ def _parse_json_bundle(raw_json: str) -> dict[str, Any]:
         for d in src["devices"]:
             if not isinstance(d, dict):
                 continue
+            mac_raw = str(d.get("mac") or "").strip()
+            mac = ""
+            if mac_raw:
+                try:
+                    mac = _normalize_mac(mac_raw)
+                except ValueError:
+                    mac = ""
             addr_raw = None
             for k in ("pri_address", "unicast_address", "uni_address", "addr", "address"):
                 if d.get(k) is not None:
                     addr_raw = d.get(k)
                     break
-            if addr_raw is None:
+            pri = 0
+            if addr_raw is not None and not (isinstance(addr_raw, str) and not addr_raw.strip()) and addr_raw != 0:
+                try:
+                    pri = _parse_unicast(addr_raw)
+                except ValueError:
+                    continue
+            if pri == 0 and not mac:
                 continue
-            pri = _parse_unicast(addr_raw)
+            cat = str(d.get("category") or "switch").strip().lower()
+            if cat not in _VALID_CATEGORIES:
+                cat = "switch"
+            proto = str(d.get("proto") or "auto").strip().lower()
+            if proto not in _VALID_PROTOS:
+                proto = "auto"
+            dkey = str(d.get("dev_key") or d.get("device_key") or "").strip().lower()
+            if dkey and not _HEX32_RE.fullmatch(dkey):
+                dkey = ""
+            default_did = f"mesh_{pri:04x}" if pri > 0 else f"mesh_{mac.replace(':', '').lower()}"
+            default_name = f"Mesh 0x{pri:04X}" if pri > 0 else f"Mesh {mac[-5:]}"
             devs.append(
                 {
-                    "did": str(d.get("did") or f"mesh_{pri:04x}").strip(),
-                    "name": str(d.get("name") or f"Mesh 0x{pri:04X}").strip()[:64],
-                    "mac": str(d.get("mac") or "").strip().upper(),
+                    "did": str(d.get("did") or default_did).strip(),
+                    "name": str(d.get("name") or default_name).strip()[:64],
+                    "mac": mac,
                     "pri_address": pri,
                     "ele_num": max(1, min(16, int(d.get("ele_num") or 1))),
-                    "category": str(d.get("category") or "switch").strip().lower(),
-                    "dev_key": str(d.get("dev_key") or d.get("device_key") or "").strip().lower(),
+                    "category": cat,
+                    "proto": proto,
+                    "dev_key": dkey,
                 }
             )
         out["devices"] = devs
@@ -162,7 +233,28 @@ def _parse_json_bundle(raw_json: str) -> dict[str, Any]:
     elif isinstance(obj.get("bindkeys"), list):
         mb_raw = obj["bindkeys"]
     if mb_raw:
-        out["mibeacon"] = mb_raw
+        parsed_mb = []
+        for item in mb_raw:
+            if not isinstance(item, dict):
+                continue
+            try:
+                mac = _normalize_mac(str(item.get("mac") or ""))
+            except ValueError:
+                continue
+            bkey = str(item.get("beaconkey") or item.get("bindkey") or item.get("key") or "").strip().lower()
+            if bkey and not _HEX24_OR_32_RE.fullmatch(bkey):
+                raise ValueError("invalid beaconkey")
+            parsed_mb.append(
+                {
+                    "mac": mac,
+                    "did": str(item.get("did") or f"ble_{mac.replace(':', '').lower()}").strip(),
+                    "name": str(item.get("name") or f"MiBeacon {mac[-5:]}").strip()[:64],
+                    "beaconkey": bkey,
+                    "model": str(item.get("model") or "").strip()[:64],
+                }
+            )
+        if parsed_mb:
+            out["mibeacon"] = parsed_mb
     return out
 
 
@@ -177,12 +269,12 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             raw_json = str(user_input.get(CONF_IMPORT_JSON) or "").strip()
             net_key = str(user_input.get(CONF_NET_KEY) or "").strip()
             app_key = str(user_input.get(CONF_APP_KEY) or "").strip()
-            iv_index = int(user_input.get(CONF_IV_INDEX, 0))
-            uni_addr = int(user_input.get(CONF_UNICAST_ADDRESS, 1))
             devices: list[dict] = []
             mb_devices: list[dict] = []
 
             try:
+                iv_index = max(0, int(user_input.get(CONF_IV_INDEX, 0)))
+                uni_addr = _parse_unicast(user_input.get(CONF_UNICAST_ADDRESS, "1"))
                 if raw_json:
                     parsed = _parse_json_bundle(raw_json)
                     net_key = str(parsed.get("net_key") or net_key)
@@ -223,7 +315,7 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 vol.Optional(CONF_NET_KEY, default=""): str,
                 vol.Optional(CONF_APP_KEY, default=""): str,
                 vol.Optional(CONF_IV_INDEX, default=0): int,
-                vol.Optional(CONF_UNICAST_ADDRESS, default=1): int,
+                vol.Optional(CONF_UNICAST_ADDRESS, default="1"): str,
                 vol.Optional(CONF_IMPORT_JSON, default=""): str,
             }
         )
@@ -245,7 +337,15 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         return self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id)
 
     def _current(self) -> dict[str, Any]:
-        return {**self._entry.data, **self._entry.options}
+        merged = {**self._entry.data, **self._entry.options}
+        merged.pop(CONF_SEQ, None)
+        return merged
+
+    def _remove_device_registry_entry(self, ident: str) -> None:
+        dev_reg = dr.async_get(self.hass)
+        dev_entry = dev_reg.async_get_device(identifiers={(DOMAIN, ident)})
+        if dev_entry is not None:
+            dev_reg.async_remove_device(dev_entry.id)
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None):
         return self.async_show_menu(
@@ -255,6 +355,8 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 "provision_sig_device",
                 "remove_mesh_device",
                 "add_mibeacon",
+                "remove_mibeacon",
+                "rotate_controller_address",
                 "update_keys",
             ],
         )
@@ -280,7 +382,8 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 name = str(user_input.get("device_name") or "").strip()
                 mac_raw = str(user_input.get("mac") or "").strip()
                 addr_str = str(user_input.get("pri_address") or "").strip()
-                cat = str(user_input.get("category") or "switch").strip()
+                cat = str(user_input.get("category") or "switch").strip().lower()
+                proto = str(user_input.get("proto") or "auto").strip().lower()
                 ele_num = max(1, min(16, int(user_input.get("ele_num") or 1)))
                 if not name:
                     raise ValueError("missing name")
@@ -288,25 +391,45 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 pri = _parse_unicast(addr_str) if addr_str else 0
                 if pri == 0 and not mac:
                     raise ValueError("need mac or pri_address")
-                did = f"mesh_{pri:04x}" if pri > 0 else f"mesh_{mac.replace(':', '').lower()}"
-                if pri > 0 and _has_addr_conflict(cur, pri, ele_num, exclude_did=did):
+
+                existing_list = [d for d in cur.get(CONF_DEVICES, []) if isinstance(d, dict)]
+                existing = None
+                if mac:
+                    existing = next((d for d in existing_list if str(d.get("mac") or "").upper() == mac), None)
+                if existing is None and pri > 0:
+                    existing = next((d for d in existing_list if int(d.get("pri_address") or 0) == pri), None)
+
+                did = (
+                    str(existing["did"])
+                    if (existing is not None and existing.get("did"))
+                    else (f"mesh_{pri:04x}" if pri > 0 else f"mesh_{mac.replace(':', '').lower()}")
+                )
+                if pri == 0 and existing is not None and int(existing.get("pri_address") or 0) > 0:
+                    pri = int(existing["pri_address"])
+
+                exclude_dids = {did}
+                if existing is not None and existing.get("did"):
+                    exclude_dids.add(str(existing["did"]))
+
+                if pri > 0 and _has_addr_conflict(cur, pri, ele_num, exclude_dids=exclude_dids):
                     errors["base"] = "address_conflict"
                 else:
                     devices = [
                         d
-                        for d in cur.get(CONF_DEVICES, [])
-                        if isinstance(d, dict)
-                        and d.get("did") != did
+                        for d in existing_list
+                        if d.get("did") not in exclude_dids
                         and (not mac or str(d.get("mac") or "").upper() != mac)
                     ]
                     devices.append(
                         {
                             "did": did,
                             "name": name,
-                            "mac": mac,
+                            "mac": mac or (str(existing.get("mac") or "").upper() if existing else ""),
                             "pri_address": pri,
-                            "category": cat,
+                            "category": cat if cat in _VALID_CATEGORIES else "switch",
                             "ele_num": ele_num,
+                            "proto": proto if proto in _VALID_PROTOS else "auto",
+                            "dev_key": str(existing.get("dev_key") or "").strip().lower() if existing else "",
                         }
                     )
                     return self.async_create_entry(title="", data={**cur, CONF_DEVICES: devices})
@@ -317,11 +440,10 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
             {
                 vol.Required("device_name", default=""): str,
                 vol.Optional("mac", default=suggested_mac): str,
-                vol.Optional("category", default="switch"): vol.In(
-                    ["switch", "plug", "light", "dimmer", "cct_light", "sensor"]
-                ),
+                vol.Optional("category", default="switch"): vol.In(list(_VALID_CATEGORIES)),
                 vol.Optional("ele_num", default=1): int,
                 vol.Optional("pri_address", default=suggested_addr): str,
+                vol.Optional("proto", default="auto"): vol.In(list(_VALID_PROTOS)),
             }
         )
         return self.async_show_form(
@@ -370,6 +492,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                                 "pri_address": res["pri_address"],
                                 "ele_num": res["ele_num"],
                                 "category": res["category"],
+                                "proto": "auto",
                                 "dev_key": res["dev_key"],
                             }
                         )
@@ -382,7 +505,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 vol.Required("mac", default=default_mac): str,
                 vol.Optional("device_name", default=""): str,
                 vol.Required("pri_address", default=default_addr): str,
-                vol.Optional("category", default="switch"): vol.In(["switch", "plug", "light", "cct_light"]),
+                vol.Optional("category", default="switch"): vol.In(list(_VALID_CATEGORIES)),
             }
         )
         return self.async_show_form(
@@ -397,13 +520,15 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         devices = [d for d in cur.get(CONF_DEVICES, []) if isinstance(d, dict) and d.get("did")]
         if not devices:
             return self.async_abort(reason="no_devices")
-        choices = {
-            str(d["did"]): f"{d.get('name') or d['did']} (0x{int(d.get('pri_address', 0)):04X})"
-            for d in devices
-        }
+        choices = {}
+        for d in devices:
+            did_s = str(d["did"])
+            label_id = d.get("mac") or f"0x{int(d.get('pri_address', 0)):04X}"
+            choices[did_s] = f"{d.get('name') or did_s} ({label_id})"
         if user_input is not None:
             target = str(user_input.get("did") or "")
             kept = [d for d in devices if str(d.get("did")) != target]
+            self._remove_device_registry_entry(target)
             return self.async_create_entry(title="", data={**cur, CONF_DEVICES: kept})
 
         schema = vol.Schema({vol.Required("did"): vol.In(choices)})
@@ -423,15 +548,19 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             try:
                 mac = _normalize_mac(str(user_input.get("mac") or ""))
-                name = str(user_input.get("device_name") or "").strip() or f"MiBeacon {mac[-5:]}"
+                existing_list = [d for d in cur.get(CONF_MIBEACON_DEVICES, []) if isinstance(d, dict)]
+                existing = next((d for d in existing_list if str(d.get("mac") or "").upper() == mac), None)
+                name = (
+                    str(user_input.get("device_name") or "").strip()
+                    or (str(existing.get("name") or "") if existing else "")
+                    or f"MiBeacon {mac[-5:]}"
+                )
                 bkey = str(user_input.get("beaconkey") or "").strip().lower()
                 if bkey and not _HEX24_OR_32_RE.fullmatch(bkey):
                     raise ValueError("invalid beaconkey")
-                mb_list = [
-                    d
-                    for d in cur.get(CONF_MIBEACON_DEVICES, [])
-                    if isinstance(d, dict) and str(d.get("mac") or "").upper() != mac
-                ]
+                if not bkey and existing is not None:
+                    bkey = str(existing.get("beaconkey") or "").strip().lower()
+                mb_list = [d for d in existing_list if str(d.get("mac") or "").upper() != mac]
                 mb_list.append(
                     {
                         "mac": mac,
@@ -458,6 +587,58 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
             description_placeholders={"nearby_mibeacon": nearby_text},
         )
 
+    async def async_step_remove_mibeacon(self, user_input: dict[str, Any] | None = None):
+        cur = self._current()
+        devices = [d for d in cur.get(CONF_MIBEACON_DEVICES, []) if isinstance(d, dict) and d.get("mac")]
+        if not devices:
+            return self.async_abort(reason="no_mibeacon")
+        choices = {
+            str(d["mac"]).upper(): f"{d.get('name') or d['mac']} ({str(d['mac']).upper()})"
+            for d in devices
+        }
+        if user_input is not None:
+            target = str(user_input.get("mac") or "").upper()
+            kept = [d for d in devices if str(d.get("mac") or "").upper() != target]
+            self._remove_device_registry_entry(f"ble_{target.replace(':', '').lower()}")
+            return self.async_create_entry(title="", data={**cur, CONF_MIBEACON_DEVICES: kept})
+
+        schema = vol.Schema({vol.Required("mac"): vol.In(choices)})
+        return self.async_show_form(step_id="remove_mibeacon", data_schema=schema)
+
+    async def async_step_rotate_controller_address(self, user_input: dict[str, Any] | None = None):
+        cur = self._current()
+        coord = self._coordinator()
+        extra_used = set(coord.mesh.addr_to_dev.keys()) if coord is not None else set()
+        cur_addr = int(cur.get(CONF_UNICAST_ADDRESS, 1))
+        suggested = _pick_rotated_controller_addr(cur, extra_used=extra_used)
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            try:
+                chosen = _parse_unicast(user_input.get(CONF_UNICAST_ADDRESS, f"0x{suggested:04X}"))
+                if any(
+                    isinstance(d, dict)
+                    and int(d.get("pri_address") or 0) > 0
+                    and int(d["pri_address"]) <= chosen <= int(d["pri_address"]) + max(1, int(d.get("ele_num") or 1)) - 1
+                    for d in cur.get(CONF_DEVICES, [])
+                ):
+                    errors["base"] = "address_conflict"
+                else:
+                    return self.async_create_entry(title="", data={**cur, CONF_UNICAST_ADDRESS: chosen})
+            except Exception:  # noqa: BLE001
+                errors["base"] = "invalid_keys"
+
+        schema = vol.Schema({vol.Required(CONF_UNICAST_ADDRESS, default=f"0x{suggested:04X}"): str})
+        return self.async_show_form(
+            step_id="rotate_controller_address",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={
+                "current_addr": f"0x{cur_addr:04X}",
+                "suggested_addr": f"0x{suggested:04X}",
+            },
+        )
+
     async def async_step_update_keys(self, user_input: dict[str, Any] | None = None):
         errors: dict[str, str] = {}
         cur = self._current()
@@ -466,8 +647,8 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 raw_json = str(user_input.get(CONF_IMPORT_JSON) or "").strip()
                 nk = str(user_input.get(CONF_NET_KEY) or "").strip()
                 ak = str(user_input.get(CONF_APP_KEY) or "").strip()
-                iv = int(user_input.get(CONF_IV_INDEX, cur.get(CONF_IV_INDEX, 0)))
-                uni = int(user_input.get(CONF_UNICAST_ADDRESS, cur.get(CONF_UNICAST_ADDRESS, 1)))
+                iv = max(0, int(user_input.get(CONF_IV_INDEX, cur.get(CONF_IV_INDEX, 0))))
+                uni = _parse_unicast(user_input.get(CONF_UNICAST_ADDRESS, _fmt_unicast(int(cur.get(CONF_UNICAST_ADDRESS, 1)))))
                 updated = dict(cur)
 
                 if raw_json:
@@ -482,22 +663,37 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                         updated[CONF_UNICAST_ADDRESS] = int(parsed["unicast_address"])
                     if "devices" in parsed:
                         by_did = {
-                            d["did"]: d
+                            str(d["did"]): dict(d)
                             for d in updated.get(CONF_DEVICES, [])
                             if isinstance(d, dict) and d.get("did")
                         }
                         for d in parsed["devices"]:
-                            by_did[d["did"]] = d
+                            d_copy = dict(d)
+                            prev = by_did.get(d_copy["did"])
+                            if prev is not None and not d_copy.get("dev_key") and prev.get("dev_key"):
+                                d_copy["dev_key"] = str(prev["dev_key"]).strip().lower()
+                            by_did[d_copy["did"]] = d_copy
                         updated[CONF_DEVICES] = list(by_did.values())
                     if "mibeacon" in parsed:
-                        updated[CONF_MIBEACON_DEVICES] = parsed["mibeacon"]
+                        by_mac = {
+                            str(d["mac"]).upper(): dict(d)
+                            for d in updated.get(CONF_MIBEACON_DEVICES, [])
+                            if isinstance(d, dict) and d.get("mac")
+                        }
+                        for d in parsed["mibeacon"]:
+                            d_copy = dict(d)
+                            prev_mb = by_mac.get(d_copy["mac"])
+                            if prev_mb is not None and not d_copy.get("beaconkey") and prev_mb.get("beaconkey"):
+                                d_copy["beaconkey"] = str(prev_mb["beaconkey"]).strip().lower()
+                            by_mac[d_copy["mac"]] = d_copy
+                        updated[CONF_MIBEACON_DEVICES] = list(by_mac.values())
                 else:
                     if nk:
                         updated[CONF_NET_KEY] = _parse_hex32(nk)
                     if ak:
                         updated[CONF_APP_KEY] = _parse_hex32(ak)
                     updated[CONF_IV_INDEX] = iv
-                    updated[CONF_UNICAST_ADDRESS] = _parse_unicast(uni)
+                    updated[CONF_UNICAST_ADDRESS] = uni
                 return self.async_create_entry(title="", data=updated)
             except Exception:  # noqa: BLE001
                 errors["base"] = "invalid_keys"
@@ -507,7 +703,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 vol.Optional(CONF_NET_KEY, default=""): str,
                 vol.Optional(CONF_APP_KEY, default=""): str,
                 vol.Optional(CONF_IV_INDEX, default=int(cur.get(CONF_IV_INDEX, 0))): int,
-                vol.Optional(CONF_UNICAST_ADDRESS, default=int(cur.get(CONF_UNICAST_ADDRESS, 1))): int,
+                vol.Optional(CONF_UNICAST_ADDRESS, default=_fmt_unicast(int(cur.get(CONF_UNICAST_ADDRESS, 1)))): str,
                 vol.Optional(CONF_IMPORT_JSON, default=""): str,
             }
         )
