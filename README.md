@@ -161,9 +161,6 @@ api:
 4. **用 MAC + 按键识别添加设备（全程不用懂单播地址）**：
    - 点击 **「按键识别添加开关 / 灯（推荐）」** → 走过去按一下你要添加的领普开关（双键/三键开关把每个按键各按一遍，系统会自动识别路数、对齐最小主地址并逐路学习 SIG / MIoT 协议）→ 填个中文名称点 **「保存此设备」** 即可！
    - 也可以在附近节点里直接点 **「按 MAC 添加」**，先填名称 + MAC 保存，之后把实体按键各按一遍即可自动绑定并对齐地址。
-5. **人在传感器 / 人体传感器接入（领普 ES1/ES3、小米人在/人体 2S）**：
-   - **BLE Mesh 版（如领普 ES1 插电版、小米 Mesh 人在传感器）**：在传感器前触发一次，保存时设备类型选 **传感器 / 人在传感器 (`sensor`)**，系统自动解析 `occupancy`（有人/无人 `binary_sensor`）、光照/距离浮点值、`miot_event` 事件并推送到 Home Assistant。
-   - **MiBeacon `0xFE95` 电池版（如领普 ES3、小米人体 2/2S、门磁、温湿度计）**：在「附近 MiBeacon (`0xFE95`) 传感器」点 **「填入表单」** 并粘贴该传感器的 32 位 `BeaconKey / Bindkey` 保存，自动解码 `0x4A08`（有人+光照）、`0x4818`（无人时长）、`0x1018`、`0x4C03` 电量等并推送到 Home Assistant。
 
 ### 模式 2：纯本地离线模式（零云端私有 SIG Mesh 网络）
 
@@ -185,6 +182,42 @@ api:
 | **自动防冲突** | Web UI 与 HACS 都会自动计算并展示 **建议空闲地址**，保存时自动拦截与网关或已有设备地址段重叠的输入。 |
 
 > **隐私与安全**：所有密钥（`net_key`、`app_key`、`dev_key`、`noise_psk`、`beaconkey`、MQTT 密码）仅以 `0600` 权限原子写入本地 `/data/config.json`（或 HA ConfigEntry），`/api/status` 与日志均自动脱敏，不向任何第三方上传。
+
+---
+
+## 传感器接入说明（人在 / 人体 / 温湿度 / 门磁 / 水浸等）
+
+小米 / 领普生态的蓝牙传感器按底层通信协议分为**两类**，标准 ESPHome `bluetooth_proxy` 均无需额外刷固件即可被动接收、本地解密并推送到 Home Assistant：
+
+| 传感器类型 | 常见型号示例 | 使用密钥 | 接入入口 |
+| :--- | :--- | :--- | :--- |
+| **BLE Mesh 传感器（`0x2A` 广播）** | 领普人在传感器 ES1 / ES1ZB（插电版）、小米 Mesh 人在传感器、Mesh 无线开关 | 共用家庭 `NetKey` + `AppKey` | Web UI **「Xiaomi / SIG Mesh 设备控制」** / HACS **「添加 Mesh 设备」** |
+| **MiBeacon 传感器（`0xFE95` 广播）** | 领普 ES3（电池版）、小米人体传感器 2 / 2S、小米温湿度计 2 / 3、门磁 2、水浸、烟感、蓝牙无线开关 | 单设备 32 位 `BeaconKey / Bindkey`（明文传感器可留空） | Web UI **「MiBeacon (`0xFE95`) 传感器 Bindkey」** / HACS **「添加 MiBeacon 传感器」** |
+
+> **如何快速区分我的传感器属于哪一类？**
+> - 打开 Web UI 的 **「附近蓝牙 / Mesh 扫描发现」**：如果能在 **「附近 MiBeacon (`0xFE95`) 传感器」** 里看到它的 MAC，就是 **MiBeacon 传感器**；
+> - 如果在传感器前挥手/走动后，它自动出现在 **「Xiaomi / SIG Mesh 设备控制」** 或 **「实时解密事件流」** 的 `[adv_0x2a]` 日志中，就是 **BLE Mesh 传感器**。
+
+### 1. 接入 BLE Mesh 版人在传感器（如领普 ES1、小米 Mesh 人在）
+
+1. 确保已完成家庭 `NetKey` + `AppKey` 导入。
+2. 走到传感器前挥手触发一次（或点击 **「按键识别添加开关 / 灯（推荐）」**），系统会自动发现该传感器并记录其 MAC 与底层地址。
+3. 保存（或编辑）该设备时，将 **设备类型** 选为 **「传感器 / 人在传感器 (`sensor`)」**，保存即可。
+4. **Home Assistant 自动生成的实体**（MQTT 自动发现 & HACS 集成一致）：
+   - `binary_sensor`（`occupancy`，`device_class: occupancy`）：实时反映 **有人 / 无人**（映射属性 `2:1`）。
+   - `sensor`（各 `siid:piid` 数值传感器）：自动识别 4 字节 IEEE-754 浮点光照（lx）、雷达目标距离（m）、无人时长、电量（`3:1`）等遥测数据。
+   - `sensor`（`Event` 事件传感器）：实时上报 `0xC8`/`0xCB` `miot_event`（如靠近/离开、或开关转无线模式的单击/双击/长按事件）。
+
+### 2. 接入 MiBeacon (`0xFE95`) 电池版传感器（如领普 ES3、小米人体 2/2S、温湿度计、门磁）
+
+1. 从 **[XiaomiHub](https://github.com/elvin-li/xiaomihub) / Xiaomi Cloud Token Extractor / Xiaomi Gateway 3** 导出该传感器的 32 位 `BeaconKey`（也叫 `Bindkey`；老款明文传感器留空即可，支持通过「一键导入 JSON」的 `mibeacon` / `bindkeys` 字段批量导入）。
+2. 在 Web UI 的 **「附近 MiBeacon (`0xFE95`) 传感器」** 中找到对应 MAC，点击 **「填入表单」**，粘贴 32 位 `BeaconKey` 并点击 **「保存传感器」**（HACS 集成在 **配置 → 添加 MiBeacon 传感器** 中填入）。
+3. **内置支持的 MiBeacon 数据类型与 HA 实体**：
+   - **人在 / 人体移动**：`occupancy`（`binary_sensor`，支持 `0x000F`、`0x100F`、`0x4A01`、`0x4A08` 含浮点光照、`0x4E16`/`0x4E17` 有人/无人事件）与 `no_motion_seconds`（`0x1017`、`0x4818` 无人时长，时长为 `0` 时自动置为有人、`>0` 置为无人）。
+   - **光照**：`illuminance`（lx，`0x1007`、`0x4807`、`0x000F`、`0x100F`、`0x4A08`）与光照强弱二值 `light`（`0x1018`）。
+   - **温湿度 & 电量**：`temperature`（`0x1004`、`0x100D`、`0x4C01`）、`humidity`（`0x1006`、`0x100D`、`0x4C02`）、`battery`（`0x100A`、`0x4803`、`0x4C03`）。
+   - **安防 & 按键**：门窗 `opening`（`0x1019`）、水浸 `moisture`（`0x1014`、`0x4A12`）、烟雾 `smoke`（`0x1015`）、燃气 `gas`（`0x1016`）、按键事件 `action`（`0x1001`、`0x4E01`–`0x4E0E`）。
+4. **新型号调试**：如果某款新款传感器已填好 `BeaconKey` 并解密成功，但使用了未收录的私有对象 ID，Web UI 的 **「实时解密事件流」** 会直接打印 `raw eid=0xXXXX data=...`，将该行日志反馈到 Issue 即可快速补充适配。
 
 ---
 

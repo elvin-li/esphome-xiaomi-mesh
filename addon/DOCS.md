@@ -15,4 +15,7 @@
 5. **如能看状态但不能控制**：
    - 查看页面顶部诊断横幅：如果附近没有广播 `0x1828` GATT Proxy 的常电 Mesh 节点，请给 1 台 ESP32 刷入 `esphome/components/xiaomi_mesh_adv`（直接发 `0x2A` 广播控全屋）；
    - 如果密钥是从在用小米网关导出的，请点击 **「切换独立控制地址 (防重放)」** 改用 `0x7E88` 等高位地址，避开与原网关 `0x0001` 的 SEQ 重放保护冲突。
-6. 在 **Home Assistant MQTT 自动发现** 中填入 Mosquitto Broker 地址，设备秒级出现在 Home Assistant 中。
+6. **人在传感器 / 电池传感器接入**：
+   - **BLE Mesh 版**（如领普 ES1 插电版、小米 Mesh 人在传感器）：在传感器前触发一次自动发现，保存时设备类型选 **传感器 / 人在传感器 (`sensor`)**，自动向 HA 推送 `occupancy`（有人/无人）、光照/距离及事件实体；
+   - **MiBeacon `0xFE95` 电池版**（如领普 ES3、小米人体 2/2S、温湿度计、门磁）：在「附近 MiBeacon (`0xFE95`) 传感器」点 **「填入表单」**，填入该设备的 32 位 `BeaconKey / Bindkey` 保存即可。
+7. 在 **Home Assistant MQTT 自动发现** 中填入 Mosquitto Broker 地址，设备秒级出现在 Home Assistant 中。
