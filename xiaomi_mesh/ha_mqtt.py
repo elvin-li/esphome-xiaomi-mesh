@@ -261,16 +261,37 @@ class HaMqttBridge:
             self._enqueue(f"{disc_prefix}/light/{node}/light/config", json.dumps(doc, separators=(",", ":")), retain=True)
             return
 
-        # Default: 1..N gang switch/plug
-        for elem_idx in range(max(1, dev.ele_num)):
-            siid = 2 + elem_idx
+        if dev.category == "sensor":
+            if (node, "mesh_occupancy") not in self._discovered:
+                self._discovered.add((node, "mesh_occupancy"))
+                state_topic = f"{topic_prefix}/mesh/{node}/occupancy"
+                doc = {
+                    "name": f"{dev.name or dev.did} Occupancy",
+                    "unique_id": f"{node}_occupancy",
+                    "device_class": "occupancy",
+                    "state_topic": state_topic,
+                    "availability_topic": avail_topic,
+                    "payload_on": "ON",
+                    "payload_off": "OFF",
+                    "device": device_obj,
+                }
+                self._enqueue(
+                    f"{disc_prefix}/binary_sensor/{node}/occupancy/config",
+                    json.dumps(doc, separators=(",", ":")),
+                    retain=True,
+                )
+            return
+
+        # Default: 1..N gang switch/plug (including any learned non-consecutive MIoT siids)
+        channels = dev.switch_siids()
+        for idx, siid in enumerate(channels):
             ent_key = f"switch_{siid}"
             if (node, ent_key) in self._discovered:
                 continue
             self._discovered.add((node, ent_key))
             state_topic = f"{topic_prefix}/mesh/{node}/ch{siid}/state"
             cmd_topic = f"{topic_prefix}/mesh/{node}/ch{siid}/set"
-            suffix = f" Ch{elem_idx + 1}" if dev.ele_num > 1 else ""
+            suffix = f" Ch{idx + 1}" if len(channels) > 1 else ""
             doc = {
                 "name": f"{dev.name or dev.did}{suffix}",
                 "unique_id": f"{node}_{ent_key}",
@@ -288,7 +309,9 @@ class HaMqttBridge:
             return
         self.register_mesh_device(dev)
         node = node_id_for_did(dev.did)
+        disc_prefix = self._cfg.get("discovery_prefix", "homeassistant")
         topic_prefix = self._cfg.get("topic_prefix", "esphome_xiaomi_mesh")
+        avail_topic = f"{topic_prefix}/bridge/status"
 
         if dev.category in ("light", "dimmer", "cct_light"):
             state_doc: dict = {
@@ -301,9 +324,81 @@ class HaMqttBridge:
             self._enqueue(f"{topic_prefix}/mesh/{node}/state", json.dumps(state_doc, separators=(",", ":")), retain=True)
             return
 
+        if dev.category == "sensor":
+            if siid == 2 and piid == 1:
+                payload = "ON" if bool(value) else "OFF"
+                self._enqueue(f"{topic_prefix}/mesh/{node}/occupancy", payload, retain=True)
+                return
+            ent_key = f"prop_{siid}_{piid}"
+            state_topic = f"{topic_prefix}/mesh/{node}/{ent_key}"
+            if (node, ent_key) not in self._discovered:
+                self._discovered.add((node, ent_key))
+                device_obj = {
+                    "identifiers": [node],
+                    "name": dev.name or dev.did,
+                    "manufacturer": "Xiaomi",
+                    "model": dev.model or "BLE Mesh (sensor)",
+                }
+                meta: dict = {}
+                label = f"Prop {siid}:{piid}"
+                if siid == 3 and piid == 1 and isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 100:
+                    label = "Battery"
+                    meta = {"device_class": "battery", "unit_of_measurement": "%", "state_class": "measurement"}
+                elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                    meta = {"state_class": "measurement"}
+                doc = {
+                    "name": f"{dev.name or dev.did} {label}",
+                    "unique_id": f"{node}_{ent_key}",
+                    "state_topic": state_topic,
+                    "availability_topic": avail_topic,
+                    "device": device_obj,
+                    **meta,
+                }
+                self._enqueue(
+                    f"{disc_prefix}/sensor/{node}/{ent_key}/config",
+                    json.dumps(doc, separators=(",", ":")),
+                    retain=True,
+                )
+            self._enqueue(state_topic, str(value), retain=True)
+            return
+
         if piid == 1:
             payload = "ON" if bool(value) else "OFF"
             self._enqueue(f"{topic_prefix}/mesh/{node}/ch{siid}/state", payload, retain=True)
+
+    def publish_mesh_event(self, dev: MeshDevice, siid: int, eiid: int, data_hex: str = "") -> None:
+        """Publish a Mesh MIoT event (`0xC8`/`0xCB`, e.g. presence approach/away or wireless switch click)."""
+        if not self._cfg.get("enabled") or dev.pri_address <= 0:
+            return
+        self.register_mesh_device(dev)
+        node = node_id_for_did(dev.did)
+        disc_prefix = self._cfg.get("discovery_prefix", "homeassistant")
+        topic_prefix = self._cfg.get("topic_prefix", "esphome_xiaomi_mesh")
+        avail_topic = f"{topic_prefix}/bridge/status"
+        state_topic = f"{topic_prefix}/mesh/{node}/event"
+        if (node, "mesh_event") not in self._discovered:
+            self._discovered.add((node, "mesh_event"))
+            doc = {
+                "name": f"{dev.name or dev.did} Event",
+                "unique_id": f"{node}_event",
+                "state_topic": state_topic,
+                "availability_topic": avail_topic,
+                "icon": "mdi:gesture-tap-button",
+                "force_update": True,
+                "device": {
+                    "identifiers": [node],
+                    "name": dev.name or dev.did,
+                    "manufacturer": "Xiaomi",
+                    "model": dev.model or f"BLE Mesh ({dev.category})",
+                },
+            }
+            self._enqueue(
+                f"{disc_prefix}/sensor/{node}/event/config",
+                json.dumps(doc, separators=(",", ":")),
+                retain=True,
+            )
+        val = f"{siid}:{eiid}:{data_hex}" if data_hex else f"{siid}:{eiid}"
+        self._enqueue(state_topic, val, retain=False)
 
     def _handle_incoming_publish(self, topic: str, payload: bytes) -> None:
         if self._on_mesh_command is None:

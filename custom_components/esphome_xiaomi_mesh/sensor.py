@@ -7,6 +7,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from ._mesh_crypto import MeshDevice
 from .const import DOMAIN
 from .coordinator import XiaomiMeshCoordinator
 
@@ -27,11 +28,80 @@ async def async_setup_entry(
 ) -> None:
     coordinator: XiaomiMeshCoordinator = hass.data[DOMAIN][entry.entry_id]
     entities: list[SensorEntity] = [XiaomiMeshProxyStatusSensor(coordinator, entry.entry_id)]
+    for dev in coordinator.mesh.devices_by_did.values():
+        if dev.category == "sensor":
+            entities.append(XiaomiMeshEventSensor(coordinator, dev))
+            for siid, piid, label in ((2, 2, "Prop 2:2"), (2, 3, "Prop 2:3"), (2, 4, "Prop 2:4"), (3, 1, "Prop 3:1")):
+                entities.append(XiaomiMeshPropertySensor(coordinator, dev, siid, piid, label))
     for mac, meta in coordinator._mibeacon_keys.items():  # noqa: SLF001
         name = str(meta.get("name") or f"MiBeacon {mac[-5:]}")
         for key in _SENSOR_META:
             entities.append(XiaomiMiBeaconSensor(coordinator, mac, name, key))
     async_add_entities(entities)
+
+
+class XiaomiMeshEventSensor(SensorEntity):
+    """Exposes BLE Mesh MIoT events (`0xC8`/`0xCB`) and all raw `siid:piid` readings for Mesh sensors."""
+
+    _attr_should_poll = False
+    _attr_icon = "mdi:radar"
+
+    def __init__(self, coordinator: XiaomiMeshCoordinator, dev: MeshDevice) -> None:
+        self._coordinator = coordinator
+        self._did = dev.did
+        self._attr_unique_id = f"{DOMAIN}_{dev.did}_event"
+        self._attr_name = f"{dev.name or dev.did} Event"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, dev.did)},
+            name=dev.name or dev.did,
+            manufacturer="Xiaomi",
+            model=dev.model or "BLE Mesh Sensor",
+        )
+
+    @property
+    def native_value(self):
+        dev = self._coordinator.mesh.devices_by_did.get(self._did)
+        return (dev.last_event or None) if dev is not None else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object]:
+        dev = self._coordinator.mesh.devices_by_did.get(self._did)
+        if dev is None:
+            return {}
+        return {"values": {f"{s}:{p}": v for (s, p), v in dev.last_values.items()}}
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(self._coordinator.async_add_listener(self.async_write_ha_state))
+
+
+class XiaomiMeshPropertySensor(SensorEntity):
+    """Exposes a numeric/status MIoT `(siid, piid)` telemetry property for a BLE Mesh sensor."""
+
+    _attr_should_poll = False
+
+    def __init__(self, coordinator: XiaomiMeshCoordinator, dev: MeshDevice, siid: int, piid: int, label: str) -> None:
+        self._coordinator = coordinator
+        self._did = dev.did
+        self._siid = siid
+        self._piid = piid
+        self._attr_unique_id = f"{DOMAIN}_{dev.did}_p_{siid}_{piid}"
+        self._attr_name = f"{dev.name or dev.did} {label}"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, dev.did)},
+            name=dev.name or dev.did,
+            manufacturer="Xiaomi",
+            model=dev.model or "BLE Mesh Sensor",
+        )
+
+    @property
+    def native_value(self):
+        dev = self._coordinator.mesh.devices_by_did.get(self._did)
+        if dev is None:
+            return None
+        return dev.last_values.get((self._siid, self._piid))
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(self._coordinator.async_add_listener(self.async_write_ha_state))
 
 
 class XiaomiMeshProxyStatusSensor(SensorEntity):

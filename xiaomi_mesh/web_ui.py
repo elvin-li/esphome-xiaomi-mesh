@@ -126,7 +126,7 @@ dialog h1{margin:0;font-size:16px}
 </head>
 <body>
 <header>
-  <h1>ESPHome Xiaomi Mesh Bridge <span class="pill" id="ver">v0.3.1</span></h1>
+  <h1>ESPHome Xiaomi Mesh Bridge <span class="pill" id="ver">v0.3.2</span></h1>
   <div class="btn-group">
     <span class="pill" id="gattBadge">GATT Proxy: --</span>
     <span class="pill" id="mqttBadge">MQTT: --</span>
@@ -168,6 +168,25 @@ dialog h1{margin:0;font-size:16px}
           <li>点击「生成本地离线密钥」创建私有 <code>NetKey</code> / <code>AppKey</code>（弹窗会一次性展示明文密钥，也可点「导出配置包」给 HACS / nRF Mesh 使用）。</li>
           <li>若设备复位后出现在下方「待配网标准 SIG Mesh (<code>0x1827</code>)」，点<strong>「一键离线配网」</strong>即可纯离线入网并自动分配内部地址、绑定模型。</li>
           <li>如果领普开关复位后出现在「小米待入网设备 (<code>0xFE95</code>)」，说明该批次固件锁定了小米证书认证，需按场景 A 先完成一次入网导出密钥，之后即可脱离小米网关纯本地断网运行。</li>
+        </ol>
+      </div>
+    </details>
+    <details>
+      <summary>人在传感器（领普 ES1/ES3、小米人在/人体传感器）怎么接入？</summary>
+      <div class="guide-body">
+        <ul>
+          <li><strong>蓝牙 Mesh 版人在传感器</strong>（如领普 ES1 插电版、小米 Mesh 人在传感器）：共用本页的 <code>NetKey</code>/<code>AppKey</code>。走到传感器前触发一次（或点「按键识别添加」），它会自动出现在「Mesh 设备控制」列表，保存时把设备类型选为 <strong>传感器 / 人在传感器 (<code>sensor</code>)</strong>，系统会自动以 <code>binary_sensor</code>（有人/无人）与 <code>sensor</code>（光照、距离、电量、事件等）推送到 Home Assistant。</li>
+          <li><strong>MiBeacon (<code>0xFE95</code>) 电池版人在/人体传感器</strong>（如领普 ES3 电池版、小米人体传感器 2/2S、门磁、温湿度计）：这类传感器走 <code>0xFE95</code> 加密广播（不走 Mesh <code>NetKey</code>）。在下方「附近 MiBeacon (<code>0xFE95</code>) 传感器」找到对应 MAC 点 <strong>「填入表单」</strong>，粘贴该设备的 32 位 <code>BeaconKey / Bindkey</code> 保存即可秒级上报有人/无人、光照、无人时长与电量。</li>
+        </ul>
+      </div>
+    </details>
+    <details>
+      <summary>三键开关有一路控不到怎么办？</summary>
+      <div class="guide-body">
+        <ol>
+          <li>确认该设备的「开关路数」为 <code>3</code>，且高级选项中的「控制协议」保持为 <strong>自动识别 / SIG+MIoT 双协议</strong>（部分三键开关存在 SIG <code>0x8202</code> 与小米 MIoT <code>0x038F</code> 混用，<code>v0.3.2</code> 已支持逐路独立学习与双发）。</li>
+          <li>走过去把<strong>实体开关的 3 个按键各按一遍</strong>：若之前先按了中键/右键导致主地址偏移，或第 3 路使用了非常规 <code>siid</code>，系统会自动对齐最小主地址并补齐对应路数按钮。</li>
+          <li>检查米家 App 中第 3 键是否被设置成了「转无线开关」（转无线模式下该键仅上报事件，不驱动物理继电器）。</li>
         </ol>
       </div>
     </details>
@@ -340,7 +359,7 @@ dialog h1{margin:0;font-size:16px}
             <option value="cct_light">色温吸顶灯 (cct_light)</option>
             <option value="plug">插座 (plug)</option>
             <option value="dimmer">调光器 (dimmer)</option>
-            <option value="sensor">传感器 (sensor)</option>
+            <option value="sensor">传感器 / 人在传感器 (sensor)</option>
           </select>
         </div>
       </div>
@@ -491,6 +510,7 @@ dialog h1{margin:0;font-size:16px}
           <option value="light">调光灯 (light)</option>
           <option value="cct_light">色温吸顶灯 (cct_light)</option>
           <option value="plug">插座 (plug)</option>
+          <option value="sensor">传感器 / 人在传感器 (sensor)</option>
         </select>
       </div>
       <div class="field">
@@ -535,6 +555,7 @@ dialog h1{margin:0;font-size:16px}
           <option value="light">调光灯 (light)</option>
           <option value="cct_light">色温吸顶灯 (cct_light)</option>
           <option value="plug">插座 (plug)</option>
+          <option value="sensor">传感器 / 人在传感器 (sensor)</option>
         </select>
       </div>
     </div>
@@ -581,22 +602,45 @@ function fmtAddrSpan(pri, ele){
 function fmtValues(d){
   const vals = d.values || {};
   const keys = Object.keys(vals);
-  if(!keys.length) return '<span class="muted">暂无上报</span>';
+  if(!keys.length && !d.last_event) return '<span class="muted">暂无上报</span>';
+  if(d.category === 'sensor'){
+    const pills = [];
+    if('2:1' in vals){
+      const occ = !!vals['2:1'];
+      pills.push(`<span class="pill ${occ ? 'ok' : ''}">${occ ? '有人 / 触发' : '无人 / 正常'}</span>`);
+    }
+    for(const k of keys){
+      if(k === '2:1') continue;
+      pills.push(`<span class="pill mono">${esc(k)}=${esc(vals[k])}</span>`);
+    }
+    if(d.last_event) pills.push(`<span class="pill info">事件 ${esc(d.last_event)}</span>`);
+    return `<div class="btn-group">${pills.join('')}</div>`;
+  }
   const parts = [];
   if(d.category.includes('light') || d.category === 'dimmer'){
     if('2:1' in vals) parts.push(vals['2:1'] ? '开' : '关');
     if('2:2' in vals) parts.push(`亮度 ${vals['2:2']}%`);
     if('2:3' in vals) parts.push(`色温 ${vals['2:3']}K`);
   }else{
-    for(let i=0;i<Math.max(1, d.ele_num||1);i++){
-      const k = `${2+i}:1`;
-      if(k in vals) parts.push((d.ele_num > 1 ? `第${i+1}路:` : '') + (vals[k] ? '开' : '关'));
-    }
+    const channels = Array.isArray(d.channels) && d.channels.length
+      ? d.channels
+      : Array.from({length: Math.max(1, d.ele_num || 1)}, (_, i) => 2 + i);
+    channels.forEach((siid, i) => {
+      const k = `${siid}:1`;
+      if(k in vals){
+        const tag = channels.length > 1 ? (siid === 2 + i ? `第${i+1}路:` : `路${i+1}(s${siid}):`) : '';
+        parts.push(tag + (vals[k] ? '开' : '关'));
+      }
+    });
   }
+  if(d.last_event) parts.push(`事件:${d.last_event}`);
   return parts.length ? esc(parts.join(' · ')) : `<span class="mono">${esc(JSON.stringify(vals))}</span>`;
 }
 
 function renderControls(d){
+  if(d.category === 'sensor'){
+    return `<span class="muted">传感器（自动同步到 HA binary_sensor / sensor）</span>`;
+  }
   const did = esc(d.did);
   const rows = [];
   if(d.category.includes('light') || d.category === 'dimmer'){
@@ -617,14 +661,15 @@ function renderControls(d){
       </div>`);
     }
   }else{
-    const n = Math.max(1, Math.min(8, Number(d.ele_num) || 1));
+    const channels = Array.isArray(d.channels) && d.channels.length
+      ? d.channels.slice(0, 8)
+      : Array.from({length: Math.max(1, Math.min(8, Number(d.ele_num) || 1))}, (_, i) => 2 + i);
     const btns = [];
-    for(let i=0;i<n;i++){
-      const siid = 2 + i;
-      const prefix = n > 1 ? `路${i+1}` : '';
+    channels.forEach((siid, i) => {
+      const prefix = channels.length > 1 ? (siid === 2 + i ? `路${i+1}` : `路${i+1}(s${siid})`) : '';
       btns.push(`<button type="button" class="sm ok" data-act="ctrl" data-did="${did}" data-siid="${siid}" data-piid="1" data-val="true">${prefix}开</button>`);
       btns.push(`<button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${siid}" data-piid="1" data-val="false">${prefix}关</button>`);
-    }
+    });
     rows.push(`<div class="ctrl-row">${btns.join('')}</div>`);
   }
   return `<div class="ctrl-box">${rows.join('')}</div>`;
@@ -645,7 +690,7 @@ async function refresh(){
     state.devicesByDid = {};
     for(const d of (s.mesh.devices || [])) state.devicesByDid[d.did] = d;
 
-    document.getElementById('ver').textContent = 'v' + (s.version || '0.3.1');
+    document.getElementById('ver').textContent = 'v' + (s.version || '0.3.2');
     document.getElementById('nextAddrPill').textContent = `建议空闲地址: ${state.nextAddrHex} (${s.mesh.next_free_address || 16})`;
 
     const gb = document.getElementById('gattBadge');
@@ -1245,7 +1290,7 @@ document.addEventListener('click', async e => {
       if(!d) return;
       await api('/api/mesh/devices', {
         method: 'POST',
-        body: JSON.stringify({ did: d.did, name: d.name, pri_address: d.pri_address, category: d.category, ele_num: d.ele_num, mac: d.mac, proto: d.learned_proto || d.proto || 'auto' }),
+        body: JSON.stringify({ did: d.did, name: d.name, pri_address: d.pri_address, category: d.category, ele_num: d.ele_num, mac: d.mac, proto: d.proto || 'auto' }),
       });
       setMsg('devMsg', `已将自动发现的设备 0x${Number(d.pri_address).toString(16).toUpperCase().padStart(4,'0')} 持久化保存`);
       refresh();

@@ -528,11 +528,29 @@ class MeshDevice:
     saved: bool = True  # False when auto-discovered from live traffic before user saves
     last_rssi: int = -75
     last_seen: float = 0.0
+    last_event: str = ""
     last_values: dict[tuple[int, int], object] = field(default_factory=dict)
     learned_rules: dict[tuple[int, int], MeshSpecRule] = field(default_factory=dict)
+    seen_addrs: set[int] = field(default_factory=set)
+
+    def switch_siids(self) -> list[int]:
+        """Return ordered controllable `siid` channels for switch/plug devices (including non-consecutive MIoT siids)."""
+        base = [2 + i for i in range(max(1, min(16, self.ele_num)))]
+        if self.category not in ("switch", "plug"):
+            return base
+        extra: set[int] = set()
+        for (s, p), r in self.learned_rules.items():
+            if p == 1 and 2 <= s <= 12 and r.fmt == "bool" and s not in base:
+                extra.add(s)
+        for (s, p), v in self.last_values.items():
+            if p == 1 and 2 <= s <= 12 and isinstance(v, bool) and s not in base:
+                extra.add(s)
+        if not extra:
+            return base
+        return base + sorted(extra)
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "did": self.did,
             "name": self.name,
             "mac": self.mac,
@@ -548,8 +566,12 @@ class MeshDevice:
             "has_dev_key": bool(self.dev_key),
             "last_rssi": self.last_rssi,
             "last_seen": self.last_seen,
+            "last_event": self.last_event,
             "values": {f"{s}:{p}": v for (s, p), v in self.last_values.items()},
         }
+        if self.category in ("switch", "plug"):
+            out["channels"] = self.switch_siids()
+        return out
 
 
 # Built-in default rules by device category so users don't need cloud format tables
@@ -615,6 +637,18 @@ def encode_miot_value(fmt: str, value: object) -> bytes | None:
     except (TypeError, ValueError, struct.error):
         return None
     return None
+
+
+def _looks_like_ieee_float(raw: bytes) -> bool:
+    """Heuristically distinguish IEEE-754 float32 (lux/distance/temp) from small uint32 integers."""
+    if len(raw) != 4:
+        return False
+    u32 = struct.unpack_from("<I", raw, 0)[0]
+    exp = (u32 >> 23) & 0xFF
+    if not (114 <= exp <= 147):
+        return False
+    fv = struct.unpack_from("<f", raw, 0)[0]
+    return math.isfinite(fv) and abs(fv) <= 1_000_000.0
 
 
 def decode_miot_value(fmt: str, raw: bytes) -> object | None:
@@ -1128,7 +1162,9 @@ class MeshEngine:
         dev.mac = dev.mac.strip().upper()
         self.devices_by_did[dev.did] = dev
         if dev.mac and _MAC_RE.fullmatch(dev.mac):
-            self.devices_by_mac[dev.mac] = dev
+            existing_mac = self.devices_by_mac.get(dev.mac)
+            if existing_mac is None or existing_mac.did == dev.did or dev.saved or not existing_mac.saved:
+                self.devices_by_mac[dev.mac] = dev
         if 1 <= dev.pri_address <= 0x7FFF:
             for off in range(max(1, min(16, dev.ele_num))):
                 addr = dev.pri_address + off
@@ -1162,18 +1198,27 @@ class MeshEngine:
         rule = self.rules_by_pdid.get(dev.pdid, {}).get((siid, piid))
         if rule is not None:
             return rule
-        eff_proto = dev.proto if dev.proto in ("sig", "miot") else (dev.learned_proto or "auto")
-        if eff_proto == "miot":
+        # Explicit user override takes priority over auto-learning
+        if dev.proto == "miot":
             lrule = dev.learned_rules.get((siid, piid))
             if lrule is not None and lrule.notify.upper() == "C5":
                 return lrule
             fmt = "bool" if piid == 1 else ("uint16" if piid == 3 else "uint8")
             return MeshSpecRule(siid=siid, piid=piid, fmt=fmt, index=0, notify="C5")
-        lrule = dev.learned_rules.get((siid, piid))
-        if lrule is not None and (eff_proto == "auto" or lrule.notify.upper() != "C5"):
-            return lrule
-        # Multi-gang switches: siid 2..5 map to element index 0..3 with SIG OnOff 8204
-        if dev.category == "switch" and piid == 1 and 2 <= siid < 2 + max(1, dev.ele_num):
+        if dev.proto == "sig":
+            lrule = dev.learned_rules.get((siid, piid))
+            if lrule is not None and lrule.notify.upper() != "C5":
+                return lrule
+        else:
+            # auto mode: per-property learned rule wins first (supports hybrid SIG + MIoT multi-gang switches)
+            lrule = dev.learned_rules.get((siid, piid))
+            if lrule is not None:
+                return lrule
+            if dev.learned_proto == "miot":
+                fmt = "bool" if piid == 1 else ("uint16" if piid == 3 else "uint8")
+                return MeshSpecRule(siid=siid, piid=piid, fmt=fmt, index=0, notify="C5")
+        # Multi-gang switches & plugs: siid 2..(2+ele_num-1) map to element index 0..(ele_num-1) with SIG OnOff 8204
+        if dev.category in ("switch", "plug") and piid == 1 and 2 <= siid < 2 + max(1, dev.ele_num):
             return MeshSpecRule(siid=siid, piid=1, fmt="bool", index=siid - 2, notify="8204", name="on")
         for r in CATEGORY_DEFAULT_RULES.get(dev.category, ()):
             if r.siid == siid and r.piid == piid:
@@ -1360,24 +1405,27 @@ class MeshEngine:
         dst = dev.pri_address + (rule.index if rule is not None else 0)
         pdus = self.build_network_pdus_for_access(dst, access, ttl=ttl)
 
-        if (
-            dual_fallback
-            and dev.proto == "auto"
-            and not dev.learned_proto
-            and (siid, piid) not in self.rules_by_pdid.get(dev.pdid, {})
-            and rule is not None
-            and rule.notify.upper() != "C5"
-        ):
-            miot_rule = MeshSpecRule(
-                siid=siid,
-                piid=piid,
-                fmt=rule.fmt or ("bool" if piid == 1 else "uint8"),
-                index=0,
-                notify="C5",
-            )
-            miot_access = encode_property_set(miot_rule, siid, piid, value, self.next_tid(), ack=ack)
-            if miot_access:
-                pdus.extend(self.build_network_pdus_for_access(dev.pri_address, miot_access, ttl=ttl))
+        is_prop_learned = (siid, piid) in dev.learned_rules or (siid, piid) in self.rules_by_pdid.get(dev.pdid, {})
+        if dual_fallback and dev.proto == "auto" and not is_prop_learned and rule is not None:
+            if rule.notify.upper() != "C5":
+                miot_rule = MeshSpecRule(
+                    siid=siid,
+                    piid=piid,
+                    fmt=rule.fmt or ("bool" if piid == 1 else "uint8"),
+                    index=0,
+                    notify="C5",
+                )
+                miot_access = encode_property_set(miot_rule, siid, piid, value, self.next_tid(), ack=ack)
+                if miot_access:
+                    pdus.extend(self.build_network_pdus_for_access(dev.pri_address, miot_access, ttl=ttl))
+            elif dev.category in ("switch", "plug") and piid == 1 and 2 <= siid < 2 + max(1, dev.ele_num):
+                sig_dst = dev.pri_address + (siid - 2)
+                owner = self.addr_to_dev.get(sig_dst)
+                if sig_dst <= 0x7FFF and (owner is None or owner[0].did == dev.did):
+                    sig_rule = MeshSpecRule(siid=siid, piid=1, fmt="bool", index=siid - 2, notify="8204", name="on")
+                    sig_access = encode_property_set(sig_rule, siid, piid, value, self.next_tid(), ack=ack)
+                    if sig_access:
+                        pdus.extend(self.build_network_pdus_for_access(sig_dst, sig_access, ttl=ttl))
         return pdus
 
     def build_get_property_pdus(
@@ -1396,20 +1444,21 @@ class MeshEngine:
         access = encode_property_get(rule, siid, piid)
         dst = dev.pri_address + (rule.index if rule is not None else 0)
         pdus = self.build_network_pdus_for_access(dst, access, ttl=ttl)
-        if (
-            dual_fallback
-            and dev.proto == "auto"
-            and not dev.learned_proto
-            and rule is not None
-            and rule.notify.upper() != "C5"
-        ):
-            pdus.extend(
-                self.build_network_pdus_for_access(
-                    dev.pri_address,
-                    encode_miot_get_property(siid, piid),
-                    ttl=ttl,
+        is_prop_learned = (siid, piid) in dev.learned_rules or (siid, piid) in self.rules_by_pdid.get(dev.pdid, {})
+        if dual_fallback and dev.proto == "auto" and not is_prop_learned and rule is not None:
+            if rule.notify.upper() != "C5":
+                pdus.extend(
+                    self.build_network_pdus_for_access(
+                        dev.pri_address,
+                        encode_miot_get_property(siid, piid),
+                        ttl=ttl,
+                    )
                 )
-            )
+            elif dev.category in ("switch", "plug") and piid == 1 and 2 <= siid < 2 + max(1, dev.ele_num):
+                sig_dst = dev.pri_address + (siid - 2)
+                owner = self.addr_to_dev.get(sig_dst)
+                if sig_dst <= 0x7FFF and (owner is None or owner[0].did == dev.did):
+                    pdus.extend(self.build_network_pdus_for_access(sig_dst, OP_GEN_ONOFF_GET, ttl=ttl))
         return pdus
 
     def _check_replay(self, src: int, iv_index: int, seq: int) -> bool:
@@ -1604,20 +1653,73 @@ class MeshEngine:
             adv_mac = ""
         entry = self.addr_to_dev.get(src)
         if entry is None:
-            # Check if a user already registered this device by MAC (pending unicast auto-binding!)
+            # Check if a user already registered this device by MAC (pending unicast auto-binding
+            # OR adjacent element of the same multi-gang switch, e.g. user pressed gang 2 before gang 1!)
             mac_dev = self.devices_by_mac.get(adv_mac) if adv_mac else None
             if mac_dev is not None and mac_dev.pri_address == 0:
                 mac_dev.pri_address = src
                 mac_dev.last_seen = now
                 self.register_device(mac_dev)
                 dev, elem_idx = mac_dev, 0
-            else:
+            elif (
+                mac_dev is not None
+                and mac_dev.pri_address > 0
+                and mac_dev.category in ("switch", "plug")
+                and kind in ("gen_onoff_status", "miot_status", "miot_event")
+            ):
+                cur_lo = mac_dev.pri_address
+                real_hi = max(mac_dev.seen_addrs) if mac_dev.seen_addrs else cur_lo
+                new_lo = min(cur_lo, src)
+                new_hi = max(real_hi, src)
+                new_ele = max(mac_dev.ele_num, new_hi - new_lo + 1)
+                span_hi = new_lo + new_ele - 1
+                can_merge = new_ele <= 4 and span_hi <= 0x7FFF
+                if can_merge:
+                    for a in range(new_lo, span_hi + 1):
+                        occ = self.addr_to_dev.get(a)
+                        if occ is not None and occ[0].did != mac_dev.did:
+                            if occ[0].saved or (occ[0].mac and occ[0].mac != adv_mac):
+                                can_merge = False
+                                break
+                if can_merge:
+                    # Clean up any stray unsaved duplicates inside the merged address block
+                    for a in range(new_lo, span_hi + 1):
+                        occ = self.addr_to_dev.get(a)
+                        if occ is not None and occ[0].did != mac_dev.did and not occ[0].saved:
+                            self.remove_device(occ[0].did)
+                    shift = cur_lo - new_lo
+                    if shift > 0 and mac_dev.learned_rules:
+                        shifted_rules: dict[tuple[int, int], MeshSpecRule] = {}
+                        for (rs, rp), rr in mac_dev.learned_rules.items():
+                            if rr.notify.upper() != "C5":
+                                ns = rs + shift
+                                shifted_rules[(ns, rp)] = MeshSpecRule(
+                                    siid=ns,
+                                    piid=rp,
+                                    fmt=rr.fmt,
+                                    index=rr.index + shift,
+                                    notify=rr.notify,
+                                    name=rr.name,
+                                )
+                            else:
+                                shifted_rules[(rs, rp)] = rr
+                        mac_dev.learned_rules = shifted_rules
+                    mac_dev.pri_address = new_lo
+                    mac_dev.ele_num = max(mac_dev.ele_num, new_ele)
+                    mac_dev.last_seen = now
+                    self.register_device(mac_dev)
+                    dev, elem_idx = mac_dev, src - mac_dev.pri_address
+                else:
+                    mac_dev = None
+            if mac_dev is None or (mac_dev.pri_address != 0 and src not in self.addr_to_dev):
                 # Auto-discover unknown Mesh node in our own network!
                 auto_did = f"mesh_{src:04x}"
                 if kind in ("ctl_status", "ctl_temp_status"):
                     inferred_cat = "cct_light"
                 elif kind == "lightness_status":
                     inferred_cat = "light"
+                elif kind == "miot_event":
+                    inferred_cat = "sensor"
                 else:
                     inferred_cat = "switch"
                 label = f"Mesh {adv_mac[-5:]}" if adv_mac else f"Xiaomi Mesh 0x{src:04X}"
@@ -1641,6 +1743,7 @@ class MeshEngine:
                 dev.mac = adv_mac
                 self.devices_by_mac[adv_mac] = dev
 
+        dev.seen_addrs.add(src)
         props: list[dict] = []
         ev_out: dict | None = None
 
@@ -1649,7 +1752,12 @@ class MeshEngine:
             piid = evt.get("piid")
             raw = bytes.fromhex(str(evt.get("data_hex") or ""))
             if isinstance(siid, int) and isinstance(piid, int):
-                dev.learned_proto = "miot"
+                # Only mark device-wide learned_proto='miot' on primary switch/light/sensor properties;
+                # never let an auxiliary MIoT property (e.g. LED/mode) poison a SIG multi-gang switch!
+                if (piid == 1 and 2 <= siid <= 9 and dev.learned_proto != "sig") or (
+                    not dev.learned_proto and dev.category == "sensor"
+                ):
+                    dev.learned_proto = "miot"
                 known_rule = self.rules_by_pdid.get(dev.pdid, {}).get((siid, piid))
                 if known_rule is None:
                     if len(raw) == 1:
@@ -1657,9 +1765,12 @@ class MeshEngine:
                     elif len(raw) == 2:
                         inferred_fmt = "uint16"
                     elif len(raw) == 4:
-                        inferred_fmt = (
-                            "bool" if (piid == 1 and raw[0] in (0, 1) and raw[1:] == b"\x00\x00\x00") else "uint32"
-                        )
+                        if piid == 1 and raw[0] in (0, 1) and raw[1:] == b"\x00\x00\x00":
+                            inferred_fmt = "bool"
+                        elif _looks_like_ieee_float(raw):
+                            inferred_fmt = "float"
+                        else:
+                            inferred_fmt = "uint32"
                     else:
                         inferred_fmt = "bool" if piid == 1 else ""
                     dev.learned_rules[(siid, piid)] = MeshSpecRule(
@@ -1755,11 +1866,13 @@ class MeshEngine:
             siid = evt.get("siid")
             eiid = evt.get("eiid")
             if isinstance(siid, int) and isinstance(eiid, int):
+                dhex = str(evt.get("data_hex") or "")
+                dev.last_event = f"{siid}:{eiid}" + (f"({dhex})" if dhex else "")
                 ev_out = {
                     "did": dev.did,
                     "src": src,
                     "siid": siid,
                     "eiid": eiid,
-                    "data_hex": str(evt.get("data_hex") or ""),
+                    "data_hex": dhex,
                 }
         return dev, props, ev_out

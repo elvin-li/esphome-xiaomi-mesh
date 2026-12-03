@@ -345,12 +345,14 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
         temp, hum_raw = struct.unpack_from("<hH", edata, 0)
         out.append(("temperature", round(temp / 10.0, 1), "sensor", {"device_class": "temperature", "unit_of_measurement": "°C", "state_class": "measurement"}))
         out.append(("humidity", round(hum_raw / 10.0, 1), "sensor", {"device_class": "humidity", "unit_of_measurement": "%", "state_class": "measurement"}))
-    elif eid in (0x100A, 0x4803) and n >= 1:
+    elif eid in (0x100A, 0x4803, 0x4C03) and n >= 1:
         bat = min(100, max(0, int(edata[0])))
         out.append(("battery", bat, "sensor", {"device_class": "battery", "unit_of_measurement": "%", "state_class": "measurement"}))
     elif eid == 0x1007 and n >= 3:
         lux = int.from_bytes(edata[:3], "little")
         out.append(("illuminance", lux, "sensor", {"device_class": "illuminance", "unit_of_measurement": "lx", "state_class": "measurement"}))
+    elif eid == 0x1018 and n >= 1:
+        out.append(("light", "ON" if edata[0] != 0 else "OFF", "binary_sensor", {"device_class": "light"}))
     elif eid == 0x4807 and n >= 4:
         lux_f = round(struct.unpack_from("<f", edata, 0)[0], 1)
         if 0.0 <= lux_f <= 200000.0:
@@ -358,7 +360,16 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
     elif eid == 0x1019 and n >= 1:
         is_open = edata[0] != 1
         out.append(("opening", "ON" if is_open else "OFF", "binary_sensor", {"device_class": "door"}))
-    elif eid in (0x000F, 0x100F, 0x4A01, 0x4A08) and n >= 1:
+    elif eid == 0x4A08 and n >= 1:
+        if n >= 4:
+            # Xiaomi Motion 2S / Human Presence: 4-byte float lux implies motion/presence detected!
+            lux_f = round(struct.unpack_from("<f", edata, 0)[0], 1)
+            out.append(("occupancy", "ON", "binary_sensor", {"device_class": "occupancy"}))
+            if 0.0 <= lux_f <= 200000.0:
+                out.append(("illuminance", lux_f, "sensor", {"device_class": "illuminance", "unit_of_measurement": "lx", "state_class": "measurement"}))
+        else:
+            out.append(("occupancy", "ON" if edata[0] != 0 else "OFF", "binary_sensor", {"device_class": "occupancy"}))
+    elif eid in (0x000F, 0x100F, 0x4A01) and n >= 1:
         occ = edata[0] != 0
         out.append(("occupancy", "ON" if occ else "OFF", "binary_sensor", {"device_class": "occupancy"}))
         if eid == 0x000F and n >= 3:
@@ -367,11 +378,20 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
         elif eid == 0x100F and n >= 4:
             lux = int.from_bytes(edata[1:4], "little")
             out.append(("illuminance", lux, "sensor", {"device_class": "illuminance", "unit_of_measurement": "lx", "state_class": "measurement"}))
+    elif eid == 0x4818 and n >= 2:
+        idle_s = struct.unpack_from("<I", edata, 0)[0] if n >= 4 else struct.unpack_from("<H", edata, 0)[0]
+        out.append(("no_motion_seconds", idle_s, "sensor", {"device_class": "duration", "unit_of_measurement": "s", "state_class": "measurement"}))
+        out.append(("occupancy", "ON" if idle_s == 0 else "OFF", "binary_sensor", {"device_class": "occupancy"}))
     elif eid == 0x1017 and n >= 4:
         idle_s = struct.unpack_from("<I", edata, 0)[0]
-        out.append(("no_motion_seconds", idle_s, "sensor", {"unit_of_measurement": "s"}))
+        out.append(("no_motion_seconds", idle_s, "sensor", {"device_class": "duration", "unit_of_measurement": "s", "state_class": "measurement"}))
         if idle_s > 0:
             out.append(("occupancy", "OFF", "binary_sensor", {"device_class": "occupancy"}))
+    elif eid == 0x4E16:
+        occ = True if n == 0 else (edata[0] != 0)
+        out.append(("occupancy", "ON" if occ else "OFF", "binary_sensor", {"device_class": "occupancy"}))
+    elif eid == 0x4E17:
+        out.append(("occupancy", "OFF", "binary_sensor", {"device_class": "occupancy"}))
     elif eid in (0x1014, 0x4A12) and n >= 1:
         out.append(("moisture", "ON" if edata[0] != 0 else "OFF", "binary_sensor", {"device_class": "moisture"}))
     elif eid == 0x1015 and n >= 1:

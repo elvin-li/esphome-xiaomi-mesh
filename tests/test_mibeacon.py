@@ -101,6 +101,26 @@ class TestMiBeaconAndRawAdv(unittest.TestCase):
         # Wrong key fails cleanly
         self.assertIsNone(decrypt_mibeacon(frame, b"\x00" * 16))
 
+    def test_presence_sensor_mibeacon_eids(self) -> None:
+        # 0x4A08 with float32 128.0 lx (LSB byte is 0x00!) must still report occupancy=ON + illuminance=128.0
+        r_4a08 = {k: v for k, v, _, _ in decode_mibeacon_eid(0x4A08, struct.pack("<f", 128.0))}
+        self.assertEqual(r_4a08["occupancy"], "ON")
+        self.assertEqual(r_4a08["illuminance"], 128.0)
+
+        # 0x4818 no-motion timer: 0 -> ON, >0 -> OFF
+        r_move = {k: v for k, v, _, _ in decode_mibeacon_eid(0x4818, struct.pack("<H", 0))}
+        self.assertEqual(r_move["occupancy"], "ON")
+        self.assertEqual(r_move["no_motion_seconds"], 0)
+        r_idle = {k: v for k, v, _, _ in decode_mibeacon_eid(0x4818, struct.pack("<H", 60))}
+        self.assertEqual(r_idle["occupancy"], "OFF")
+        self.assertEqual(r_idle["no_motion_seconds"], 60)
+
+        # 0x1018 light binary, 0x4C03 battery %, 0x4E16/0x4E17 presence events
+        self.assertEqual(decode_mibeacon_eid(0x1018, b"\x01")[0][:2], ("light", "ON"))
+        self.assertEqual(decode_mibeacon_eid(0x4C03, bytes([88]))[0][:2], ("battery", 88))
+        self.assertEqual(decode_mibeacon_eid(0x4E16, b"")[0][:2], ("occupancy", "ON"))
+        self.assertEqual(decode_mibeacon_eid(0x4E17, b"")[0][:2], ("occupancy", "OFF"))
+
 
 if __name__ == "__main__":
     unittest.main()

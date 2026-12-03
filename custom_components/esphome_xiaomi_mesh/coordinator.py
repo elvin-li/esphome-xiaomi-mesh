@@ -282,8 +282,8 @@ class XiaomiMeshCoordinator:
                 for net_pdu in parsed.mesh_pdus:
                     for evt in self.mesh.ingest_adv_mesh_pdu(net_pdu):
                         evt["adv_mac"] = mac
-                        dev, props, _ev = self.mesh.resolve_decoded_event(evt, now)
-                        if dev is not None and (props or not dev.saved):
+                        dev, props, ev_out = self.mesh.resolve_decoded_event(evt, now)
+                        if dev is not None and (props or ev_out is not None or not dev.saved):
                             changed = True
                 if changed:
                     self._notify_listeners()
@@ -399,8 +399,8 @@ class XiaomiMeshCoordinator:
             if kind == "mesh_beacon":
                 self._persist_seq_if_needed()
                 continue
-            dev, props, _ev = self.mesh.resolve_decoded_event(evt, now)
-            if dev is not None and (props or not dev.saved):
+            dev, props, ev_out = self.mesh.resolve_decoded_event(evt, now)
+            if dev is not None and (props or ev_out is not None or not dev.saved):
                 changed = True
         if changed:
             self._notify_listeners()

@@ -23,8 +23,9 @@ async def async_setup_entry(
     entities: list[XiaomiMeshSwitch] = []
     for dev in coordinator.mesh.devices_by_did.values():
         if dev.category in ("switch", "plug"):
-            for idx in range(max(1, dev.ele_num)):
-                entities.append(XiaomiMeshSwitch(coordinator, dev, idx))
+            channels = dev.switch_siids()
+            for idx, siid in enumerate(channels):
+                entities.append(XiaomiMeshSwitch(coordinator, dev, idx, siid, len(channels)))
     async_add_entities(entities)
 
 
@@ -33,11 +34,19 @@ class XiaomiMeshSwitch(SwitchEntity):
 
     _attr_should_poll = False
 
-    def __init__(self, coordinator: XiaomiMeshCoordinator, dev: MeshDevice, elem_idx: int) -> None:
+    def __init__(
+        self,
+        coordinator: XiaomiMeshCoordinator,
+        dev: MeshDevice,
+        elem_idx: int,
+        siid: int | None = None,
+        total_channels: int | None = None,
+    ) -> None:
         self._coordinator = coordinator
         self._did = dev.did
-        self._siid = 2 + elem_idx
-        suffix = f" Ch{elem_idx + 1}" if dev.ele_num > 1 else ""
+        self._siid = siid if siid is not None else (2 + elem_idx)
+        total = total_channels if total_channels is not None else max(1, dev.ele_num)
+        suffix = f" Ch{elem_idx + 1}" if total > 1 else ""
         self._attr_unique_id = f"{DOMAIN}_{dev.did}_ch{self._siid}"
         self._attr_name = f"{dev.name or dev.did}{suffix}"
         self._attr_device_class = SwitchDeviceClass.OUTLET if dev.category == "plug" else SwitchDeviceClass.SWITCH

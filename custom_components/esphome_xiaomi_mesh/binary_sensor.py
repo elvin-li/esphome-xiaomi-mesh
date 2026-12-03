@@ -1,4 +1,4 @@
-"""Binary sensor entities for Xiaomi MiBeacon occupancy/door/moisture/smoke/gas sensors."""
+"""Binary sensor entities for Xiaomi MiBeacon & BLE Mesh occupancy/presence/door/moisture/smoke/gas sensors."""
 from __future__ import annotations
 
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
@@ -7,12 +7,14 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from ._mesh_crypto import MeshDevice
 from .const import DOMAIN
 from .coordinator import XiaomiMeshCoordinator
 
 _BINARY_META = {
     "occupancy": BinarySensorDeviceClass.OCCUPANCY,
     "opening": BinarySensorDeviceClass.DOOR,
+    "light": BinarySensorDeviceClass.LIGHT,
     "moisture": BinarySensorDeviceClass.MOISTURE,
     "smoke": BinarySensorDeviceClass.SMOKE,
     "gas": BinarySensorDeviceClass.GAS,
@@ -26,11 +28,53 @@ async def async_setup_entry(
 ) -> None:
     coordinator: XiaomiMeshCoordinator = hass.data[DOMAIN][entry.entry_id]
     entities: list[BinarySensorEntity] = []
+    for dev in coordinator.mesh.devices_by_did.values():
+        if dev.category == "sensor":
+            entities.append(XiaomiMeshOccupancyBinarySensor(coordinator, dev))
     for mac, meta in coordinator._mibeacon_keys.items():  # noqa: SLF001
         name = str(meta.get("name") or f"MiBeacon {mac[-5:]}")
         for key, dc in _BINARY_META.items():
             entities.append(XiaomiMiBeaconBinarySensor(coordinator, mac, name, key, dc))
     async_add_entities(entities)
+
+
+class XiaomiMeshOccupancyBinarySensor(BinarySensorEntity):
+    """BLE Mesh presence/occupancy sensor (`category='sensor'`, primary property `2:1`)."""
+
+    _attr_should_poll = False
+    _attr_device_class = BinarySensorDeviceClass.OCCUPANCY
+
+    def __init__(self, coordinator: XiaomiMeshCoordinator, dev: MeshDevice) -> None:
+        self._coordinator = coordinator
+        self._did = dev.did
+        self._attr_unique_id = f"{DOMAIN}_{dev.did}_occupancy"
+        self._attr_name = f"{dev.name or dev.did} Occupancy"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, dev.did)},
+            name=dev.name or dev.did,
+            manufacturer="Xiaomi",
+            model=dev.model or "BLE Mesh Sensor",
+        )
+
+    @property
+    def is_on(self) -> bool | None:
+        dev = self._coordinator.mesh.devices_by_did.get(self._did)
+        if dev is None or (2, 1) not in dev.last_values:
+            return None
+        return bool(dev.last_values[(2, 1)])
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object]:
+        dev = self._coordinator.mesh.devices_by_did.get(self._did)
+        if dev is None:
+            return {}
+        return {
+            "values": {f"{s}:{p}": v for (s, p), v in dev.last_values.items()},
+            "last_event": dev.last_event,
+        }
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(self._coordinator.async_add_listener(self.async_write_ha_state))
 
 
 class XiaomiMiBeaconBinarySensor(BinarySensorEntity):

@@ -260,6 +260,77 @@ class TestMeshEngineRoundtrip(unittest.TestCase):
         self.assertEqual(dec2.dst, 0x0030)
         self.assertTrue(acc2.startswith(OP_MIOT_SET + bytes([3, 1, 0])))
 
+    def test_hybrid_3gang_switch_per_channel_learning_and_middle_key_coalescing(self) -> None:
+        # 1. User binds a 3-gang switch by MAC and presses MIDDLE key (0x0041) first, then LEFT (0x0040), then RIGHT (0x0042)
+        sw = MeshDevice(did="linp_3g", name="客厅三键", mac="AA:BB:CC:00:00:40", pri_address=0, ele_num=3, category="switch")
+        self.gw.register_device(sw)
+        for addr in (0x0041, 0x0040, 0x0042):
+            n = MeshEngine()
+            n.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=addr)
+            pdu = n.build_network_pdus_for_access(0x0001, OP_GEN_ONOFF_STATUS + b"\x01")[0]
+            ev = self.gw.ingest_adv_mesh_pdu(pdu)[0]
+            ev["adv_mac"] = "AA:BB:CC:00:00:40"
+            rdev, _props, _ = self.gw.resolve_decoded_event(ev, now=500.0)
+            self.assertIs(rdev, sw)
+        # Auto-aligned pri_address down to 0x0040 covering 0x0040..0x0042!
+        self.assertEqual(sw.pri_address, 0x0040)
+        self.assertEqual(sw.ele_num, 3)
+
+        # 2. Auxiliary MIoT LED/mode report (siid=8, piid=2) MUST NOT poison SIG gangs 1 & 2!
+        n0 = MeshEngine()
+        n0.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0040, seq=10)
+        aux_pdu = n0.build_network_pdus_for_access(0x0001, OP_MIOT_STATUS + bytes([8, 2, 1]))[0]
+        self.gw.resolve_decoded_event(self.gw.ingest_adv_mesh_pdu(aux_pdu)[0], now=501.0)
+        self.assertEqual(sw.learned_proto, "sig")
+
+        # 3. Hybrid 3-gang switch: Gang 1 & 2 are SIG 8204, Gang 3 has NOT reported yet -> dual_fallback emits BOTH SIG + MIoT!
+        sw2 = MeshDevice(did="hyb_3g", name="混合三键", pri_address=0x0050, ele_num=3, category="switch")
+        self.gw.register_device(sw2)
+        for addr in (0x0050, 0x0051):
+            n = MeshEngine()
+            n.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=addr)
+            ev = self.gw.ingest_adv_mesh_pdu(n.build_network_pdus_for_access(0x0001, OP_GEN_ONOFF_STATUS + b"\x01")[0])[0]
+            self.gw.resolve_decoded_event(ev, now=510.0)
+        self.assertEqual(sw2.learned_proto, "sig")
+        # Gang 3 (siid=4) is unlearned -> dual_fallback emits BOTH SIG (0x0052) and MIoT (0x0050, siid=4)!
+        g3_pdus = self.gw.build_set_property_pdus("hyb_3g", 4, 1, True, dual_fallback=True)
+        self.assertEqual(len(g3_pdus), 2)
+
+        # Once Gang 3 reports via MIoT 0xC5 (siid=4, piid=1), Gang 1 stays SIG (0x0050) and Gang 3 uses MIoT C3 (0x0050)!
+        nh0 = MeshEngine()
+        nh0.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0050, seq=10)
+        g3_stat = nh0.build_network_pdus_for_access(0x0001, OP_MIOT_STATUS + bytes([4, 1, 1]))[0]
+        self.gw.resolve_decoded_event(self.gw.ingest_adv_mesh_pdu(g3_stat)[0], now=511.0)
+        self.assertEqual(self.gw.get_rule(sw2, 2, 1).notify, "8204")  # type: ignore[union-attr]
+        self.assertEqual(self.gw.get_rule(sw2, 3, 1).notify, "8204")  # type: ignore[union-attr]
+        self.assertEqual(self.gw.get_rule(sw2, 4, 1).notify, "C5")  # type: ignore[union-attr]
+
+        # Non-consecutive MIoT siid=5 bool channel appears in switch_siids()
+        g_extra = nh0.build_network_pdus_for_access(0x0001, OP_MIOT_STATUS + bytes([5, 1, 1]))[0]
+        self.gw.resolve_decoded_event(self.gw.ingest_adv_mesh_pdu(g_extra)[0], now=512.0)
+        self.assertIn(5, sw2.switch_siids())
+
+    def test_mesh_presence_sensor_float_lux_distance_and_event(self) -> None:
+        es1 = MeshDevice(did="es1_60", name="领普ES1", pri_address=0x0060, ele_num=1, category="sensor")
+        self.gw.register_device(es1)
+        node = MeshEngine()
+        node.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0060)
+
+        for access in (
+            OP_MIOT_STATUS + bytes([2, 1, 1]),
+            OP_MIOT_STATUS + bytes([2, 3]) + struct.pack("<f", 237.0),
+            OP_MIOT_STATUS + bytes([2, 4]) + struct.pack("<f", 1.85),
+            OP_MIOT_EVENT + bytes([2, 1, 1]),
+        ):
+            pdu = node.build_network_pdus_for_access(0x0001, access)[0]
+            ev = self.gw.ingest_adv_mesh_pdu(pdu)[0]
+            self.gw.resolve_decoded_event(ev, now=600.0)
+
+        self.assertIs(es1.last_values[(2, 1)], True)
+        self.assertEqual(es1.last_values[(2, 3)], 237.0)
+        self.assertAlmostEqual(float(es1.last_values[(2, 4)]), 1.85, places=2)  # type: ignore[arg-type]
+        self.assertEqual(es1.last_event, "2:1(01)")
+
 
 if __name__ == "__main__":
     unittest.main()

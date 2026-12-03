@@ -132,6 +132,23 @@ class TestHaMqttBridge(unittest.TestCase):
                     ("lamp_1", 2, 3, 3200),
                 ],
             )
+
+            # BLE Mesh presence sensor publishes binary_sensor/occupancy + numeric prop + event (NOT switch!)
+            sens = MeshDevice(did="es1_60", name="客厅人在", pri_address=0x0060, ele_num=1, category="sensor")
+            bridge.publish_mesh_state(sens, 2, 1, True)
+            bridge.publish_mesh_state(sens, 2, 3, 237.0)
+            bridge.publish_mesh_event(sens, 2, 1, "01")
+            time.sleep(0.25)
+
+            snode = node_id_for_did("es1_60")
+            pub_map = {t: p.decode("utf-8", errors="replace") for t, p in broker.publishes}
+            self.assertIn(f"homeassistant/binary_sensor/{snode}/occupancy/config", pub_map)
+            self.assertNotIn(f"homeassistant/switch/{snode}/switch_2/config", pub_map)
+            self.assertEqual(pub_map.get(f"exm/mesh/{snode}/occupancy"), "ON")
+            self.assertIn(f"homeassistant/sensor/{snode}/prop_2_3/config", pub_map)
+            self.assertEqual(pub_map.get(f"exm/mesh/{snode}/prop_2_3"), "237.0")
+            self.assertIn(f"homeassistant/sensor/{snode}/event/config", pub_map)
+            self.assertEqual(pub_map.get(f"exm/mesh/{snode}/event"), "2:1:01")
         finally:
             bridge.stop()
             broker.close()

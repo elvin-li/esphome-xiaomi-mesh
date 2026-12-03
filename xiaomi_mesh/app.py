@@ -90,6 +90,7 @@ class BridgeApp:
         prev_unsaved = [d for d in self.mesh.devices_by_did.values() if not d.saved]
         prev_values = {did: dict(d.last_values) for did, d in self.mesh.devices_by_did.items()}
         prev_seen = {did: d.last_seen for did, d in self.mesh.devices_by_did.items()}
+        prev_events = {did: d.last_event for did, d in self.mesh.devices_by_did.items()}
         prev_learned_proto = {did: d.learned_proto for did, d in self.mesh.devices_by_did.items()}
         prev_learned_rules = {did: dict(d.learned_rules) for did, d in self.mesh.devices_by_did.items()}
         prev_net_id = self._last_net_id
@@ -120,6 +121,8 @@ class BridgeApp:
                     dev.last_values = prev_values[dev.did]
                 if dev.did in prev_seen:
                     dev.last_seen = prev_seen[dev.did]
+                if dev.did in prev_events:
+                    dev.last_event = prev_events[dev.did]
                 if dev.did in prev_learned_proto:
                     dev.learned_proto = prev_learned_proto[dev.did]
                 if dev.did in prev_learned_rules:
@@ -190,38 +193,59 @@ class BridgeApp:
         if self._learn_hits:
             last = self._learn_hits[-1]
             anchor = int(last["src"])
-            # Collect unique srcs within a tight multi-gang block (span <= 4 elements)
-            srcs = sorted({int(h["src"]) for h in self._learn_hits})
+            anchor_mac = str(last.get("mac") or "")
+            # Prefer hits from the same BLE MAC if available; fall back to tight address window
+            scoped_hits = (
+                [h for h in self._learn_hits if not h.get("mac") or h.get("mac") == anchor_mac]
+                if anchor_mac
+                else list(self._learn_hits)
+            )
+            srcs = sorted({int(h["src"]) for h in scoped_hits})
             cluster = [s for s in srcs if abs(s - anchor) <= 3]
+            while cluster and (max(cluster) - min(cluster) > 3):
+                # Trim whichever end is farther from anchor
+                if abs(cluster[0] - anchor) >= abs(cluster[-1] - anchor):
+                    cluster.pop(0)
+                else:
+                    cluster.pop()
             if cluster:
                 lo, hi = min(cluster), max(cluster)
-                if hi - lo <= 3:
-                    mac = ""
-                    cat = str(last.get("category") or "switch")
-                    cluster_hits = [h for h in self._learn_hits if lo <= int(h["src"]) <= hi]
-                    miot_gangs = 1
+                mac = anchor_mac
+                cat = str(last.get("category") or "switch")
+                cluster_hits = [h for h in scoped_hits if lo <= int(h["src"]) <= hi]
+                miot_gangs = 1
+                saw_miot = False
+                saw_sig = False
+                for h in reversed(cluster_hits):
+                    if not mac and h.get("mac"):
+                        mac = str(h["mac"])
+                    if h.get("category") in ("cct_light", "light", "sensor"):
+                        cat = str(h["category"])
+                    if h.get("kind") == "miot_status":
+                        saw_miot = True
+                    elif h.get("kind") == "gen_onoff_status":
+                        saw_sig = True
+                    for s_id in h.get("siids") or ():
+                        if isinstance(s_id, int) and 2 <= s_id <= 9:
+                            miot_gangs = max(miot_gangs, s_id - 1)
+                # Keep 'auto' for hybrid switches (both SIG + MIoT) so per-property learning controls every gang!
+                if saw_miot and saw_sig:
                     proto = "auto"
-                    for h in reversed(cluster_hits):
-                        if not mac and h.get("mac"):
-                            mac = str(h["mac"])
-                        if h.get("category") in ("cct_light", "light"):
-                            cat = str(h["category"])
-                        if h.get("kind") == "miot_status":
-                            proto = "miot"
-                        elif h.get("kind") == "gen_onoff_status" and proto == "auto":
-                            proto = "sig"
-                        for s_id in h.get("siids") or ():
-                            if isinstance(s_id, int) and 2 <= s_id <= 9:
-                                miot_gangs = max(miot_gangs, s_id - 1)
-                    suggested = {
-                        "pri_address": lo,
-                        "pri_address_hex": f"0x{lo:04X}",
-                        "ele_num": max(1, hi - lo + 1, miot_gangs if cat == "switch" else 1),
-                        "mac": mac,
-                        "category": cat,
-                        "proto": proto,
-                        "channels_seen": [f"0x{s:04X}" for s in cluster],
-                    }
+                elif saw_miot:
+                    proto = "miot"
+                elif saw_sig:
+                    proto = "sig"
+                else:
+                    proto = "auto"
+                suggested = {
+                    "pri_address": lo,
+                    "pri_address_hex": f"0x{lo:04X}",
+                    "ele_num": max(1, hi - lo + 1, miot_gangs if cat == "switch" else 1),
+                    "mac": mac,
+                    "category": cat,
+                    "proto": proto,
+                    "channels_seen": [f"0x{s:04X}" for s in cluster],
+                }
         return {
             "active": active,
             "remaining_s": round(rem, 1),
@@ -247,13 +271,21 @@ class BridgeApp:
         existed = src in self.mesh.addr_to_dev
         pending_mac_dev = self.mesh.devices_by_mac.get(adv_mac) if adv_mac else None
         was_pending_mac = bool(pending_mac_dev is not None and pending_mac_dev.pri_address == 0)
+        prev_mac_pri = pending_mac_dev.pri_address if pending_mac_dev is not None else 0
+        prev_mac_ele = pending_mac_dev.ele_num if pending_mac_dev is not None else 0
 
         dev, props, ev_out = self.mesh.resolve_decoded_event(evt, now)
         if dev is None:
             return
 
-        # Persist automatic MAC -> pri_address binding for a saved MAC-only device
-        if was_pending_mac and dev.saved and dev.pri_address > 0:
+        # Persist automatic MAC -> pri_address binding OR multi-gang lower-bound alignment for saved devices
+        addr_aligned = bool(
+            pending_mac_dev is dev
+            and dev.saved
+            and dev.pri_address > 0
+            and (dev.pri_address != prev_mac_pri or dev.ele_num != prev_mac_ele)
+        )
+        if (was_pending_mac or addr_aligned) and dev.saved and dev.pri_address > 0:
             try:
                 self.store.upsert_mesh_device(
                     {
@@ -263,10 +295,17 @@ class BridgeApp:
                         "pri_address": dev.pri_address,
                         "ele_num": dev.ele_num,
                         "category": dev.category,
+                        "proto": dev.proto,
                     }
                 )
                 self.mqtt.register_mesh_device(dev)
-                self._log_event("bind", f"已自动将 MAC {dev.mac} 绑定到设备地址 0x{dev.pri_address:04X}")
+                if was_pending_mac:
+                    self._log_event("bind", f"已自动将 MAC {dev.mac} 绑定到设备地址 0x{dev.pri_address:04X}")
+                else:
+                    self._log_event(
+                        "bind",
+                        f"已自动对齐多键开关地址：{dev.name} -> 0x{dev.pri_address:04X} ({dev.ele_num} 路)",
+                    )
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.debug("auto-bind persist failed: %s", exc)
             self.pool.recheck_node_identity_matches()
@@ -333,6 +372,12 @@ class BridgeApp:
                 f"{dev.name} ({dev.mac or f'0x{dev.pri_address:04X}'}) {prop['siid']}:{prop['piid']}={prop['value']} via {proxy}",
             )
         if ev_out is not None:
+            self.mqtt.publish_mesh_event(
+                dev,
+                int(ev_out["siid"]),
+                int(ev_out["eiid"]),
+                str(ev_out.get("data_hex") or ""),
+            )
             self._log_event(
                 bearer,
                 f"{dev.name} event {ev_out['siid']}:{ev_out['eiid']} ({ev_out['data_hex']}) via {proxy}",
@@ -364,7 +409,14 @@ class BridgeApp:
         model = str(known.get("model", "")) if known else f"pdid_{frame.pdid}"
         bucket = self._mb_readings.setdefault(frame.mac, {})
         for obj in objs:
-            for key, val, comp, meta in decode_mibeacon_eid(obj.eid, obj.edata):
+            decoded = decode_mibeacon_eid(obj.eid, obj.edata)
+            if not decoded:
+                self._log_event(
+                    "mibeacon",
+                    f"{name} ({frame.mac}) raw eid=0x{obj.eid:04X} data={obj.edata.hex()} via {proxy_key}",
+                )
+                continue
+            for key, val, comp, meta in decoded:
                 bucket[key] = val
                 self.mqtt.publish_mibeacon_reading(did, name, key, val, comp, meta, model=model)
                 self._log_event("mibeacon", f"{name} ({frame.mac}) {key}={val} via {proxy_key}")
@@ -441,8 +493,10 @@ class BridgeApp:
             props_to_get = [(2, 1), (2, 2)]
         elif dev.category == "cct_light":
             props_to_get = [(2, 1), (2, 2), (2, 3)]
+        elif dev.category == "sensor":
+            props_to_get = [(2, 1)]
         else:
-            props_to_get = [(2 + off, 1) for off in range(max(1, min(16, dev.ele_num)))]
+            props_to_get = [(s, 1) for s in dev.switch_siids()]
 
         sent_any = False
         for siid, piid in props_to_get:
