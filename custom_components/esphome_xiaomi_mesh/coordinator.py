@@ -32,7 +32,7 @@ from ._mesh_crypto import (
     PROXY_MSG_PROV,
     MeshDevice,
     MeshEngine,
-    PropertyRule,
+    MeshSpecRule,
     ProxySarAssembler,
     sar_encode,
 )
@@ -184,10 +184,12 @@ class XiaomiMeshCoordinator:
             rules_out: dict[str, dict[str, Any]] = {}
             for (siid, piid), rule in dev.learned_rules.items():
                 rules_out[f"{siid}:{piid}"] = {
-                    "proto": rule.proto,
-                    "dst_addr": rule.dst_addr,
+                    "siid": rule.siid,
+                    "piid": rule.piid,
                     "fmt": rule.fmt,
-                    "sig_kind": rule.sig_kind,
+                    "index": rule.index,
+                    "notify": rule.notify,
+                    "name": rule.name,
                 }
             if dev.pri_address > 0 or dev.learned_proto or rules_out:
                 dev_meta[dev.did] = {
@@ -255,16 +257,20 @@ class XiaomiMeshCoordinator:
                                 continue
                             try:
                                 s_str, p_str = str(k_str).split(":", 1)
-                                siid, piid = int(s_str), int(p_str)
-                                dst_a = int(rdict.get("dst_addr") or 0)
-                                proto = str(rdict.get("proto") or "")
-                                if proto in ("sig", "miot") and 1 <= dst_a <= 0x7FFF:
-                                    dev.learned_rules[(siid, piid)] = PropertyRule(
-                                        proto=proto,
-                                        dst_addr=dst_a,
-                                        fmt=str(rdict.get("fmt") or ""),
-                                        sig_kind=str(rdict.get("sig_kind") or ""),
-                                    )
+                                siid = int(rdict.get("siid", s_str))
+                                piid = int(rdict.get("piid", p_str))
+                                fmt = str(rdict.get("fmt") or "bool")
+                                idx = max(0, min(15, int(rdict.get("index") or 0)))
+                                notify = str(rdict.get("notify") or "C5").upper()
+                                rname = str(rdict.get("name") or "")
+                                dev.learned_rules[(siid, piid)] = MeshSpecRule(
+                                    siid=siid,
+                                    piid=piid,
+                                    fmt=fmt,
+                                    index=idx,
+                                    notify=notify,
+                                    name=rname,
+                                )
                             except (ValueError, TypeError):
                                 continue
                     if changed_dev:
@@ -462,19 +468,26 @@ class XiaomiMeshCoordinator:
 
     def _apply_resolved_event(self, evt: dict, now: float) -> bool:
         adv_mac = str(evt.get("adv_mac") or "").strip().upper()
-        pending_dev = self.mesh.devices_by_mac.get(adv_mac) if adv_mac else None
-        prev_pri = pending_dev.pri_address if pending_dev is not None else 0
-        prev_ele = pending_dev.ele_num if pending_dev is not None else 0
-        prev_proto = pending_dev.learned_proto if pending_dev is not None else ""
-        prev_rules = len(pending_dev.learned_rules) if pending_dev is not None else 0
+        src = evt.get("src")
+        prev_dev = self.mesh.devices_by_mac.get(adv_mac) if adv_mac else None
+        if prev_dev is None and isinstance(src, int):
+            entry = self.mesh.addr_to_dev.get(src)
+            if entry is not None:
+                prev_dev = entry[0]
+        prev_pri = prev_dev.pri_address if prev_dev is not None else 0
+        prev_ele = prev_dev.ele_num if prev_dev is not None else 0
+        prev_proto = prev_dev.learned_proto if prev_dev is not None else ""
+        prev_rules = dict(prev_dev.learned_rules) if prev_dev is not None else {}
 
         dev, props, ev_out = self.mesh.resolve_decoded_event(evt, now)
         if dev is None:
             return False
         if dev.saved and (
-            (pending_dev is dev and (dev.pri_address != prev_pri or dev.ele_num != prev_ele))
-            or (pending_dev is dev and (dev.learned_proto != prev_proto or len(dev.learned_rules) != prev_rules))
-            or (pending_dev is None and bool(dev.learned_rules))
+            prev_dev is not dev
+            or dev.pri_address != prev_pri
+            or dev.ele_num != prev_ele
+            or dev.learned_proto != prev_proto
+            or dev.learned_rules != prev_rules
         ):
             self._runtime_dirty = True
             self._schedule_runtime_save()

@@ -330,14 +330,19 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
     """Menu-based OptionsFlow to add/remove/provision Mesh devices, MiBeacon sensors & keys."""
 
-    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
+    def __init__(self, config_entry: config_entries.ConfigEntry | None = None) -> None:
         self._entry = config_entry
 
+    @property
+    def _active_entry(self) -> config_entries.ConfigEntry:
+        return self._entry if self._entry is not None else self.config_entry
+
     def _coordinator(self):
-        return self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id)
+        return self.hass.data.get(DOMAIN, {}).get(self._active_entry.entry_id)
 
     def _current(self) -> dict[str, Any]:
-        merged = {**self._entry.data, **self._entry.options}
+        entry = self._active_entry
+        merged = {**entry.data, **entry.options}
         merged.pop(CONF_SEQ, None)
         return merged
 
