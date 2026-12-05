@@ -385,11 +385,13 @@ class KeyStore:
                                 None,
                             )
                         if prev is not None:
-                            # Preserve existing secret dev_key when re-importing a redacted export
+                            # Preserve existing secret dev_key & learned addressing when merging cloud/export rows
                             if not dev_copy.get("dev_key") and prev.get("dev_key"):
                                 dev_copy["dev_key"] = str(prev["dev_key"]).strip().lower()
                             if int(dev_copy.get("pri_address") or 0) == 0 and int(prev.get("pri_address") or 0) > 0:
                                 dev_copy["pri_address"] = int(prev["pri_address"])
+                            if int(dev_copy.get("ele_num") or 1) < int(prev.get("ele_num") or 1):
+                                dev_copy["ele_num"] = int(prev["ele_num"])
                             if prev["did"] != dev_copy["did"]:
                                 by_did.pop(prev["did"], None)
                         by_did[dev_copy["did"]] = dev_copy

@@ -15,6 +15,7 @@ from .ha_mqtt import HaMqttBridge
 from .key_store import KeyStore, normalize_mac, parse_address
 from .mesh_crypto import MeshDevice, MeshEngine
 from .mesh_provisioner import ProvisioningError, configure_provisioned_node
+from .mi_cloud import MiCloudQrManager
 from .mibeacon import (
     ParsedBleAdv,
     decode_mibeacon_eid,
@@ -43,6 +44,7 @@ class BridgeApp:
             on_gatt_connected=self._on_gatt_connected,
         )
         self.local_ble: LocalBleakBackend | None = None
+        self.cloud_qr = MiCloudQrManager()
         self.mqtt = HaMqttBridge(
             self.store.config["mqtt"],
             on_mesh_command=self._on_mqtt_command,
@@ -468,6 +470,49 @@ class BridgeApp:
                 bucket[key] = val
                 self.mqtt.publish_mibeacon_reading(did, name, key, val, comp, meta, model=model)
                 self._log_event("mibeacon", f"{name} ({frame.mac}) {key}={val} via {proxy_key}")
+
+    async def start_cloud_qr(self, region: str = "cn", *, account_base: str | None = None, api_base: str | None = None) -> dict:
+        """Start a one-time Mi Home QR login flow (tokens stay in RAM only)."""
+        sess = await asyncio.to_thread(
+            self.cloud_qr.start_session,
+            region,
+            account_base=account_base,
+            api_base=api_base,
+        )
+        return {
+            "flow_id": sess.flow_id,
+            "region": sess.region,
+            "qr_image_url": sess.qr_image_url,
+            "qr_data_uri": sess.qr_data_uri,
+            "login_url": sess.login_url,
+        }
+
+    async def poll_cloud_qr(self, flow_id: str, *, poll_timeout: float = 3.0) -> dict:
+        """Poll Mi Home QR flow and import extracted Mesh keys & devices on confirmation."""
+        res = await asyncio.to_thread(self.cloud_qr.poll_and_extract, flow_id, poll_timeout=poll_timeout)
+        state = str(res.get("state") or "")
+        if state != "done":
+            return res
+
+        bundle = dict(res["bundle"])
+        # Preserve already-rotated controller unicast address if not at default 1
+        cur_uni = int(self.store.config["mesh"].get("unicast_address", 1) or 1)
+        if cur_uni != 1 and isinstance(bundle.get("mesh"), dict):
+            bundle["mesh"] = {**bundle["mesh"], "unicast_address": cur_uni}
+
+        self.store.import_bundle(bundle)
+        if int(self.store.config["mesh"].get("unicast_address", 1) or 1) == 1:
+            try:
+                self.store.rotate_controller_address(None, extra_used=set(self.mesh.addr_to_dev.keys()))
+            except ValueError:
+                pass
+        self.reload_mesh_config(force_mqtt=True)
+        summary = dict(res.get("summary") or {})
+        self._log_event(
+            "cloud",
+            f"已通过米家扫码（{summary.get('region', 'cn')} 区）提取配置：Mesh 设备 {summary.get('mesh_devices', 0)} 台、MiBeacon {summary.get('mibeacon_devices', 0)} 台",
+        )
+        return {"state": "done", "summary": summary}
 
     def _on_mqtt_command(self, did: str, siid: int, piid: int, value: object) -> None:
         if self._loop is None:
@@ -959,6 +1004,7 @@ class BridgeApp:
                 except Exception:  # noqa: BLE001
                     pass
             try:
+                self.cloud_qr.clear()
                 await self.pool.stop()
             except Exception:  # noqa: BLE001
                 pass

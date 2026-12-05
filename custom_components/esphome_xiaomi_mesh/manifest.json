@@ -1,7 +1,7 @@
 {
   "domain": "esphome_xiaomi_mesh",
   "name": "ESPHome Xiaomi BLE Mesh",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "documentation": "https://github.com/elvin-li/esphome-xiaomi-mesh",
   "issue_tracker": "https://github.com/elvin-li/esphome-xiaomi-mesh/issues",
   "codeowners": ["@elvin-li"],

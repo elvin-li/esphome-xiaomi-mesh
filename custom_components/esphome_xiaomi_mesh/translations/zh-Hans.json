@@ -3,8 +3,10 @@
     "step": {
       "user": {
         "title": "ESPHome 小米蓝牙 Mesh 代理",
-        "description": "• 接入家里已有的小米 Mesh 1.0/2.0 设备：请填写小米家庭真实的 NetKey 与 AppKey（32 位十六进制），或直接粘贴 XiaomiHub / 网关导出 JSON（不要留空，小米原厂设备需使用真实家庭密钥）。\n• 纯本地离线模式（零云端私有 SIG Mesh）：仅适用于支持标准 0x1827 PB-GATT 的通用或开源固件设备——将 NetKey 与 AppKey 留空即可自动生成本地密钥，完成添加后再点「配置 → 离线配网标准 SIG Mesh 设备」。\n\n本集成会自动复用 Home Assistant 中已有的所有 ESPHome Bluetooth Proxy，无需重复配对！",
+        "description": "• 零小米网关接入原厂领普/米家 Mesh 开关：先用手机蓝牙在米家 App 配网一次，再勾选下方「使用米家扫码一键提取密钥与设备」即可自动拉取 NetKey/AppKey、设备 MAC 与多键路数（不保存账号密码，后续 100% 纯本地控制）。\n• 手动或导出导入：填写小米家庭真实 NetKey + AppKey（32 位 Hex），或直接粘贴 XiaomiHub / 网关导出 JSON。\n• 纯本地离线 SIG Mesh（零云端）：仅适用于标准 0x1827 PB-GATT 设备——直接不勾选扫码并将密钥留空生成本地密钥即可。\n\n本集成会自动复用 Home Assistant 中已有的 ESPHome Bluetooth Proxy，也可在下方填直连代理 IP。",
         "data": {
+          "qr_cloud_sync": "使用米家扫码一键提取 NetKey/AppKey 与蓝牙设备（免小米硬件网关，推荐）",
+          "cloud_region": "米家账号区域（国内默认 cn）",
           "net_key": "NetKey（32 位 Hex；留空则生成本地离线密钥）",
           "app_key": "AppKey（32 位 Hex；留空则生成本地离线密钥）",
           "iv_index": "IV Index（默认 0）",
@@ -14,10 +16,20 @@
           "auto_discover": "自动发现 Mesh 设备并自动生成开关/灯/传感器实体",
           "import_json": "一键导入 JSON 导出包（可选）"
         }
+      },
+      "cloud_qr": {
+        "title": "米家 App 扫码提取 Mesh 密钥与设备（{region} 区）",
+        "description": "请使用手机「米家 App → 扫一扫」扫描下方二维码并在手机上点击确认登录，确认后点击本页「提交」即可自动拉取家庭 Mesh NetKey/AppKey、开关 MAC/路数及 MiBeacon 传感器 Bindkey（仅一次性内存提取，不保存账号密码）。\n\n{qr_markdown}",
+        "data": {
+          "rescan": "二维码无法识别？勾选后点提交刷新二维码"
+        }
       }
     },
     "error": {
-      "invalid_keys": "NetKey/AppKey、单播地址格式错误或导入 JSON 无法解析。"
+      "invalid_keys": "NetKey/AppKey、单播地址格式错误或导入 JSON 无法解析。",
+      "qr_pending": "尚未检测到手机扫码确认，请先在米家 App 点击「确认登录」后再点提交。",
+      "qr_expired": "二维码已过期，已为你重新生成新二维码，请重新扫码确认。",
+      "cloud_sync_failed": "米家扫码提取失败，请确认账号区域选择正确且该账号下已用手机蓝牙配网至少一台设备。"
     }
   },
   "options": {
@@ -25,6 +37,7 @@
       "init": {
         "title": "管理 ESPHome 小米蓝牙 Mesh",
         "menu_options": {
+          "cloud_qr_sync": "米家扫码一键提取密钥与蓝牙设备（免网关）",
           "add_mesh_device": "添加 / 编辑 Mesh 设备",
           "provision_sig_device": "离线配网标准 SIG Mesh 设备 (0x1827 PB-GATT)",
           "remove_mesh_device": "删除 Mesh 设备",
@@ -106,6 +119,14 @@
           "unicast_address": "网关单播地址（支持 1 或 0x7E88）",
           "import_json": "一键导入 JSON 导出包（可选）"
         }
+      },
+      "cloud_qr_sync": {
+        "title": "米家 App 扫码一键同步（{region} 区）",
+        "description": "手机米家 App 蓝牙新配网设备后，直接扫码即可拉取最新的家庭 NetKey/AppKey、设备 MAC/路数与 MiBeacon Bindkey（会自动切换防重放控制地址并保留已学习的底层地址）。\n\n{qr_markdown}",
+        "data": {
+          "cloud_region": "米家账号区域",
+          "rescan": "切换区域 / 刷新二维码（不立即拉取）"
+        }
       }
     },
     "error": {
@@ -115,7 +136,10 @@
       "xiaomi_unprov_not_sig": "检测到该设备为小米原厂 0xFE95 未配网蓝牙 Mesh 设备（如全新领普/小米开关），不支持标准 SIG 0x1827 离线直连入网。请先用米家 App 完成一次首次入网，再导出并导入家庭 NetKey/AppKey 即可通过 ESPHome 蓝牙代理纯本地控制。",
       "invalid_mibeacon": "MAC 地址或 BeaconKey 格式错误（密钥需为 24 或 32 位十六进制）。",
       "invalid_keys": "NetKey/AppKey、单播地址格式错误或导入 JSON 无法解析。",
-      "invalid_proxy": "ESPHome 代理地址或端口格式无效。"
+      "invalid_proxy": "ESPHome 代理地址或端口格式无效。",
+      "qr_pending": "尚未检测到手机扫码确认，请先在米家 App 点击「确认登录」后再点提交。",
+      "qr_expired": "二维码已过期，已自动刷新新二维码，请重新扫码确认。",
+      "cloud_sync_failed": "米家扫码同步失败，请检查账号区域设置或确认该账号下已绑有蓝牙设备。"
     },
     "abort": {
       "no_devices": "当前没有已保存的 Mesh 设备。",

@@ -3,8 +3,10 @@
     "step": {
       "user": {
         "title": "ESPHome Xiaomi BLE Mesh",
-        "description": "For existing Xiaomi BLE Mesh 1.0/2.0 devices: enter your Xiaomi home's real NetKey & AppKey (32-char hex) or paste a JSON export from XiaomiHub/Gateway3.\n\nFor a pure local offline SIG Mesh network (standard 0x1827 PB-GATT or open-firmware devices): leave NetKey and AppKey blank to auto-generate local keys, then use Configure → Offline Provision (PB-GATT). Note: factory Xiaomi 0xFE95 devices require initial Mi Home / XiaomiHub cloud pairing before local key import.\n\nAutomatically reuses all ESPHome Bluetooth Proxies already configured in Home Assistant.",
+        "description": "• Zero-gateway Mi Home setup (recommended for Linptech/Xiaomi switches): pair the switch once in the Mi Home app via your phone's Bluetooth, then check 'Sync NetKey/AppKey via Mi Home QR' below to extract keys & devices automatically (tokens are wiped from RAM right after sync).\n• Manual / Export import: enter your Xiaomi home's real 32-hex NetKey & AppKey, or paste a JSON export from XiaomiHub/Gateway3.\n• Pure local offline SIG Mesh (0x1827 PB-GATT only): leave QR unchecked and NetKey/AppKey blank to generate standalone local keys.\n\nAutomatically reuses HA ESPHome Bluetooth Proxies or optional direct :6053 proxies.",
         "data": {
+          "qr_cloud_sync": "Sync NetKey/AppKey & BLE Devices via Mi Home QR (Zero Gateway)",
+          "cloud_region": "Mi Home Account Region (cn by default)",
           "net_key": "NetKey (32 hex chars; leave blank for local offline keys)",
           "app_key": "AppKey (32 hex chars; leave blank for local offline keys)",
           "iv_index": "IV Index (default 0)",
@@ -14,10 +16,20 @@
           "auto_discover": "Auto-Discover Mesh Devices & Create Entities Automatically",
           "import_json": "One-Click Import JSON Bundle (optional)"
         }
+      },
+      "cloud_qr": {
+        "title": "Scan with Mi Home App ({region})",
+        "description": "Scan this QR code in the Mi Home app and tap Confirm on your phone, then click Submit below to extract your family Mesh NetKey/AppKey, device MACs, channel counts, and MiBeacon bindkeys (one-time RAM extraction; no password or token is saved).\n\n{qr_markdown}",
+        "data": {
+          "rescan": "QR not scanning? Check to refresh QR code"
+        }
       }
     },
     "error": {
-      "invalid_keys": "Invalid NetKey/AppKey, unicast address, or malformed JSON bundle."
+      "invalid_keys": "Invalid NetKey/AppKey, unicast address, or malformed JSON bundle.",
+      "qr_pending": "Phone confirmation not detected yet — confirm login in Mi Home app, then click Submit.",
+      "qr_expired": "QR code expired; a fresh QR code has been generated.",
+      "cloud_sync_failed": "Mi Home cloud extraction failed. Verify account region and ensure at least one BLE Mesh/MiBeacon device is paired in Mi Home."
     }
   },
   "options": {
@@ -25,6 +37,7 @@
       "init": {
         "title": "Manage ESPHome Xiaomi BLE Mesh",
         "menu_options": {
+          "cloud_qr_sync": "Sync Keys & Devices via Mi Home QR (Zero Gateway)",
           "add_mesh_device": "Add / Edit Mesh Device",
           "provision_sig_device": "Offline Provision Standard SIG Mesh Device (0x1827 PB-GATT)",
           "remove_mesh_device": "Remove Mesh Device",
@@ -106,6 +119,14 @@
           "unicast_address": "Gateway Unicast Address (e.g. 1 or 0x7E88)",
           "import_json": "Import JSON Bundle (optional)"
         }
+      },
+      "cloud_qr_sync": {
+        "title": "Sync Keys & Devices via Mi Home QR ({region})",
+        "description": "Scan in the Mi Home app to pull updated family NetKey/AppKey, BLE MACs, element counts, and MiBeacon bindkeys while preserving already-bound unicast addresses.\n\n{qr_markdown}",
+        "data": {
+          "cloud_region": "Mi Home Account Region",
+          "rescan": "Switch Region / Refresh QR Code"
+        }
       }
     },
     "error": {
@@ -115,7 +136,10 @@
       "xiaomi_unprov_not_sig": "This MAC is broadcasting Xiaomi proprietary 0xFE95 unprovisioned Mesh (e.g. brand-new Linptech/Xiaomi switch), not standard SIG 0x1827 PB-GATT. Pair it once with the Mi Home app, then import your home's NetKey/AppKey for 100% local control.",
       "invalid_mibeacon": "Invalid MAC address or BeaconKey (must be 24 or 32 hex chars).",
       "invalid_keys": "Invalid NetKey/AppKey, unicast address, or malformed JSON bundle.",
-      "invalid_proxy": "Invalid ESPHome proxy host or port."
+      "invalid_proxy": "Invalid ESPHome proxy host or port.",
+      "qr_pending": "Phone confirmation not detected yet — confirm login in Mi Home app, then click Submit.",
+      "qr_expired": "QR code expired; a fresh QR code has been generated.",
+      "cloud_sync_failed": "Mi Home cloud extraction failed. Verify account region and ensure at least one BLE device is paired in Mi Home."
     },
     "abort": {
       "no_devices": "No Mesh devices are currently saved.",

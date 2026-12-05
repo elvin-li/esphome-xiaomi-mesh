@@ -1,6 +1,7 @@
 """Config flow and menu-based Options flow for ESPHome Xiaomi BLE Mesh."""
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import secrets
@@ -13,6 +14,7 @@ from homeassistant.helpers import device_registry as dr
 
 from ._esphome_pool import discover_esphome_mdns
 from ._mesh_crypto import generate_local_mesh_keys
+from ._mi_cloud import CLOUD_REGIONS, MiCloudError, MiCloudQrManager, MiCloudQrSession
 from .const import (
     CONF_APP_KEY,
     CONF_AUTO_DISCOVER,
@@ -31,6 +33,93 @@ _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _HEX24_OR_32_RE = re.compile(r"^[0-9a-fA-F]{24}$|^[0-9a-fA-F]{32}$")
 _VALID_CATEGORIES = ("switch", "plug", "light", "dimmer", "cct_light", "sensor", "curtain")
 _VALID_PROTOS = ("auto", "miot", "sig")
+_QR_MANAGER = MiCloudQrManager()
+
+
+async def _run_blocking(hass: Any, fn: Any, *args: Any, **kwargs: Any) -> Any:
+    exec_job = getattr(hass, "async_add_executor_job", None) if hass is not None else None
+    if callable(exec_job):
+        return await exec_job(lambda: fn(*args, **kwargs))
+    return await asyncio.to_thread(fn, *args, **kwargs)
+
+
+def _qr_description_placeholders(sess: MiCloudQrSession) -> dict[str, str]:
+    img_src = sess.qr_data_uri or sess.qr_image_url
+    parts: list[str] = []
+    if img_src:
+        parts.append(f"![米家扫码登录]({img_src})")
+    links: list[str] = []
+    if sess.qr_image_url:
+        links.append(f"[若图片未显示点此查看二维码]({sess.qr_image_url})")
+    if sess.login_url:
+        links.append(f"[在浏览器/App 打开确认链接]({sess.login_url})")
+    if links:
+        parts.append(" · ".join(links))
+    return {"qr_markdown": "\n\n".join(parts), "region": sess.region}
+
+
+def _merge_parsed_bundle(updated: dict[str, Any], parsed: dict[str, Any]) -> dict[str, Any]:
+    """Merge a parsed JSON/MiCloud bundle into `updated`, keeping existing dev_keys & learned addrs."""
+    out = dict(updated)
+    if "net_key" in parsed:
+        out[CONF_NET_KEY] = parsed["net_key"]
+    if "app_key" in parsed:
+        out[CONF_APP_KEY] = parsed["app_key"]
+    if "iv_index" in parsed:
+        out[CONF_IV_INDEX] = int(parsed["iv_index"])
+    if "unicast_address" in parsed:
+        cur_uni = int(out.get(CONF_UNICAST_ADDRESS, 1) or 1)
+        inc_uni = int(parsed["unicast_address"])
+        if cur_uni == 1 or CONF_UNICAST_ADDRESS not in out:
+            out[CONF_UNICAST_ADDRESS] = inc_uni
+    if "devices" in parsed:
+        by_did = {
+            str(d["did"]): dict(d)
+            for d in out.get(CONF_DEVICES, [])
+            if isinstance(d, dict) and d.get("did")
+        }
+        for d in parsed["devices"]:
+            d_copy = dict(d)
+            prev = by_did.get(d_copy["did"])
+            if prev is None and d_copy.get("mac"):
+                prev = next(
+                    (x for x in by_did.values() if str(x.get("mac") or "").upper() == d_copy["mac"]),
+                    None,
+                )
+            if prev is None and int(d_copy.get("pri_address") or 0) > 0:
+                prev = next(
+                    (x for x in by_did.values() if int(x.get("pri_address") or 0) == int(d_copy["pri_address"])),
+                    None,
+                )
+            if prev is not None:
+                if not d_copy.get("dev_key") and prev.get("dev_key"):
+                    d_copy["dev_key"] = str(prev["dev_key"]).strip().lower()
+                if int(d_copy.get("pri_address") or 0) == 0 and int(prev.get("pri_address") or 0) > 0:
+                    d_copy["pri_address"] = int(prev["pri_address"])
+                if int(d_copy.get("ele_num") or 1) < int(prev.get("ele_num") or 1):
+                    d_copy["ele_num"] = int(prev["ele_num"])
+                if d_copy.get("proto") == "auto" and prev.get("proto") in ("miot", "sig"):
+                    d_copy["proto"] = str(prev["proto"])
+                if prev["did"] != d_copy["did"]:
+                    by_did.pop(prev["did"], None)
+            by_did[d_copy["did"]] = d_copy
+        out[CONF_DEVICES] = list(by_did.values())
+    if "mibeacon" in parsed:
+        by_mac = {
+            str(d["mac"]).upper(): dict(d)
+            for d in out.get(CONF_MIBEACON_DEVICES, [])
+            if isinstance(d, dict) and d.get("mac")
+        }
+        for d in parsed["mibeacon"]:
+            d_copy = dict(d)
+            prev_mb = by_mac.get(d_copy["mac"])
+            if prev_mb is not None and not d_copy.get("beaconkey") and prev_mb.get("beaconkey"):
+                d_copy["beaconkey"] = str(prev_mb["beaconkey"]).strip().lower()
+            by_mac[d_copy["mac"]] = d_copy
+        out[CONF_MIBEACON_DEVICES] = list(by_mac.values())
+    if "proxies" in parsed:
+        out[CONF_PROXIES] = _merge_proxy_lists(out.get(CONF_PROXIES, []), parsed["proxies"])
+    return out
 
 
 def _parse_hex32(val: str) -> str:
@@ -179,6 +268,10 @@ def _merge_proxy_lists(base: list[dict[str, Any]], extra: list[dict[str, Any]]) 
 
 def _parse_json_bundle(raw_json: str) -> dict[str, Any]:
     obj = json.loads(raw_json)
+    return _parse_bundle_dict(obj)
+
+
+def _parse_bundle_dict(obj: Any) -> dict[str, Any]:
     if not isinstance(obj, dict):
         raise ValueError("JSON root must be an object")
     src = obj.get("mesh") if isinstance(obj.get("mesh"), dict) else obj
@@ -336,6 +429,12 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     VERSION = 1
 
+    def __init__(self) -> None:
+        self._qr_flow_id: str = ""
+        self._qr_region: str = "cn"
+        self._pending_proxies: list[dict[str, Any]] = []
+        self._pending_auto_discover: bool = True
+
     async def async_step_user(self, user_input: dict[str, Any] | None = None):
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -345,11 +444,25 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             proxy_raw = str(user_input.get("esphome_proxy") or "").strip()
             noise_psk = str(user_input.get("noise_psk") or "").strip()
             auto_discover = bool(user_input.get(CONF_AUTO_DISCOVER, True))
+            qr_sync = bool(user_input.get("qr_cloud_sync", False))
+            cloud_region = str(user_input.get("cloud_region") or "cn").strip().lower()
             devices: list[dict] = []
             mb_devices: list[dict] = []
             proxies: list[dict] = []
 
             try:
+                if proxy_raw:
+                    host, port = _parse_proxy_host_port(proxy_raw)
+                    proxies = [{"host": host, "port": port, "noise_psk": noise_psk, "name": host, "enabled": True}]
+
+                if qr_sync:
+                    self._qr_region = cloud_region if cloud_region in CLOUD_REGIONS else "cn"
+                    self._pending_proxies = proxies
+                    self._pending_auto_discover = auto_discover
+                    sess = await _run_blocking(self.hass, _QR_MANAGER.start_session, self._qr_region)
+                    self._qr_flow_id = sess.flow_id
+                    return await self.async_step_cloud_qr()
+
                 iv_index = max(0, int(user_input.get(CONF_IV_INDEX, 0)))
                 uni_addr = _parse_unicast(user_input.get(CONF_UNICAST_ADDRESS, "1"))
                 if raw_json:
@@ -365,14 +478,7 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     if "mibeacon" in parsed:
                         mb_devices = list(parsed["mibeacon"])
                     if "proxies" in parsed:
-                        proxies = list(parsed["proxies"])
-
-                if proxy_raw:
-                    host, port = _parse_proxy_host_port(proxy_raw)
-                    proxies = _merge_proxy_lists(
-                        proxies,
-                        [{"host": host, "port": port, "noise_psk": noise_psk, "name": host, "enabled": True}],
-                    )
+                        proxies = _merge_proxy_lists(parsed["proxies"], proxies)
 
                 if not net_key and not app_key:
                     gen = generate_local_mesh_keys()
@@ -395,11 +501,15 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         CONF_AUTO_DISCOVER: auto_discover,
                     },
                 )
+            except MiCloudError:
+                errors["base"] = "cloud_sync_failed"
             except Exception:  # noqa: BLE001
                 errors["base"] = "invalid_keys"
 
         schema = vol.Schema(
             {
+                vol.Optional("qr_cloud_sync", default=False): bool,
+                vol.Optional("cloud_region", default="cn"): vol.In(list(CLOUD_REGIONS)),
                 vol.Optional(CONF_NET_KEY, default=""): str,
                 vol.Optional(CONF_APP_KEY, default=""): str,
                 vol.Optional(CONF_IV_INDEX, default=0): int,
@@ -412,6 +522,75 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
         return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
 
+    async def async_step_cloud_qr(self, user_input: dict[str, Any] | None = None):
+        errors: dict[str, str] = {}
+        sess = _QR_MANAGER.get_session(self._qr_flow_id) if self._qr_flow_id else None
+
+        if user_input is not None:
+            if user_input.get("rescan"):
+                try:
+                    sess = await _run_blocking(self.hass, _QR_MANAGER.start_session, self._qr_region)
+                    self._qr_flow_id = sess.flow_id
+                except Exception:  # noqa: BLE001
+                    errors["base"] = "cloud_sync_failed"
+            elif sess is None:
+                try:
+                    sess = await _run_blocking(self.hass, _QR_MANAGER.start_session, self._qr_region)
+                    self._qr_flow_id = sess.flow_id
+                    errors["base"] = "qr_expired"
+                except Exception:  # noqa: BLE001
+                    errors["base"] = "cloud_sync_failed"
+            else:
+                res = await _run_blocking(self.hass, _QR_MANAGER.poll_and_extract, self._qr_flow_id, poll_timeout=8.0)
+                state = str(res.get("state") or "")
+                if state == "done":
+                    parsed = _parse_bundle_dict(res["bundle"])
+                    nk = str(parsed.get("net_key") or "")
+                    ak = str(parsed.get("app_key") or "")
+                    if not (nk and ak):
+                        gen = generate_local_mesh_keys()
+                        nk = gen["net_key"]
+                        ak = gen["app_key"]
+                    proxies = _merge_proxy_lists(parsed.get("proxies", []), self._pending_proxies)
+                    return self.async_create_entry(
+                        title="ESPHome Xiaomi BLE Mesh",
+                        data={
+                            CONF_NET_KEY: nk,
+                            CONF_APP_KEY: ak,
+                            CONF_IV_INDEX: int(parsed.get("iv_index", 0)),
+                            CONF_UNICAST_ADDRESS: int(parsed.get("unicast_address", 0x7E88)),
+                            CONF_DEVICES: list(parsed.get("devices", [])),
+                            CONF_MIBEACON_DEVICES: list(parsed.get("mibeacon", [])),
+                            CONF_PROXIES: proxies,
+                            CONF_AUTO_DISCOVER: self._pending_auto_discover,
+                        },
+                    )
+                if state == "pending":
+                    errors["base"] = "qr_pending"
+                elif state == "expired":
+                    errors["base"] = "qr_expired"
+                    try:
+                        sess = await _run_blocking(self.hass, _QR_MANAGER.start_session, self._qr_region)
+                        self._qr_flow_id = sess.flow_id
+                    except Exception:  # noqa: BLE001
+                        errors["base"] = "cloud_sync_failed"
+                else:
+                    errors["base"] = "cloud_sync_failed"
+                    try:
+                        sess = await _run_blocking(self.hass, _QR_MANAGER.start_session, self._qr_region)
+                        self._qr_flow_id = sess.flow_id
+                    except Exception:  # noqa: BLE001
+                        sess = None
+
+        placeholders = _qr_description_placeholders(sess) if sess is not None else {"qr_markdown": "", "region": self._qr_region}
+        schema = vol.Schema({vol.Optional("rescan", default=False): bool})
+        return self.async_show_form(
+            step_id="cloud_qr",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders=placeholders,
+        )
+
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: config_entries.ConfigEntry):
@@ -423,6 +602,8 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
 
     def __init__(self, config_entry: config_entries.ConfigEntry | None = None) -> None:
         self._entry = config_entry
+        self._qr_flow_id: str = ""
+        self._qr_region: str = "cn"
 
     @property
     def _active_entry(self) -> config_entries.ConfigEntry:
@@ -447,6 +628,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         return self.async_show_menu(
             step_id="init",
             menu_options=[
+                "cloud_qr_sync",
                 "add_mesh_device",
                 "provision_sig_device",
                 "remove_mesh_device",
@@ -456,6 +638,75 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 "rotate_controller_address",
                 "update_keys",
             ],
+        )
+
+    async def async_step_cloud_qr_sync(self, user_input: dict[str, Any] | None = None):
+        errors: dict[str, str] = {}
+        cur = self._current()
+        coord = self._coordinator()
+        sess = _QR_MANAGER.get_session(self._qr_flow_id) if self._qr_flow_id else None
+
+        if user_input is None:
+            if sess is None:
+                try:
+                    sess = await _run_blocking(self.hass, _QR_MANAGER.start_session, self._qr_region)
+                    self._qr_flow_id = sess.flow_id
+                except Exception:  # noqa: BLE001
+                    errors["base"] = "cloud_sync_failed"
+        else:
+            req_region = str(user_input.get("cloud_region") or self._qr_region).strip().lower()
+            if req_region not in CLOUD_REGIONS:
+                req_region = self._qr_region
+            if user_input.get("rescan") or req_region != self._qr_region or sess is None:
+                was_expired = not user_input.get("rescan") and req_region == self._qr_region and sess is None
+                self._qr_region = req_region
+                try:
+                    sess = await _run_blocking(self.hass, _QR_MANAGER.start_session, self._qr_region)
+                    self._qr_flow_id = sess.flow_id
+                    if was_expired:
+                        errors["base"] = "qr_expired"
+                except Exception:  # noqa: BLE001
+                    errors["base"] = "cloud_sync_failed"
+            else:
+                res = await _run_blocking(self.hass, _QR_MANAGER.poll_and_extract, self._qr_flow_id, poll_timeout=8.0)
+                state = str(res.get("state") or "")
+                if state == "done":
+                    parsed = _parse_bundle_dict(res["bundle"])
+                    updated = _merge_parsed_bundle(cur, parsed)
+                    if coord is not None:
+                        for d in updated.get(CONF_DEVICES, []):
+                            if isinstance(d, dict) and d.get("did"):
+                                coord.suppressed_dids.discard(str(d["did"]))
+                    return self.async_create_entry(title="", data=updated)
+                if state == "pending":
+                    errors["base"] = "qr_pending"
+                elif state == "expired":
+                    errors["base"] = "qr_expired"
+                    try:
+                        sess = await _run_blocking(self.hass, _QR_MANAGER.start_session, self._qr_region)
+                        self._qr_flow_id = sess.flow_id
+                    except Exception:  # noqa: BLE001
+                        errors["base"] = "cloud_sync_failed"
+                else:
+                    errors["base"] = "cloud_sync_failed"
+                    try:
+                        sess = await _run_blocking(self.hass, _QR_MANAGER.start_session, self._qr_region)
+                        self._qr_flow_id = sess.flow_id
+                    except Exception:  # noqa: BLE001
+                        sess = None
+
+        placeholders = _qr_description_placeholders(sess) if sess is not None else {"qr_markdown": "", "region": self._qr_region}
+        schema = vol.Schema(
+            {
+                vol.Optional("cloud_region", default=self._qr_region): vol.In(list(CLOUD_REGIONS)),
+                vol.Optional("rescan", default=False): bool,
+            }
+        )
+        return self.async_show_form(
+            step_id="cloud_qr_sync",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders=placeholders,
         )
 
     async def async_step_add_mesh_device(self, user_input: dict[str, Any] | None = None):
@@ -882,44 +1133,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
 
                 if raw_json:
                     parsed = _parse_json_bundle(raw_json)
-                    if "net_key" in parsed:
-                        updated[CONF_NET_KEY] = parsed["net_key"]
-                    if "app_key" in parsed:
-                        updated[CONF_APP_KEY] = parsed["app_key"]
-                    if "iv_index" in parsed:
-                        updated[CONF_IV_INDEX] = int(parsed["iv_index"])
-                    if "unicast_address" in parsed:
-                        updated[CONF_UNICAST_ADDRESS] = int(parsed["unicast_address"])
-                    if "devices" in parsed:
-                        by_did = {
-                            str(d["did"]): dict(d)
-                            for d in updated.get(CONF_DEVICES, [])
-                            if isinstance(d, dict) and d.get("did")
-                        }
-                        for d in parsed["devices"]:
-                            d_copy = dict(d)
-                            prev = by_did.get(d_copy["did"])
-                            if prev is not None and not d_copy.get("dev_key") and prev.get("dev_key"):
-                                d_copy["dev_key"] = str(prev["dev_key"]).strip().lower()
-                            by_did[d_copy["did"]] = d_copy
-                        updated[CONF_DEVICES] = list(by_did.values())
-                    if "mibeacon" in parsed:
-                        by_mac = {
-                            str(d["mac"]).upper(): dict(d)
-                            for d in updated.get(CONF_MIBEACON_DEVICES, [])
-                            if isinstance(d, dict) and d.get("mac")
-                        }
-                        for d in parsed["mibeacon"]:
-                            d_copy = dict(d)
-                            prev_mb = by_mac.get(d_copy["mac"])
-                            if prev_mb is not None and not d_copy.get("beaconkey") and prev_mb.get("beaconkey"):
-                                d_copy["beaconkey"] = str(prev_mb["beaconkey"]).strip().lower()
-                            by_mac[d_copy["mac"]] = d_copy
-                        updated[CONF_MIBEACON_DEVICES] = list(by_mac.values())
-                    if "proxies" in parsed:
-                        updated[CONF_PROXIES] = _merge_proxy_lists(
-                            updated.get(CONF_PROXIES, []), parsed["proxies"]
-                        )
+                    updated = _merge_parsed_bundle(updated, parsed)
                 else:
                     if nk:
                         updated[CONF_NET_KEY] = _parse_hex32(nk)

@@ -128,7 +128,7 @@ dialog h1{margin:0;font-size:16px}
 </head>
 <body>
 <header>
-  <h1>ESPHome Xiaomi Mesh Bridge <span class="pill" id="ver">v0.4.2</span></h1>
+  <h1>ESPHome Xiaomi Mesh Bridge <span class="pill" id="ver">v0.5.0</span></h1>
   <div class="btn-group">
     <span class="pill" id="gattBadge">GATT Proxy: --</span>
     <span class="pill" id="mqttBadge">MQTT: --</span>
@@ -162,8 +162,8 @@ dialog h1{margin:0;font-size:16px}
       <div class="guide-body">
         <ol>
           <li>添加你的标准 ESPHome <code>bluetooth_proxy</code>（ESP32）。</li>
-          <li>在「Mesh 网络密钥」中导入该家庭真实的 <code>NetKey</code> + <code>AppKey</code>（或 XiaomiHub / Gateway 3 导出的 JSON；<strong>领普等小米原厂固件不可点「生成本地离线密钥」</strong>，但导入密钥后日常控制 100% 纯本地断网，无需小米网关与小米云）。</li>
-          <li>在「Mesh 设备控制」点击 <strong>「按键识别添加开关 / 灯」</strong>，走过去把领普开关的各键各按一遍，系统自动识别 <strong>MAC 地址与路数（1/2/3 键）</strong>，填个中文名点保存即可——<strong>全程不用手填单播地址</strong>！</li>
+          <li><strong>无需买小米网关</strong>：新买的领普/小米 Mesh 开关先用<strong>手机蓝牙</strong>在米家 App 添加一次；然后在本页点击 <strong>「米家扫码提取 (免网关)」</strong>，扫码自动拉取家庭真实 <code>NetKey</code> + <code>AppKey</code>、设备 MAC 与路数（不保存账号密码，拉取后日常控制 100% 纯本地断网运行；已有 XiaomiHub / Gateway 3 也可继续粘贴 JSON 导入）。</li>
+          <li>若还有未绑底层地址的设备，在「Mesh 设备控制」点 <strong>「按键识别添加开关 / 灯」</strong> 把各键按一遍即自动绑定——<strong>全程不用手填单播地址</strong>！</li>
         </ol>
       </div>
     </details>
@@ -246,6 +246,7 @@ dialog h1{margin:0;font-size:16px}
     <h2 id="meshKeyHeading">
       Mesh 网络密钥 (1.0 / 2.0)
       <span class="btn-group">
+        <button type="button" class="primary" id="btnCloudQr">米家扫码提取 (免网关)</button>
         <button type="button" id="btnGenKeys">生成本地离线密钥</button>
         <button type="button" id="btnExportJson">导出配置包</button>
       </span>
@@ -582,6 +583,41 @@ dialog h1{margin:0;font-size:16px}
       <button type="button" id="btnCloseProv" autofocus>关闭</button>
     </div>
   </form>
+</dialog>
+
+<dialog id="cloudQrDialog" closedby="any" aria-labelledby="cloudQrTitle">
+  <h1 id="cloudQrTitle">米家扫码提取 NetKey / AppKey 与蓝牙设备（免网关）</h1>
+  <p class="hint" style="margin:0">
+    手机米家 App 先用手机蓝牙配网开关后，扫码确认即可一次性拉取家庭 <code>NetKey</code> / <code>AppKey</code>、Mesh 开关 MAC/路数及 MiBeacon 传感器 Bindkey。仅在内存一次性提取，<strong>不保存账号密码或 Token</strong>，拉取后可随时断网纯本地运行。
+  </p>
+  <div class="row">
+    <div class="field">
+      <label for="qrRegion">米家账号区域</label>
+      <select id="qrRegion">
+        <option value="cn" selected>中国大陆 (cn)</option>
+        <option value="sg">新加坡 (sg)</option>
+        <option value="de">欧洲 (de)</option>
+        <option value="us">美国 (us)</option>
+        <option value="ru">俄罗斯 (ru)</option>
+        <option value="in">印度 (in)</option>
+        <option value="tw">中国台湾 (tw)</option>
+      </select>
+    </div>
+    <div class="field" style="justify-content:flex-end">
+      <button type="button" id="btnRefreshQr">刷新 / 重新获取二维码</button>
+    </div>
+  </div>
+  <div id="qrStatusBanner" class="banner warn" role="status" aria-live="polite">正在向小米账号服务请求登录二维码...</div>
+  <div style="display:flex;flex-direction:column;align-items:center;gap:8px">
+    <div style="background:#fff;padding:10px;border-radius:10px;min-height:220px;min-width:220px;display:flex;align-items:center;justify-content:center">
+      <img id="qrImg" alt="米家扫码登录二维码" width="200" height="200" style="display:none;max-width:200px;max-height:200px">
+      <span id="qrPlaceholder" class="muted" style="color:#444">加载中...</span>
+    </div>
+    <a id="qrLink" href="#" target="_blank" rel="noopener noreferrer" class="hint" hidden>若二维码未加载，点此打开小米确认链接</a>
+  </div>
+  <div class="dialog-actions">
+    <button type="button" id="btnCloseCloudQr" autofocus>关闭</button>
+  </div>
 </dialog>
 
 <script>
@@ -1117,6 +1153,98 @@ document.getElementById('btnCopyKeyJson').addEventListener('click', async () => 
   el.select();
   const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
   setMsg('keyDialogMsg', ok ? '已复制到剪贴板' : '浏览器禁止自动复制，请按 Ctrl+C / Cmd+C 手动复制上方文本', !ok);
+});
+
+// Mi Home QR login & one-click Mesh key/device extractor
+const cloudQrDialog = document.getElementById('cloudQrDialog');
+let qrFlowId = '';
+let qrPollTimer = null;
+let qrPolling = false;
+
+function stopQrPoll(){
+  if(qrPollTimer){ clearInterval(qrPollTimer); qrPollTimer = null; }
+  qrPolling = false;
+}
+
+async function startCloudQrFlow(){
+  stopQrPoll();
+  const banner = document.getElementById('qrStatusBanner');
+  const img = document.getElementById('qrImg');
+  const ph = document.getElementById('qrPlaceholder');
+  const lnk = document.getElementById('qrLink');
+  banner.className = 'banner warn';
+  banner.textContent = '正在向小米账号服务请求二维码...';
+  img.style.display = 'none';
+  img.removeAttribute('src');
+  ph.hidden = false;
+  ph.textContent = '正在加载二维码...';
+  lnk.hidden = true;
+  qrFlowId = '';
+  try{
+    const region = document.getElementById('qrRegion').value || 'cn';
+    const r = await api('api/cloud/qr/start', { method: 'POST', body: JSON.stringify({ region }) });
+    qrFlowId = r.flow_id || '';
+    const src = r.qr_data_uri || r.qr_image_url || '';
+    if(src){
+      img.src = src;
+      img.style.display = 'block';
+      ph.hidden = true;
+    }else{
+      ph.textContent = '请点击下方链接确认登录';
+    }
+    if(r.login_url){
+      lnk.href = r.login_url;
+      lnk.hidden = false;
+    }
+    banner.className = 'banner warn';
+    banner.textContent = `请使用手机「米家 App → 扫一扫」扫描上方二维码（${region} 区）并点击确认...`;
+    qrPollTimer = setInterval(pollCloudQrOnce, 2000);
+  }catch(err){
+    banner.className = 'banner err';
+    banner.textContent = '获取二维码失败: ' + err.message;
+    ph.textContent = '加载失败';
+  }
+}
+
+async function pollCloudQrOnce(){
+  if(!cloudQrDialog.open || !qrFlowId || qrPolling) return;
+  qrPolling = true;
+  try{
+    const r = await api('api/cloud/qr/poll', { method: 'POST', body: JSON.stringify({ flow_id: qrFlowId }) });
+    const banner = document.getElementById('qrStatusBanner');
+    if(r.state === 'done'){
+      stopQrPoll();
+      const s = r.summary || {};
+      const msg = `提取成功（${s.region || 'cn'} 区）：Mesh 设备 ${s.mesh_devices || 0} 台、MiBeacon ${s.mibeacon_devices || 0} 台${s.has_mesh_keys ? '，已导入 NetKey/AppKey' : ''}！`;
+      banner.className = 'banner ok';
+      banner.textContent = msg;
+      setMsg('meshMsg', msg);
+      refresh();
+      setTimeout(() => { if(cloudQrDialog.open) cloudQrDialog.close(); }, 1500);
+    }else if(r.state === 'expired' || r.state === 'error'){
+      stopQrPoll();
+      banner.className = 'banner err';
+      banner.textContent = r.error || '扫码提取失败，请点击上方按钮重新获取二维码';
+    }
+  }catch(_err){
+    // Ignore transient network errors during poll
+  }finally{
+    qrPolling = false;
+  }
+}
+
+document.getElementById('btnCloudQr').addEventListener('click', () => {
+  cloudQrDialog.showModal();
+  startCloudQrFlow();
+});
+document.getElementById('btnRefreshQr').addEventListener('click', startCloudQrFlow);
+document.getElementById('qrRegion').addEventListener('change', () => {
+  if(cloudQrDialog.open) startCloudQrFlow();
+});
+document.getElementById('btnCloseCloudQr').addEventListener('click', () => cloudQrDialog.close());
+cloudQrDialog.addEventListener('close', () => {
+  stopQrPoll();
+  qrFlowId = '';
 });
 
 // Device form: add / edit / fill next free address
@@ -1665,6 +1793,16 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     entry = _call_in_loop(loop, _upsert_proxy)
                     _run_coro_sync(loop, app.reload_proxies())
                     self._send_json(200, {"ok": True, "host": entry["host"], "port": entry["port"]})
+                    return
+                if path == "/api/cloud/qr/start":
+                    region = str(body.get("region") or "cn").strip().lower()
+                    res = _run_coro_sync(loop, app.start_cloud_qr(region), timeout=20.0)
+                    self._send_json(200, {"ok": True, **res})
+                    return
+                if path == "/api/cloud/qr/poll":
+                    fid = str(body.get("flow_id") or "").strip()
+                    res = _run_coro_sync(loop, app.poll_cloud_qr(fid, poll_timeout=2.5), timeout=30.0)
+                    self._send_json(200, {"ok": True, **res})
                     return
                 if path == "/api/mesh/keys":
                     def _update_keys() -> dict:

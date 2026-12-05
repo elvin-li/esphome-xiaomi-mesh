@@ -516,7 +516,7 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         await cc.async_unload_entry(hass, entry2)
         await cc.async_remove_entry(hass, entry2)
 
-    async def test_shared_modules_and_v042_versions_in_sync(self) -> None:
+    async def test_shared_modules_and_v050_versions_in_sync(self) -> None:
         root = Path(__file__).resolve().parent.parent
         cc_dir = root / "custom_components" / "esphome_xiaomi_mesh"
         xm_dir = root / "xiaomi_mesh"
@@ -526,6 +526,7 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
             ("mibeacon.py", "_mibeacon.py"),
             ("esphome_api.py", "_esphome_api.py"),
             ("esphome_pool.py", "_esphome_pool.py"),
+            ("mi_cloud.py", "_mi_cloud.py"),
         ):
             self.assertEqual(
                 (xm_dir / src_name).read_bytes(),
@@ -533,13 +534,13 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
                 f"{src_name} and {dst_name} drifted out of sync",
             )
         manifest = json.loads((cc_dir / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "0.4.2")
+        self.assertEqual(manifest["version"], "0.5.0")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.4.2"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.4.2"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.4.2"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
-        self.assertIn("v0.4.2", (xm_dir / "web_ui.py").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.5.0"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.5.0"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.5.0"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn("v0.5.0", (xm_dir / "web_ui.py").read_text(encoding="utf-8"))
 
         def _key_tree(obj: Any) -> Any:
             if isinstance(obj, dict):

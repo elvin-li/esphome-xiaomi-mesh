@@ -153,10 +153,10 @@ api:
 > - **读状态（开关 → HA）**：原版标准 ESPHome `bluetooth_proxy` 原生接收解密 `0x2A` Mesh Message 广播与 `0x2B` Beacon，零火/单火开关状态都能直接看到。
 > - **控设备（HA → 开关）需要发送通道**：优先通过附近广播 `0x1828` GATT Proxy 的常电 Mesh 设备中继控制；若「已入网 Mesh 节点 (`0x1828`)」列表为空（例如全屋只有单火开关或该批次领普/Mesh 2.0 开关关闭了 GATT Proxy），请给 1 台 ESP32 刷入 `esphome/components/xiaomi_mesh_adv` 直接发射标准 `0x2A` 广播控全屋。
 > - **防重放（Replay Protection）**：若密钥是从仍在运行的小米网关（默认占用 `0x0001`）导出的，请在 Web UI 点击 **「切换独立控制地址 (防重放)」** 改用高位地址（如 `0x7E88`），避免开关将低 `SEQ` 控制包当成重放攻击静默丢弃。
-> - **首次入网 vs 日常纯离线**：市面上的领普等小米原厂固件在初始入网阶段强制校验小米云证书（`0xFE95` Secure Auth），**请不要点击「生成本地离线密钥」**；首次绑定拿到家庭 `NetKey` + `AppKey` 并导入本工具后，**日常使用即可 100% 脱离小米网关与小米云纯本地断网控制**。
+> - **零小米硬件网关方案 & 首次入网**：市面上的领普等小米原厂固件在初始入网阶段强制校验小米云证书（`0xFE95` Secure Auth），**请不要点击「生成本地离线密钥」**；但你**不需要购买小米网关**——直接用**手机蓝牙在米家 App 配网一次**，然后在 HACS 集成或 Web UI 点击 **「米家扫码提取 (免网关)」** 即可一次性自动拉取家庭 `NetKey`、`AppKey`、开关 MAC 与多键路数（不存账密），**之后日常控制即可 100% 脱离小米网关与小米云纯本地断网控制**。
 
-1. 从已有的 **[XiaomiHub](https://github.com/elvin-li/xiaomihub) / Xiaomi Gateway 3 / 已 Root 网关** 导出 `NetKey`、`AppKey`（或完整 JSON，自动兼容 `_sync.ble_mesh_ctl_info` 与标准 JSON 格式）。
-2. 在 Web UI 的 **Mesh 网络密钥**（或 HACS 添加集成向导）中粘贴导入。
+1. **方式一（免网关扫码提取，最推荐）**：先用手机蓝牙在米家 App 配网一次开关，随后在 **HACS 添加向导 → 勾选「米家扫码一键提取」**（或在 Web UI 点击 **「米家扫码提取 (免网关)」**），扫一扫自动拉取 `NetKey`、`AppKey`、开关 MAC/路数及 MiBeacon `Bindkey`。
+2. **方式二（手工 / JSON 导入）**：也可从已有的 **[XiaomiHub](https://github.com/elvin-li/xiaomihub) / Xiaomi Gateway 3 / 已 Root 网关** 导出 `NetKey`、`AppKey`（或完整 JSON，自动兼容 `_sync.ble_mesh_ctl_info` 与标准 JSON 格式）并粘贴导入。
 3. 观察 **附近蓝牙 / Mesh 扫描发现 → 已入网 Mesh 节点 (`0x1828`)**：若显示绿色「已匹配」且顶部 `GATT Proxy` 已连接，即说明密钥完全正确（若显示红色「密钥不匹配」，页面会直接提示扫到的 `NetworkID` 与当前密钥不一致）。
 4. **用 MAC + 按键识别添加设备（全程不用懂单播地址）**：
    - 点击 **「按键识别添加开关 / 灯（推荐）」** → 走过去按一下你要添加的领普开关（双键/三键开关把每个按键各按一遍，系统会自动识别路数、对齐最小主地址并逐路学习 SIG / MIoT 协议）→ 填个中文名称点 **「保存此设备」** 即可！
