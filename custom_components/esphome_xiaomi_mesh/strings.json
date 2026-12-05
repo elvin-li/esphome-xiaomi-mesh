@@ -9,6 +9,9 @@
           "app_key": "AppKey (32 hex chars; leave blank for local offline keys)",
           "iv_index": "IV Index (default 0)",
           "unicast_address": "Gateway Unicast Address (e.g. 1 or 0x7E88)",
+          "esphome_proxy": "Optional Direct ESPHome Proxy IP[:6053] (if HA Bluetooth is disabled)",
+          "noise_psk": "Optional ESPHome Noise PSK / API Encryption Key",
+          "auto_discover": "Auto-Discover Mesh Devices & Create Entities Automatically",
           "import_json": "One-Click Import JSON Bundle (optional)"
         }
       }
@@ -25,6 +28,7 @@
           "add_mesh_device": "Add / Edit Mesh Device",
           "provision_sig_device": "Offline Provision Standard SIG Mesh Device (0x1827 PB-GATT)",
           "remove_mesh_device": "Remove Mesh Device",
+          "manage_proxies": "ESPHome Proxies & Auto-Discovery",
           "add_mibeacon": "Add / Update MiBeacon (0xFE95) Sensor & Bindkey",
           "remove_mibeacon": "Remove MiBeacon (0xFE95) Sensor",
           "rotate_controller_address": "Rotate Controller Unicast Address (Anti-Replay)",
@@ -35,6 +39,7 @@
         "title": "Add / Edit Mesh Device (MAC-First)",
         "description": "Identify devices easily by Name + BLE MAC address (leave Primary Unicast Address blank if unknown, or pick an auto-discovered address below). For multi-gang switches, set Element Count to 2 or 3.\n\nAuto-discovered devices on your network: {discovered}\nSuggested free address (advanced): {suggested_addr}",
         "data": {
+          "pick_discovered": "Quick-Pick Auto-Discovered Device (optional)",
           "device_name": "Device Name",
           "mac": "Device BLE MAC Address (recommended, e.g. AA:BB:CC:DD:EE:FF)",
           "category": "Device Category",
@@ -45,7 +50,7 @@
       },
       "provision_sig_device": {
         "title": "Offline Provision SIG Mesh Device (PB-GATT 0x1827)",
-        "description": "Pairs a standard unprovisioned SIG Mesh (0x1827) device directly via your ESPHome Bluetooth Proxies with zero cloud, assigns a unicast address, and auto-binds AppKey & models.\n\nNearby 0x1827 devices: {nearby_sig}\nSuggested free address: {suggested_addr}",
+        "description": "Pairs a standard unprovisioned SIG Mesh (0x1827) device directly via your ESPHome Bluetooth Proxies with zero cloud, assigns a unicast address, and auto-binds AppKey & models. Note: brand-new factory Xiaomi/Linptech switches broadcast proprietary 0xFE95 and must be paired once in Mi Home before importing NetKey/AppKey for local control.\n\nNearby standard 0x1827 devices: {nearby_sig}\nNearby Xiaomi factory 0xFE95 unprovisioned devices (requires Mi Home first): {nearby_xiaomi}\nSuggested free address: {suggested_addr}",
         "data": {
           "mac": "Device BLE MAC (AA:BB:CC:DD:EE:FF)",
           "device_name": "Device Name (optional)",
@@ -57,6 +62,16 @@
         "title": "Remove Mesh Device",
         "data": {
           "did": "Select Device to Remove"
+        }
+      },
+      "manage_proxies": {
+        "title": "ESPHome Bluetooth Proxies & Auto-Discovery",
+        "description": "Use Home Assistant's Bluetooth integration or connect directly to ESPHome Bluetooth Proxies over `:6053` (mDNS supported). Enable Auto-Discover to expose switches, lights, and sensors automatically without manual adding.\n\nConfigured direct proxies: {configured_proxies}\nmDNS discovered proxies: {mdns_proxies}",
+        "data": {
+          "auto_discover": "Auto-Discover Mesh Devices & Create Entities",
+          "esphome_proxy": "Add / Update Direct ESPHome Proxy (host or host:6053)",
+          "noise_psk": "ESPHome API Noise Encryption PSK (optional)",
+          "remove_proxy": "Remove Direct ESPHome Proxy (optional)"
         }
       },
       "add_mibeacon": {
@@ -97,8 +112,10 @@
       "invalid_device": "Invalid unicast address (must be 0x0001–0x7FFF), invalid MAC, or missing device name.",
       "address_conflict": "Unicast address conflicts with the controller address or an existing device's element range.",
       "provision_failed": "PB-GATT provisioning failed. Ensure the device is in standard 0x1827 unprovisioned mode and in range of an ESPHome Bluetooth Proxy.",
+      "xiaomi_unprov_not_sig": "This MAC is broadcasting Xiaomi proprietary 0xFE95 unprovisioned Mesh (e.g. brand-new Linptech/Xiaomi switch), not standard SIG 0x1827 PB-GATT. Pair it once with the Mi Home app, then import your home's NetKey/AppKey for 100% local control.",
       "invalid_mibeacon": "Invalid MAC address or BeaconKey (must be 24 or 32 hex chars).",
-      "invalid_keys": "Invalid NetKey/AppKey, unicast address, or malformed JSON bundle."
+      "invalid_keys": "Invalid NetKey/AppKey, unicast address, or malformed JSON bundle.",
+      "invalid_proxy": "Invalid ESPHome proxy host or port."
     },
     "abort": {
       "no_devices": "No Mesh devices are currently saved.",

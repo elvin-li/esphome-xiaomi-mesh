@@ -9,7 +9,7 @@ from homeassistant.core import Event, HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.storage import Store
 
-from .const import DOMAIN, PLATFORMS
+from .const import CONF_DEVICES, CONF_MIBEACON_DEVICES, DOMAIN, PLATFORMS
 from .coordinator import RUNTIME_STORE_VERSION, XiaomiMeshCoordinator, runtime_store_key
 
 _LOGGER = logging.getLogger(__name__)
@@ -36,6 +36,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    coordinator: XiaomiMeshCoordinator | None = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if coordinator is not None and coordinator._suppress_reload:
+        return
     await hass.config_entries.async_reload(entry.entry_id)
 
 
@@ -60,12 +63,46 @@ async def async_remove_config_entry_device(
     config_entry: ConfigEntry,
     device_entry: dr.DeviceEntry,
 ) -> bool:
-    """Allow users to remove stale devices from the Home Assistant Device Registry."""
+    """Remove a Mesh or MiBeacon device cleanly when deleted from the HA Device Registry."""
+    idents = {ident for domain, ident in device_entry.identifiers if domain == DOMAIN and ident}
     coordinator: XiaomiMeshCoordinator | None = hass.data.get(DOMAIN, {}).get(config_entry.entry_id)
-    if coordinator is None:
+    if coordinator is not None:
+        if idents:
+            await coordinator.async_remove_device_identifiers(idents)
         return True
-    active_ids = {
-        *(dev.did for dev in coordinator.mesh.devices_by_did.values() if dev.saved),
-        *(f"ble_{mac.replace(':', '').lower()}" for mac in coordinator.mibeacon_keys),
-    }
-    return not any(domain == DOMAIN and ident in active_ids for domain, ident in device_entry.identifiers)
+
+    if idents:
+        mesh_dids = {x for x in idents if not x.startswith("ble_")}
+        mibeacon_ids = {x.lower() for x in idents if x.startswith("ble_")}
+
+        def _strip(cfg: dict) -> dict:
+            out = dict(cfg)
+            if mesh_dids and isinstance(out.get(CONF_DEVICES), list):
+                out[CONF_DEVICES] = [
+                    d for d in out[CONF_DEVICES] if not (isinstance(d, dict) and str(d.get("did") or "") in mesh_dids)
+                ]
+            if mibeacon_ids and isinstance(out.get(CONF_MIBEACON_DEVICES), list):
+                out[CONF_MIBEACON_DEVICES] = [
+                    d
+                    for d in out[CONF_MIBEACON_DEVICES]
+                    if not (
+                        isinstance(d, dict)
+                        and (
+                            str(d.get("did") or "").lower() in mibeacon_ids
+                            or f"ble_{str(d.get('mac') or '').replace(':', '').lower()}" in mibeacon_ids
+                        )
+                    )
+                ]
+            return out
+
+        new_data = _strip(dict(config_entry.data))
+        new_opts = _strip(dict(config_entry.options))
+        update_fn = getattr(hass.config_entries, "async_update_entry", None)
+        if update_fn is not None:
+            update_fn(config_entry, data=new_data, options=new_opts)
+        else:
+            config_entry.data.clear()
+            config_entry.data.update(new_data)
+            config_entry.options.clear()
+            config_entry.options.update(new_opts)
+    return True

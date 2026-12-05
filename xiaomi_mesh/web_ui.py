@@ -128,7 +128,7 @@ dialog h1{margin:0;font-size:16px}
 </head>
 <body>
 <header>
-  <h1>ESPHome Xiaomi Mesh Bridge <span class="pill" id="ver">v0.4.1</span></h1>
+  <h1>ESPHome Xiaomi Mesh Bridge <span class="pill" id="ver">v0.4.2</span></h1>
   <div class="btn-group">
     <span class="pill" id="gattBadge">GATT Proxy: --</span>
     <span class="pill" id="mqttBadge">MQTT: --</span>
@@ -743,7 +743,7 @@ async function refresh(){
     state.devicesByDid = {};
     for(const d of (s.mesh.devices || [])) state.devicesByDid[d.did] = d;
 
-    document.getElementById('ver').textContent = 'v' + (s.version || '0.4.1');
+    document.getElementById('ver').textContent = 'v' + (s.version || '0.4.2');
     document.getElementById('nextAddrPill').textContent = `建议空闲地址: ${state.nextAddrHex} (${s.mesh.next_free_address || 16})`;
 
     const gb = document.getElementById('gattBadge');

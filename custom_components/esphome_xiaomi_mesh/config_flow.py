@@ -11,14 +11,17 @@ from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr
 
+from ._esphome_pool import discover_esphome_mdns
 from ._mesh_crypto import generate_local_mesh_keys
 from .const import (
     CONF_APP_KEY,
+    CONF_AUTO_DISCOVER,
     CONF_DEVICES,
     CONF_IMPORT_JSON,
     CONF_IV_INDEX,
     CONF_MIBEACON_DEVICES,
     CONF_NET_KEY,
+    CONF_PROXIES,
     CONF_SEQ,
     CONF_UNICAST_ADDRESS,
     DOMAIN,
@@ -128,6 +131,50 @@ def _has_addr_conflict(
         if 1 <= p <= 0x7FFF and not (hi < p or lo > p + n - 1):
             return True
     return False
+
+
+def _parse_proxy_host_port(raw: str) -> tuple[str, int]:
+    s = str(raw or "").strip()
+    if not s:
+        raise ValueError("empty proxy host")
+    port = 6053
+    if s.startswith("[") and "]:" in s:
+        h, p_str = s[1:].split("]:", 1)
+        host = h.strip()
+        port = int(p_str.strip())
+    elif ":" in s and s.count(":") == 1:
+        h, p_str = s.split(":", 1)
+        host = h.strip()
+        port = int(p_str.strip())
+    else:
+        host = s.strip("[]")
+    if not host or not (1 <= port <= 65535):
+        raise ValueError("invalid proxy host or port")
+    return host, port
+
+
+def _merge_proxy_lists(base: list[dict[str, Any]], extra: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {}
+    for item in [*base, *extra]:
+        if not isinstance(item, dict):
+            continue
+        host = str(item.get("host") or "").strip()
+        if not host:
+            continue
+        port = int(item.get("port") or 6053)
+        if not (1 <= port <= 65535):
+            port = 6053
+        key = f"{host.lower()}:{port}"
+        prev = merged.get(key, {})
+        psk = str(item.get("noise_psk") or prev.get("noise_psk") or "").strip()
+        merged[key] = {
+            "host": host,
+            "port": port,
+            "noise_psk": psk,
+            "name": str(item.get("name") or prev.get("name") or host).strip()[:64],
+            "enabled": bool(item.get("enabled", True)),
+        }
+    return list(merged.values())
 
 
 def _parse_json_bundle(raw_json: str) -> dict[str, Any]:
@@ -255,6 +302,32 @@ def _parse_json_bundle(raw_json: str) -> dict[str, Any]:
             )
         if parsed_mb:
             out["mibeacon"] = parsed_mb
+
+    if isinstance(obj.get("proxies"), list):
+        parsed_proxies = []
+        for item in obj["proxies"]:
+            if not isinstance(item, dict):
+                continue
+            host = str(item.get("host") or "").strip()
+            if not host:
+                continue
+            try:
+                port = int(item.get("port") or 6053)
+            except (ValueError, TypeError):
+                port = 6053
+            if not (1 <= port <= 65535):
+                port = 6053
+            parsed_proxies.append(
+                {
+                    "host": host,
+                    "port": port,
+                    "noise_psk": str(item.get("noise_psk") or "").strip(),
+                    "name": str(item.get("name") or host).strip()[:64],
+                    "enabled": bool(item.get("enabled", True)),
+                }
+            )
+        if parsed_proxies:
+            out["proxies"] = parsed_proxies
     return out
 
 
@@ -269,8 +342,12 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             raw_json = str(user_input.get(CONF_IMPORT_JSON) or "").strip()
             net_key = str(user_input.get(CONF_NET_KEY) or "").strip()
             app_key = str(user_input.get(CONF_APP_KEY) or "").strip()
+            proxy_raw = str(user_input.get("esphome_proxy") or "").strip()
+            noise_psk = str(user_input.get("noise_psk") or "").strip()
+            auto_discover = bool(user_input.get(CONF_AUTO_DISCOVER, True))
             devices: list[dict] = []
             mb_devices: list[dict] = []
+            proxies: list[dict] = []
 
             try:
                 iv_index = max(0, int(user_input.get(CONF_IV_INDEX, 0)))
@@ -287,6 +364,15 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         devices = list(parsed["devices"])
                     if "mibeacon" in parsed:
                         mb_devices = list(parsed["mibeacon"])
+                    if "proxies" in parsed:
+                        proxies = list(parsed["proxies"])
+
+                if proxy_raw:
+                    host, port = _parse_proxy_host_port(proxy_raw)
+                    proxies = _merge_proxy_lists(
+                        proxies,
+                        [{"host": host, "port": port, "noise_psk": noise_psk, "name": host, "enabled": True}],
+                    )
 
                 if not net_key and not app_key:
                     gen = generate_local_mesh_keys()
@@ -305,6 +391,8 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         CONF_UNICAST_ADDRESS: uni_addr,
                         CONF_DEVICES: devices,
                         CONF_MIBEACON_DEVICES: mb_devices,
+                        CONF_PROXIES: proxies,
+                        CONF_AUTO_DISCOVER: auto_discover,
                     },
                 )
             except Exception:  # noqa: BLE001
@@ -316,6 +404,9 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 vol.Optional(CONF_APP_KEY, default=""): str,
                 vol.Optional(CONF_IV_INDEX, default=0): int,
                 vol.Optional(CONF_UNICAST_ADDRESS, default="1"): str,
+                vol.Optional("esphome_proxy", default=""): str,
+                vol.Optional("noise_psk", default=""): str,
+                vol.Optional(CONF_AUTO_DISCOVER, default=True): bool,
                 vol.Optional(CONF_IMPORT_JSON, default=""): str,
             }
         )
@@ -359,6 +450,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 "add_mesh_device",
                 "provision_sig_device",
                 "remove_mesh_device",
+                "manage_proxies",
                 "add_mibeacon",
                 "remove_mibeacon",
                 "rotate_controller_address",
@@ -381,15 +473,34 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         )
         suggested_mac = discovered[0].mac if (discovered and discovered[0].mac) else ""
         suggested_addr = f"0x{discovered[0].pri_address:04X}" if discovered else ""
+        disc_by_did = {d.did: d for d in discovered}
+        disc_choices = {"": "手动填写 / 新建"}
+        for d in discovered[:12]:
+            disc_choices[d.did] = (
+                f"{d.name} ({d.mac + ' / ' if d.mac else ''}0x{d.pri_address:04X} · {d.category})"
+            )
 
         if user_input is not None:
             try:
+                picked_did = str(user_input.get("pick_discovered") or "").strip()
+                picked = disc_by_did.get(picked_did)
                 name = str(user_input.get("device_name") or "").strip()
                 mac_raw = str(user_input.get("mac") or "").strip()
                 addr_str = str(user_input.get("pri_address") or "").strip()
                 cat = str(user_input.get("category") or "switch").strip().lower()
                 proto = str(user_input.get("proto") or "auto").strip().lower()
                 ele_num = max(1, min(16, int(user_input.get("ele_num") or 1)))
+                if picked is not None:
+                    if not name:
+                        name = picked.name or picked.did
+                    if (not mac_raw or mac_raw == suggested_mac) and picked.mac:
+                        mac_raw = picked.mac
+                    if (not addr_str or addr_str == suggested_addr) and picked.pri_address > 0:
+                        addr_str = f"0x{picked.pri_address:04X}"
+                    if cat == "switch" and picked.category != "switch":
+                        cat = picked.category
+                    if ele_num == 1 and picked.ele_num > 1:
+                        ele_num = picked.ele_num
                 if not name:
                     raise ValueError("missing name")
                 mac = _normalize_mac(mac_raw) if mac_raw else ""
@@ -399,18 +510,26 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
 
                 existing_list = [d for d in cur.get(CONF_DEVICES, []) if isinstance(d, dict)]
                 existing = None
-                if mac:
+                if picked is not None:
+                    existing = next((d for d in existing_list if str(d.get("did") or "") == picked.did), None)
+                if existing is None and mac:
                     existing = next((d for d in existing_list if str(d.get("mac") or "").upper() == mac), None)
                 if existing is None and pri > 0:
                     existing = next((d for d in existing_list if int(d.get("pri_address") or 0) == pri), None)
 
                 did = (
-                    str(existing["did"])
-                    if (existing is not None and existing.get("did"))
-                    else (f"mesh_{pri:04x}" if pri > 0 else f"mesh_{mac.replace(':', '').lower()}")
+                    picked.did
+                    if picked is not None
+                    else (
+                        str(existing["did"])
+                        if (existing is not None and existing.get("did"))
+                        else (f"mesh_{pri:04x}" if pri > 0 else f"mesh_{mac.replace(':', '').lower()}")
+                    )
                 )
                 if pri == 0 and existing is not None and int(existing.get("pri_address") or 0) > 0:
                     pri = int(existing["pri_address"])
+                if coord is not None:
+                    coord.suppressed_dids.discard(did)
 
                 exclude_dids = {did}
                 if existing is not None and existing.get("did"):
@@ -441,7 +560,10 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
             except Exception:  # noqa: BLE001
                 errors["base"] = "invalid_device"
 
-        schema = vol.Schema(
+        fields: dict[Any, Any] = {}
+        if len(disc_choices) > 1:
+            fields[vol.Optional("pick_discovered", default="")] = vol.In(disc_choices)
+        fields.update(
             {
                 vol.Required("device_name", default=""): str,
                 vol.Optional("mac", default=suggested_mac): str,
@@ -451,6 +573,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 vol.Optional("proto", default="auto"): vol.In(list(_VALID_PROTOS)),
             }
         )
+        schema = vol.Schema(fields)
         return self.async_show_form(
             step_id="add_mesh_device",
             data_schema=schema,
@@ -465,14 +588,32 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         errors: dict[str, str] = {}
         cur = self._current()
         coord = self._coordinator()
-        nearby = list(coord.nearby_unprov_sig.values()) if coord is not None else []
+        if coord is not None:
+            coord._refresh_bt_discovered(include_raw=False)
+        nearby = list(coord.all_nearby_unprov_sig.values()) if coord is not None else []
+        nearby_xiaomi = list(coord.all_nearby_unprov_xiaomi.values()) if coord is not None else []
         nearby_text = (
             ", ".join(f"{u['mac']} ({u['rssi']}dBm)" for u in nearby[:6])
             if nearby
-            else "暂未扫描到 0x1827 标准 SIG Mesh 待配网设备（小米原厂 0xFE95 设备请先用米家入网）"
+            else "暂未扫描到 0x1827 标准 SIG Mesh 待配网设备"
+        )
+        nearby_xiaomi_text = (
+            ", ".join(
+                f"{u['mac']} (PDID {u.get('pdid', 0)}, {u.get('rssi', -75)}dBm)"
+                for u in nearby_xiaomi[:6]
+            )
+            if nearby_xiaomi
+            else "暂未扫描到（全新领普/小米原厂 Mesh 开关处于待配网时会显示在此处）"
         )
         default_mac = nearby[0]["mac"] if nearby else ""
         default_addr = f"0x{_next_free_addr(cur):04X}"
+
+        form_mac = str(user_input.get("mac") or "").strip() if user_input is not None else default_mac
+        form_name = str(user_input.get("device_name") or "").strip() if user_input is not None else ""
+        form_addr = str(user_input.get("pri_address") or default_addr).strip() if user_input is not None else default_addr
+        form_cat = str(user_input.get("category") or "switch").strip() if user_input is not None else "switch"
+        if form_cat not in _VALID_CATEGORIES:
+            form_cat = "switch"
 
         if user_input is not None:
             if coord is None:
@@ -483,7 +624,9 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                     name = str(user_input.get("device_name") or "").strip()
                     pri = _parse_unicast(str(user_input.get("pri_address") or default_addr))
                     cat = str(user_input.get("category") or "switch").strip()
-                    if _has_addr_conflict(cur, pri, 1):
+                    if mac in coord.all_nearby_unprov_xiaomi and mac not in coord.all_nearby_unprov_sig:
+                        errors["base"] = "xiaomi_unprov_not_sig"
+                    elif _has_addr_conflict(cur, pri, 1):
                         errors["base"] = "address_conflict"
                     else:
                         res = await coord.async_provision_sig_device(mac, pri_address=pri, category=cat)
@@ -507,43 +650,120 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
 
         schema = vol.Schema(
             {
-                vol.Required("mac", default=default_mac): str,
-                vol.Optional("device_name", default=""): str,
-                vol.Required("pri_address", default=default_addr): str,
-                vol.Optional("category", default="switch"): vol.In(list(_VALID_CATEGORIES)),
+                vol.Required("mac", default=form_mac): str,
+                vol.Optional("device_name", default=form_name): str,
+                vol.Required("pri_address", default=form_addr): str,
+                vol.Optional("category", default=form_cat): vol.In(list(_VALID_CATEGORIES)),
             }
         )
         return self.async_show_form(
             step_id="provision_sig_device",
             data_schema=schema,
             errors=errors,
-            description_placeholders={"nearby_sig": nearby_text, "suggested_addr": default_addr},
+            description_placeholders={
+                "nearby_sig": nearby_text,
+                "nearby_xiaomi": nearby_xiaomi_text,
+                "suggested_addr": default_addr,
+            },
         )
 
     async def async_step_remove_mesh_device(self, user_input: dict[str, Any] | None = None):
         cur = self._current()
+        coord = self._coordinator()
         devices = [d for d in cur.get(CONF_DEVICES, []) if isinstance(d, dict) and d.get("did")]
-        if not devices:
-            return self.async_abort(reason="no_devices")
         choices = {}
         for d in devices:
             did_s = str(d["did"])
             label_id = d.get("mac") or f"0x{int(d.get('pri_address', 0)):04X}"
             choices[did_s] = f"{d.get('name') or did_s} ({label_id})"
+        if coord is not None:
+            for dev in coord.mesh.devices_by_did.values():
+                if dev.did not in choices and coord.is_device_exposed(dev):
+                    label_id = dev.mac or f"0x{dev.pri_address:04X}"
+                    choices[dev.did] = f"{dev.name or dev.did} ({label_id})"
+        if not choices:
+            return self.async_abort(reason="no_devices")
         if user_input is not None:
             target = str(user_input.get("did") or "")
             kept = [d for d in devices if str(d.get("did")) != target]
+            if coord is not None and target:
+                await coord.async_remove_device_identifiers({target})
             self._remove_device_registry_entry(target)
             return self.async_create_entry(title="", data={**cur, CONF_DEVICES: kept})
 
         schema = vol.Schema({vol.Required("did"): vol.In(choices)})
         return self.async_show_form(step_id="remove_mesh_device", data_schema=schema)
 
+    async def async_step_manage_proxies(self, user_input: dict[str, Any] | None = None):
+        errors: dict[str, str] = {}
+        cur = self._current()
+        proxies = [dict(p) for p in cur.get(CONF_PROXIES, []) if isinstance(p, dict) and p.get("host")]
+        try:
+            mdns_found = await self.hass.async_add_executor_job(discover_esphome_mdns, 1.5)
+        except Exception:  # noqa: BLE001
+            mdns_found = []
+
+        if user_input is not None:
+            try:
+                auto_discover = bool(user_input.get(CONF_AUTO_DISCOVER, True))
+                rm_key = str(user_input.get("remove_proxy") or "").strip()
+                if rm_key:
+                    proxies = [
+                        p
+                        for p in proxies
+                        if f"{str(p.get('host') or '').lower()}:{int(p.get('port') or 6053)}" != rm_key
+                    ]
+                proxy_raw = str(user_input.get("esphome_proxy") or "").strip()
+                noise_psk = str(user_input.get("noise_psk") or "").strip()
+                if proxy_raw:
+                    host, port = _parse_proxy_host_port(proxy_raw)
+                    proxies = _merge_proxy_lists(
+                        proxies,
+                        [{"host": host, "port": port, "noise_psk": noise_psk, "name": host, "enabled": True}],
+                    )
+                return self.async_create_entry(
+                    title="",
+                    data={**cur, CONF_PROXIES: proxies, CONF_AUTO_DISCOVER: auto_discover},
+                )
+            except Exception:  # noqa: BLE001
+                errors["base"] = "invalid_proxy"
+
+        cur_text = (
+            ", ".join(f"{p['host']}:{int(p.get('port') or 6053)}" for p in proxies)
+            if proxies
+            else "无手动指定（将自动复用 HA 蓝牙代理或局域网 mDNS 发现）"
+        )
+        mdns_text = (
+            ", ".join(f"{d.name} ({d.host}:{d.port})" for d in mdns_found[:8])
+            if mdns_found
+            else "暂未扫描到（可手动填写 ESPHome 设备 IP）"
+        )
+        suggested_proxy = f"{mdns_found[0].host}:{mdns_found[0].port}" if (not proxies and mdns_found) else ""
+
+        fields: dict[Any, Any] = {
+            vol.Optional(CONF_AUTO_DISCOVER, default=bool(cur.get(CONF_AUTO_DISCOVER, True))): bool,
+            vol.Optional("esphome_proxy", default=suggested_proxy): str,
+            vol.Optional("noise_psk", default=""): str,
+        }
+        if proxies:
+            rm_choices = {"": "不删除"}
+            for p in proxies:
+                k = f"{str(p['host']).lower()}:{int(p.get('port') or 6053)}"
+                rm_choices[k] = f"{p.get('name') or p['host']} ({k})"
+            fields[vol.Optional("remove_proxy", default="")] = vol.In(rm_choices)
+
+        return self.async_show_form(
+            step_id="manage_proxies",
+            data_schema=vol.Schema(fields),
+            errors=errors,
+            description_placeholders={"configured_proxies": cur_text, "mdns_proxies": mdns_text},
+        )
+
     async def async_step_add_mibeacon(self, user_input: dict[str, Any] | None = None):
         errors: dict[str, str] = {}
         cur = self._current()
         coord = self._coordinator()
-        nearby = list(coord.nearby_mibeacon.values()) if coord is not None else []
+        nearby = list(coord.all_nearby_mibeacon.values()) if coord is not None else []
         nearby_text = (
             ", ".join(f"{b['mac']} (PDID {b['pdid']})" for b in nearby[:8])
             if nearby
@@ -604,7 +824,11 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             target = str(user_input.get("mac") or "").upper()
             kept = [d for d in devices if str(d.get("mac") or "").upper() != target]
-            self._remove_device_registry_entry(f"ble_{target.replace(':', '').lower()}")
+            coord = self._coordinator()
+            ident = f"ble_{target.replace(':', '').lower()}"
+            if coord is not None and target:
+                await coord.async_remove_device_identifiers({ident})
+            self._remove_device_registry_entry(ident)
             return self.async_create_entry(title="", data={**cur, CONF_MIBEACON_DEVICES: kept})
 
         schema = vol.Schema({vol.Required("mac"): vol.In(choices)})
@@ -692,6 +916,10 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                                 d_copy["beaconkey"] = str(prev_mb["beaconkey"]).strip().lower()
                             by_mac[d_copy["mac"]] = d_copy
                         updated[CONF_MIBEACON_DEVICES] = list(by_mac.values())
+                    if "proxies" in parsed:
+                        updated[CONF_PROXIES] = _merge_proxy_lists(
+                            updated.get(CONF_PROXIES, []), parsed["proxies"]
+                        )
                 else:
                     if nk:
                         updated[CONF_NET_KEY] = _parse_hex32(nk)

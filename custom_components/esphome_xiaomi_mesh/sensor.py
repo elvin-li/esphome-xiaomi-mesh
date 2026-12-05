@@ -36,21 +36,27 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     coordinator: XiaomiMeshCoordinator = hass.data[DOMAIN][entry.entry_id]
+    created_mesh_events: set[str] = set()
     created_mesh_props: set[tuple[str, int, int]] = set()
     entities: list[SensorEntity] = [XiaomiMeshProxyStatusSensor(coordinator, entry.entry_id)]
 
-    for dev in list(coordinator.mesh.devices_by_did.values()):
-        if not dev.saved or dev.category != "sensor":
-            continue
-        entities.append(XiaomiMeshEventSensor(coordinator, dev))
-        for siid, piid, label in _DEFAULT_MESH_SENSOR_PROPS:
-            created_mesh_props.add((dev.did, siid, piid))
-            entities.append(XiaomiMeshPropertySensor(coordinator, dev, siid, piid, label))
-        for siid, piid in list(dev.last_values.keys()):
-            if (siid, piid) == (2, 1) or (dev.did, siid, piid) in created_mesh_props:
+    def _collect_mesh_sensors(target: list[SensorEntity]) -> None:
+        for dev in list(coordinator.mesh.devices_by_did.values()):
+            if not coordinator.is_device_exposed(dev) or dev.category != "sensor":
                 continue
-            created_mesh_props.add((dev.did, siid, piid))
-            entities.append(XiaomiMeshPropertySensor(coordinator, dev, siid, piid, f"Prop {siid}:{piid}"))
+            if dev.did not in created_mesh_events:
+                created_mesh_events.add(dev.did)
+                target.append(XiaomiMeshEventSensor(coordinator, dev))
+                for siid, piid, label in _DEFAULT_MESH_SENSOR_PROPS:
+                    created_mesh_props.add((dev.did, siid, piid))
+                    target.append(XiaomiMeshPropertySensor(coordinator, dev, siid, piid, label))
+            for siid, piid in list(dev.last_values.keys()):
+                if (siid, piid) == (2, 1) or (dev.did, siid, piid) in created_mesh_props:
+                    continue
+                created_mesh_props.add((dev.did, siid, piid))
+                target.append(XiaomiMeshPropertySensor(coordinator, dev, siid, piid, f"Prop {siid}:{piid}"))
+
+    _collect_mesh_sensors(entities)
 
     for mac, meta in coordinator.mibeacon_keys.items():
         name = str(meta.get("name") or f"MiBeacon {mac[-5:]}")
@@ -61,15 +67,16 @@ async def async_setup_entry(
 
     @callback
     def _discover_dynamic_mesh_props() -> None:
+        for did in list(created_mesh_events):
+            dev_cur = coordinator.mesh.devices_by_did.get(did)
+            if dev_cur is None or not coordinator.is_device_exposed(dev_cur):
+                created_mesh_events.discard(did)
+        for did, siid, piid in list(created_mesh_props):
+            dev_cur = coordinator.mesh.devices_by_did.get(did)
+            if dev_cur is None or not coordinator.is_device_exposed(dev_cur):
+                created_mesh_props.discard((did, siid, piid))
         new_entities: list[SensorEntity] = []
-        for dev in list(coordinator.mesh.devices_by_did.values()):
-            if not dev.saved or dev.category != "sensor":
-                continue
-            for siid, piid in list(dev.last_values.keys()):
-                if (siid, piid) == (2, 1) or (dev.did, siid, piid) in created_mesh_props:
-                    continue
-                created_mesh_props.add((dev.did, siid, piid))
-                new_entities.append(XiaomiMeshPropertySensor(coordinator, dev, siid, piid, f"Prop {siid}:{piid}"))
+        _collect_mesh_sensors(new_entities)
         if new_entities:
             async_add_entities(new_entities)
 
@@ -174,14 +181,19 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
             "unicast_address": f"0x{mesh.unicast_address:04X}",
             "iv_index": mesh.iv_index,
             "seq": mesh.seq,
+            "active_proxy_source": self._coordinator.active_proxy_source or "none",
+            "direct_proxies_online": self._coordinator.direct_proxies_online,
+            "auto_discover": self._coordinator.auto_discover,
             "next_free_address": f"0x{self._coordinator.suggest_next_unicast_address():04X}",
             "discovered_addresses": [
                 f"0x{d.pri_address:04X} ({d.category})"
                 for d in self._coordinator.discovered_unsaved_devices
             ],
-            "mismatched_network_ids": sorted(self._coordinator.nearby_mismatched_network_ids),
-            "nearby_unprov_sig_macs": sorted(self._coordinator.nearby_unprov_sig.keys()),
-            "nearby_mibeacon_macs": sorted(self._coordinator.nearby_mibeacon.keys()),
+            "mismatched_network_ids": sorted(self._coordinator.all_mismatched_network_ids),
+            "nearby_unprov_sig_macs": sorted(self._coordinator.all_nearby_unprov_sig.keys()),
+            "nearby_unprov_xiaomi_macs": sorted(self._coordinator.all_nearby_unprov_xiaomi.keys()),
+            "nearby_mibeacon_macs": sorted(self._coordinator.all_nearby_mibeacon.keys()),
+            "last_gatt_error": self._coordinator.last_gatt_error or self._coordinator.pool.last_gatt_error,
         }
 
     async def async_added_to_hass(self) -> None:

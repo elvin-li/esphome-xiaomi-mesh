@@ -11,7 +11,7 @@ from homeassistant.components.light import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_OFF, STATE_ON
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -28,12 +28,27 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     coordinator: XiaomiMeshCoordinator = hass.data[DOMAIN][entry.entry_id]
-    entities = [
-        XiaomiMeshLight(coordinator, dev)
-        for dev in coordinator.mesh.devices_by_did.values()
-        if dev.saved and dev.category in ("light", "dimmer", "cct_light")
-    ]
-    async_add_entities(entities)
+    created: set[str] = set()
+
+    @callback
+    def _discover_lights() -> None:
+        for did in list(created):
+            dev_cur = coordinator.mesh.devices_by_did.get(did)
+            if dev_cur is None or not coordinator.is_device_exposed(dev_cur):
+                created.discard(did)
+        new_entities: list[XiaomiMeshLight] = []
+        for dev in list(coordinator.mesh.devices_by_did.values()):
+            if not coordinator.is_device_exposed(dev) or dev.category not in ("light", "dimmer", "cct_light"):
+                continue
+            if dev.did in created:
+                continue
+            created.add(dev.did)
+            new_entities.append(XiaomiMeshLight(coordinator, dev))
+        if new_entities:
+            async_add_entities(new_entities)
+
+    _discover_lights()
+    entry.async_on_unload(coordinator.async_add_listener(_discover_lights))
 
 
 class XiaomiMeshLight(RestoreEntity, LightEntity):
@@ -64,6 +79,10 @@ class XiaomiMeshLight(RestoreEntity, LightEntity):
     @property
     def _dev(self) -> MeshDevice | None:
         return self._coordinator.mesh.devices_by_did.get(self._did)
+
+    @property
+    def available(self) -> bool:
+        return self._dev is not None
 
     @property
     def is_on(self) -> bool | None:
@@ -119,14 +138,20 @@ class XiaomiMeshLight(RestoreEntity, LightEntity):
     async def async_turn_on(self, **kwargs: Any) -> None:
         if ATTR_BRIGHTNESS in kwargs:
             pct = max(1, min(100, int(round(int(kwargs[ATTR_BRIGHTNESS]) * 100 / 255))))
-            if not await self._coordinator.async_set_property(self._did, 2, 2, pct):
-                raise HomeAssistantError(f"Failed to set brightness on {self._attr_name}: no active Mesh GATT Proxy")
+            ok, reason = await self._coordinator.async_set_property_detailed(self._did, 2, 2, pct)
+            if not ok:
+                raise HomeAssistantError(f"Failed to set brightness on {self._attr_name}: {reason}")
         if ATTR_COLOR_TEMP_KELVIN in kwargs and self._attr_color_mode == ColorMode.COLOR_TEMP:
-            if not await self._coordinator.async_set_property(self._did, 2, 3, int(kwargs[ATTR_COLOR_TEMP_KELVIN])):
-                raise HomeAssistantError(f"Failed to set color temp on {self._attr_name}: no active Mesh GATT Proxy")
-        if not await self._coordinator.async_set_property(self._did, 2, 1, True):
-            raise HomeAssistantError(f"Failed to turn on {self._attr_name}: no active Mesh GATT Proxy connection")
+            ok, reason = await self._coordinator.async_set_property_detailed(
+                self._did, 2, 3, int(kwargs[ATTR_COLOR_TEMP_KELVIN])
+            )
+            if not ok:
+                raise HomeAssistantError(f"Failed to set color temp on {self._attr_name}: {reason}")
+        ok, reason = await self._coordinator.async_set_property_detailed(self._did, 2, 1, True)
+        if not ok:
+            raise HomeAssistantError(f"Failed to turn on {self._attr_name}: {reason}")
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        if not await self._coordinator.async_set_property(self._did, 2, 1, False):
-            raise HomeAssistantError(f"Failed to turn off {self._attr_name}: no active Mesh GATT Proxy connection")
+        ok, reason = await self._coordinator.async_set_property_detailed(self._did, 2, 1, False)
+        if not ok:
+            raise HomeAssistantError(f"Failed to turn off {self._attr_name}: {reason}")

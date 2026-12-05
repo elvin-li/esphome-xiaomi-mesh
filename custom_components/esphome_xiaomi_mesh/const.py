@@ -11,5 +11,7 @@ CONF_SEQ = "seq"
 CONF_DEVICES = "devices"
 CONF_MIBEACON_DEVICES = "mibeacon_devices"
 CONF_IMPORT_JSON = "import_json"
+CONF_PROXIES = "proxies"
+CONF_AUTO_DISCOVER = "auto_discover"
 
 PLATFORMS = ["light", "switch", "sensor", "binary_sensor"]

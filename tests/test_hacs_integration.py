@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import sys
+import time
 import types
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -222,8 +225,24 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     ha_bt.BluetoothCallbackMatcher = lambda **kw: kw  # type: ignore[attr-defined]
     ha_bt.BluetoothScanningMode = SimpleNamespace(PASSIVE="passive")  # type: ignore[attr-defined]
     ha_bt.async_register_callback = lambda _hass, _cb, _m, _mode: (lambda: None)  # type: ignore[attr-defined]
+    ha_bt.async_register_advertisement_callback = lambda _hass, _cb, _addr: (lambda: None)  # type: ignore[attr-defined]
+    ha_bt.async_discovered_service_info = lambda _hass, connectable=True: ()  # type: ignore[attr-defined]
+    ha_bt.async_scanner_count = lambda _hass, connectable=True: 1  # type: ignore[attr-defined]
     ha_bt.async_ble_device_from_address = lambda _hass, _mac, connectable=True: None  # type: ignore[attr-defined]
     ha_comp.bluetooth = ha_bt  # type: ignore[attr-defined]
+
+    class _FakeBleakClient:
+        pass
+
+    bleak_mod = _reg("bleak", types.ModuleType("bleak"))
+    bleak_mod.BleakClient = _FakeBleakClient  # type: ignore[attr-defined]
+
+    brc_mod = _reg("bleak_retry_connector", types.ModuleType("bleak_retry_connector"))
+
+    async def _default_establish_connection(_cls: Any, ble_dev: Any, _name: str, disconnected_callback: Any = None):
+        raise RuntimeError(f"no stub BLE connection configured for {ble_dev}")
+
+    brc_mod.establish_connection = _default_establish_connection  # type: ignore[attr-defined]
 
     class _BaseEntity:
         def async_on_remove(self, _fn: Any) -> None:
@@ -278,17 +297,40 @@ def _restore_modules(saved: dict[str, Any]) -> None:
             sys.modules[name] = orig
 
 
+class _FakeServices:
+    def __init__(self) -> None:
+        self.registered: dict[str, dict[str, Any]] = {}
+        self.calls: list[tuple[str, str, dict[str, Any], bool]] = []
+
+    def async_services(self) -> dict[str, dict[str, Any]]:
+        return self.registered
+
+    async def async_call(
+        self,
+        domain: str,
+        service: str,
+        service_data: dict[str, Any] | None = None,
+        blocking: bool = False,
+        **_kwargs: Any,
+    ) -> None:
+        self.calls.append((domain, service, dict(service_data or {}), bool(blocking)))
+
+
 class _FakeHass:
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         self.loop = loop
         self.data: dict[str, Any] = {}
+        self.config = SimpleNamespace(components={"bluetooth"})
         self.bus = SimpleNamespace(async_listen_once=lambda _ev, _cb: (lambda: None))
+        self.services = _FakeServices()
         self.config_entries = SimpleNamespace(
             async_forward_entry_setups=self._forward_setups,
             async_unload_platforms=self._unload_platforms,
             async_reload=self._reload,
+            async_update_entry=self._update_entry,
         )
         self.forwarded: list[str] = []
+        self.reloaded: list[str] = []
 
     async def _forward_setups(self, _entry: Any, platforms: list[str]) -> None:
         self.forwarded = list(platforms)
@@ -296,8 +338,25 @@ class _FakeHass:
     async def _unload_platforms(self, _entry: Any, _platforms: list[str]) -> bool:
         return True
 
-    async def _reload(self, _entry_id: str) -> None:
-        return None
+    async def _reload(self, entry_id: str) -> None:
+        self.reloaded.append(entry_id)
+
+    def _update_entry(
+        self,
+        entry: Any,
+        *,
+        data: dict[str, Any] | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> None:
+        if data is not None:
+            entry.data = dict(data)
+        if options is not None:
+            entry.options = dict(options)
+        for fn in list(getattr(entry, "_update_listeners", ())):
+            self.loop.create_task(fn(self, entry))
+
+    async def async_add_executor_job(self, func: Any, *args: Any) -> Any:
+        return func(*args)
 
     def async_create_background_task(self, coro: Any, name: str = "") -> asyncio.Task:
         return self.loop.create_task(coro, name=name)
@@ -445,8 +504,404 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         await bs_mod.async_setup_entry(hass, entry2, bs_entities.extend)
         self.assertTrue(any(isinstance(e, bs_mod.XiaomiMeshOccupancyBinarySensor) for e in bs_entities))
 
+        # 5. Removing MiBeacon and saved Mesh device via Device Registry returns True cleanly
+        self.assertTrue(
+            await cc.async_remove_config_entry_device(
+                hass, entry2, SimpleNamespace(identifiers={(const.DOMAIN, "ble_112233445566")})
+            )
+        )
+        self.assertNotIn("11:22:33:44:55:66", coord2.mibeacon_keys)
+        self.assertEqual(entry2.data[const.CONF_MIBEACON_DEVICES], [])
+
         await cc.async_unload_entry(hass, entry2)
         await cc.async_remove_entry(hass, entry2)
+
+    async def test_shared_modules_and_v042_versions_in_sync(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        cc_dir = root / "custom_components" / "esphome_xiaomi_mesh"
+        xm_dir = root / "xiaomi_mesh"
+        for src_name, dst_name in (
+            ("mesh_crypto.py", "_mesh_crypto.py"),
+            ("mesh_provisioner.py", "_mesh_provisioner.py"),
+            ("mibeacon.py", "_mibeacon.py"),
+            ("esphome_api.py", "_esphome_api.py"),
+            ("esphome_pool.py", "_esphome_pool.py"),
+        ):
+            self.assertEqual(
+                (xm_dir / src_name).read_bytes(),
+                (cc_dir / dst_name).read_bytes(),
+                f"{src_name} and {dst_name} drifted out of sync",
+            )
+        manifest = json.loads((cc_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["version"], "0.4.2")
+        self.assertEqual(manifest["dependencies"], [])
+        self.assertIn("bluetooth", manifest["after_dependencies"])
+        self.assertIn('version = "0.4.2"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.4.2"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.4.2"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn("v0.4.2", (xm_dir / "web_ui.py").read_text(encoding="utf-8"))
+
+        def _key_tree(obj: Any) -> Any:
+            if isinstance(obj, dict):
+                return {k: _key_tree(v) for k, v in sorted(obj.items())}
+            return None
+
+        strings_tree = _key_tree(json.loads((cc_dir / "strings.json").read_text(encoding="utf-8")))
+        en_tree = _key_tree(json.loads((cc_dir / "translations" / "en.json").read_text(encoding="utf-8")))
+        zh_tree = _key_tree(json.loads((cc_dir / "translations" / "zh-Hans.json").read_text(encoding="utf-8")))
+        self.assertEqual(strings_tree, en_tree)
+        self.assertEqual(strings_tree, zh_tree)
+
+    async def test_auto_discovery_gatt_retention_control_and_device_removal(self) -> None:
+        cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
+        cf_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.config_flow")
+        const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+        crypto = importlib.import_module("custom_components.esphome_xiaomi_mesh._mesh_crypto")
+        sw_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.switch")
+        lt_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.light")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+        ha_bt = sys.modules["homeassistant.components.bluetooth"]
+        ha_exc = sys.modules["homeassistant.exceptions"]
+        brc = sys.modules["bleak_retry_connector"]
+
+        net_key_hex = "00112233445566778899aabbccddeeff"
+        app_key_hex = "ffeeddccbbaa99887766554433221100"
+
+        # 1. ConfigFlow parses Docker bundle with proxies + manages proxies in OptionsFlow
+        bundle = json.dumps(
+            {
+                "mesh": {
+                    "net_key": net_key_hex,
+                    "app_key": app_key_hex,
+                    "unicast_address": "0x7E88",
+                },
+                "proxies": [{"host": "10.0.0.55", "port": 6053, "noise_psk": "abc=", "name": "living_proxy"}],
+            }
+        )
+        flow = cf_mod.EspHomeXiaomiMeshConfigFlow()
+        res_cfg = await flow.async_step_user({const.CONF_IMPORT_JSON: bundle, const.CONF_AUTO_DISCOVER: True})
+        self.assertEqual(res_cfg["type"], "create_entry")
+        self.assertEqual(len(res_cfg["data"][const.CONF_PROXIES]), 1)
+        self.assertEqual(res_cfg["data"][const.CONF_PROXIES][0]["host"], "10.0.0.55")
+        self.assertTrue(res_cfg["data"][const.CONF_AUTO_DISCOVER])
+
+        # Prepare runtime test without real sockets by disabling direct proxies in entry
+        entry_data = {
+            **res_cfg["data"],
+            const.CONF_PROXIES: [],
+            const.CONF_DEVICES: [
+                {
+                    "did": "manual_mac_only",
+                    "name": "Manual Switch",
+                    "mac": "12:34:56:78:9A:BC",
+                    "pri_address": 0,
+                    "ele_num": 1,
+                    "category": "switch",
+                }
+            ],
+        }
+
+        adv_callbacks: dict[str, Any] = {}
+        global_callbacks: list[Any] = []
+        proxy_mac = "AA:BB:CC:DD:EE:01"
+
+        # Build valid NetworkID 0x1828 advertisement for net_key_hex
+        probe_eng = crypto.MeshEngine()
+        probe_eng.configure(net_key_hex=net_key_hex, app_key_hex=app_key_hex, iv_index=0, unicast_address=0x0022, seq=5)
+        proxy_svc_bytes = b"\x00" + probe_eng.network_id
+
+        cached_proxy_info = SimpleNamespace(
+            address=proxy_mac,
+            rssi=-52,
+            connectable=True,
+            device=SimpleNamespace(address=proxy_mac),
+            service_data={"00001828-0000-1000-8000-00805f9b34fb": proxy_svc_bytes},
+            service_uuids=["00001828-0000-1000-8000-00805f9b34fb"],
+            name="MeshNode",
+            time=time.monotonic(),
+            raw=b"",
+        )
+
+        ha_bt.async_register_callback = lambda _h, cb, _m, _mode: (global_callbacks.append(cb) or (lambda: None))
+        ha_bt.async_register_advertisement_callback = lambda _h, cb, addr: (
+            adv_callbacks.__setitem__(addr, cb) or (lambda: adv_callbacks.pop(addr, None))
+        )
+        ha_bt.async_discovered_service_info = lambda _h, connectable=True: (
+            [cached_proxy_info] if connectable else []
+        )
+        ha_bt.async_ble_device_from_address = lambda _h, addr, connectable=True: (
+            cached_proxy_info.device if connectable and addr == proxy_mac else None
+        )
+
+        hass = _FakeHass(asyncio.get_running_loop())
+        entry = ha_ce.ConfigEntry("entry_auto", entry_data)
+        self.assertTrue(await cc.async_setup_entry(hass, entry))
+        coord = hass.data[const.DOMAIN][entry.entry_id]
+
+        # 2. Verify static 0x1828 candidate stays retained across >60s refresh cycles
+        self.assertIn(proxy_mac, coord._proxy_candidates)
+        old_dev, old_rssi, _ = coord._proxy_candidates[proxy_mac]
+        coord._proxy_candidates[proxy_mac] = (old_dev, old_rssi, time.monotonic() - 90.0)
+        cached_proxy_info.time = time.monotonic()
+        coord._refresh_bt_discovered(include_raw=False)
+        fresh_cands = coord._select_ha_candidates()
+        self.assertTrue(any(m == proxy_mac for m, _, _ in fresh_cands))
+        self.assertIn(proxy_mac, adv_callbacks)
+
+        # 3. Verify manual MAC-only switch reports unbound unicast address rather than "no active Mesh GATT Proxy"
+        sw_entities: list[Any] = []
+        lt_entities: list[Any] = []
+        await sw_mod.async_setup_entry(hass, entry, sw_entities.extend)
+        await lt_mod.async_setup_entry(hass, entry, lt_entities.extend)
+        self.assertEqual(len(sw_entities), 1)
+        self.assertEqual(len(lt_entities), 0)
+
+        with self.assertRaises(ha_exc.HomeAssistantError) as ctx_unbound:
+            await sw_entities[0].async_turn_on()
+        self.assertIn("unicast address", str(ctx_unbound.exception))
+
+        # 4. Feed passive 0x2A packets:
+        #    (a) Manual MAC-only switch at 0x0015 auto-binds its unicast address via _src_best_ttl
+        manual_eng = crypto.MeshEngine()
+        manual_eng.configure(net_key_hex=net_key_hex, app_key_hex=app_key_hex, iv_index=0, unicast_address=0x0015, seq=10)
+        pdu_manual = manual_eng.build_network_pdus_for_access(0xFFFF, crypto.OP_GEN_ONOFF_STATUS + b"\x01")[0]
+        raw_manual = bytes([len(pdu_manual) + 1, 0x2A]) + pdu_manual
+        adv_callbacks["12:34:56:78:9A:BC"](
+            SimpleNamespace(
+                address="12:34:56:78:9A:BC",
+                rssi=-60,
+                connectable=False,
+                device=None,
+                service_data={},
+                service_uuids=[],
+                raw=raw_manual,
+            )
+        )
+        self.assertEqual(coord.mesh.devices_by_did["manual_mac_only"].pri_address, 0x0015)
+
+        #    (b) Unknown switch at 0x0033 + unknown CCT light at 0x0044 auto-discover and create HA entities!
+        unk_sw_eng = crypto.MeshEngine()
+        unk_sw_eng.configure(net_key_hex=net_key_hex, app_key_hex=app_key_hex, iv_index=0, unicast_address=0x0033, seq=1)
+        pdu_unk_sw = unk_sw_eng.build_network_pdus_for_access(0xFFFF, crypto.OP_GEN_ONOFF_STATUS + b"\x01")[0]
+        raw_unk_sw = bytes([len(pdu_unk_sw) + 1, 0x2A]) + pdu_unk_sw
+
+        unk_lt_eng = crypto.MeshEngine()
+        unk_lt_eng.configure(net_key_hex=net_key_hex, app_key_hex=app_key_hex, iv_index=0, unicast_address=0x0044, seq=1)
+        pdu_unk_lt = unk_lt_eng.build_network_pdus_for_access(
+            0xFFFF, crypto.OP_CTL_STATUS + bytes.fromhex("ffff0fa0")
+        )[0]
+        raw_unk_lt = bytes([len(pdu_unk_lt) + 1, 0x2A]) + pdu_unk_lt
+
+        global_callbacks[0](
+            SimpleNamespace(
+                address="DE:AD:BE:EF:00:33",
+                rssi=-65,
+                connectable=False,
+                device=None,
+                service_data={},
+                service_uuids=[],
+                raw=raw_unk_sw,
+            ),
+            None,
+        )
+        global_callbacks[0](
+            SimpleNamespace(
+                address="DE:AD:BE:EF:00:44",
+                rssi=-66,
+                connectable=False,
+                device=None,
+                service_data={},
+                service_uuids=[],
+                raw=raw_unk_lt,
+            ),
+            None,
+        )
+        self.assertIn("mesh_0033", coord.mesh.devices_by_did)
+        self.assertFalse(coord.mesh.devices_by_did["mesh_0033"].saved)
+        self.assertEqual(len(sw_entities), 2)
+        self.assertEqual(len(lt_entities), 1)
+
+        # Verify auto-discovered devices survive Store persistence across reload
+        await cc.async_unload_entry(hass, entry)
+        entry_reloaded = ha_ce.ConfigEntry("entry_auto", entry.data, options=entry.options)
+        self.assertTrue(await cc.async_setup_entry(hass, entry_reloaded))
+        coord_reloaded = hass.data[const.DOMAIN][entry_reloaded.entry_id]
+        self.assertIn("mesh_0033", coord_reloaded.mesh.devices_by_did)
+        self.assertIn("mesh_0044", coord_reloaded.mesh.devices_by_did)
+
+        # 5. Control succeeds via on-demand HA Bleak GATT connection (with 0x2902 CCCD write) AND HA esphome ADV fallback
+        written_chars: list[tuple[str, bytes]] = []
+        written_descs: list[tuple[int, bytes]] = []
+
+        class _FakeGattClient:
+            is_connected = True
+            mtu_size = 69
+            services = [
+                SimpleNamespace(
+                    characteristics=[
+                        SimpleNamespace(
+                            uuid=crypto.GATT_PROXY_DATA_OUT_UUID,
+                            descriptors=[SimpleNamespace(uuid="00002902-0000-1000-8000-00805f9b34fb", handle=42)],
+                        )
+                    ]
+                )
+            ]
+
+            async def start_notify(self, _uuid: str, _cb: Any) -> None:
+                return None
+
+            async def write_gatt_descriptor(self, handle: int, data: bytes) -> None:
+                written_descs.append((handle, bytes(data)))
+
+            async def write_gatt_char(self, uuid: str, data: bytes, response: bool = False) -> None:
+                written_chars.append((uuid, bytes(data)))
+
+            async def disconnect(self) -> None:
+                self.is_connected = False
+
+        async def _fake_establish(_cls: Any, _dev: Any, _name: str, disconnected_callback: Any = None):
+            return _FakeGattClient()
+
+        brc.establish_connection = _fake_establish
+        sw_entities2: list[Any] = []
+        await sw_mod.async_setup_entry(hass, entry_reloaded, sw_entities2.extend)
+        auto_sw = next(e for e in sw_entities2 if e._did == "mesh_0033")
+        await auto_sw.async_turn_on()
+        self.assertIn((42, b"\x01\x00"), written_descs)
+        self.assertGreaterEqual(len(written_chars), 2)
+
+        # Also verify HA esphome.*_send_mesh_pdu fallback when GATT is dropped and no HA proxy is reachable
+        if coord_reloaded._client is not None:
+            await coord_reloaded._client.disconnect()
+            coord_reloaded._client = None
+        coord_reloaded._proxy_candidates.clear()
+        coord_reloaded._nearby_proxies.clear()
+        orig_disc = ha_bt.async_discovered_service_info
+        ha_bt.async_discovered_service_info = lambda _h, connectable=True: ()
+        hass.services.registered["esphome"] = {"proxy1_send_mesh_pdu": object()}
+        await auto_sw.async_turn_off()
+        ha_bt.async_discovered_service_info = orig_disc
+        self.assertTrue(
+            any(dom == "esphome" and svc == "proxy1_send_mesh_pdu" and "pdu_hex" in data for dom, svc, data, _b in hass.services.calls)
+        )
+
+        # 6. Deleting both manually added and auto-discovered devices returns True (never "rejected by integration")
+        #    and does NOT trigger an entry reload, and suppresses auto-rediscovery
+        hass.reloaded.clear()
+        self.assertTrue(
+            await cc.async_remove_config_entry_device(
+                hass, entry_reloaded, SimpleNamespace(identifiers={(const.DOMAIN, "manual_mac_only")})
+            )
+        )
+        self.assertTrue(
+            await cc.async_remove_config_entry_device(
+                hass, entry_reloaded, SimpleNamespace(identifiers={(const.DOMAIN, "mesh_0033")})
+            )
+        )
+        self.assertEqual(hass.reloaded, [])
+        self.assertNotIn("manual_mac_only", coord_reloaded.mesh.devices_by_did)
+        self.assertNotIn("mesh_0033", coord_reloaded.mesh.devices_by_did)
+        self.assertEqual(entry_reloaded.data[const.CONF_DEVICES], [])
+
+        # Repeated 0x2A packet from deleted mesh_0033 must stay suppressed until re-added manually
+        self.assertFalse(
+            coord_reloaded._apply_resolved_event(
+                {"kind": "gen_onoff_status", "src": 0x0033, "ttl": 5, "params": {"onoff": False}},
+                time.monotonic(),
+            )
+        )
+        self.assertFalse(coord_reloaded.is_device_exposed(coord_reloaded.mesh.devices_by_did["mesh_0033"]))
+
+        # 7. OptionsFlow manage_proxies + pick_discovered on remaining discovered light mesh_0044
+        opt_flow = cf_mod.EspHomeXiaomiMeshConfigFlow.async_get_options_flow(entry_reloaded)
+        opt_flow.hass = hass
+        px_res = await opt_flow.async_step_manage_proxies(
+            {const.CONF_AUTO_DISCOVER: False, "esphome_proxy": "192.168.1.99:6053", "noise_psk": "testpsk="}
+        )
+        self.assertEqual(px_res["type"], "create_entry")
+        self.assertFalse(px_res["data"][const.CONF_AUTO_DISCOVER])
+        self.assertEqual(px_res["data"][const.CONF_PROXIES][0]["host"], "192.168.1.99")
+
+        pick_res = await opt_flow.async_step_add_mesh_device(
+            {"pick_discovered": "mesh_0044", "device_name": "Dining Light"}
+        )
+        self.assertEqual(pick_res["type"], "create_entry")
+        self.assertEqual(pick_res["data"][const.CONF_DEVICES][0]["pri_address"], 0x0044)
+        self.assertEqual(pick_res["data"][const.CONF_DEVICES][0]["name"], "Dining Light")
+
+        # 8. Direct :6053 EspHomeProxyPool TX path in coordinator
+        pool_writes: list[bytes] = []
+        pool_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh._esphome_pool")
+
+        class _FakePoolClient:
+            connected = True
+            supports_adv_tx = False
+
+            async def ble_write_gatt(self, _addr: int, _h: int, data: bytes, response: bool = False) -> None:
+                pool_writes.append(bytes(data))
+
+        coord_reloaded.pool._running = True
+        coord_reloaded.pool._clients = {"10.0.0.55:6053": _FakePoolClient()}
+        coord_reloaded.pool._session = pool_mod.ActiveGattSession(
+            proxy_key="10.0.0.55:6053",
+            ble_mac=proxy_mac,
+            ble_addr_int=0xAABBCCDDEE01,
+            mtu=69,
+            handle_data_in=11,
+            handle_data_out=12,
+            connected_at=time.monotonic(),
+        )
+        ok_pool, via_pool = await coord_reloaded.async_set_property_detailed("mesh_0044", 2, 1, True)
+        self.assertTrue(ok_pool)
+        self.assertIn("gatt_proxy", via_pool)
+        self.assertGreaterEqual(len(pool_writes), 1)
+        coord_reloaded.pool._running = False
+        coord_reloaded.pool._clients.clear()
+        coord_reloaded.pool._session = None
+
+        # 9. Brand-new factory Xiaomi/Linptech 0xFE95 unprovisioned switch triggers clear hint + keeps form inputs
+        linptech_mac = "CC:DD:EE:11:22:33"
+        mac_le = bytes(int(x, 16) for x in linptech_mac.split(":"))[::-1]
+        fe95_unprov = (0x5090).to_bytes(2, "little") + (0x3456).to_bytes(2, "little") + b"\x01" + mac_le + (0x0021).to_bytes(2, "little")
+        coord_reloaded._ingest_ha_service_info(
+            SimpleNamespace(
+                address=linptech_mac,
+                rssi=-58,
+                connectable=True,
+                device=None,
+                service_data={"0000fe95-0000-1000-8000-00805f9b34fb": fe95_unprov},
+                service_uuids=[],
+                name="Linptech Switch",
+                raw=b"",
+            ),
+            include_raw=False,
+        )
+        self.assertIn(linptech_mac, coord_reloaded.all_nearby_unprov_xiaomi)
+
+        sn_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.sensor")
+        diag_sensor = sn_mod.XiaomiMeshProxyStatusSensor(coord_reloaded, entry_reloaded.entry_id)
+        attrs = diag_sensor.extra_state_attributes
+        self.assertIn(linptech_mac, attrs["nearby_unprov_xiaomi_macs"])
+        self.assertIn("last_gatt_error", attrs)
+
+        prov_res = await opt_flow.async_step_provision_sig_device(
+            {
+                "mac": linptech_mac,
+                "device_name": "客厅领普开关",
+                "pri_address": "0x0050",
+                "category": "switch",
+            }
+        )
+        self.assertEqual(prov_res["type"], "form")
+        self.assertEqual(prov_res["errors"].get("base"), "xiaomi_unprov_not_sig")
+        self.assertIn(linptech_mac, prov_res["description_placeholders"]["nearby_xiaomi"])
+        defaults = {k.schema: k.default for k in prov_res["data_schema"].schema}
+        self.assertEqual(defaults["mac"], linptech_mac)
+        self.assertEqual(defaults["device_name"], "客厅领普开关")
+        self.assertEqual(defaults["pri_address"], "0x0050")
+
+        await cc.async_unload_entry(hass, entry_reloaded)
+        await cc.async_remove_entry(hass, entry_reloaded)
 
 
 if __name__ == "__main__":

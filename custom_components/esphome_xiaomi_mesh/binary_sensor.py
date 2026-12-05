@@ -4,7 +4,7 @@ from __future__ import annotations
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_OFF, STATE_ON
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
@@ -29,15 +29,34 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     coordinator: XiaomiMeshCoordinator = hass.data[DOMAIN][entry.entry_id]
-    entities: list[BinarySensorEntity] = []
-    for dev in coordinator.mesh.devices_by_did.values():
-        if dev.saved and dev.category == "sensor":
-            entities.append(XiaomiMeshOccupancyBinarySensor(coordinator, dev))
+    created_mesh: set[str] = set()
+    initial: list[BinarySensorEntity] = []
+    for dev in list(coordinator.mesh.devices_by_did.values()):
+        if coordinator.is_device_exposed(dev) and dev.category == "sensor":
+            created_mesh.add(dev.did)
+            initial.append(XiaomiMeshOccupancyBinarySensor(coordinator, dev))
     for mac, meta in coordinator.mibeacon_keys.items():
         name = str(meta.get("name") or f"MiBeacon {mac[-5:]}")
         for key, dc in _BINARY_META.items():
-            entities.append(XiaomiMiBeaconBinarySensor(coordinator, mac, name, key, dc))
-    async_add_entities(entities)
+            initial.append(XiaomiMiBeaconBinarySensor(coordinator, mac, name, key, dc))
+    async_add_entities(initial)
+
+    @callback
+    def _discover_binary_sensors() -> None:
+        for did in list(created_mesh):
+            dev_cur = coordinator.mesh.devices_by_did.get(did)
+            if dev_cur is None or not coordinator.is_device_exposed(dev_cur):
+                created_mesh.discard(did)
+        new_entities: list[BinarySensorEntity] = []
+        for dev in list(coordinator.mesh.devices_by_did.values()):
+            if not coordinator.is_device_exposed(dev) or dev.category != "sensor" or dev.did in created_mesh:
+                continue
+            created_mesh.add(dev.did)
+            new_entities.append(XiaomiMeshOccupancyBinarySensor(coordinator, dev))
+        if new_entities:
+            async_add_entities(new_entities)
+
+    entry.async_on_unload(coordinator.async_add_listener(_discover_binary_sensors))
 
 
 class XiaomiMeshOccupancyBinarySensor(RestoreEntity, BinarySensorEntity):

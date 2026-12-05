@@ -22,28 +22,52 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
-from .esphome_api import EspHomeApiError, EspHomeProxyClient
-from .mesh_crypto import (
-    GATT_PROV_DATA_IN_UUID,
-    GATT_PROV_DATA_OUT_UUID,
-    GATT_PROV_SERVICE_UUID,
-    GATT_PROXY_DATA_IN_UUID,
-    GATT_PROXY_DATA_OUT_UUID,
-    GATT_PROXY_SERVICE_UUID,
-    PROXY_MSG_NETWORK,
-    PROXY_MSG_PROV,
-    MeshEngine,
-    ProxySarAssembler,
-    sar_encode,
-)
-from .mesh_provisioner import (
-    PbGattProvisioner,
-    ProvisioningError,
-    ProvisioningResult,
-    frame_prov_pdu,
-    make_prov_sar_assembler,
-)
-from .mibeacon import ParsedBleAdv, mac_int_to_str, mac_str_to_int, parse_mibeacon
+try:
+    from .esphome_api import EspHomeApiError, EspHomeProxyClient
+    from .mesh_crypto import (
+        GATT_PROV_DATA_IN_UUID,
+        GATT_PROV_DATA_OUT_UUID,
+        GATT_PROV_SERVICE_UUID,
+        GATT_PROXY_DATA_IN_UUID,
+        GATT_PROXY_DATA_OUT_UUID,
+        GATT_PROXY_SERVICE_UUID,
+        PROXY_MSG_NETWORK,
+        PROXY_MSG_PROV,
+        MeshEngine,
+        ProxySarAssembler,
+        sar_encode,
+    )
+    from .mesh_provisioner import (
+        PbGattProvisioner,
+        ProvisioningError,
+        ProvisioningResult,
+        frame_prov_pdu,
+        make_prov_sar_assembler,
+    )
+    from .mibeacon import ParsedBleAdv, mac_int_to_str, mac_str_to_int, parse_mibeacon
+except ImportError:
+    from ._esphome_api import EspHomeApiError, EspHomeProxyClient
+    from ._mesh_crypto import (
+        GATT_PROV_DATA_IN_UUID,
+        GATT_PROV_DATA_OUT_UUID,
+        GATT_PROV_SERVICE_UUID,
+        GATT_PROXY_DATA_IN_UUID,
+        GATT_PROXY_DATA_OUT_UUID,
+        GATT_PROXY_SERVICE_UUID,
+        PROXY_MSG_NETWORK,
+        PROXY_MSG_PROV,
+        MeshEngine,
+        ProxySarAssembler,
+        sar_encode,
+    )
+    from ._mesh_provisioner import (
+        PbGattProvisioner,
+        ProvisioningError,
+        ProvisioningResult,
+        frame_prov_pdu,
+        make_prov_sar_assembler,
+    )
+    from ._mibeacon import ParsedBleAdv, mac_int_to_str, mac_str_to_int, parse_mibeacon
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -230,6 +254,8 @@ class EspHomeProxyPool:
         on_mibeacon_adv: Callable[[str, ParsedBleAdv], None] | None = None,
         on_raw_adv: Callable[[str, ParsedBleAdv], None] | None = None,
         on_gatt_connected: Callable[[ActiveGattSession], None] | None = None,
+        on_gatt_disconnected: Callable[[], None] | None = None,
+        external_gatt_active: Callable[[], bool] | None = None,
         candidate_ttl_s: float = 45.0,
         nearby_ttl_s: float = 120.0,
     ) -> None:
@@ -238,6 +264,8 @@ class EspHomeProxyPool:
         self._on_mibeacon_adv = on_mibeacon_adv
         self._on_raw_adv = on_raw_adv
         self._on_gatt_connected = on_gatt_connected
+        self._on_gatt_disconnected = on_gatt_disconnected
+        self._external_gatt_active = external_gatt_active
         self._candidate_ttl_s = candidate_ttl_s
         self._nearby_ttl_s = nearby_ttl_s
 
@@ -639,6 +667,7 @@ class EspHomeProxyPool:
             # Peripheral disconnected
             _LOGGER.info("Mesh GATT Proxy %s disconnected from %s", sess.ble_mac, proxy_key)
             self._session = None
+            self._notify_gatt_disconnected()
             return
         if handle != sess.handle_data_out or not data:
             return
@@ -731,6 +760,13 @@ class EspHomeProxyPool:
             return backed_off[0][2]
         return None
 
+    def _notify_gatt_disconnected(self) -> None:
+        if self._on_gatt_disconnected is not None:
+            try:
+                self._on_gatt_disconnected()
+            except Exception:  # noqa: BLE001
+                pass
+
     async def _gatt_manager_loop(self) -> None:
         while self._running:
             try:
@@ -741,8 +777,11 @@ class EspHomeProxyPool:
                     client = self._clients.get(self._session.proxy_key)
                     if client is None or not client.connected:
                         self._session = None
+                        self._notify_gatt_disconnected()
                     else:
                         continue
+                if self._external_gatt_active is not None and self._external_gatt_active():
+                    continue
                 cand = self.select_best_candidate()
                 if cand is not None:
                     await self.connect_gatt_candidate(cand)
@@ -1005,6 +1044,7 @@ class EspHomeProxyPool:
                         self.last_gatt_error = f"GATT 写入失败: {exc}"
                         _LOGGER.warning("GATT Proxy write failed: %s", exc)
                         self._session = None
+                        self._notify_gatt_disconnected()
                         self._record_cand_failure(sess.proxy_key, sess.ble_mac)
                         try:
                             await client.ble_disconnect(sess.ble_addr_int)

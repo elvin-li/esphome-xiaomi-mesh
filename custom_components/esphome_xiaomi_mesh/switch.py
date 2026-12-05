@@ -27,9 +27,13 @@ async def async_setup_entry(
 
     @callback
     def _discover_switches() -> None:
+        for did, siid in list(created):
+            dev_cur = coordinator.mesh.devices_by_did.get(did)
+            if dev_cur is None or not coordinator.is_device_exposed(dev_cur):
+                created.discard((did, siid))
         new_entities: list[XiaomiMeshSwitch] = []
         for dev in list(coordinator.mesh.devices_by_did.values()):
-            if not dev.saved or dev.category not in ("switch", "plug"):
+            if not coordinator.is_device_exposed(dev) or dev.category not in ("switch", "plug"):
                 continue
             channels = dev.switch_siids()
             for idx, siid in enumerate(channels):
@@ -74,6 +78,10 @@ class XiaomiMeshSwitch(RestoreEntity, SwitchEntity):
         )
 
     @property
+    def available(self) -> bool:
+        return self._coordinator.mesh.devices_by_did.get(self._did) is not None
+
+    @property
     def is_on(self) -> bool | None:
         dev = self._coordinator.mesh.devices_by_did.get(self._did)
         if dev is None or (self._siid, 1) not in dev.last_values:
@@ -90,9 +98,11 @@ class XiaomiMeshSwitch(RestoreEntity, SwitchEntity):
         self.async_on_remove(self._coordinator.async_add_listener(self.async_write_ha_state))
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        if not await self._coordinator.async_set_property(self._did, self._siid, 1, True):
-            raise HomeAssistantError(f"Failed to turn on {self._attr_name}: no active Mesh GATT Proxy connection")
+        ok, reason = await self._coordinator.async_set_property_detailed(self._did, self._siid, 1, True)
+        if not ok:
+            raise HomeAssistantError(f"Failed to turn on {self._attr_name}: {reason}")
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        if not await self._coordinator.async_set_property(self._did, self._siid, 1, False):
-            raise HomeAssistantError(f"Failed to turn off {self._attr_name}: no active Mesh GATT Proxy connection")
+        ok, reason = await self._coordinator.async_set_property_detailed(self._did, self._siid, 1, False)
+        if not ok:
+            raise HomeAssistantError(f"Failed to turn off {self._attr_name}: {reason}")

@@ -9,6 +9,9 @@
           "app_key": "AppKey（32 位 Hex；留空则生成本地离线密钥）",
           "iv_index": "IV Index（默认 0）",
           "unicast_address": "网关单播地址（支持 1 或 0x7E88）",
+          "esphome_proxy": "直连 ESPHome 代理 IP[:6053]（可选；若未启用 HA 蓝牙集成可填此项）",
+          "noise_psk": "ESPHome API 加密密钥 Noise PSK（可选）",
+          "auto_discover": "自动发现 Mesh 设备并自动生成开关/灯/传感器实体",
           "import_json": "一键导入 JSON 导出包（可选）"
         }
       }
@@ -25,6 +28,7 @@
           "add_mesh_device": "添加 / 编辑 Mesh 设备",
           "provision_sig_device": "离线配网标准 SIG Mesh 设备 (0x1827 PB-GATT)",
           "remove_mesh_device": "删除 Mesh 设备",
+          "manage_proxies": "ESPHome 蓝牙代理与自动发现设置",
           "add_mibeacon": "添加 / 更新 MiBeacon (0xFE95) 传感器密钥",
           "remove_mibeacon": "删除 MiBeacon (0xFE95) 传感器",
           "rotate_controller_address": "切换独立控制地址（解决 0x0001 防重放冲突）",
@@ -35,6 +39,7 @@
         "title": "添加 / 编辑 Mesh 设备（推荐用 MAC 区分）",
         "description": "推荐直接填写设备名称 + BLE MAC 地址（便于区分每个开关）；底层单播地址可留空（或直接使用下方已自动发现的地址）。双键/三键领普开关按路数填 2 或 3。\n\n已自动发现的同网设备：{discovered}\n建议空闲地址（高级）：{suggested_addr}",
         "data": {
+          "pick_discovered": "快捷选择已自动发现的设备（可选）",
           "device_name": "设备名称",
           "mac": "设备 BLE MAC 地址（推荐，如 AA:BB:CC:DD:EE:FF）",
           "category": "设备类型",
@@ -45,7 +50,7 @@
       },
       "provision_sig_device": {
         "title": "离线配网标准 SIG Mesh 设备 (PB-GATT 0x1827)",
-        "description": "直接通过 Home Assistant 的 ESPHome 蓝牙代理执行标准 SIG Mesh ECDH 离线入网（零云端），自动分配单播地址并下发 AppKey 与绑定模型。\n\n附近待配网 0x1827 设备：{nearby_sig}\n建议分配的空闲单播地址：{suggested_addr}",
+        "description": "直接通过 Home Assistant 的 ESPHome 蓝牙代理执行标准 SIG Mesh ECDH 离线入网（零云端），自动分配单播地址并下发 AppKey 与绑定模型。注意：全新未入网的领普/小米原厂 Mesh 开关使用私有 0xFE95 + 证书认证，需先用米家 App 完成一次首次入网，再导入 NetKey/AppKey 即可纯本地控制。\n\n附近待配网 0x1827 标准设备：{nearby_sig}\n附近待配网小米原厂 0xFE95 设备（需先用米家入网）：{nearby_xiaomi}\n建议分配的空闲单播地址：{suggested_addr}",
         "data": {
           "mac": "设备 BLE MAC（AA:BB:CC:DD:EE:FF）",
           "device_name": "设备名称（可选）",
@@ -57,6 +62,16 @@
         "title": "删除 Mesh 设备",
         "data": {
           "did": "选择要删除的设备"
+        }
+      },
+      "manage_proxies": {
+        "title": "ESPHome 蓝牙代理与自动发现设置",
+        "description": "除自动复用 Home Assistant 蓝牙集成外，也可直接添加 ESPHome 蓝牙代理 IP（:6053，支持局域网 mDNS 自动发现）。开启自动发现后，同网 Mesh 开关/灯/传感器无需手动添加即可自动生成实体。\n\n已配置直连代理：{configured_proxies}\nmDNS 扫描到的局域网代理：{mdns_proxies}",
+        "data": {
+          "auto_discover": "开启 Mesh 设备自动发现并生成实体",
+          "esphome_proxy": "新增 / 更新直连 ESPHome 代理（IP 或 IP:6053）",
+          "noise_psk": "ESPHome API 加密密钥 Noise PSK（可选）",
+          "remove_proxy": "删除已保存的直连代理（可选）"
         }
       },
       "add_mibeacon": {
@@ -97,8 +112,10 @@
       "invalid_device": "设备单播地址无效（需在 0x0001～0x7FFF 内）、MAC 格式错误或未填写设备名称。",
       "address_conflict": "单播地址与控制端地址或已有设备的连续地址段冲突。",
       "provision_failed": "PB-GATT 离线配网失败：请确认设备支持标准 0x1827 且处于待配网状态并靠近 ESPHome 蓝牙代理。",
+      "xiaomi_unprov_not_sig": "检测到该设备为小米原厂 0xFE95 未配网蓝牙 Mesh 设备（如全新领普/小米开关），不支持标准 SIG 0x1827 离线直连入网。请先用米家 App 完成一次首次入网，再导出并导入家庭 NetKey/AppKey 即可通过 ESPHome 蓝牙代理纯本地控制。",
       "invalid_mibeacon": "MAC 地址或 BeaconKey 格式错误（密钥需为 24 或 32 位十六进制）。",
-      "invalid_keys": "NetKey/AppKey、单播地址格式错误或导入 JSON 无法解析。"
+      "invalid_keys": "NetKey/AppKey、单播地址格式错误或导入 JSON 无法解析。",
+      "invalid_proxy": "ESPHome 代理地址或端口格式无效。"
     },
     "abort": {
       "no_devices": "当前没有已保存的 Mesh 设备。",
