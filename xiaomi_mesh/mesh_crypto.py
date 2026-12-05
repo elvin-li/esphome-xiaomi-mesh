@@ -24,6 +24,7 @@ Vendor Model (`0x038F`) MIoT-Spec encoding/decoding:
 from __future__ import annotations
 
 import collections
+import functools
 import hmac
 import math
 import os
@@ -117,10 +118,11 @@ OP_CTL_TEMP_STATUS = b"\x82\x66"
 
 _MAX_SAR_BYTES = 1024
 _MAX_SEG_SESSIONS = 64
-_MAX_MESH_DEVS = 512
-_MAX_MESH_PRODS = 128
 _MAX_REPLAY_CACHE = 1024
 _MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
+_ST_U16_BE = struct.Struct(">H")
+_ST_U32_BE = struct.Struct(">I")
+_ST_HHI_BE = struct.Struct(">HHI")
 
 _CRYPTO_CACHE: tuple | None = None
 _CRYPTO_CHECKED = False
@@ -146,6 +148,27 @@ def has_crypto() -> bool:
     return _crypto() is not None
 
 
+@functools.lru_cache(maxsize=64)
+def _ecb_cipher(key: bytes):
+    mod = _crypto()
+    if mod is None:
+        raise RuntimeError("cryptography package is required")
+    _cmac, cipher_cls, algorithms, modes, _aesccm = mod
+    return cipher_cls(algorithms.AES(key), modes.ECB())
+
+
+@functools.lru_cache(maxsize=64)
+def _aesccm_cipher(key: bytes, tag_length: int):
+    mod = _crypto()
+    if mod is None:
+        raise RuntimeError("cryptography package is required")
+    return mod[4](key, tag_length=tag_length)
+
+
+def _xor6(a: bytes, b: bytes) -> bytes:
+    return (int.from_bytes(a, "big") ^ int.from_bytes(b, "big")).to_bytes(6, "big")
+
+
 def aes_cmac(key: bytes, msg: bytes) -> bytes:
     """Compute AES-128-CMAC."""
     mod = _crypto()
@@ -159,11 +182,7 @@ def aes_cmac(key: bytes, msg: bytes) -> bytes:
 
 def aes_ecb(key: bytes, block16: bytes) -> bytes:
     """Compute single-block AES-128-ECB encryption."""
-    mod = _crypto()
-    if mod is None:
-        raise RuntimeError("cryptography package is required")
-    _cmac, cipher_cls, algorithms, modes, _aesccm = mod
-    enc = cipher_cls(algorithms.AES(key), modes.ECB()).encryptor()
+    enc = _ecb_cipher(key).encryptor()
     return enc.update(block16) + enc.finalize()
 
 
@@ -287,6 +306,7 @@ def sar_encode(msg_type: int, payload: bytes, mtu: int = 23) -> list[bytes]:
 class ProxySarAssembler:
     """Reassemble incoming `0x2ADE` GATT Proxy SAR notifications (with SIG Mesh 20s SAR timeout)."""
 
+    __slots__ = ("_msg_type", "_buf", "_started_at")
     _SAR_TIMEOUT_S = 20.0
 
     def __init__(self) -> None:
@@ -353,16 +373,11 @@ def encrypt_network_pdu(
     is_proxy_config: bool = False,
 ) -> bytes:
     """Encrypt & obfuscate a SIG Mesh Network PDU or Proxy Configuration PDU."""
-    mod = _crypto()
-    if mod is None:
-        raise RuntimeError("cryptography package is required")
-    aesccm = mod[4]
-
     ctl_ttl = ((1 if ctl else 0) << 7) | (ttl & 0x7F)
     seq_b = _pack_u24(seq & 0xFFFFFF)
-    src_b = struct.pack(">H", src & 0xFFFF)
-    dst_b = struct.pack(">H", dst & 0xFFFF)
-    iv_b = struct.pack(">I", iv_index & 0xFFFFFFFF)
+    src_b = _ST_U16_BE.pack(src & 0xFFFF)
+    dst_b = _ST_U16_BE.pack(dst & 0xFFFF)
+    iv_b = _ST_U32_BE.pack(iv_index & 0xFFFFFFFF)
 
     if is_proxy_config:
         nonce = b"\x03\x00" + seq_b + src_b + b"\x00\x00" + iv_b
@@ -371,16 +386,16 @@ def encrypt_network_pdu(
         nonce = bytes([0x00, ctl_ttl]) + seq_b + src_b + b"\x00\x00" + iv_b
         tag_len = 8 if ctl else 4
 
-    enc_payload = aesccm(enc_key, tag_length=tag_len).encrypt(nonce, dst_b + transport_pdu, b"")
+    enc_payload = _aesccm_cipher(enc_key, tag_len).encrypt(nonce, dst_b + transport_pdu, b"")
     priv_rand = enc_payload[:7].ljust(7, b"\x00")
     pec = aes_ecb(priv_key, b"\x00\x00\x00\x00\x00" + iv_b + priv_rand)
     hdr6 = bytes([ctl_ttl]) + seq_b + src_b
-    obf6 = bytes(a ^ b for a, b in zip(hdr6, pec[:6]))
+    obf6 = _xor6(hdr6, pec[:6])
     ivi_nid = ((iv_index & 1) << 7) | (nid & 0x7F)
     return bytes([ivi_nid]) + obf6 + enc_payload
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DecryptedNetworkPdu:
     iv_index: int
     nid: int
@@ -402,10 +417,8 @@ def decrypt_network_pdu(
     is_proxy_config: bool = False,
 ) -> DecryptedNetworkPdu | None:
     """De-obfuscate & decrypt a SIG Mesh Network or Proxy Configuration PDU."""
-    mod = _crypto()
-    if mod is None or len(pdu) < 14:
+    if _crypto() is None or len(pdu) < 14:
         return None
-    aesccm = mod[4]
     ivi = (pdu[0] >> 7) & 0x01
     pdu_nid = pdu[0] & 0x7F
     if pdu_nid != (nid & 0x7F):
@@ -418,20 +431,20 @@ def decrypt_network_pdu(
         eff_iv = iv_index - 1
     else:
         return None
-    iv_b = struct.pack(">I", eff_iv & 0xFFFFFFFF)
+    iv_b = _ST_U32_BE.pack(eff_iv & 0xFFFFFFFF)
     obf6 = pdu[1:7]
     enc_payload = pdu[7:]
     if len(enc_payload) < 7:
         return None
     pec = aes_ecb(priv_key, b"\x00\x00\x00\x00\x00" + iv_b + enc_payload[:7])
-    hdr6 = bytes(a ^ b for a, b in zip(obf6, pec[:6]))
+    hdr6 = _xor6(obf6, pec[:6])
     ctl_ttl = hdr6[0]
     ctl = bool(ctl_ttl & 0x80)
     ttl = ctl_ttl & 0x7F
     seq_b = hdr6[1:4]
     src_b = hdr6[4:6]
     seq = _unpack_u24(seq_b)
-    src = struct.unpack(">H", src_b)[0]
+    src = _ST_U16_BE.unpack(src_b)[0]
 
     if is_proxy_config:
         nonce = b"\x03\x00" + seq_b + src_b + b"\x00\x00" + iv_b
@@ -442,10 +455,10 @@ def decrypt_network_pdu(
     if len(enc_payload) < 2 + tag_len:
         return None
     try:
-        plain = aesccm(enc_key, tag_length=tag_len).decrypt(nonce, enc_payload, b"")
+        plain = _aesccm_cipher(enc_key, tag_len).decrypt(nonce, enc_payload, b"")
     except Exception:  # noqa: BLE001
         return None
-    dst = struct.unpack(">H", plain[:2])[0]
+    dst = _ST_U16_BE.unpack_from(plain, 0)[0]
     return DecryptedNetworkPdu(
         iv_index=eff_iv,
         nid=pdu_nid,
@@ -470,17 +483,13 @@ def encrypt_access_payload(
     is_dev_key: bool = False,
 ) -> bytes:
     """Encrypt Upper Transport Access payload with `AppKey` (0x01) or `DevKey` (0x02)."""
-    mod = _crypto()
-    if mod is None:
-        raise RuntimeError("cryptography package is required")
-    aesccm = mod[4]
     nonce_type = 0x02 if is_dev_key else 0x01
     nonce = (
         bytes([nonce_type, (aszmic & 1) << 7])
         + _pack_u24(seq & 0xFFFFFF)
-        + struct.pack(">HHI", src & 0xFFFF, dst & 0xFFFF, iv_index & 0xFFFFFFFF)
+        + _ST_HHI_BE.pack(src & 0xFFFF, dst & 0xFFFF, iv_index & 0xFFFFFFFF)
     )
-    return aesccm(app_key, tag_length=8 if aszmic else 4).encrypt(nonce, access_payload, b"")
+    return _aesccm_cipher(app_key, 8 if aszmic else 4).encrypt(nonce, access_payload, b"")
 
 
 def decrypt_access_payload(
@@ -495,24 +504,22 @@ def decrypt_access_payload(
     is_dev_key: bool = False,
 ) -> bytes | None:
     """Decrypt Upper Transport Access payload with `AppKey` (0x01) or `DevKey` (0x02)."""
-    mod = _crypto()
     tag_len = 8 if aszmic else 4
-    if mod is None or len(enc_access) < tag_len + 1:
+    if _crypto() is None or len(enc_access) < tag_len + 1:
         return None
-    aesccm = mod[4]
     nonce_type = 0x02 if is_dev_key else 0x01
     nonce = (
         bytes([nonce_type, (aszmic & 1) << 7])
         + _pack_u24(seq & 0xFFFFFF)
-        + struct.pack(">HHI", src & 0xFFFF, dst & 0xFFFF, iv_index & 0xFFFFFFFF)
+        + _ST_HHI_BE.pack(src & 0xFFFF, dst & 0xFFFF, iv_index & 0xFFFFFFFF)
     )
     try:
-        return aesccm(app_key, tag_length=tag_len).decrypt(nonce, enc_access, b"")
+        return _aesccm_cipher(app_key, tag_len).decrypt(nonce, enc_access, b"")
     except Exception:  # noqa: BLE001
         return None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MeshSpecRule:
     """One MIoT-Spec <-> Mesh opcode mapping rule."""
 
@@ -524,7 +531,7 @@ class MeshSpecRule:
     name: str = ""
 
 
-@dataclass
+@dataclass(slots=True)
 class MeshDevice:
     """Known Xiaomi BLE Mesh 1.0 / 2.0 or standard SIG Mesh device."""
 
@@ -1044,7 +1051,7 @@ def generate_local_mesh_keys() -> dict:
     }
 
 
-@dataclass
+@dataclass(slots=True)
 class _SegBuffer:
     src: int
     dst: int

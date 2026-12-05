@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -51,13 +53,28 @@ class XiaomiMeshAdvComponent : public Component
 #endif
 
  protected:
+  static constexpr size_t MAX_QUEUE_LEN = 16;
+  static constexpr size_t MAX_MESH_PDU_LEN = 29;  // 31-byte BLE ADV cap minus [len][0x2A]
+
+  struct PduEntry {
+    uint8_t data[MAX_MESH_PDU_LEN];
+    uint8_t len{0};
+  };
+
+  bool enqueue_pdu_(const uint8_t *data, size_t len);
+  void clear_queue_() {
+    this->queue_head_ = 0;
+    this->queue_count_ = 0;
+  }
   bool start_next_tx_();
   void stop_current_tx_();
 
   uint32_t tx_duration_ms_{120};
   AdvTxState state_{AdvTxState::IDLE};
   uint32_t state_deadline_ms_{0};
-  std::vector<std::vector<uint8_t>> queue_;
+  std::array<PduEntry, MAX_QUEUE_LEN> queue_{};
+  size_t queue_head_{0};
+  size_t queue_count_{0};
 };
 
 }  // namespace xiaomi_mesh_adv

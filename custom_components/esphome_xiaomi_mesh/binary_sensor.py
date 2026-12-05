@@ -5,10 +5,10 @@ from homeassistant.components.binary_sensor import BinarySensorDeviceClass, Bina
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
+from ._entity_base import mesh_device_info, mibeacon_device_info, prune_unexposed_keys
 from ._mesh_crypto import MeshDevice
 from .const import DOMAIN
 from .coordinator import XiaomiMeshCoordinator
@@ -37,16 +37,15 @@ async def async_setup_entry(
             initial.append(XiaomiMeshOccupancyBinarySensor(coordinator, dev))
     for mac, meta in coordinator.mibeacon_keys.items():
         name = str(meta.get("name") or f"MiBeacon {mac[-5:]}")
-        for key, dc in _BINARY_META.items():
-            initial.append(XiaomiMiBeaconBinarySensor(coordinator, mac, name, key, dc))
+        initial.extend(
+            XiaomiMiBeaconBinarySensor(coordinator, mac, name, key, dc)
+            for key, dc in _BINARY_META.items()
+        )
     async_add_entities(initial)
 
     @callback
     def _discover_binary_sensors() -> None:
-        for did in list(created_mesh):
-            dev_cur = coordinator.mesh.devices_by_did.get(did)
-            if dev_cur is None or not coordinator.is_device_exposed(dev_cur):
-                created_mesh.discard(did)
+        prune_unexposed_keys(coordinator, created_mesh, lambda did: did)
         new_entities: list[BinarySensorEntity] = []
         for dev in list(coordinator.mesh.devices_by_did.values()):
             if not coordinator.is_device_exposed(dev) or dev.category != "sensor" or dev.did in created_mesh:
@@ -70,12 +69,7 @@ class XiaomiMeshOccupancyBinarySensor(RestoreEntity, BinarySensorEntity):
         self._did = dev.did
         self._attr_unique_id = f"{DOMAIN}_{dev.did}_occupancy"
         self._attr_name = f"{dev.name or dev.did} Occupancy"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, dev.did)},
-            name=dev.name or dev.did,
-            manufacturer="Xiaomi",
-            model=dev.model or "BLE Mesh Sensor",
-        )
+        self._attr_device_info = mesh_device_info(dev, default_model="BLE Mesh Sensor")
 
     @property
     def is_on(self) -> bool | None:
@@ -124,12 +118,7 @@ class XiaomiMiBeaconBinarySensor(RestoreEntity, BinarySensorEntity):
         self._attr_device_class = device_class
         self._attr_unique_id = f"{DOMAIN}_{mac.replace(':', '').lower()}_{key}"
         self._attr_name = f"{dev_name} {key}"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, f"ble_{mac.replace(':', '').lower()}")},
-            name=dev_name,
-            manufacturer="Xiaomi",
-            model="MiBeacon BLE",
-        )
+        self._attr_device_info = mibeacon_device_info(mac, dev_name)
 
     @property
     def is_on(self) -> bool | None:

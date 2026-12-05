@@ -29,6 +29,8 @@ from .const import (
     DOMAIN,
 )
 
+_MAC_SEP_RE = re.compile(r"[:\-\.\s]")
+_HEX12_RE = re.compile(r"[0-9A-F]{12}")
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _HEX24_OR_32_RE = re.compile(r"^[0-9a-fA-F]{24}$|^[0-9a-fA-F]{32}$")
 _VALID_CATEGORIES = ("switch", "plug", "light", "dimmer", "cct_light", "sensor", "curtain")
@@ -41,6 +43,13 @@ async def _run_blocking(hass: Any, fn: Any, *args: Any, **kwargs: Any) -> Any:
     if callable(exec_job):
         return await exec_job(lambda: fn(*args, **kwargs))
     return await asyncio.to_thread(fn, *args, **kwargs)
+
+
+async def _try_start_qr_session(hass: Any, region: str) -> MiCloudQrSession | None:
+    try:
+        return await _run_blocking(hass, _QR_MANAGER.start_session, region)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _qr_description_placeholders(sess: MiCloudQrSession) -> dict[str, str]:
@@ -133,8 +142,8 @@ def _normalize_mac(mac: str) -> str:
     raw = str(mac or "").strip()
     if not raw:
         raise ValueError("invalid MAC address")
-    clean = re.sub(r"[:\-\.\s]", "", raw).upper()
-    if not re.fullmatch(r"[0-9A-F]{12}", clean):
+    clean = _MAC_SEP_RE.sub("", raw).upper()
+    if not _HEX12_RE.fullmatch(clean):
         raise ValueError("invalid MAC address")
     return ":".join(clean[i : i + 2] for i in range(0, 12, 2))
 
@@ -156,14 +165,19 @@ def _fmt_unicast(addr: int) -> str:
     return f"0x{addr:04X}" if addr > 1 else str(addr)
 
 
-def _next_free_addr(cur: dict[str, Any], ele_num: int = 1) -> int:
-    used = {int(cur.get(CONF_UNICAST_ADDRESS, 1))}
+def _collect_used_unicast(cur: dict[str, Any], extra_used: set[int] | None = None) -> set[int]:
+    used: set[int] = set(extra_used or ()) | {int(cur.get(CONF_UNICAST_ADDRESS, 1))}
     for d in cur.get(CONF_DEVICES, []):
         if isinstance(d, dict) and d.get("pri_address"):
             p = int(d["pri_address"])
             n = max(1, min(16, int(d.get("ele_num") or 1)))
-            for off in range(n):
-                used.add(p + off)
+            if 1 <= p <= 0x7FFF:
+                used.update(range(p, p + n))
+    return used
+
+
+def _next_free_addr(cur: dict[str, Any], ele_num: int = 1) -> int:
+    used = _collect_used_unicast(cur)
     cand = 0x0010
     while cand + ele_num - 1 <= 0x7FFF:
         if all((cand + off) not in used for off in range(ele_num)):
@@ -173,15 +187,7 @@ def _next_free_addr(cur: dict[str, Any], ele_num: int = 1) -> int:
 
 
 def _pick_rotated_controller_addr(cur: dict[str, Any], extra_used: set[int] | None = None) -> int:
-    cur_addr = int(cur.get(CONF_UNICAST_ADDRESS, 1))
-    used: set[int] = set(extra_used or ()) | {cur_addr}
-    for d in cur.get(CONF_DEVICES, []):
-        if isinstance(d, dict) and d.get("pri_address"):
-            p = int(d["pri_address"])
-            n = max(1, min(16, int(d.get("ele_num") or 1)))
-            if 1 <= p <= 0x7FFF:
-                for off in range(n):
-                    used.add(p + off)
+    used = _collect_used_unicast(cur, extra_used=extra_used)
     if 0x7E88 not in used:
         return 0x7E88
     for _ in range(32):
@@ -271,33 +277,28 @@ def _parse_json_bundle(raw_json: str) -> dict[str, Any]:
     return _parse_bundle_dict(obj)
 
 
+def _extract_bundle_key(src: dict[str, Any], obj_key: str, str_keys: tuple[str, ...], list_key: str) -> str:
+    obj = src.get(obj_key)
+    if isinstance(obj, dict):
+        return str(obj.get("key") or "")
+    for key_name in str_keys:
+        if src.get(key_name):
+            return str(src[key_name])
+    lst = src.get(list_key)
+    if isinstance(lst, list) and lst:
+        first = lst[0]
+        return str(first.get("key") or "") if isinstance(first, dict) else str(first)
+    return ""
+
+
 def _parse_bundle_dict(obj: Any) -> dict[str, Any]:
     if not isinstance(obj, dict):
         raise ValueError("JSON root must be an object")
     src = obj.get("mesh") if isinstance(obj.get("mesh"), dict) else obj
     out: dict[str, Any] = {}
 
-    nk = ""
-    if isinstance(src.get("primary_netkey"), dict):
-        nk = str(src["primary_netkey"].get("key") or "")
-    elif src.get("net_key"):
-        nk = str(src["net_key"])
-    elif src.get("netkey"):
-        nk = str(src["netkey"])
-    elif isinstance(src.get("net_keys"), list) and src["net_keys"]:
-        first = src["net_keys"][0]
-        nk = str(first.get("key") or "") if isinstance(first, dict) else str(first)
-
-    ak = ""
-    if isinstance(src.get("ctl_appkey"), dict):
-        ak = str(src["ctl_appkey"].get("key") or "")
-    elif src.get("app_key"):
-        ak = str(src["app_key"])
-    elif src.get("appkey"):
-        ak = str(src["appkey"])
-    elif isinstance(src.get("app_keys"), list) and src["app_keys"]:
-        first = src["app_keys"][0]
-        ak = str(first.get("key") or "") if isinstance(first, dict) else str(first)
+    nk = _extract_bundle_key(src, "primary_netkey", ("net_key", "netkey"), "net_keys")
+    ak = _extract_bundle_key(src, "ctl_appkey", ("app_key", "appkey"), "app_keys")
 
     if nk:
         out["net_key"] = _parse_hex32(nk)
@@ -527,18 +528,14 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         sess = _QR_MANAGER.get_session(self._qr_flow_id) if self._qr_flow_id else None
 
         if user_input is not None:
-            if user_input.get("rescan"):
-                try:
-                    sess = await _run_blocking(self.hass, _QR_MANAGER.start_session, self._qr_region)
+            if user_input.get("rescan") or sess is None:
+                was_expired = not user_input.get("rescan") and sess is None
+                sess = await _try_start_qr_session(self.hass, self._qr_region)
+                if sess is not None:
                     self._qr_flow_id = sess.flow_id
-                except Exception:  # noqa: BLE001
-                    errors["base"] = "cloud_sync_failed"
-            elif sess is None:
-                try:
-                    sess = await _run_blocking(self.hass, _QR_MANAGER.start_session, self._qr_region)
-                    self._qr_flow_id = sess.flow_id
-                    errors["base"] = "qr_expired"
-                except Exception:  # noqa: BLE001
+                    if was_expired:
+                        errors["base"] = "qr_expired"
+                else:
                     errors["base"] = "cloud_sync_failed"
             else:
                 res = await _run_blocking(self.hass, _QR_MANAGER.poll_and_extract, self._qr_flow_id, poll_timeout=8.0)
@@ -567,20 +564,13 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     )
                 if state == "pending":
                     errors["base"] = "qr_pending"
-                elif state == "expired":
-                    errors["base"] = "qr_expired"
-                    try:
-                        sess = await _run_blocking(self.hass, _QR_MANAGER.start_session, self._qr_region)
-                        self._qr_flow_id = sess.flow_id
-                    except Exception:  # noqa: BLE001
-                        errors["base"] = "cloud_sync_failed"
                 else:
-                    errors["base"] = "cloud_sync_failed"
-                    try:
-                        sess = await _run_blocking(self.hass, _QR_MANAGER.start_session, self._qr_region)
+                    errors["base"] = "qr_expired" if state == "expired" else "cloud_sync_failed"
+                    sess = await _try_start_qr_session(self.hass, self._qr_region)
+                    if sess is not None:
                         self._qr_flow_id = sess.flow_id
-                    except Exception:  # noqa: BLE001
-                        sess = None
+                    elif state == "expired":
+                        errors["base"] = "cloud_sync_failed"
 
         placeholders = _qr_description_placeholders(sess) if sess is not None else {"qr_markdown": "", "region": self._qr_region}
         schema = vol.Schema({vol.Optional("rescan", default=False): bool})
@@ -648,10 +638,10 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
 
         if user_input is None:
             if sess is None:
-                try:
-                    sess = await _run_blocking(self.hass, _QR_MANAGER.start_session, self._qr_region)
+                sess = await _try_start_qr_session(self.hass, self._qr_region)
+                if sess is not None:
                     self._qr_flow_id = sess.flow_id
-                except Exception:  # noqa: BLE001
+                else:
                     errors["base"] = "cloud_sync_failed"
         else:
             req_region = str(user_input.get("cloud_region") or self._qr_region).strip().lower()
@@ -660,12 +650,12 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
             if user_input.get("rescan") or req_region != self._qr_region or sess is None:
                 was_expired = not user_input.get("rescan") and req_region == self._qr_region and sess is None
                 self._qr_region = req_region
-                try:
-                    sess = await _run_blocking(self.hass, _QR_MANAGER.start_session, self._qr_region)
+                sess = await _try_start_qr_session(self.hass, self._qr_region)
+                if sess is not None:
                     self._qr_flow_id = sess.flow_id
                     if was_expired:
                         errors["base"] = "qr_expired"
-                except Exception:  # noqa: BLE001
+                else:
                     errors["base"] = "cloud_sync_failed"
             else:
                 res = await _run_blocking(self.hass, _QR_MANAGER.poll_and_extract, self._qr_flow_id, poll_timeout=8.0)
@@ -680,20 +670,13 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                     return self.async_create_entry(title="", data=updated)
                 if state == "pending":
                     errors["base"] = "qr_pending"
-                elif state == "expired":
-                    errors["base"] = "qr_expired"
-                    try:
-                        sess = await _run_blocking(self.hass, _QR_MANAGER.start_session, self._qr_region)
-                        self._qr_flow_id = sess.flow_id
-                    except Exception:  # noqa: BLE001
-                        errors["base"] = "cloud_sync_failed"
                 else:
-                    errors["base"] = "cloud_sync_failed"
-                    try:
-                        sess = await _run_blocking(self.hass, _QR_MANAGER.start_session, self._qr_region)
+                    errors["base"] = "qr_expired" if state == "expired" else "cloud_sync_failed"
+                    sess = await _try_start_qr_session(self.hass, self._qr_region)
+                    if sess is not None:
                         self._qr_flow_id = sess.flow_id
-                    except Exception:  # noqa: BLE001
-                        sess = None
+                    elif state == "expired":
+                        errors["base"] = "cloud_sync_failed"
 
         placeholders = _qr_description_placeholders(sess) if sess is not None else {"qr_markdown": "", "region": self._qr_region}
         schema = vol.Schema(

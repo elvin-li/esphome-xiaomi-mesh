@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import tempfile
 import unittest
@@ -37,6 +38,26 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
                 code, html = await asyncio.to_thread(req, "GET", "/")
                 self.assertEqual(code, 200)
                 self.assertIn("ESPHome Xiaomi Mesh Bridge", html)
+
+                # Verify pre-compressed gzip negotiation for HTML & JSON + q=0 opt-out
+                def req_raw(path: str, accept_encoding: str) -> tuple[int, dict[str, str], bytes]:
+                    r = urllib.request.Request(
+                        base + path,
+                        headers={"Accept-Encoding": accept_encoding},
+                    )
+                    with urllib.request.urlopen(r, timeout=5.0) as resp:
+                        return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+
+                g_code, g_hdrs, g_body = await asyncio.to_thread(req_raw, "/", "gzip, deflate")
+                self.assertEqual(g_code, 200)
+                self.assertEqual(g_hdrs.get("content-encoding"), "gzip")
+                self.assertIn("Accept-Encoding", g_hdrs.get("vary", ""))
+                self.assertEqual(gzip.decompress(g_body).decode("utf-8"), html)
+
+                ng_code, ng_hdrs, ng_body = await asyncio.to_thread(req_raw, "/", "gzip;q=0, identity")
+                self.assertEqual(ng_code, 200)
+                self.assertIsNone(ng_hdrs.get("content-encoding"))
+                self.assertEqual(ng_body.decode("utf-8"), html)
 
                 code, body = await asyncio.to_thread(req, "POST", "/api/mesh/generate", {})
                 self.assertEqual(code, 200)
@@ -109,6 +130,12 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
                 # Raw secrets must never leak on /api/status
                 self.assertNotIn(app.store.config["mesh"]["net_key"], status_txt)
                 self.assertNotIn(app.store.config["mesh"]["app_key"], status_txt)
+
+                # Verify gzipped /api/status payload decodes to equivalent JSON
+                js_code, js_hdrs, js_raw = await asyncio.to_thread(req_raw, "/api/status", "gzip")
+                self.assertEqual(js_code, 200)
+                self.assertEqual(js_hdrs.get("content-encoding"), "gzip")
+                self.assertEqual(json.loads(gzip.decompress(js_raw).decode("utf-8"))["mesh"]["keys_ready"], True)
             finally:
                 server.shutdown()
                 server.server_close()

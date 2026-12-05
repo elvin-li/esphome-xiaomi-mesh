@@ -31,9 +31,10 @@ from .mesh_crypto import MeshDevice, generate_local_mesh_keys
 
 _LOGGER = logging.getLogger(__name__)
 _MAX_CONFIG_BYTES = 256 * 1024
+_MAC_SEP_RE = re.compile(r"[:\-\.\s]")
+_HEX12_RE = re.compile(r"[0-9A-F]{12}")
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _HEX24_OR_32_RE = re.compile(r"^[0-9a-fA-F]{24}$|^[0-9a-fA-F]{32}$")
-_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
 _VALID_CATEGORIES = frozenset({"switch", "plug", "light", "dimmer", "cct_light", "sensor", "curtain"})
 _VALID_PROTOS = frozenset({"auto", "sig", "miot"})
 
@@ -131,10 +132,28 @@ def normalize_mac(mac: str) -> str:
     raw = str(mac or "").strip()
     if not raw:
         return ""
-    clean = re.sub(r"[:\-\.\s]", "", raw).upper()
-    if not re.fullmatch(r"[0-9A-F]{12}", clean):
+    clean = _MAC_SEP_RE.sub("", raw).upper()
+    if not _HEX12_RE.fullmatch(clean):
         return ""
     return ":".join(clean[i : i + 2] for i in range(0, 12, 2))
+
+
+def _extract_bundle_key(src: dict, obj_key: str, str_keys: tuple[str, ...], list_key: str) -> str:
+    obj = src.get(obj_key)
+    if isinstance(obj, dict):
+        return str(obj.get("key") or "").strip()
+    for key_name in str_keys:
+        val = src.get(key_name)
+        if isinstance(val, str):
+            return val.strip()
+    lst = src.get(list_key)
+    if isinstance(lst, list) and lst:
+        first = lst[0]
+        if isinstance(first, dict):
+            return str(first.get("key") or "").strip()
+        if isinstance(first, str):
+            return first.strip()
+    return ""
 
 
 def parse_address(val: object) -> int:
@@ -163,33 +182,8 @@ def parse_import_bundle(payload: dict) -> dict:
     src_mesh = payload.get("mesh") if isinstance(payload.get("mesh"), dict) else payload
 
     # Extract NetKey & AppKey (native, Xiaomi _sync.ble_mesh_ctl_info, or Gateway3/SIG JSON format)
-    nk = ""
-    ak = ""
-    if isinstance(src_mesh.get("primary_netkey"), dict):
-        nk = str(src_mesh["primary_netkey"].get("key") or "").strip()
-    elif isinstance(src_mesh.get("net_key"), str):
-        nk = src_mesh["net_key"].strip()
-    elif isinstance(src_mesh.get("netkey"), str):
-        nk = src_mesh["netkey"].strip()
-    elif isinstance(src_mesh.get("net_keys"), list) and src_mesh["net_keys"]:
-        first_nk = src_mesh["net_keys"][0]
-        if isinstance(first_nk, dict):
-            nk = str(first_nk.get("key") or "").strip()
-        elif isinstance(first_nk, str):
-            nk = first_nk.strip()
-
-    if isinstance(src_mesh.get("ctl_appkey"), dict):
-        ak = str(src_mesh["ctl_appkey"].get("key") or "").strip()
-    elif isinstance(src_mesh.get("app_key"), str):
-        ak = src_mesh["app_key"].strip()
-    elif isinstance(src_mesh.get("appkey"), str):
-        ak = src_mesh["appkey"].strip()
-    elif isinstance(src_mesh.get("app_keys"), list) and src_mesh["app_keys"]:
-        first_ak = src_mesh["app_keys"][0]
-        if isinstance(first_ak, dict):
-            ak = str(first_ak.get("key") or "").strip()
-        elif isinstance(first_ak, str):
-            ak = first_ak.strip()
+    nk = _extract_bundle_key(src_mesh, "primary_netkey", ("net_key", "netkey"), "net_keys")
+    ak = _extract_bundle_key(src_mesh, "ctl_appkey", ("app_key", "appkey"), "app_keys")
 
     if nk:
         if not _HEX32_RE.fullmatch(nk):
@@ -481,6 +475,25 @@ class KeyStore:
                 return bumped
             return cur
 
+    def _collect_used_unicast_locked(
+        self,
+        *,
+        exclude_did: str = "",
+        extra_used: set[int] | None = None,
+        include_gateway: bool = False,
+    ) -> set[int]:
+        used: set[int] = set(extra_used or ())
+        if include_gateway:
+            used.add(int(self.config["mesh"].get("unicast_address") or 1))
+        for d in self.config["mesh"].get("devices", []):
+            if not isinstance(d, dict) or (exclude_did and d.get("did") == exclude_did):
+                continue
+            p = int(d.get("pri_address") or 0)
+            n = max(1, min(16, int(d.get("ele_num") or 1)))
+            if 1 <= p <= 0x7FFF:
+                used.update(range(p, p + n))
+        return used
+
     def rotate_controller_address(
         self,
         addr: int | None = None,
@@ -493,16 +506,8 @@ class KeyStore:
         Xiaomi gateway whose `uni_address=0x0001` already has a much higher SEQ counter.
         """
         with self._lock:
-            used: set[int] = set(extra_used or ())
+            used = self._collect_used_unicast_locked(extra_used=extra_used)
             cur_addr = int(self.config["mesh"].get("unicast_address") or 1)
-            for d in self.config["mesh"].get("devices", []):
-                if not isinstance(d, dict):
-                    continue
-                p = int(d.get("pri_address") or 0)
-                n = max(1, min(16, int(d.get("ele_num") or 1)))
-                if 1 <= p <= 0x7FFF:
-                    for off in range(n):
-                        used.add(p + off)
 
             if addr is not None:
                 chosen = parse_address(addr)
@@ -546,17 +551,11 @@ class KeyStore:
         """Return the lowest free contiguous unicast range `[addr, addr + ele_num - 1]`."""
         with self._lock:
             need = max(1, min(16, int(ele_num)))
-            used: set[int] = set(extra_used or ())
-            gw_addr = int(self.config["mesh"].get("unicast_address") or 1)
-            used.add(gw_addr)
-            for d in self.config["mesh"].get("devices", []):
-                if not isinstance(d, dict) or (exclude_did and d.get("did") == exclude_did):
-                    continue
-                p = int(d.get("pri_address") or 0)
-                n = max(1, min(16, int(d.get("ele_num") or 1)))
-                if 1 <= p <= 0x7FFF:
-                    for off in range(n):
-                        used.add(p + off)
+            used = self._collect_used_unicast_locked(
+                exclude_did=exclude_did,
+                extra_used=extra_used,
+                include_gateway=True,
+            )
             cand = max(2, min(0x7FFF, int(start)))
             while cand + need - 1 <= 0x7FFF:
                 if all((cand + off) not in used for off in range(need)):
@@ -648,7 +647,7 @@ class KeyStore:
             else:
                 did = f"mesh_{mac.replace(':', '').lower()}"
 
-            # Preserve previously learned pri_address when editing a MAC-first device without changing address
+            # Keep existing pri_address when editing a MAC-first device without changing address
             if pri == 0 and existing is not None and int(existing.get("pri_address") or 0) > 0:
                 pri = int(existing["pri_address"])
 

@@ -23,15 +23,16 @@ import json
 import os
 import re
 import secrets
-import socket
 import string
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 CLOUD_REGIONS: tuple[str, ...] = ("cn", "de", "us", "ru", "sg", "in", "tw")
 SID = "xiaomiio"
@@ -40,10 +41,14 @@ _ACCOUNT_BASE = "https://account.xiaomi.com"
 _JSON_PREFIX = "&&&START&&&"
 _UA_ALPHABET = string.ascii_uppercase
 _RC4_DROP = 1024
+_RC4_DROP_BYTES = bytes(_RC4_DROP)
 _MAX_QR_BYTES = 256 * 1024
 _MAX_RESP_BYTES = 2 * 1024 * 1024
 _MAX_DEVICES_DETAIL = 64
 
+_MAC_SEP_RE = re.compile(r"[:\-\.\s]")
+_HEX12_RE = re.compile(r"[0-9A-F]{12}")
+_HEX8_RE = re.compile(r"^[0-9a-fA-F]{8}$")
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _HEX24_OR_32_RE = re.compile(r"^[0-9a-fA-F]{24}$|^[0-9a-fA-F]{32}$")
 _MESH_URN_RE = re.compile(r":0000[cC]8[0-9a-fA-F]{2}$")
@@ -69,7 +74,7 @@ class MiCloudError(Exception):
         self.status = status
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CloudRegionEndpoints:
     region: str
     account_base: str
@@ -98,8 +103,8 @@ def _norm_mac(mac: Any) -> str:
     raw = str(mac or "").strip()
     if not raw:
         return ""
-    clean = re.sub(r"[:\-\.\s]", "", raw).upper()
-    if not re.fullmatch(r"[0-9A-F]{12}", clean):
+    clean = _MAC_SEP_RE.sub("", raw).upper()
+    if not _HEX12_RE.fullmatch(clean):
         return ""
     return ":".join(clean[i : i + 2] for i in range(0, 12, 2))
 
@@ -117,7 +122,7 @@ def _parse_iv_index(raw: Any) -> int:
     s = str(raw).strip()
     if not s:
         return 0
-    val = int(s, 16) if (s.lower().startswith("0x") or (len(s) == 8 and all(c in "0123456789abcdefABCDEF" for c in s))) else int(s, 10)
+    val = int(s, 16) if (s.lower().startswith("0x") or _HEX8_RE.fullmatch(s)) else int(s, 10)
     return max(0, min(0xFFFFFFFF, val))
 
 
@@ -144,6 +149,8 @@ def _parse_unicast(raw: Any) -> int:
 class RC4:
     """Standard RC4 cipher compatible with Xiaomi MiOT `ENCRYPT-RC4` transport."""
 
+    __slots__ = ("_s", "_i", "_j")
+
     def __init__(self, key: bytes) -> None:
         if not key:
             raise ValueError("empty RC4 key")
@@ -156,6 +163,13 @@ class RC4:
         self._s = s
         self._i = 0
         self._j = 0
+
+    def clone(self) -> RC4:
+        r = RC4.__new__(RC4)
+        r._s = self._s.copy()
+        r._i = self._i
+        r._j = self._j
+        return r
 
     def crypt(self, data: bytes) -> bytes:
         s = self._s
@@ -174,7 +188,7 @@ class RC4:
 
 def _rc4_stream(signed_nonce: str) -> RC4:
     r = RC4(base64.b64decode(signed_nonce))
-    r.crypt(bytes(_RC4_DROP))
+    r.crypt(_RC4_DROP_BYTES)
     return r
 
 
@@ -206,7 +220,8 @@ def encrypt_params(
     sn = sign_nonce(ssecurity, nonce)
     p = dict(params)
     p["rc4_hash__"] = signature(method, path, sn, p)
-    enc = {k: base64.b64encode(_rc4_stream(sn).crypt(v.encode("utf-8"))).decode("ascii") for k, v in p.items()}
+    base_rc4 = _rc4_stream(sn)
+    enc = {k: base64.b64encode(base_rc4.clone().crypt(v.encode("utf-8"))).decode("ascii") for k, v in p.items()}
     enc["signature"] = signature(method, path, sn, enc)
     enc["ssecurity"] = ssecurity
     enc["_nonce"] = nonce
@@ -236,11 +251,9 @@ def _strip_start_prefix(text: str) -> dict[str, Any]:
 
 
 def _is_timeout_exc(exc: BaseException) -> bool:
-    if isinstance(exc, (TimeoutError, socket.timeout)):
+    if isinstance(exc, TimeoutError):
         return True
-    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, (TimeoutError, socket.timeout)):
-        return True
-    return False
+    return isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
 
 
 # ---------------------------------------------------------------------------
@@ -307,7 +320,7 @@ def _is_mibeacon_device(row: dict[str, Any]) -> bool:
 # ---------------------------------------------------------------------------
 
 
-@dataclass
+@dataclass(slots=True)
 class MiCloudQrSession:
     """In-memory QR login flow (tokens stay strictly in RAM until cleared)."""
 
@@ -324,6 +337,25 @@ class MiCloudQrSession:
     last_error: str = ""
 
 
+def _extract_ctl_key(ctl: dict[str, Any], obj_key: str, flat_keys: tuple[str, ...], list_key: str) -> str:
+    obj = ctl.get(obj_key)
+    raw = obj.get("key") if isinstance(obj, dict) else next((ctl.get(k) for k in flat_keys if ctl.get(k)), "")
+    if not raw and isinstance(ctl.get(list_key), list) and ctl[list_key]:
+        first = ctl[list_key][0]
+        raw = first.get("key") if isinstance(first, dict) else first
+    return _parse_hex_key(raw, _HEX32_RE)
+
+
+def _make_mibeacon_entry(mac: str, name: str, bkey: str, model: str) -> dict[str, Any]:
+    return {
+        "did": f"ble_{mac.replace(':', '').lower()}",
+        "mac": mac,
+        "name": (name or f"MiBeacon {mac[-5:]}")[:64],
+        "beaconkey": bkey,
+        "model": model[:64],
+    }
+
+
 class MiCloudQrManager:
     """Thread-safe manager for zero-gateway Mi Home QR key extraction flows."""
 
@@ -331,14 +363,13 @@ class MiCloudQrManager:
         self._ttl_s = ttl_s
         self._max_flows = max_flows
         self._lock = threading.Lock()
-        self._flows: dict[str, MiCloudQrSession] = {}
+        self._flows: OrderedDict[str, MiCloudQrSession] = OrderedDict()
 
     def _gc_locked(self, now: float) -> None:
         for fid in [k for k, v in self._flows.items() if now >= v.deadline]:
             self._flows.pop(fid, None)
         while len(self._flows) > self._max_flows:
-            oldest = min(self._flows.items(), key=lambda kv: kv[1].deadline)[0]
-            self._flows.pop(oldest, None)
+            self._flows.popitem(last=False)
 
     def clear(self) -> None:
         with self._lock:
@@ -517,18 +548,8 @@ class MiCloudQrManager:
         except Exception:  # noqa: BLE001
             ctl = None
         if isinstance(ctl, dict):
-            pnk = ctl.get("primary_netkey")
-            nk_raw = pnk.get("key") if isinstance(pnk, dict) else (ctl.get("net_key") or ctl.get("netkey") or "")
-            if not nk_raw and isinstance(ctl.get("net_keys"), list) and ctl["net_keys"]:
-                first = ctl["net_keys"][0]
-                nk_raw = first.get("key") if isinstance(first, dict) else first
-            cak = ctl.get("ctl_appkey")
-            ak_raw = cak.get("key") if isinstance(cak, dict) else (ctl.get("app_key") or ctl.get("appkey") or "")
-            if not ak_raw and isinstance(ctl.get("app_keys"), list) and ctl["app_keys"]:
-                first = ctl["app_keys"][0]
-                ak_raw = first.get("key") if isinstance(first, dict) else first
-            net_key = _parse_hex_key(nk_raw, _HEX32_RE)
-            app_key = _parse_hex_key(ak_raw, _HEX32_RE)
+            net_key = _extract_ctl_key(ctl, "primary_netkey", ("net_key", "netkey"), "net_keys")
+            app_key = _extract_ctl_key(ctl, "ctl_appkey", ("app_key", "appkey"), "app_keys")
             iv_index = _parse_iv_index(ctl.get("iv_index"))
 
         # 2. Fetch account devices + multi-gang virtual children (<did>.s<siid>)
@@ -629,15 +650,7 @@ class MiCloudQrManager:
                     # Dual-mode Mesh + MiBeacon sensor (if beaconkey returned)
                     bkey = _parse_hex_key(qdev.get("beaconkey") or r.get("beaconkey"), _HEX24_OR_32_RE)
                     if bkey and mac and len(mibeacon_devices) < _MAX_DEVICES_DETAIL:
-                        mibeacon_devices.append(
-                            {
-                                "did": f"ble_{mac.replace(':', '').lower()}",
-                                "mac": mac,
-                                "name": (name or f"MiBeacon {mac[-5:]}")[:64],
-                                "beaconkey": bkey,
-                                "model": model[:64],
-                            }
-                        )
+                        mibeacon_devices.append(_make_mibeacon_entry(mac, name, bkey, model))
             elif _is_mibeacon_device(r) and mac and len(mibeacon_devices) < _MAX_DEVICES_DETAIL:
                 bkey = _parse_hex_key(r.get("beaconkey") or r.get("bindkey"), _HEX24_OR_32_RE)
                 if not bkey:
@@ -647,15 +660,7 @@ class MiCloudQrManager:
                             bkey = _parse_hex_key(bk.get("beaconkey"), _HEX24_OR_32_RE)
                     except Exception:  # noqa: BLE001
                         bkey = ""
-                mibeacon_devices.append(
-                    {
-                        "did": f"ble_{mac.replace(':', '').lower()}",
-                        "mac": mac,
-                        "name": (name or f"MiBeacon {mac[-5:]}")[:64],
-                        "beaconkey": bkey,
-                        "model": model[:64],
-                    }
-                )
+                mibeacon_devices.append(_make_mibeacon_entry(mac, name, bkey, model))
 
         if not (net_key and app_key) and not mibeacon_devices:
             raise MiCloudError(

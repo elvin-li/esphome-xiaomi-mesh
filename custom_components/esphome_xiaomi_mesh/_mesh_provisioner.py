@@ -25,12 +25,14 @@ Note on factory Xiaomi Mesh 1.0/2.0 devices (`0xFE95` Secure Auth):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import logging
 import os
 import struct
+import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Awaitable, Callable
 
 try:
     from .mesh_crypto import (
@@ -47,6 +49,7 @@ try:
         encode_config_composition_data_get,
         encode_config_model_app_bind,
         k1,
+        pack_two_key_indexes,
         s1,
         sar_encode,
     )
@@ -65,6 +68,7 @@ except ImportError:  # pragma: no cover - HACS bundled copy uses `_mesh_crypto`
         encode_config_composition_data_get,
         encode_config_model_app_bind,
         k1,
+        pack_two_key_indexes,
         s1,
         sar_encode,
     )
@@ -96,11 +100,15 @@ PROV_ERROR_NAMES = {
 }
 
 
+_ST_CAPS = struct.Struct(">BHBBBHBH")
+_ST_PROV_DATA = struct.Struct(">HBIH")
+
+
 class ProvisioningError(Exception):
     """Raised when PB-GATT provisioning or Foundation Configuration fails."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ProvisioningCapabilities:
     num_elements: int
     algorithms: int
@@ -113,7 +121,7 @@ class ProvisioningCapabilities:
     raw_params: bytes
 
 
-@dataclass
+@dataclass(slots=True)
 class ProvisioningResult:
     pri_address: int
     ele_num: int
@@ -166,7 +174,7 @@ def parse_capabilities(params: bytes) -> ProvisioningCapabilities:
     if len(params) != 11:
         raise ProvisioningError(f"invalid Provisioning Capabilities length: {len(params)}")
     # 1 + 2 + 1 + 1 + 1 + 2 + 1 + 2 = 11 bytes (SIG Mesh Profile v1.0.1 Section 5.4.1.2)
-    num_ele, algos, pk_type, soob, out_sz, out_act, in_sz, in_act = struct.unpack(">BHBBBHBH", params)
+    num_ele, algos, pk_type, soob, out_sz, out_act, in_sz, in_act = _ST_CAPS.unpack(params)
     if num_ele == 0:
         raise ProvisioningError("device reported prohibited num_elements=0 in Provisioning Capabilities")
     return ProvisioningCapabilities(
@@ -234,7 +242,7 @@ def encrypt_provisioning_data(
         raise ProvisioningError("net_key must be 16 bytes")
     if not (1 <= pri_address <= 0x7FFF):
         raise ProvisioningError(f"invalid unicast address: 0x{pri_address:04X}")
-    plain = net_key + struct.pack(">HBIH", net_key_index & 0x0FFF, flags & 0xFF, iv_index & 0xFFFFFFFF, pri_address & 0x7FFF)
+    plain = net_key + _ST_PROV_DATA.pack(net_key_index & 0x0FFF, flags & 0xFF, iv_index & 0xFFFFFFFF, pri_address & 0x7FFF)
     return _aes_ccm_encrypt_8(session_key, session_nonce, plain)
 
 
@@ -244,7 +252,7 @@ def decrypt_provisioning_data(session_key: bytes, session_nonce: bytes, enc_data
     if len(plain) != 25:
         raise ProvisioningError(f"unexpected decrypted provisioning data length: {len(plain)}")
     net_key = plain[:16]
-    net_key_index, flags, iv_index, pri_address = struct.unpack(">HBIH", plain[16:25])
+    net_key_index, flags, iv_index, pri_address = _ST_PROV_DATA.unpack(plain[16:25])
     return {
         "net_key": net_key,
         "net_key_index": net_key_index,
@@ -426,10 +434,6 @@ async def configure_provisioned_node(
     app_key_idx: int = 0,
 ) -> dict:
     """Run Foundation Configuration Client (`Composition -> AppKey Add -> Model App Bind`)."""
-    import time
-
-    from .mesh_crypto import pack_two_key_indexes
-
     mesh.set_device_key(pri_address, dev_key)
     steps: list[str] = []
     inferred_category = category
@@ -449,10 +453,8 @@ async def configure_provisioned_node(
         ok = await send_pdus(pdus)
         if not ok:
             wait_task.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await wait_task
-            except (asyncio.CancelledError, Exception):
-                pass
             return None
         evt = await wait_task
         while evt is not None and match_fn is not None and not match_fn(evt):
@@ -481,11 +483,15 @@ async def configure_provisioned_node(
         if elems:
             ele_num = len(elems)
         for off, el in enumerate(elems):
-            for sm in el.get("sig_models", []):
-                if sm in BINDABLE_SIG_SERVER_MODELS:
-                    bind_targets.append((off, int(sm), None))
-            for vcid, vmid in el.get("vendor_models", []):
-                bind_targets.append((off, int(vmid), int(vcid)))
+            bind_targets.extend(
+                (off, int(sm), None)
+                for sm in el.get("sig_models", [])
+                if sm in BINDABLE_SIG_SERVER_MODELS
+            )
+            bind_targets.extend(
+                (off, int(vmid), int(vcid))
+                for vcid, vmid in el.get("vendor_models", [])
+            )
         if not bind_targets:
             bind_targets = fallback_models_for_category(inferred_category, ele_num)
         steps.append(f"Composition Data OK ({ele_num} element(s), inferred={inferred_category})")

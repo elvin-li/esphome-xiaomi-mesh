@@ -15,12 +15,13 @@ Coordinates 1..N ESPHome `bluetooth_proxy` nodes (`:6053`) simultaneously:
 from __future__ import annotations
 
 import asyncio
+import collections
 import logging
 import socket
 import struct
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable
 
 try:
     from .esphome_api import EspHomeApiError, EspHomeProxyClient
@@ -44,7 +45,7 @@ try:
         frame_prov_pdu,
         make_prov_sar_assembler,
     )
-    from .mibeacon import ParsedBleAdv, mac_int_to_str, mac_str_to_int, parse_mibeacon
+    from .mibeacon import ParsedBleAdv, mac_str_to_int, parse_mibeacon
 except ImportError:
     from ._esphome_api import EspHomeApiError, EspHomeProxyClient
     from ._mesh_crypto import (
@@ -67,12 +68,12 @@ except ImportError:
         frame_prov_pdu,
         make_prov_sar_assembler,
     )
-    from ._mibeacon import ParsedBleAdv, mac_int_to_str, mac_str_to_int, parse_mibeacon
+    from ._mibeacon import ParsedBleAdv, mac_str_to_int, parse_mibeacon
 
 _LOGGER = logging.getLogger(__name__)
 
 
-@dataclass
+@dataclass(slots=True)
 class ProxyConfig:
     host: str
     port: int = 6053
@@ -85,7 +86,7 @@ class ProxyConfig:
         return f"{self.host}:{self.port}"
 
 
-@dataclass
+@dataclass(slots=True)
 class ProxyCandidate:
     proxy_key: str
     ble_mac: str
@@ -95,7 +96,7 @@ class ProxyCandidate:
     matched_addr: int | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class ActiveGattSession:
     proxy_key: str
     ble_mac: str
@@ -107,7 +108,7 @@ class ActiveGattSession:
     sar: ProxySarAssembler = field(default_factory=ProxySarAssembler)
 
 
-@dataclass
+@dataclass(slots=True)
 class DiscoveredEspHome:
     name: str
     host: str
@@ -177,7 +178,7 @@ def discover_esphome_mdns(timeout: float = 2.0) -> list[DiscoveredEspHome]:
         while time.monotonic() < deadline:
             try:
                 pkt, _addr = sock.recvfrom(4096)
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 break
@@ -284,13 +285,13 @@ class EspHomeProxyPool:
         self._manager_task: asyncio.Task | None = None
         self._tx_lock = asyncio.Lock()
 
-        # Live nearby BLE / Mesh discovery & diagnostics (bounded to 128 entries each)
-        self._nearby_proxies: dict[str, dict] = {}
-        self._nearby_unprov_sig: dict[str, dict] = {}
-        self._nearby_unprov_xiaomi: dict[str, dict] = {}
-        self._nearby_mibeacon: dict[str, dict] = {}
+        # Live nearby BLE / Mesh discovery & diagnostics (O(1) LRU, bounded to 128 entries each)
+        self._nearby_proxies: collections.OrderedDict[str, dict] = collections.OrderedDict()
+        self._nearby_unprov_sig: collections.OrderedDict[str, dict] = collections.OrderedDict()
+        self._nearby_unprov_xiaomi: collections.OrderedDict[str, dict] = collections.OrderedDict()
+        self._nearby_mibeacon: collections.OrderedDict[str, dict] = collections.OrderedDict()
         # Track highest-TTL direct 0x2A originator MAC per Mesh src address: src -> (ttl, mac, last_seen)
-        self._src_best_ttl: dict[int, tuple[int, str, float]] = {}
+        self._src_best_ttl: collections.OrderedDict[int, tuple[int, str, float]] = collections.OrderedDict()
 
         # Stats & diagnostics
         self.adv_total: int = 0
@@ -412,11 +413,21 @@ class EspHomeProxyPool:
             self._session = None
 
     @staticmethod
-    def _cap_dict(store: dict[str, dict], limit: int = 128) -> None:
-        if len(store) > limit:
-            oldest = sorted(store.items(), key=lambda kv: float(kv[1].get("last_seen", 0.0)))
-            for k, _ in oldest[: len(store) - limit]:
-                store.pop(k, None)
+    def _put_lru(store: collections.OrderedDict, key: object, value: object, limit: int = 128) -> None:
+        store[key] = value
+        store.move_to_end(key)
+        while len(store) > limit:
+            store.popitem(last=False)
+
+    def _prefer_stronger_proxy(
+        self, prev: dict | None, proxy_key: str, rssi: int, now: float
+    ) -> tuple[str, int]:
+        if prev is not None and (now - float(prev.get("last_seen", 0.0)) < 15.0) and int(prev.get("rssi", -127)) > rssi:
+            prev_pk = str(prev.get("proxy") or "")
+            prev_cl = self._clients.get(prev_pk) if prev_pk else None
+            if prev_cl is not None and prev_cl.connected:
+                return prev_pk, int(prev.get("rssi", rssi))
+        return proxy_key, rssi
 
     def recheck_nearby_network_matches(self) -> None:
         """Re-evaluate nearby `0x1828` nodes after NetKey/AppKey changes."""
@@ -517,14 +528,7 @@ class EspHomeProxyPool:
                     if isinstance(src, int):
                         prev_t = self._src_best_ttl.get(src)
                         if prev_t is None or (now - prev_t[2] > 600.0) or ttl >= prev_t[0]:
-                            self._src_best_ttl[src] = (ttl, adv.mac, now)
-                            if len(self._src_best_ttl) > 512:
-                                cutoff_ttl = now - 600.0
-                                for sk in [k for k, v in self._src_best_ttl.items() if v[2] < cutoff_ttl]:
-                                    self._src_best_ttl.pop(sk, None)
-                                if len(self._src_best_ttl) > 512:
-                                    oldest_sk = min(self._src_best_ttl.items(), key=lambda kv: kv[1][2])[0]
-                                    self._src_best_ttl.pop(oldest_sk, None)
+                            self._put_lru(self._src_best_ttl, src, (ttl, adv.mac, now), limit=512)
                             evt["adv_mac"] = adv.mac
                             evt["adv_rssi"] = adv.rssi
                     self._emit_mesh_event(evt, proxy_key)
@@ -541,32 +545,28 @@ class EspHomeProxyPool:
                     entry[0].mac = adv.mac
                     self.mesh.devices_by_mac[adv.mac] = entry[0]
             prev = self._nearby_proxies.get(adv.mac)
-            keep_proxy = proxy_key
-            keep_rssi = adv.rssi
-            if prev is not None and (now - float(prev.get("last_seen", 0.0)) < 15.0) and int(prev.get("rssi", -127)) > adv.rssi:
-                prev_pk = str(prev.get("proxy") or "")
-                prev_cl = self._clients.get(prev_pk) if prev_pk else None
-                if prev_cl is not None and prev_cl.connected:
-                    keep_proxy = prev_pk
-                    keep_rssi = int(prev.get("rssi", adv.rssi))
+            keep_proxy, keep_rssi = self._prefer_stronger_proxy(prev, proxy_key, adv.rssi, now)
             prev_raw = prev.get("_raw_svc") if prev else None
             eff_raw = raw_svc or (prev_raw if isinstance(prev_raw, bytes) else b"")
             if not raw_svc and prev is not None:
                 matched = bool(prev.get("matches_network"))
                 matched_addr = prev.get("matched_addr")
-            self._nearby_proxies[adv.mac] = {
-                "mac": adv.mac,
-                "proxy": keep_proxy,
-                "rssi": keep_rssi,
-                "address_type": adv.address_type,
-                "id_type": adv.mesh_proxy_id_type if adv.mesh_proxy_id_type is not None else (prev.get("id_type") if prev else None),
-                "network_id": adv.mesh_proxy_network_id or (str(prev.get("network_id") or "") if prev else ""),
-                "matches_network": bool(matched),
-                "matched_addr": matched_addr,
-                "last_seen": now,
-                "_raw_svc": eff_raw,
-            }
-            self._cap_dict(self._nearby_proxies)
+            self._put_lru(
+                self._nearby_proxies,
+                adv.mac,
+                {
+                    "mac": adv.mac,
+                    "proxy": keep_proxy,
+                    "rssi": keep_rssi,
+                    "address_type": adv.address_type,
+                    "id_type": adv.mesh_proxy_id_type if adv.mesh_proxy_id_type is not None else (prev.get("id_type") if prev else None),
+                    "network_id": adv.mesh_proxy_network_id or (str(prev.get("network_id") or "") if prev else ""),
+                    "matches_network": bool(matched),
+                    "matched_addr": matched_addr,
+                    "last_seen": now,
+                    "_raw_svc": eff_raw,
+                },
+            )
             if matched:
                 self._candidates[(proxy_key, adv.mac)] = ProxyCandidate(
                     proxy_key=proxy_key,
@@ -584,24 +584,20 @@ class EspHomeProxyPool:
         # 4. 0x1827 PB-GATT / 0x2A Unprovisioned Standard SIG Mesh device
         if adv.is_sig_unprovisioned:
             prev_u = self._nearby_unprov_sig.get(adv.mac)
-            keep_proxy = proxy_key
-            keep_rssi = adv.rssi
-            if prev_u is not None and (now - float(prev_u.get("last_seen", 0.0)) < 15.0) and int(prev_u.get("rssi", -127)) > adv.rssi:
-                prev_pk = str(prev_u.get("proxy") or "")
-                prev_cl = self._clients.get(prev_pk) if prev_pk else None
-                if prev_cl is not None and prev_cl.connected:
-                    keep_proxy = prev_pk
-                    keep_rssi = int(prev_u.get("rssi", adv.rssi))
-            self._nearby_unprov_sig[adv.mac] = {
-                "mac": adv.mac,
-                "proxy": keep_proxy,
-                "rssi": keep_rssi,
-                "address_type": adv.address_type,
-                "uuid": adv.mesh_prov_uuid or (str(prev_u.get("uuid") or "") if prev_u else ""),
-                "local_name": adv.local_name or (str(prev_u.get("local_name") or "") if prev_u else ""),
-                "last_seen": now,
-            }
-            self._cap_dict(self._nearby_unprov_sig)
+            keep_proxy, keep_rssi = self._prefer_stronger_proxy(prev_u, proxy_key, adv.rssi, now)
+            self._put_lru(
+                self._nearby_unprov_sig,
+                adv.mac,
+                {
+                    "mac": adv.mac,
+                    "proxy": keep_proxy,
+                    "rssi": keep_rssi,
+                    "address_type": adv.address_type,
+                    "uuid": adv.mesh_prov_uuid or (str(prev_u.get("uuid") or "") if prev_u else ""),
+                    "local_name": adv.local_name or (str(prev_u.get("local_name") or "") if prev_u else ""),
+                    "last_seen": now,
+                },
+            )
 
         # 5. 0xFE95 Xiaomi MiBeacon / Unprovisioned Xiaomi Mesh advertisement
         if adv.mibeacon_raw is not None:
@@ -609,30 +605,36 @@ class EspHomeProxyPool:
             frame = parse_mibeacon(adv.mibeacon_raw, rssi=adv.rssi, fallback_mac=adv.mac)
             if frame is not None:
                 if frame.is_mesh and frame.is_unprov:
-                    self._nearby_unprov_xiaomi[frame.mac] = {
-                        "mac": frame.mac,
-                        "proxy": proxy_key,
-                        "rssi": adv.rssi,
-                        "pdid": frame.pdid,
-                        "mesh_ver": frame.mesh_ver,
-                        "pb_type": frame.pb_type,
-                        "local_name": adv.local_name,
-                        "last_seen": now,
-                    }
-                    self._cap_dict(self._nearby_unprov_xiaomi)
+                    self._put_lru(
+                        self._nearby_unprov_xiaomi,
+                        frame.mac,
+                        {
+                            "mac": frame.mac,
+                            "proxy": proxy_key,
+                            "rssi": adv.rssi,
+                            "pdid": frame.pdid,
+                            "mesh_ver": frame.mesh_ver,
+                            "pb_type": frame.pb_type,
+                            "local_name": adv.local_name,
+                            "last_seen": now,
+                        },
+                    )
                 else:
-                    self._nearby_mibeacon[frame.mac] = {
-                        "mac": frame.mac,
-                        "proxy": proxy_key,
-                        "rssi": adv.rssi,
-                        "pdid": frame.pdid,
-                        "version": frame.version,
-                        "encrypted": frame.is_encrypted,
-                        "has_object": frame.has_object,
-                        "local_name": adv.local_name,
-                        "last_seen": now,
-                    }
-                    self._cap_dict(self._nearby_mibeacon)
+                    self._put_lru(
+                        self._nearby_mibeacon,
+                        frame.mac,
+                        {
+                            "mac": frame.mac,
+                            "proxy": proxy_key,
+                            "rssi": adv.rssi,
+                            "pdid": frame.pdid,
+                            "version": frame.version,
+                            "encrypted": frame.is_encrypted,
+                            "has_object": frame.has_object,
+                            "local_name": adv.local_name,
+                            "last_seen": now,
+                        },
+                    )
             if self._on_mibeacon_adv is not None:
                 try:
                     self._on_mibeacon_adv(proxy_key, adv)
@@ -708,7 +710,7 @@ class EspHomeProxyPool:
         self._event_waiters.append(waiter)
         try:
             return await asyncio.wait_for(fut, timeout=timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return None
         finally:
             if waiter in self._event_waiters:
@@ -898,7 +900,7 @@ class EspHomeProxyPool:
                     async def _recv_pdu(tmo: float) -> bytes:
                         try:
                             data = await asyncio.wait_for(q.get(), timeout=tmo)
-                        except asyncio.TimeoutError as exc:
+                        except TimeoutError as exc:
                             raise ProvisioningError(f"等待设备 PB-GATT 响应超时 ({tmo:.0f}s)") from exc
                         if not data:
                             raise ProvisioningError("配网过程中蓝牙连接意外断开")
@@ -1002,7 +1004,7 @@ class EspHomeProxyPool:
                     except BaseException:  # noqa: BLE001
                         pass
                 raise
-            except (EspHomeApiError, asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
+            except (TimeoutError, EspHomeApiError, Exception) as exc:  # noqa: BLE001
                 self.last_gatt_error = f"{cand.proxy_key} -> {cand.ble_mac}: {exc}"
                 _LOGGER.warning("GATT Proxy connect failed (%s -> %s): %s", cand.proxy_key, cand.ble_mac, exc)
                 self._session = None

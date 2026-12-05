@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import hashlib
 import logging
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 try:
     from homeassistant.components import bluetooth
@@ -33,6 +35,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.storage import Store
 
+from ._entity_base import strip_device_identifiers_from_config, update_config_entry_data
 from ._esphome_pool import (
     ActiveGattSession,
     EspHomeProxyPool,
@@ -93,6 +96,13 @@ _UUID_FE95 = "0000fe95-0000-1000-8000-00805f9b34fb"
 
 def runtime_store_key(entry_id: str) -> str:
     return f"{DOMAIN}_{entry_id}_runtime"
+
+
+def _put_lru(od: collections.OrderedDict[Any, Any], key: Any, val: Any, limit: int) -> None:
+    od[key] = val
+    od.move_to_end(key)
+    while len(od) > limit:
+        od.popitem(last=False)
 
 
 def _normalize_svc_data(raw_map: dict[Any, Any] | None) -> dict[str, bytes]:
@@ -219,9 +229,13 @@ class XiaomiMeshCoordinator:
         # Candidate 0x1828 proxy nodes from HA Bluetooth: mac -> (ble_device, rssi, last_seen)
         self._proxy_candidates: dict[str, tuple[object, int, float]] = {}
         self._proxy_connectable: dict[str, bool] = {}
-        self._nearby_proxies: dict[str, tuple[bytes, int, float, object, bool]] = {}
+        self._nearby_proxies: collections.OrderedDict[str, tuple[bytes, int, float, object, bool]] = (
+            collections.OrderedDict()
+        )
         self._cand_backoff: dict[str, tuple[int, float]] = {}  # mac -> (fails, retry_after)
-        self._src_best_ttl: dict[int, tuple[int, str, float]] = {}  # src -> (ttl, mac, last_seen)
+        self._src_best_ttl: collections.OrderedDict[int, tuple[int, str, float]] = (
+            collections.OrderedDict()
+        )  # src -> (ttl, mac, last_seen)
         self.active_proxy_mac: str = ""
         self.active_proxy_source: str = ""
 
@@ -232,9 +246,9 @@ class XiaomiMeshCoordinator:
 
         # Live nearby discovery & diagnostics (for sensor attributes + OptionsFlow UI)
         self.nearby_mismatched_network_ids: set[str] = set()
-        self.nearby_unprov_sig: dict[str, dict] = {}
-        self.nearby_unprov_xiaomi: dict[str, dict] = {}
-        self.nearby_mibeacon: dict[str, dict] = {}
+        self.nearby_unprov_sig: collections.OrderedDict[str, dict] = collections.OrderedDict()
+        self.nearby_unprov_xiaomi: collections.OrderedDict[str, dict] = collections.OrderedDict()
+        self.nearby_mibeacon: collections.OrderedDict[str, dict] = collections.OrderedDict()
 
         # MiBeacon state: mac -> {key: value}
         self._mibeacon_keys: dict[str, dict] = {}
@@ -265,7 +279,7 @@ class XiaomiMeshCoordinator:
         return self._mibeacon_keys
 
     def _merged_entry_config(self) -> dict[str, Any]:
-        # Strip any legacy CONF_SEQ from entry.options so it can never freeze SEQ
+        # Omit CONF_SEQ from entry.options so runtime SEQ is governed by HA Store
         opts = {k: v for k, v in self.entry.options.items() if k != CONF_SEQ}
         return {**self.entry.data, **opts}
 
@@ -565,15 +579,6 @@ class XiaomiMeshCoordinator:
     # Defensive Home Assistant Bluetooth helpers
     # ------------------------------------------------------------------
 
-    def _bt_available(self) -> bool:
-        if bluetooth is None:
-            return False
-        comps = getattr(self.hass.config, "components", None) if hasattr(self.hass, "config") else None
-        if comps is not None and "bluetooth" not in comps:
-            # Allow lightweight test stubs where hass.config does not exist
-            return hasattr(bluetooth, "async_register_callback") and "homeassistant" not in str(type(self.hass))
-        return True
-
     def _bt_scanner_count(self) -> int:
         if bluetooth is None or not hasattr(bluetooth, "async_scanner_count"):
             return 0
@@ -831,10 +836,7 @@ class XiaomiMeshCoordinator:
             if not is_connectable and prev_proxy is not None and prev_proxy[4]:
                 keep_dev = prev_proxy[3]
                 keep_conn = True
-            self._nearby_proxies[mac] = (proxy_bytes, rssi, now, keep_dev, keep_conn)
-            if len(self._nearby_proxies) > 128:
-                oldest_np = min(self._nearby_proxies.items(), key=lambda kv: kv[1][2])[0]
-                self._nearby_proxies.pop(oldest_np, None)
+            _put_lru(self._nearby_proxies, mac, (proxy_bytes, rssi, now, keep_dev, keep_conn), 128)
 
             if self.mesh.keys_ready:
                 matched, matched_addr = self.mesh.match_proxy_adv(proxy_bytes)
@@ -868,17 +870,19 @@ class XiaomiMeshCoordinator:
         if prov_bytes or _UUID_1827 in svc_uuids or "1827" in svc_uuids:
             should_watch = True
             uuid_hex = prov_bytes[:16].hex() if len(prov_bytes) >= 16 else ""
-            self.nearby_unprov_sig[mac] = {
-                "mac": mac,
-                "name": str(getattr(service_info, "name", "") or "").strip(),
-                "rssi": rssi,
-                "uuid": uuid_hex,
-                "device": ble_dev_obj,
-                "last_seen": now,
-            }
-            if len(self.nearby_unprov_sig) > 64:
-                oldest = min(self.nearby_unprov_sig.items(), key=lambda kv: kv[1]["last_seen"])[0]
-                self.nearby_unprov_sig.pop(oldest, None)
+            _put_lru(
+                self.nearby_unprov_sig,
+                mac,
+                {
+                    "mac": mac,
+                    "name": str(getattr(service_info, "name", "") or "").strip(),
+                    "rssi": rssi,
+                    "uuid": uuid_hex,
+                    "device": ble_dev_obj,
+                    "last_seen": now,
+                },
+                64,
+            )
 
         # 3. Check 0xFE95 Xiaomi MiBeacon Service Data
         mb_bytes = _get_svc_bytes(svc_data, _UUID_FE95, "fe95")
@@ -914,12 +918,7 @@ class XiaomiMeshCoordinator:
                             if isinstance(src, int):
                                 prev_t = self._src_best_ttl.get(src)
                                 if prev_t is None or (now - prev_t[2] > 600.0) or ttl >= prev_t[0]:
-                                    self._src_best_ttl[src] = (ttl, mac, now)
-                                    if len(self._src_best_ttl) > 512:
-                                        oldest_sk = min(
-                                            self._src_best_ttl.items(), key=lambda kv: kv[1][2]
-                                        )[0]
-                                        self._src_best_ttl.pop(oldest_sk, None)
+                                    _put_lru(self._src_best_ttl, src, (ttl, mac, now), 512)
                                     evt["adv_mac"] = mac
                             if self._apply_resolved_event(evt, now):
                                 changed = True
@@ -1004,29 +1003,33 @@ class XiaomiMeshCoordinator:
             return
         if update_nearby:
             if frame.is_mesh and frame.is_unprov:
-                self.nearby_unprov_xiaomi[frame.mac] = {
-                    "mac": frame.mac,
-                    "pdid": frame.pdid,
-                    "rssi": rssi,
-                    "mesh_ver": frame.mesh_ver,
-                    "pb_type": frame.pb_type,
-                    "local_name": local_name,
-                    "last_seen": now,
-                }
-                if len(self.nearby_unprov_xiaomi) > 64:
-                    oldest = min(self.nearby_unprov_xiaomi.items(), key=lambda kv: kv[1]["last_seen"])[0]
-                    self.nearby_unprov_xiaomi.pop(oldest, None)
+                _put_lru(
+                    self.nearby_unprov_xiaomi,
+                    frame.mac,
+                    {
+                        "mac": frame.mac,
+                        "pdid": frame.pdid,
+                        "rssi": rssi,
+                        "mesh_ver": frame.mesh_ver,
+                        "pb_type": frame.pb_type,
+                        "local_name": local_name,
+                        "last_seen": now,
+                    },
+                    64,
+                )
             elif not frame.is_mesh:
-                self.nearby_mibeacon[frame.mac] = {
-                    "mac": frame.mac,
-                    "pdid": frame.pdid,
-                    "rssi": rssi,
-                    "encrypted": frame.is_encrypted,
-                    "last_seen": now,
-                }
-                if len(self.nearby_mibeacon) > 64:
-                    oldest = min(self.nearby_mibeacon.items(), key=lambda kv: kv[1]["last_seen"])[0]
-                    self.nearby_mibeacon.pop(oldest, None)
+                _put_lru(
+                    self.nearby_mibeacon,
+                    frame.mac,
+                    {
+                        "mac": frame.mac,
+                        "pdid": frame.pdid,
+                        "rssi": rssi,
+                        "encrypted": frame.is_encrypted,
+                        "last_seen": now,
+                    },
+                    64,
+                )
         if not frame.has_object:
             return
         meta = self._mibeacon_keys.get(frame.mac)
@@ -1044,18 +1047,12 @@ class XiaomiMeshCoordinator:
         plaintext, full_cnt = dec
         if self._mibeacon_last_cnt.get(frame.mac) == full_cnt:
             return
-        self._mibeacon_last_cnt[frame.mac] = full_cnt
-        self._mibeacon_last_cnt.move_to_end(frame.mac)
-        while len(self._mibeacon_last_cnt) > 512:
-            self._mibeacon_last_cnt.popitem(last=False)
+        _put_lru(self._mibeacon_last_cnt, frame.mac, full_cnt, 512)
 
         bucket = self.mibeacon_states.get(frame.mac)
         if bucket is None:
             bucket = {}
-            self.mibeacon_states[frame.mac] = bucket
-        self.mibeacon_states.move_to_end(frame.mac)
-        while len(self.mibeacon_states) > 512:
-            self.mibeacon_states.popitem(last=False)
+        _put_lru(self.mibeacon_states, frame.mac, bucket, 512)
 
         changed = False
         for obj in parse_mibeacon_objects(plaintext):
@@ -1350,7 +1347,7 @@ class XiaomiMeshCoordinator:
         self._event_waiters.append(waiter)
         try:
             return await asyncio.wait_for(fut, timeout=timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return None
         finally:
             if waiter in self._event_waiters:
@@ -1566,42 +1563,12 @@ class XiaomiMeshCoordinator:
             self.mibeacon_states.pop(mac, None)
             self._mibeacon_last_cnt.pop(mac, None)
 
-        def _filter_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
-            out = dict(cfg)
-            if mesh_dids and isinstance(out.get(CONF_DEVICES), list):
-                out[CONF_DEVICES] = [
-                    d
-                    for d in out[CONF_DEVICES]
-                    if not (isinstance(d, dict) and str(d.get("did") or "") in mesh_dids)
-                ]
-            if mibeacon_ids and isinstance(out.get(CONF_MIBEACON_DEVICES), list):
-                out[CONF_MIBEACON_DEVICES] = [
-                    d
-                    for d in out[CONF_MIBEACON_DEVICES]
-                    if not (
-                        isinstance(d, dict)
-                        and (
-                            str(d.get("did") or "").lower() in mibeacon_ids
-                            or f"ble_{str(d.get('mac') or '').replace(':', '').lower()}"
-                            in mibeacon_ids
-                        )
-                    )
-                ]
-            return out
-
-        new_data = _filter_cfg(dict(self.entry.data))
-        new_options = _filter_cfg(dict(self.entry.options))
+        new_data = strip_device_identifiers_from_config(dict(self.entry.data), mesh_dids, mibeacon_ids)
+        new_options = strip_device_identifiers_from_config(dict(self.entry.options), mesh_dids, mibeacon_ids)
 
         self._suppress_reload = True
         try:
-            update_fn = getattr(self.hass.config_entries, "async_update_entry", None)
-            if update_fn is not None:
-                update_fn(self.entry, data=new_data, options=new_options)
-            else:
-                self.entry.data.clear()
-                self.entry.data.update(new_data)
-                self.entry.options.clear()
-                self.entry.options.update(new_options)
+            update_config_entry_data(self.hass, self.entry, new_data, new_options)
         finally:
             self._suppress_reload = False
 
@@ -1702,7 +1669,7 @@ class XiaomiMeshCoordinator:
                         async def _recv_pdu(tmo: float) -> bytes:
                             try:
                                 data = await asyncio.wait_for(q.get(), timeout=tmo)
-                            except asyncio.TimeoutError as exc:
+                            except TimeoutError as exc:
                                 raise ProvisioningError(f"PB-GATT timeout ({tmo:.0f}s)") from exc
                             if not data:
                                 raise ProvisioningError("PB-GATT disconnected during provisioning")
@@ -1717,10 +1684,8 @@ class XiaomiMeshCoordinator:
                         )
                         res = await prov.run(_write_pdu, _recv_pdu)
                     finally:
-                        try:
+                        with contextlib.suppress(Exception):
                             await client.disconnect()
-                        except Exception:  # noqa: BLE001
-                            pass
                 finally:
                     self._provisioning = False
 

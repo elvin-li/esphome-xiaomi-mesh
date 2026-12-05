@@ -11,15 +11,63 @@ ESPHome proxies or local BLE scanners) into structured AD elements:
 """
 from __future__ import annotations
 
+import functools
 import re
 import struct
 from dataclasses import dataclass, field
 
 _MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
 _BUTTON_NAMES = {0: "single", 1: "double", 2: "long", 3: "triple"}
+_ACTION_EID_MAP = {0x4E01: "single", 0x4E02: "double", 0x4E0C: "single", 0x4E0D: "double", 0x4E0E: "long"}
+
+_ST_U16_LE = struct.Struct("<H")
+_ST_I16_LE = struct.Struct("<h")
+_ST_U32_LE = struct.Struct("<I")
+_ST_F32_LE = struct.Struct("<f")
+_ST_TEMP_HUM = struct.Struct("<hH")
+_ST_MIBEACON_HDR = struct.Struct("<HHB")
+_ST_TLV_HDR = struct.Struct("<HB")
+
+_META_TEMP = {"device_class": "temperature", "unit_of_measurement": "°C", "state_class": "measurement"}
+_META_HUM = {"device_class": "humidity", "unit_of_measurement": "%", "state_class": "measurement"}
+_META_BAT = {"device_class": "battery", "unit_of_measurement": "%", "state_class": "measurement"}
+_META_LUX = {"device_class": "illuminance", "unit_of_measurement": "lx", "state_class": "measurement"}
+_META_DUR = {"device_class": "duration", "unit_of_measurement": "s", "state_class": "measurement"}
+_META_OCC = {"device_class": "occupancy"}
+_META_LIGHT = {"device_class": "light"}
+_META_DOOR = {"device_class": "door"}
+_META_MOISTURE = {"device_class": "moisture"}
+_META_SMOKE = {"device_class": "smoke"}
+_META_GAS = {"device_class": "gas"}
+_META_ACTION = {"icon": "mdi:gesture-tap-button"}
+
+_MB_CRYPTO_CACHE: tuple | None = None
+_MB_CRYPTO_CHECKED = False
 
 
-@dataclass(frozen=True)
+def _mb_crypto():
+    global _MB_CRYPTO_CACHE, _MB_CRYPTO_CHECKED
+    if not _MB_CRYPTO_CHECKED:
+        _MB_CRYPTO_CHECKED = True
+        try:
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+            from cryptography.hazmat.primitives.ciphers.aead import AESCCM
+
+            _MB_CRYPTO_CACHE = (AESCCM, Cipher, algorithms, modes)
+        except Exception:  # noqa: BLE001
+            _MB_CRYPTO_CACHE = None
+    return _MB_CRYPTO_CACHE
+
+
+@functools.lru_cache(maxsize=64)
+def _aesccm_v4(beaconkey: bytes):
+    mod = _mb_crypto()
+    if mod is None:
+        return None
+    return mod[0](beaconkey, tag_length=4)
+
+
+@dataclass(frozen=True, slots=True)
 class ParsedBleAdv:
     """Extracted Xiaomi & SIG Mesh fields from raw BLE advertising bytes."""
 
@@ -113,11 +161,11 @@ def parse_raw_ble_adv(
         pos += length
 
         if ad_type == 0x16 and len(ad_val) >= 2:
-            uuid16 = struct.unpack_from("<H", ad_val, 0)[0]
+            uuid16 = _ST_U16_LE.unpack_from(ad_val, 0)[0]
             svc16[uuid16] = ad_val[2:]
         elif ad_type in (0x02, 0x03) and len(ad_val) >= 2:
             for off in range(0, len(ad_val) - 1, 2):
-                u16 = struct.unpack_from("<H", ad_val, off)[0]
+                u16 = _ST_U16_LE.unpack_from(ad_val, off)[0]
                 if u16 not in uuids16:
                     uuids16.append(u16)
         elif ad_type == 0x2A:
@@ -132,7 +180,7 @@ def parse_raw_ble_adv(
             elif v0 == 0x01 and len(ad_val) >= 22 and ad_val[1] <= 0x03:
                 mesh_beacons.append(ad_val)
             elif len(ad_val) >= 14:
-                # Backwards-compat fallback for legacy non-standard 0x2B Mesh PDU transmitters
+                # Non-standard 0x2B Mesh PDU frames fall back to network PDU handling
                 mesh_pdus.append(ad_val)
         elif ad_type in (0x08, 0x09) and not local_name:
             local_name = ad_val.decode("utf-8", errors="replace").strip("\x00 ")
@@ -149,7 +197,7 @@ def parse_raw_ble_adv(
     )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MiBeaconFrame:
     """Parsed 0xFE95 MiBeacon service-data frame."""
 
@@ -172,7 +220,7 @@ class MiBeaconFrame:
     is_unprov: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MiBeaconObject:
     """One decoded MiBeacon TLV object `(eid, edata)`."""
 
@@ -184,7 +232,7 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
     """Parse raw Xiaomi `0xFE95` service data bytes into a `MiBeaconFrame`."""
     if not raw or len(raw) < 5 or len(raw) > 256:
         return None
-    fctrl, pdid, frame_cnt = struct.unpack_from("<HHB", raw, 0)
+    fctrl, pdid, frame_cnt = _ST_MIBEACON_HDR.unpack_from(raw, 0)
     version = (fctrl >> 12) & 0x0F
     is_encrypted = bool(fctrl & 0x0008)
     has_mac = bool(fctrl & 0x0010)
@@ -229,7 +277,7 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
     mesh_ver = 0
     is_unprov = False
     if version == 5 and is_mesh and (end - pos) >= 2:
-        mesh_info = struct.unpack_from("<H", raw, end - 2)[0]
+        mesh_info = _ST_U16_LE.unpack_from(raw, end - 2)[0]
         end -= 2
         pb_type = mesh_info & 0x0003
         mesh_ver = (mesh_info >> 4) & 0x000F
@@ -260,15 +308,6 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
     )
 
 
-def _get_aesccm():
-    try:
-        from cryptography.hazmat.primitives.ciphers.aead import AESCCM
-
-        return AESCCM
-    except Exception:  # noqa: BLE001
-        return None
-
-
 def decrypt_mibeacon(frame: MiBeaconFrame, beaconkey: bytes) -> tuple[bytes, int] | None:
     """Decrypt MiBeacon v2-v5 payload. Returns `(plaintext, full_frame_cnt)` or None."""
     payload = frame.payload
@@ -278,8 +317,8 @@ def decrypt_mibeacon(frame: MiBeaconFrame, beaconkey: bytes) -> tuple[bytes, int
         return payload, frame.frame_cnt
     if len(beaconkey) not in (12, 16):
         return None
-    aesccm = _get_aesccm()
-    if aesccm is None:
+    mod = _mb_crypto()
+    if mod is None:
         return None
 
     if frame.version >= 4:
@@ -289,33 +328,32 @@ def decrypt_mibeacon(frame: MiBeaconFrame, beaconkey: bytes) -> tuple[bytes, int
         ext_cnt = payload[-7:-4]
         mic = payload[-4:]
         full_cnt = frame.frame_cnt | (ext_cnt[0] << 8) | (ext_cnt[1] << 16) | (ext_cnt[2] << 24)
-        nonce = frame.mac_le + struct.pack("<HB", frame.pdid, frame.frame_cnt) + ext_cnt
+        nonce = frame.mac_le + _ST_TLV_HDR.pack(frame.pdid, frame.frame_cnt) + ext_cnt
         try:
-            plain = aesccm(beaconkey, tag_length=4).decrypt(nonce, ciphertext + mic, b"\x11")
+            plain = _aesccm_v4(beaconkey).decrypt(nonce, ciphertext + mic, b"\x11")
             return plain, full_cnt
         except Exception:  # noqa: BLE001
             return None
 
-    # Legacy v2/v3: 4-byte trailer = 3B ext_cnt + 1B truncated MIC, AES-128-CTR stream
+    # MiBeacon v2/v3: 4-byte trailer = 3B ext_cnt + 1B truncated MIC, AES-128-CTR stream
     if len(payload) < 7:
         return None
     key16 = beaconkey[:6] + b"\x8d\x3d\x3c\x97" + beaconkey[6:12] if len(beaconkey) == 12 else beaconkey
     try:
-        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-
+        _aesccm, cipher_cls, algorithms, modes = mod
         ct = payload[:-4]
         ext = payload[-4:-1]
-        nonce = struct.pack("<HHB", frame.frame_ctrl, frame.pdid, frame.frame_cnt) + ext + frame.mac_le[:-1]
+        nonce = _ST_MIBEACON_HDR.pack(frame.frame_ctrl, frame.pdid, frame.frame_cnt) + ext + frame.mac_le[:-1]
         full_cnt = frame.frame_cnt | (ext[0] << 8) | (ext[1] << 16) | (ext[2] << 24)
         # AES-CCM CTR counter block A_1: [flags=0x01][13-byte nonce][counter=0x0001]
         iv = b"\x01" + nonce + b"\x00\x01"
-        dec_ctx = Cipher(algorithms.AES(key16), modes.CTR(iv)).decryptor()
+        dec_ctx = cipher_cls(algorithms.AES(key16), modes.CTR(iv)).decryptor()
         plain = dec_ctx.update(ct) + dec_ctx.finalize()
-        # Sanity-check TLV structure cleanly consumes all decrypted bytes (rejects wrong keys!)
+        # Verify TLV structure cleanly consumes all decrypted bytes to reject wrong keys
         pos = 0
         objs_ok = 0
         while pos + 3 <= len(plain):
-            _eid, elen = struct.unpack_from("<HB", plain, pos)
+            _eid, elen = _ST_TLV_HDR.unpack_from(plain, pos)
             pos += 3 + elen
             objs_ok += 1
         if objs_ok == 0 or pos != len(plain):
@@ -331,7 +369,7 @@ def parse_mibeacon_objects(plaintext: bytes) -> list[MiBeaconObject]:
     pos = 0
     n = len(plaintext)
     while pos + 3 <= n:
-        eid, elen = struct.unpack_from("<HB", plaintext, pos)
+        eid, elen = _ST_TLV_HDR.unpack_from(plaintext, pos)
         pos += 3
         if pos + elen > n:
             break
@@ -345,85 +383,84 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
     out: list[tuple[str, object, str, dict]] = []
     n = len(edata)
     if eid == 0x1004 and n >= 2:
-        temp = round(struct.unpack_from("<h", edata, 0)[0] / 10.0, 1)
-        out.append(("temperature", temp, "sensor", {"device_class": "temperature", "unit_of_measurement": "°C", "state_class": "measurement"}))
+        temp = round(_ST_I16_LE.unpack_from(edata, 0)[0] / 10.0, 1)
+        out.append(("temperature", temp, "sensor", _META_TEMP))
     elif eid == 0x4C01 and n >= 4:
-        temp = round(struct.unpack_from("<f", edata, 0)[0], 1)
+        temp = round(_ST_F32_LE.unpack_from(edata, 0)[0], 1)
         if -60.0 <= temp <= 125.0:
-            out.append(("temperature", temp, "sensor", {"device_class": "temperature", "unit_of_measurement": "°C", "state_class": "measurement"}))
+            out.append(("temperature", temp, "sensor", _META_TEMP))
     elif eid == 0x1006 and n >= 2:
-        hum = round(struct.unpack_from("<H", edata, 0)[0] / 10.0, 1)
-        out.append(("humidity", hum, "sensor", {"device_class": "humidity", "unit_of_measurement": "%", "state_class": "measurement"}))
+        hum = round(_ST_U16_LE.unpack_from(edata, 0)[0] / 10.0, 1)
+        out.append(("humidity", hum, "sensor", _META_HUM))
     elif eid == 0x4C02 and n in (1, 4):
-        hum = float(edata[0]) if n == 1 else round(struct.unpack_from("<f", edata, 0)[0], 1)
+        hum = float(edata[0]) if n == 1 else round(_ST_F32_LE.unpack_from(edata, 0)[0], 1)
         if 0.0 <= hum <= 100.0:
-            out.append(("humidity", hum, "sensor", {"device_class": "humidity", "unit_of_measurement": "%", "state_class": "measurement"}))
+            out.append(("humidity", hum, "sensor", _META_HUM))
     elif eid == 0x100D and n >= 4:
-        temp, hum_raw = struct.unpack_from("<hH", edata, 0)
-        out.append(("temperature", round(temp / 10.0, 1), "sensor", {"device_class": "temperature", "unit_of_measurement": "°C", "state_class": "measurement"}))
-        out.append(("humidity", round(hum_raw / 10.0, 1), "sensor", {"device_class": "humidity", "unit_of_measurement": "%", "state_class": "measurement"}))
+        temp, hum_raw = _ST_TEMP_HUM.unpack_from(edata, 0)
+        out.append(("temperature", round(temp / 10.0, 1), "sensor", _META_TEMP))
+        out.append(("humidity", round(hum_raw / 10.0, 1), "sensor", _META_HUM))
     elif eid in (0x100A, 0x4803, 0x4C03) and n >= 1:
         bat = min(100, max(0, int(edata[0])))
-        out.append(("battery", bat, "sensor", {"device_class": "battery", "unit_of_measurement": "%", "state_class": "measurement"}))
+        out.append(("battery", bat, "sensor", _META_BAT))
     elif eid == 0x1007 and n >= 3:
         lux = int.from_bytes(edata[:3], "little")
-        out.append(("illuminance", lux, "sensor", {"device_class": "illuminance", "unit_of_measurement": "lx", "state_class": "measurement"}))
+        out.append(("illuminance", lux, "sensor", _META_LUX))
     elif eid == 0x1018 and n >= 1:
-        out.append(("light", "ON" if edata[0] != 0 else "OFF", "binary_sensor", {"device_class": "light"}))
+        out.append(("light", "ON" if edata[0] != 0 else "OFF", "binary_sensor", _META_LIGHT))
     elif eid == 0x4807 and n >= 4:
-        lux_f = round(struct.unpack_from("<f", edata, 0)[0], 1)
+        lux_f = round(_ST_F32_LE.unpack_from(edata, 0)[0], 1)
         if 0.0 <= lux_f <= 200000.0:
-            out.append(("illuminance", lux_f, "sensor", {"device_class": "illuminance", "unit_of_measurement": "lx", "state_class": "measurement"}))
+            out.append(("illuminance", lux_f, "sensor", _META_LUX))
     elif eid == 0x1019 and n >= 1:
         is_open = edata[0] != 1
-        out.append(("opening", "ON" if is_open else "OFF", "binary_sensor", {"device_class": "door"}))
+        out.append(("opening", "ON" if is_open else "OFF", "binary_sensor", _META_DOOR))
     elif eid == 0x4A08 and n >= 1:
         if n >= 4:
-            # Xiaomi Motion 2S / Human Presence: 4-byte float lux implies motion/presence detected!
-            lux_f = round(struct.unpack_from("<f", edata, 0)[0], 1)
-            out.append(("occupancy", "ON", "binary_sensor", {"device_class": "occupancy"}))
+            # Xiaomi Motion 2S / Human Presence: 4-byte float lux implies motion/presence detected
+            lux_f = round(_ST_F32_LE.unpack_from(edata, 0)[0], 1)
+            out.append(("occupancy", "ON", "binary_sensor", _META_OCC))
             if 0.0 <= lux_f <= 200000.0:
-                out.append(("illuminance", lux_f, "sensor", {"device_class": "illuminance", "unit_of_measurement": "lx", "state_class": "measurement"}))
+                out.append(("illuminance", lux_f, "sensor", _META_LUX))
         else:
-            out.append(("occupancy", "ON" if edata[0] != 0 else "OFF", "binary_sensor", {"device_class": "occupancy"}))
+            out.append(("occupancy", "ON" if edata[0] != 0 else "OFF", "binary_sensor", _META_OCC))
     elif eid == 0x000F and n >= 3:
-        # Motion detected with 24-bit LE lux (lux=0 or multiple of 256 has edata[0]==0 -> MUST still report ON!)
+        # Motion detected with 24-bit LE lux (edata[0] == 0 can occur at lux=0 or multiples of 256)
         lux = int.from_bytes(edata[:3], "little")
-        out.append(("occupancy", "ON", "binary_sensor", {"device_class": "occupancy"}))
-        out.append(("illuminance", lux, "sensor", {"device_class": "illuminance", "unit_of_measurement": "lx", "state_class": "measurement"}))
+        out.append(("occupancy", "ON", "binary_sensor", _META_OCC))
+        out.append(("illuminance", lux, "sensor", _META_LUX))
     elif eid in (0x100F, 0x4A01) and n >= 1:
         occ = edata[0] != 0
-        out.append(("occupancy", "ON" if occ else "OFF", "binary_sensor", {"device_class": "occupancy"}))
+        out.append(("occupancy", "ON" if occ else "OFF", "binary_sensor", _META_OCC))
         if eid == 0x100F and n >= 4:
             lux = int.from_bytes(edata[1:4], "little")
-            out.append(("illuminance", lux, "sensor", {"device_class": "illuminance", "unit_of_measurement": "lx", "state_class": "measurement"}))
+            out.append(("illuminance", lux, "sensor", _META_LUX))
     elif eid == 0x4818 and n >= 2:
-        idle_s = struct.unpack_from("<I", edata, 0)[0] if n >= 4 else struct.unpack_from("<H", edata, 0)[0]
-        out.append(("no_motion_seconds", idle_s, "sensor", {"device_class": "duration", "unit_of_measurement": "s", "state_class": "measurement"}))
-        out.append(("occupancy", "ON" if idle_s == 0 else "OFF", "binary_sensor", {"device_class": "occupancy"}))
+        idle_s = _ST_U32_LE.unpack_from(edata, 0)[0] if n >= 4 else _ST_U16_LE.unpack_from(edata, 0)[0]
+        out.append(("no_motion_seconds", idle_s, "sensor", _META_DUR))
+        out.append(("occupancy", "ON" if idle_s == 0 else "OFF", "binary_sensor", _META_OCC))
     elif eid == 0x1017 and n >= 4:
-        idle_s = struct.unpack_from("<I", edata, 0)[0]
-        out.append(("no_motion_seconds", idle_s, "sensor", {"device_class": "duration", "unit_of_measurement": "s", "state_class": "measurement"}))
+        idle_s = _ST_U32_LE.unpack_from(edata, 0)[0]
+        out.append(("no_motion_seconds", idle_s, "sensor", _META_DUR))
         if idle_s > 0:
-            out.append(("occupancy", "OFF", "binary_sensor", {"device_class": "occupancy"}))
+            out.append(("occupancy", "OFF", "binary_sensor", _META_OCC))
     elif eid == 0x4E16:
         occ = True if n == 0 else (edata[0] != 0)
-        out.append(("occupancy", "ON" if occ else "OFF", "binary_sensor", {"device_class": "occupancy"}))
+        out.append(("occupancy", "ON" if occ else "OFF", "binary_sensor", _META_OCC))
     elif eid == 0x4E17:
-        out.append(("occupancy", "OFF", "binary_sensor", {"device_class": "occupancy"}))
+        out.append(("occupancy", "OFF", "binary_sensor", _META_OCC))
     elif eid in (0x1014, 0x4A12) and n >= 1:
-        out.append(("moisture", "ON" if edata[0] != 0 else "OFF", "binary_sensor", {"device_class": "moisture"}))
+        out.append(("moisture", "ON" if edata[0] != 0 else "OFF", "binary_sensor", _META_MOISTURE))
     elif eid == 0x1015 and n >= 1:
-        out.append(("smoke", "ON" if edata[0] != 0 else "OFF", "binary_sensor", {"device_class": "smoke"}))
+        out.append(("smoke", "ON" if edata[0] != 0 else "OFF", "binary_sensor", _META_SMOKE))
     elif eid == 0x1016 and n >= 1:
-        out.append(("gas", "ON" if edata[0] != 0 else "OFF", "binary_sensor", {"device_class": "gas"}))
+        out.append(("gas", "ON" if edata[0] != 0 else "OFF", "binary_sensor", _META_GAS))
     elif eid == 0x1001 and n >= 3:
         btn_idx = edata[0]
         btn_type = _BUTTON_NAMES.get(edata[2], f"type_{edata[2]}")
         act = f"button_{btn_idx}_{btn_type}" if btn_idx > 0 else btn_type
-        out.append(("action", act, "sensor", {"icon": "mdi:gesture-tap-button"}))
-    elif eid in (0x4E01, 0x4E02, 0x4E0C, 0x4E0D, 0x4E0E):
-        kind_map = {0x4E01: "single", 0x4E02: "double", 0x4E0C: "single", 0x4E0D: "double", 0x4E0E: "long"}
+        out.append(("action", act, "sensor", _META_ACTION))
+    elif eid in _ACTION_EID_MAP:
         suffix = f"_{edata[0]}" if n >= 1 and edata[0] not in (0, 1) else ""
-        out.append(("action", f"{kind_map[eid]}{suffix}", "sensor", {"icon": "mdi:gesture-tap-button"}))
+        out.append(("action", f"{_ACTION_EID_MAP[eid]}{suffix}", "sensor", _META_ACTION))
     return out

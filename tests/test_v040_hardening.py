@@ -77,7 +77,6 @@ class TestProtocolAndCryptoHardening(unittest.TestCase):
 
     def test_mibeacon_v3_ctr_decrypt_and_dark_motion_and_mesh2_unprov(self) -> None:
         # 1. MiBeacon v3 AES-128-CTR encryption/decryption roundtrip
-        mac = "AA:BB:CC:DD:EE:11"
         mac_le = bytes.fromhex("11EEDDCCBBAA")
         pdid = 0x055B
         fc = 0x3058  # version=3 (bits 12..15 = 3), has_mac=0x10, has_object=0x40, encrypted=0x08

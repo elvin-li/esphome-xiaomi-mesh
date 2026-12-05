@@ -15,11 +15,13 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import gzip
 import json
 import logging
 import threading
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from .key_store import normalize_mac, parse_address
@@ -124,11 +126,13 @@ dialog h1{margin:0;font-size:16px}
 .dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:4px}
 .check-line{display:flex;align-items:center;gap:8px;margin-block:8px;font-size:13px}
 .nearby-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
+.defer-card{content-visibility:auto;contain-intrinsic-size:auto none auto 300px}
+@supports not (content-visibility:auto){.defer-card{contain:layout style paint}}
 </style>
 </head>
 <body>
 <header>
-  <h1>ESPHome Xiaomi Mesh Bridge <span class="pill" id="ver">v0.5.0</span></h1>
+  <h1>ESPHome Xiaomi Mesh Bridge <span class="pill" id="ver">v0.5.1</span></h1>
   <div class="btn-group">
     <span class="pill" id="gattBadge">GATT Proxy: --</span>
     <span class="pill" id="mqttBadge">MQTT: --</span>
@@ -289,7 +293,7 @@ dialog h1{margin:0;font-size:16px}
     <div class="msg" id="meshMsg" role="status" aria-live="polite"></div>
   </section>
 
-  <section class="card wide">
+  <section class="card wide defer-card">
     <h2 id="nearbyHeading">附近蓝牙 / Mesh 扫描发现 &amp; 离线配网 <span class="muted" id="nearbyStats"></span></h2>
     <div class="nearby-grid">
       <div>
@@ -408,7 +412,7 @@ dialog h1{margin:0;font-size:16px}
     </form>
   </section>
 
-  <section class="card">
+  <section class="card defer-card">
     <h2 id="mbHeading">MiBeacon (0xFE95) 传感器 Bindkey</h2>
     <div tabindex="0" role="region" aria-labelledby="mbHeading" class="table-wrapper">
       <table>
@@ -436,7 +440,7 @@ dialog h1{margin:0;font-size:16px}
     </form>
   </section>
 
-  <section class="card">
+  <section class="card defer-card">
     <h2 id="mqttHeading">Home Assistant MQTT 自动发现</h2>
     <form id="mqttForm" aria-labelledby="mqttHeading" novalidate>
       <div class="row">
@@ -472,7 +476,7 @@ dialog h1{margin:0;font-size:16px}
     </form>
   </section>
 
-  <section class="card wide">
+  <section class="card wide defer-card">
     <h2>实时解密事件流 (GATT 0x1828 + 被动 0x2A + PB-GATT + MiBeacon 0xFE95)</h2>
     <div class="log" id="evtLog">等待 BLE 广播或 Mesh 事件...</div>
   </section>
@@ -628,8 +632,11 @@ const state = {
   refreshInFlight: false,
   dirty: { meshKeys: false, mqtt: false },
   lastHtml: {},
+  lastText: {},
   provRunning: false,
 };
+const $ = id => document.getElementById(id);
+const ESC_MAP = {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'};
 
 function apiUrl(p){
   const clean = String(p || '').replace(/^\/+/, '');
@@ -658,14 +665,26 @@ async function api(url, opts={}){
 
 function setHtmlIfChanged(id, html){
   if(state.lastHtml[id] === html) return;
-  const el = document.getElementById(id);
+  const el = $(id);
   if(!el) return;
   el.innerHTML = html;
   state.lastHtml[id] = html;
 }
 
+function setTextIfChanged(id, text){
+  if(state.lastText[id] === text) return;
+  const el = $(id);
+  if(!el) return;
+  el.textContent = text;
+  state.lastText[id] = text;
+}
+
 function esc(s){
-  return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  return String(s ?? '').replace(/[&<>"]/g, c => ESC_MAP[c]);
+}
+
+function fmtHexAddr(n){
+  return '0x' + Number(n || 0).toString(16).toUpperCase().padStart(4, '0');
 }
 
 function parseAddrClient(raw){
@@ -679,10 +698,9 @@ function parseAddrClient(raw){
 function fmtAddrSpan(pri, ele){
   const p = Number(pri) || 0;
   const n = Math.max(1, Number(ele) || 1);
-  const start = '0x' + p.toString(16).toUpperCase().padStart(4, '0');
+  const start = fmtHexAddr(p);
   if(n === 1) return `${start} (${p})`;
-  const end = '0x' + (p + n - 1).toString(16).toUpperCase().padStart(4, '0');
-  return `${start}–${end} (${p})`;
+  return `${start}–${fmtHexAddr(p + n - 1)} (${p})`;
 }
 
 function fmtValues(d){
@@ -779,32 +797,32 @@ async function refresh(){
     state.devicesByDid = {};
     for(const d of (s.mesh.devices || [])) state.devicesByDid[d.did] = d;
 
-    document.getElementById('ver').textContent = 'v' + (s.version || '0.4.2');
-    document.getElementById('nextAddrPill').textContent = `建议空闲地址: ${state.nextAddrHex} (${s.mesh.next_free_address || 16})`;
+    setTextIfChanged('ver', 'v' + (s.version || '0.5.1'));
+    setTextIfChanged('nextAddrPill', `建议空闲地址: ${state.nextAddrHex} (${s.mesh.next_free_address || 16})`);
 
-    const gb = document.getElementById('gattBadge');
+    const gb = $('gattBadge');
     if(s.pool.gatt_session){
       gb.className = 'pill ok';
-      gb.textContent = `GATT Proxy: ${s.pool.gatt_session.ble_mac} (${s.pool.gatt_session.proxy})`;
+      setTextIfChanged('gattBadge', `GATT Proxy: ${s.pool.gatt_session.ble_mac} (${s.pool.gatt_session.proxy})`);
       gb.title = '';
     }else if(s.local_ble && s.local_ble.connected){
       gb.className = 'pill ok';
-      gb.textContent = `GATT Proxy: ${s.local_ble.ble_mac || 'local'} (本机 BLE)`;
+      setTextIfChanged('gattBadge', `GATT Proxy: ${s.local_ble.ble_mac || 'local'} (本机 BLE)`);
       gb.title = '';
     }else{
       gb.className = 'pill warn';
-      gb.textContent = `GATT Proxy: 未连接 (匹配候选 ${s.pool.candidates})`;
+      setTextIfChanged('gattBadge', `GATT Proxy: 未连接 (匹配候选 ${s.pool.candidates})`);
       gb.title = s.pool.last_gatt_error || '';
     }
 
-    const mb = document.getElementById('mqttBadge');
+    const mb = $('mqttBadge');
     mb.className = s.mqtt.connected ? 'pill ok' : (s.mqtt.last_error ? 'pill err' : 'pill');
-    mb.textContent = s.mqtt.connected
+    setTextIfChanged('mqttBadge', s.mqtt.connected
       ? `MQTT: 已连接 (${s.mqtt.published})`
-      : (s.config.mqtt.enabled ? (`MQTT: ${s.mqtt.last_error || '重连中'}`) : 'MQTT: 未启用');
+      : (s.config.mqtt.enabled ? (`MQTT: ${s.mqtt.last_error || '重连中'}`) : 'MQTT: 未启用'));
 
     // Diagnostics banners
-    const diagCard = document.getElementById('diagCard');
+    const diagCard = $('diagCard');
     const diags = s.diagnostics || [];
     diagCard.hidden = diags.length === 0;
     setHtmlIfChanged('diagList', diags.map(d =>
@@ -823,19 +841,21 @@ async function refresh(){
     // Mesh key summary
     const m = s.mesh;
     const st = s.pool.stats || {};
-    const ctlHex = '0x' + Number(m.unicast_address || 1).toString(16).toUpperCase().padStart(4, '0');
+    const ctlHex = fmtHexAddr(m.unicast_address || 1);
     setHtmlIfChanged('meshSummary', m.keys_ready
       ? `状态: <b style="color:var(--ok)">已就绪</b> · 控制地址: <span class="mono">${ctlHex}</span> · NetworkID: <span class="mono">${esc(m.network_id)}</span> · NID: <span class="mono">0x${m.nid.toString(16)}</span> · IV: ${m.iv_index} · SEQ: ${m.seq} · 收包 GATT:${st.mesh_gatt_rx || 0} / 0x2A:${st.mesh_adv_rx || 0}${st.mesh_adv_rx_unmatched ? ` (<span style="color:var(--warn)">未解密:${st.mesh_adv_rx_unmatched}</span>)` : ''}`
       : '状态: <b style="color:var(--warn)">未配置 NetKey / AppKey</b>');
     if(!state.dirty.meshKeys){
-      if(document.activeElement !== document.getElementById('ivIndex')) document.getElementById('ivIndex').value = m.iv_index;
-      if(document.activeElement !== document.getElementById('uniAddr')) document.getElementById('uniAddr').value = m.unicast_address > 1 ? ctlHex : String(m.unicast_address);
+      if(document.activeElement !== $('ivIndex')) $('ivIndex').value = m.iv_index;
+      if(document.activeElement !== $('uniAddr')) $('uniAddr').value = m.unicast_address > 1 ? ctlHex : String(m.unicast_address);
     }
 
     // Nearby discovery tables
     const nb = s.pool.nearby || {};
-    document.getElementById('nearbyStats').textContent =
-      `累计广播 ${st.adv_total || 0} · 0x1828:${(nb.mesh_proxies||[]).length} · 0x1827:${(nb.unprov_sig||[]).length} · MiBeacon:${(nb.mibeacon||[]).length}`;
+    setTextIfChanged(
+      'nearbyStats',
+      `累计广播 ${st.adv_total || 0} · 0x1828:${(nb.mesh_proxies||[]).length} · 0x1827:${(nb.unprov_sig||[]).length} · MiBeacon:${(nb.mibeacon||[]).length}`
+    );
 
     setHtmlIfChanged('unprovSigList', (nb.unprov_sig || []).map(u => `
       <tr>
@@ -1488,7 +1508,7 @@ document.getElementById('provForm').addEventListener('submit', async e => {
     });
     stepsEl.textContent = (r.steps || []).join('\n');
     setMsg('provMsg', r.configured
-      ? `离线配网并自动绑定成功！单播地址 0x${Number(r.device.pri_address).toString(16).toUpperCase().padStart(4,'0')}`
+      ? `离线配网并自动绑定成功！单播地址 ${fmtHexAddr(r.device.pri_address)}`
       : '设备已入网保存；自动下发 AppKey 暂未确认，稍后可在设备表点「下发AppKey」重试');
     refresh();
   }catch(err){
@@ -1533,7 +1553,7 @@ document.addEventListener('click', async e => {
         method: 'POST',
         body: JSON.stringify({ did: d.did, name: d.name, pri_address: d.pri_address, category: d.category, ele_num: d.ele_num, mac: d.mac, proto: d.proto || 'auto' }),
       });
-      setMsg('devMsg', `已将自动发现的设备 0x${Number(d.pri_address).toString(16).toUpperCase().padStart(4,'0')} 持久化保存`);
+      setMsg('devMsg', `已将自动发现的设备 ${fmtHexAddr(d.pri_address)} 持久化保存`);
       refresh();
     }else if(act === 'fill-mesh-mac'){
       resetDevForm();
@@ -1548,7 +1568,7 @@ document.addEventListener('click', async e => {
       if(!d) return;
       document.getElementById('dEditDid').value = d.did;
       document.getElementById('dName').value = d.name || '';
-      document.getElementById('dAddr').value = d.pri_address ? ('0x' + Number(d.pri_address).toString(16).toUpperCase().padStart(4, '0')) : '';
+      document.getElementById('dAddr').value = d.pri_address ? fmtHexAddr(d.pri_address) : '';
       document.getElementById('dCat').value = d.category || 'switch';
       document.getElementById('dEle').value = String(d.ele_num || 1);
       document.getElementById('dMac').value = d.mac || '';
@@ -1602,6 +1622,24 @@ setInterval(() => { if(!document.hidden) refresh(); }, 4000);
 </body>
 </html>
 """
+
+_INDEX_HTML_BYTES = _INDEX_HTML.encode("utf-8")
+_INDEX_HTML_GZIP = gzip.compress(_INDEX_HTML_BYTES, compresslevel=6)
+
+
+def _accepts_gzip(accept_encoding: str) -> bool:
+    for part in accept_encoding.lower().split(","):
+        tokens = [t.strip() for t in part.split(";")]
+        if not tokens or tokens[0] != "gzip":
+            continue
+        for param in tokens[1:]:
+            if param.startswith("q="):
+                try:
+                    return float(param[2:].strip()) > 0.0
+                except ValueError:
+                    return False
+        return True
+    return False
 
 
 def _run_coro_sync(loop: asyncio.AbstractEventLoop, coro: Any, timeout: float = 10.0) -> Any:
@@ -1665,27 +1703,44 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
         def log_message(self, fmt: str, *args: object) -> None:  # noqa: A002
             _LOGGER.debug("web: " + fmt, *args)
 
+        def _send_bytes(
+            self,
+            code: int,
+            content_type: str,
+            raw: bytes,
+            *,
+            gzip_bytes: bytes | None = None,
+            compress_threshold: int = 1024,
+        ) -> None:
+            body = raw
+            encoded_gzip = False
+            if _accepts_gzip(str(self.headers.get("Accept-Encoding") or "")):
+                if gzip_bytes is not None:
+                    body = gzip_bytes
+                    encoded_gzip = True
+                elif len(raw) >= compress_threshold:
+                    compressed = gzip.compress(raw, compresslevel=5)
+                    if len(compressed) < len(raw):
+                        body = compressed
+                        encoded_gzip = True
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Vary", "Accept-Encoding")
+            if encoded_gzip:
+                self.send_header("Content-Encoding", "gzip")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            self.wfile.write(body)
+
         def _send_json(self, code: int, obj: dict) -> None:
             raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.end_headers()
-            self.wfile.write(raw)
+            self._send_bytes(code, "application/json; charset=utf-8", raw)
 
-        def _send_html(self, html: str) -> None:
-            raw = html.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.end_headers()
-            self.wfile.write(raw)
+        def _send_html(self, html_bytes: bytes, *, gzip_bytes: bytes | None = None) -> None:
+            self._send_bytes(200, "text/html; charset=utf-8", html_bytes, gzip_bytes=gzip_bytes)
 
         def _check_mutation_security(self) -> bool:
             """Guard state-changing POST/DELETE endpoints against browser CSRF attacks."""
@@ -1759,7 +1814,7 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
             path = _normalize_req_path(self.path)
             try:
                 if path in ("/", "/index.html"):
-                    self._send_html(_INDEX_HTML)
+                    self._send_html(_INDEX_HTML_BYTES, gzip_bytes=_INDEX_HTML_GZIP)
                     return
                 if path == "/api/status":
                     snap = _call_in_loop(loop, app.status_snapshot)

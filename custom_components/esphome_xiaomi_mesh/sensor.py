@@ -5,10 +5,15 @@ from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, Sen
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
+from ._entity_base import (
+    mesh_device_info,
+    mibeacon_device_info,
+    parse_restored_number,
+    prune_unexposed_keys,
+)
 from ._mesh_crypto import MeshDevice
 from .const import DOMAIN
 from .coordinator import XiaomiMeshCoordinator
@@ -60,21 +65,14 @@ async def async_setup_entry(
 
     for mac, meta in coordinator.mibeacon_keys.items():
         name = str(meta.get("name") or f"MiBeacon {mac[-5:]}")
-        for key in _SENSOR_META:
-            entities.append(XiaomiMiBeaconSensor(coordinator, mac, name, key))
+        entities.extend(XiaomiMiBeaconSensor(coordinator, mac, name, key) for key in _SENSOR_META)
 
     async_add_entities(entities)
 
     @callback
     def _discover_dynamic_mesh_props() -> None:
-        for did in list(created_mesh_events):
-            dev_cur = coordinator.mesh.devices_by_did.get(did)
-            if dev_cur is None or not coordinator.is_device_exposed(dev_cur):
-                created_mesh_events.discard(did)
-        for did, siid, piid in list(created_mesh_props):
-            dev_cur = coordinator.mesh.devices_by_did.get(did)
-            if dev_cur is None or not coordinator.is_device_exposed(dev_cur):
-                created_mesh_props.discard((did, siid, piid))
+        prune_unexposed_keys(coordinator, created_mesh_events, lambda did: did)
+        prune_unexposed_keys(coordinator, created_mesh_props, lambda k: k[0])
         new_entities: list[SensorEntity] = []
         _collect_mesh_sensors(new_entities)
         if new_entities:
@@ -95,12 +93,7 @@ class XiaomiMeshEventSensor(SensorEntity):
         self._did = dev.did
         self._attr_unique_id = f"{DOMAIN}_{dev.did}_event"
         self._attr_name = f"{dev.name or dev.did} Event"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, dev.did)},
-            name=dev.name or dev.did,
-            manufacturer="Xiaomi",
-            model=dev.model or "BLE Mesh Sensor",
-        )
+        self._attr_device_info = mesh_device_info(dev, default_model="BLE Mesh Sensor")
 
     @property
     def native_value(self):
@@ -131,12 +124,7 @@ class XiaomiMeshPropertySensor(RestoreEntity, SensorEntity):
         self._restored: object = None
         self._attr_unique_id = f"{DOMAIN}_{dev.did}_p_{siid}_{piid}"
         self._attr_name = f"{dev.name or dev.did} {label}"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, dev.did)},
-            name=dev.name or dev.did,
-            manufacturer="Xiaomi",
-            model=dev.model or "BLE Mesh Sensor",
-        )
+        self._attr_device_info = mesh_device_info(dev, default_model="BLE Mesh Sensor")
 
     @property
     def native_value(self):
@@ -149,11 +137,7 @@ class XiaomiMeshPropertySensor(RestoreEntity, SensorEntity):
         await super().async_added_to_hass()
         last = await self.async_get_last_state()
         if last is not None and last.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
-            try:
-                fval = float(last.state)
-                self._restored = int(fval) if fval.is_integer() and "." not in last.state else fval
-            except ValueError:
-                self._restored = last.state
+            self._restored = parse_restored_number(last.state)
         self.async_on_remove(self._coordinator.async_add_listener(self.async_write_ha_state))
 
 
@@ -221,12 +205,7 @@ class XiaomiMiBeaconSensor(RestoreEntity, SensorEntity):
             self._attr_force_update = True
         self._attr_unique_id = f"{DOMAIN}_{mac.replace(':', '').lower()}_{key}"
         self._attr_name = f"{dev_name} {key}"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, f"ble_{mac.replace(':', '').lower()}")},
-            name=dev_name,
-            manufacturer="Xiaomi",
-            model="MiBeacon BLE",
-        )
+        self._attr_device_info = mibeacon_device_info(mac, dev_name)
 
     @property
     def native_value(self):
@@ -240,9 +219,5 @@ class XiaomiMiBeaconSensor(RestoreEntity, SensorEntity):
         if self._key != "action":
             last = await self.async_get_last_state()
             if last is not None and last.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
-                try:
-                    fval = float(last.state)
-                    self._restored = int(fval) if fval.is_integer() and "." not in last.state else fval
-                except ValueError:
-                    self._restored = last.state
+                self._restored = parse_restored_number(last.state)
         self.async_on_remove(self._coordinator.async_add_listener(self.async_write_ha_state))

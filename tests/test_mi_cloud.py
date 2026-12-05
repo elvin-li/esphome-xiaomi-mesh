@@ -12,7 +12,6 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 from urllib.parse import parse_qs
@@ -20,7 +19,6 @@ from urllib.parse import parse_qs
 from tests.test_hacs_integration import _FakeHass, _install_ha_stubs, _restore_modules
 from xiaomi_mesh.app import BridgeApp
 from xiaomi_mesh.mi_cloud import (
-    RC4,
     _rc4_stream,
     decrypt_response,
     encrypt_params,

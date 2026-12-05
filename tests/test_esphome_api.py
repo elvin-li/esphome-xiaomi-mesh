@@ -229,7 +229,7 @@ class FakeEspHomeServer:
                     await send_pkt(MSG_BLE_GATT_SERVICES_DONE, pb_field_varint(1, addr))
                 elif mtype == MSG_BLE_GATT_NOTIFY_REQ:
                     addr, handle = 0, 0
-                    for f, w, v in pb_iter_fields(payload):
+                    for f, _w, v in pb_iter_fields(payload):
                         if f == 1:
                             addr = int(v)  # type: ignore[arg-type]
                         elif f == 2:
@@ -237,7 +237,7 @@ class FakeEspHomeServer:
                     await send_pkt(MSG_BLE_GATT_NOTIFY_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle))
                 elif mtype == MSG_BLE_GATT_WRITE_DESC_REQ:
                     addr, handle, data = 0, 0, b""
-                    for f, w, v in pb_iter_fields(payload):
+                    for f, _w, v in pb_iter_fields(payload):
                         if f == 1:
                             addr = int(v)  # type: ignore[arg-type]
                         elif f == 2:
@@ -248,7 +248,7 @@ class FakeEspHomeServer:
                     await send_pkt(MSG_BLE_GATT_WRITE_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle))
                 elif mtype == MSG_BLE_GATT_WRITE_REQ:
                     addr, handle, resp_req, data = 0, 0, False, b""
-                    for f, w, v in pb_iter_fields(payload):
+                    for f, _w, v in pb_iter_fields(payload):
                         if f == 1:
                             addr = int(v)  # type: ignore[arg-type]
                         elif f == 2:

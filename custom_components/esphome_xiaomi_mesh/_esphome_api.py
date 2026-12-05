@@ -30,12 +30,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import hmac
 import logging
 import struct
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable
 
 try:
     from .mibeacon import ParsedBleAdv, mac_int_to_str, parse_raw_ble_adv
@@ -96,12 +97,19 @@ NOISE_PROTOCOL_NAME = b"Noise_NNpsk0_25519_ChaChaPoly_SHA256"
 NOISE_PROLOGUE = b"NoiseAPIInit\x00\x00"
 NOISE_CLIENT_HELLO = b"\x01\x00\x00"
 
+_SINGLE_BYTE_VARINTS = tuple(bytes([i]) for i in range(128))
+_ST_U32_LE = struct.Struct("<I")
+_ST_NOISE_NONCE = struct.Struct("<IQ")
+_ST_NOISE_DATA_HDR = struct.Struct(">HH")
+
 
 # ---------------------------------------------------------------------------
 # Minimal Protobuf Wire Codec (varint, zigzag, fixed32, length-delimited)
 # ---------------------------------------------------------------------------
 
 def pb_encode_varint(val: int) -> bytes:
+    if 0 <= val < 128:
+        return _SINGLE_BYTE_VARINTS[val]
     if val < 0:
         val &= 0xFFFFFFFFFFFFFFFF
     out = bytearray()
@@ -159,7 +167,7 @@ def pb_field_sint32(field_num: int, val: int, *, force: bool = False) -> bytes:
 def pb_field_fixed32(field_num: int, val: int, *, force: bool = False) -> bytes:
     if not val and not force:
         return b""
-    return pb_tag(field_num, 5) + struct.pack("<I", val & 0xFFFFFFFF)
+    return pb_tag(field_num, 5) + _ST_U32_LE.pack(val & 0xFFFFFFFF)
 
 
 def pb_field_bytes(field_num: int, data: bytes, *, force: bool = False) -> bytes:
@@ -242,6 +250,7 @@ def decode_noise_psk(psk_b64: str) -> bytes:
 class NoiseCipherState:
     """Noise ChaChaPoly CipherState with 64-bit little-endian counter nonce."""
 
+    __slots__ = ("_cls", "_aead", "n")
     _MAX_NONCE = (1 << 64) - 1
 
     def __init__(self, key: bytes | None = None) -> None:
@@ -262,7 +271,7 @@ class NoiseCipherState:
     def _nonce(self) -> bytes:
         if self.n >= self._MAX_NONCE:
             raise ValueError("Noise cipher nonce exhausted; reconnect required")
-        return struct.pack("<IQ", 0, self.n)
+        return _ST_NOISE_NONCE.pack(0, self.n)
 
     def encrypt_with_ad(self, ad: bytes, plaintext: bytes) -> bytes:
         if self._aead is None:
@@ -412,13 +421,13 @@ def _decode_esphome_uuid(parts: list[int], short_uuid: int) -> str:
     return ""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GattDescriptor:
     uuid: str
     handle: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GattCharacteristic:
     uuid: str
     handle: int
@@ -433,14 +442,14 @@ class GattCharacteristic:
         return 0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GattService:
     uuid: str
     handle: int
     characteristics: list[GattCharacteristic] = field(default_factory=list)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class EspHomeDeviceInfo:
     name: str = ""
     mac_address: str = ""
@@ -451,10 +460,21 @@ class EspHomeDeviceInfo:
     api_version_minor: int = 10
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class EspHomeServiceDef:
     name: str
     key: int
+
+
+def _append_pb_uuids(uuids: list[int], wtype: int, val: object) -> None:
+    if wtype == 0:
+        uuids.append(int(val))  # type: ignore[arg-type]
+    elif wtype == 2:
+        sub = val  # type: ignore[assignment]
+        p = 0
+        while p < len(sub):
+            v, p = pb_decode_varint(sub, p)
+            uuids.append(v)
 
 
 def _parse_gatt_descriptor(raw: bytes) -> GattDescriptor:
@@ -462,14 +482,8 @@ def _parse_gatt_descriptor(raw: bytes) -> GattDescriptor:
     handle = 0
     short_uuid = 0
     for fnum, wtype, val in pb_iter_fields(raw):
-        if fnum == 1 and wtype == 0:
-            uuids.append(int(val))  # type: ignore[arg-type]
-        elif fnum == 1 and wtype == 2:
-            sub = val  # type: ignore[assignment]
-            p = 0
-            while p < len(sub):
-                v, p = pb_decode_varint(sub, p)
-                uuids.append(v)
+        if fnum == 1:
+            _append_pb_uuids(uuids, wtype, val)
         elif fnum == 2 and wtype == 0:
             handle = int(val)  # type: ignore[arg-type]
         elif fnum == 3 and wtype == 0:
@@ -484,15 +498,8 @@ def _parse_gatt_characteristic(raw: bytes) -> GattCharacteristic:
     descs: list[GattDescriptor] = []
     short_uuid = 0
     for fnum, wtype, val in pb_iter_fields(raw):
-        if fnum == 1 and wtype == 0:
-            uuids.append(int(val))  # type: ignore[arg-type]
-        elif fnum == 1 and wtype == 2:
-            # Packed repeated uint64
-            sub = val  # type: ignore[assignment]
-            p = 0
-            while p < len(sub):
-                v, p = pb_decode_varint(sub, p)
-                uuids.append(v)
+        if fnum == 1:
+            _append_pb_uuids(uuids, wtype, val)
         elif fnum == 2 and wtype == 0:
             handle = int(val)  # type: ignore[arg-type]
         elif fnum == 3 and wtype == 0:
@@ -515,14 +522,8 @@ def _parse_gatt_service(raw: bytes) -> GattService:
     chars: list[GattCharacteristic] = []
     short_uuid = 0
     for fnum, wtype, val in pb_iter_fields(raw):
-        if fnum == 1 and wtype == 0:
-            uuids.append(int(val))  # type: ignore[arg-type]
-        elif fnum == 1 and wtype == 2:
-            sub = val  # type: ignore[assignment]
-            p = 0
-            while p < len(sub):
-                v, p = pb_decode_varint(sub, p)
-                uuids.append(v)
+        if fnum == 1:
+            _append_pb_uuids(uuids, wtype, val)
         elif fnum == 2 and wtype == 0:
             handle = int(val)  # type: ignore[arg-type]
         elif fnum == 3 and wtype == 2:
@@ -650,12 +651,10 @@ class EspHomeProxyClient:
                 elif fnum == 4 and wtype == 2:
                     server_name = val.decode("utf-8", errors="replace") or server_name  # type: ignore[union-attr]
 
-            # Legacy ESPHome API < 1.10 expects empty ConnectRequest (ID 3) -> ConnectResponse (ID 4)
+            # ESPHome API < 1.10 requires ConnectRequest (ID 3) -> ConnectResponse (ID 4)
             if (api_maj, api_min) < (1, 10):
-                try:
+                with contextlib.suppress(TimeoutError):
                     await self._request_one(MSG_CONNECT_REQ, b"", MSG_CONNECT_RESP, timeout=3.0)
-                except asyncio.TimeoutError:
-                    pass
 
             # 2. DeviceInfoRequest -> DeviceInfoResponse
             info_raw = await self._request_one(MSG_DEVICE_INFO_REQ, b"", MSG_DEVICE_INFO_RESP, timeout=timeout)
@@ -779,7 +778,7 @@ class EspHomeProxyClient:
         if len(payload) > 65500:
             raise EspHomeApiError(f"payload too large: {len(payload)}")
         if self._enc_cs is not None:
-            data_hdr = struct.pack(">HH", msg_type & 0xFFFF, len(payload) & 0xFFFF)
+            data_hdr = _ST_NOISE_DATA_HDR.pack(msg_type & 0xFFFF, len(payload) & 0xFFFF)
             ct = self._enc_cs.encrypt_with_ad(b"", data_hdr + payload)
             hdr = bytes((0x01, (len(ct) >> 8) & 0xFF, len(ct) & 0xFF))
             self._writer.write(hdr + ct)
@@ -814,7 +813,7 @@ class EspHomeProxyClient:
         try:
             await self._write_and_drain([(MSG_LIST_ENTITIES_REQ, b"")], timeout=timeout)
             await asyncio.wait_for(fut, timeout=timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
         finally:
             if self._pending_list_services is fut:
@@ -882,23 +881,31 @@ class EspHomeProxyClient:
             if entry is not None and entry[1] is fut:
                 self._pending_services.pop(address, None)
 
+    async def _await_gatt_ack(
+        self,
+        pending: dict[tuple[int, int], asyncio.Future],
+        key: tuple[int, int],
+        msg_type: int,
+        payload: bytes,
+        timeout: float,
+    ) -> None:
+        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        pending[key] = fut
+        try:
+            await self._write_and_drain([(msg_type, payload)], timeout=timeout)
+            await asyncio.wait_for(fut, timeout=timeout)
+        finally:
+            if pending.get(key) is fut:
+                pending.pop(key, None)
+
     async def ble_start_notify(self, address: int, handle: int, *, enable: bool = True, timeout: float = 6.0) -> None:
         """Enable or disable GATT notifications on `handle`."""
-        loop = asyncio.get_running_loop()
-        key = (address, handle)
-        fut: asyncio.Future[None] = loop.create_future()
-        self._pending_notify[key] = fut
         payload = (
             pb_field_varint(1, address)
             + pb_field_varint(2, handle)
             + pb_field_varint(3, 1 if enable else 0)
         )
-        try:
-            await self._write_and_drain([(MSG_BLE_GATT_NOTIFY_REQ, payload)], timeout=timeout)
-            await asyncio.wait_for(fut, timeout=timeout)
-        finally:
-            if self._pending_notify.get(key) is fut:
-                self._pending_notify.pop(key, None)
+        await self._await_gatt_ack(self._pending_notify, (address, handle), MSG_BLE_GATT_NOTIFY_REQ, payload, timeout)
 
     async def ble_write_gatt(
         self,
@@ -919,17 +926,7 @@ class EspHomeProxyClient:
         if not response:
             await self._write_and_drain([(MSG_BLE_GATT_WRITE_REQ, payload)], timeout=timeout)
             return
-
-        loop = asyncio.get_running_loop()
-        key = (address, handle)
-        fut: asyncio.Future[None] = loop.create_future()
-        self._pending_write[key] = fut
-        try:
-            await self._write_and_drain([(MSG_BLE_GATT_WRITE_REQ, payload)], timeout=timeout)
-            await asyncio.wait_for(fut, timeout=timeout)
-        finally:
-            if self._pending_write.get(key) is fut:
-                self._pending_write.pop(key, None)
+        await self._await_gatt_ack(self._pending_write, (address, handle), MSG_BLE_GATT_WRITE_REQ, payload, timeout)
 
     async def ble_write_descriptor(
         self,
@@ -945,16 +942,9 @@ class EspHomeProxyClient:
             + pb_field_varint(2, handle)
             + pb_field_bytes(3, data, force=True)
         )
-        loop = asyncio.get_running_loop()
-        key = (address, handle)
-        fut: asyncio.Future[None] = loop.create_future()
-        self._pending_write[key] = fut
-        try:
-            await self._write_and_drain([(MSG_BLE_GATT_WRITE_DESC_REQ, payload)], timeout=timeout)
-            await asyncio.wait_for(fut, timeout=timeout)
-        finally:
-            if self._pending_write.get(key) is fut:
-                self._pending_write.pop(key, None)
+        await self._await_gatt_ack(
+            self._pending_write, (address, handle), MSG_BLE_GATT_WRITE_DESC_REQ, payload, timeout
+        )
 
     async def send_adv_mesh_pdu(self, net_pdu: bytes) -> bool:
         """Invoke optional ESPHome `send_mesh_pdu` service to transmit raw `0x2A` Mesh ADV."""

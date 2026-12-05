@@ -13,10 +13,10 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
+from ._entity_base import mesh_device_info, prune_unexposed_keys
 from ._mesh_crypto import MeshDevice
 from .const import DOMAIN
 from .coordinator import XiaomiMeshCoordinator
@@ -32,10 +32,7 @@ async def async_setup_entry(
 
     @callback
     def _discover_lights() -> None:
-        for did in list(created):
-            dev_cur = coordinator.mesh.devices_by_did.get(did)
-            if dev_cur is None or not coordinator.is_device_exposed(dev_cur):
-                created.discard(did)
+        prune_unexposed_keys(coordinator, created, lambda did: did)
         new_entities: list[XiaomiMeshLight] = []
         for dev in list(coordinator.mesh.devices_by_did.values()):
             if not coordinator.is_device_exposed(dev) or dev.category not in ("light", "dimmer", "cct_light"):
@@ -69,12 +66,7 @@ class XiaomiMeshLight(RestoreEntity, LightEntity):
         else:
             self._attr_supported_color_modes = {ColorMode.BRIGHTNESS}
             self._attr_color_mode = ColorMode.BRIGHTNESS
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, dev.did)},
-            name=dev.name or dev.did,
-            manufacturer="Xiaomi",
-            model=dev.model or f"BLE Mesh ({dev.category})",
-        )
+        self._attr_device_info = mesh_device_info(dev)
 
     @property
     def _dev(self) -> MeshDevice | None:

@@ -9,6 +9,7 @@ to the ESPHome proxy pool.
 from __future__ import annotations
 
 import collections
+import contextlib
 import hashlib
 import json
 import logging
@@ -19,7 +20,7 @@ import ssl
 import struct
 import threading
 import time
-from typing import Callable
+from collections.abc import Callable
 
 from .mesh_crypto import MeshDevice
 
@@ -28,6 +29,7 @@ _MAX_PACKET_BYTES = 64 * 1024
 _KEEPALIVE_S = 30
 _PING_INTERVAL_S = 20.0
 _RECONNECT_S = 4.0
+_ST_U16_BE = struct.Struct(">H")
 
 
 def node_id_for_did(did: str) -> str:
@@ -36,10 +38,12 @@ def node_id_for_did(did: str) -> str:
 
 
 def _enc_varlen(length: int) -> bytes:
+    if length < 0x80:
+        return bytes((length,))
     out = bytearray()
     while True:
-        b = length % 128
-        length //= 128
+        b = length & 0x7F
+        length >>= 7
         if length > 0:
             b |= 0x80
         out.append(b)
@@ -50,7 +54,7 @@ def _enc_varlen(length: int) -> bytes:
 
 def _enc_utf8(text: str) -> bytes:
     raw = text.encode("utf-8")
-    return struct.pack(">H", len(raw)) + raw
+    return _ST_U16_BE.pack(len(raw)) + raw
 
 
 def build_mqtt_connect(
@@ -67,15 +71,15 @@ def build_mqtt_connect(
     if will_topic:
         flags |= 0x04 | 0x20  # Will Flag + Will Retain
         payload.extend(_enc_utf8(will_topic))
-        payload.extend(struct.pack(">H", len(will_payload)) + will_payload)
+        payload.extend(_ST_U16_BE.pack(len(will_payload)) + will_payload)
     if username:
         flags |= 0x80
         payload.extend(_enc_utf8(username))
         if password:
             flags |= 0x40
             pw = password.encode("utf-8")
-            payload.extend(struct.pack(">H", len(pw)) + pw)
-    var_hdr = b"\x00\x04MQTT\x04" + bytes([flags]) + struct.pack(">H", keepalive)
+            payload.extend(_ST_U16_BE.pack(len(pw)) + pw)
+    var_hdr = b"\x00\x04MQTT\x04" + bytes([flags]) + _ST_U16_BE.pack(keepalive)
     body = var_hdr + bytes(payload)
     return b"\x10" + _enc_varlen(len(body)) + body
 
@@ -87,7 +91,7 @@ def build_mqtt_publish(topic: str, payload: bytes, *, retain: bool = False) -> b
 
 
 def build_mqtt_subscribe(packet_id: int, topic_filter: str) -> bytes:
-    body = struct.pack(">H", packet_id & 0xFFFF) + _enc_utf8(topic_filter) + b"\x00"
+    body = _ST_U16_BE.pack(packet_id & 0xFFFF) + _enc_utf8(topic_filter) + b"\x00"
     return b"\x82" + _enc_varlen(len(body)) + body
 
 
@@ -185,10 +189,24 @@ class HaMqttBridge:
         self._thread = None
         self.connected = False
 
-    def _enqueue(self, topic: str, payload: str | bytes, *, retain: bool = False) -> None:
-        raw = payload.encode("utf-8") if isinstance(payload, str) else payload
-        with self._lock:
-            self._queue.append((topic, raw, retain))
+    def _topic_prefixes_locked(self) -> tuple[str, str, str]:
+        disc_prefix = str(self._cfg.get("discovery_prefix") or "homeassistant")
+        topic_prefix = str(self._cfg.get("topic_prefix") or "esphome_xiaomi_mesh")
+        return disc_prefix, topic_prefix, f"{topic_prefix}/bridge/status"
+
+    def _queue_discovery_locked(self, disc_key: tuple[str, str], cfg_topic: str, doc: dict) -> None:
+        raw_doc = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+        self._discovered[disc_key] = cfg_topic
+        self._discovery_docs[cfg_topic] = raw_doc
+        self._pending_discovery[cfg_topic] = raw_doc
+
+    def _unregister_node_locked(self, node: str, *, clear_mapping: bool) -> None:
+        if clear_mapping:
+            self._node_to_did.pop(node, None)
+        for key in [k for k in self._discovered if k[0] == node]:
+            cfg_topic = self._discovered.pop(key)
+            self._discovery_docs.pop(cfg_topic, None)
+            self._pending_discovery[cfg_topic] = b""
 
     def _requeue_all_discovery(self) -> None:
         with self._lock:
@@ -210,9 +228,7 @@ class HaMqttBridge:
             if not self._cfg.get("enabled"):
                 return
             node = node_id_for_did(did)
-            disc_prefix = str(self._cfg.get("discovery_prefix") or "homeassistant")
-            topic_prefix = str(self._cfg.get("topic_prefix") or "esphome_xiaomi_mesh")
-            avail_topic = f"{topic_prefix}/bridge/status"
+            disc_prefix, topic_prefix, avail_topic = self._topic_prefixes_locked()
             state_topic = f"{topic_prefix}/ble/{node}/{key}"
             is_event = key == "action"
 
@@ -234,10 +250,7 @@ class HaMqttBridge:
                 if is_event:
                     doc["force_update"] = True
                 doc.update(meta)
-                raw_doc = json.dumps(doc, separators=(",", ":")).encode("utf-8")
-                self._discovered[disc_key] = cfg_topic
-                self._discovery_docs[cfg_topic] = raw_doc
-                self._pending_discovery[cfg_topic] = raw_doc
+                self._queue_discovery_locked(disc_key, cfg_topic, doc)
             self._queue.append((state_topic, str(value).encode("utf-8"), not is_event))
 
     def _register_mesh_device_locked(self, dev: MeshDevice, *, force: bool = False) -> None:
@@ -245,9 +258,7 @@ class HaMqttBridge:
             return
         node = node_id_for_did(dev.did)
         self._node_to_did[node] = dev.did
-        disc_prefix = str(self._cfg.get("discovery_prefix") or "homeassistant")
-        topic_prefix = str(self._cfg.get("topic_prefix") or "esphome_xiaomi_mesh")
-        avail_topic = f"{topic_prefix}/bridge/status"
+        disc_prefix, topic_prefix, avail_topic = self._topic_prefixes_locked()
         device_obj = {
             "identifiers": [node],
             "name": dev.name or dev.did,
@@ -342,22 +353,13 @@ class HaMqttBridge:
 
     def unregister_mesh_device(self, did: str) -> None:
         """Remove all Home Assistant MQTT discovery configs for a deleted Mesh device."""
-        node = node_id_for_did(did)
         with self._lock:
-            self._node_to_did.pop(node, None)
-            for key in [k for k in self._discovered if k[0] == node]:
-                cfg_topic = self._discovered.pop(key)
-                self._discovery_docs.pop(cfg_topic, None)
-                self._pending_discovery[cfg_topic] = b""
+            self._unregister_node_locked(node_id_for_did(did), clear_mapping=True)
 
     def unregister_mibeacon_device(self, did: str) -> None:
         """Remove all Home Assistant MQTT discovery configs for a deleted MiBeacon device."""
-        node = node_id_for_did(did)
         with self._lock:
-            for key in [k for k in self._discovered if k[0] == node]:
-                cfg_topic = self._discovered.pop(key)
-                self._discovery_docs.pop(cfg_topic, None)
-                self._pending_discovery[cfg_topic] = b""
+            self._unregister_node_locked(node_id_for_did(did), clear_mapping=False)
 
     def publish_mesh_state(self, dev: MeshDevice, siid: int, piid: int, value: object) -> None:
         with self._lock:
@@ -365,9 +367,7 @@ class HaMqttBridge:
                 return
             self._register_mesh_device_locked(dev, force=False)
             node = node_id_for_did(dev.did)
-            disc_prefix = str(self._cfg.get("discovery_prefix") or "homeassistant")
-            topic_prefix = str(self._cfg.get("topic_prefix") or "esphome_xiaomi_mesh")
-            avail_topic = f"{topic_prefix}/bridge/status"
+            disc_prefix, topic_prefix, avail_topic = self._topic_prefixes_locked()
 
             if dev.category in ("light", "dimmer", "cct_light"):
                 state_doc: dict = {
@@ -423,10 +423,7 @@ class HaMqttBridge:
                         "device": device_obj,
                         **meta,
                     }
-                    raw_doc = json.dumps(doc, separators=(",", ":")).encode("utf-8")
-                    self._discovered[(node, ent_key)] = cfg_topic
-                    self._discovery_docs[cfg_topic] = raw_doc
-                    self._pending_discovery[cfg_topic] = raw_doc
+                    self._queue_discovery_locked((node, ent_key), cfg_topic, doc)
                 self._queue.append((state_topic, str(value).encode("utf-8"), True))
                 return
 
@@ -441,9 +438,7 @@ class HaMqttBridge:
                 return
             self._register_mesh_device_locked(dev, force=False)
             node = node_id_for_did(dev.did)
-            disc_prefix = str(self._cfg.get("discovery_prefix") or "homeassistant")
-            topic_prefix = str(self._cfg.get("topic_prefix") or "esphome_xiaomi_mesh")
-            avail_topic = f"{topic_prefix}/bridge/status"
+            disc_prefix, topic_prefix, avail_topic = self._topic_prefixes_locked()
             state_topic = f"{topic_prefix}/mesh/{node}/event"
             if (node, "mesh_event") not in self._discovered:
                 cfg_topic = f"{disc_prefix}/sensor/{node}/event/config"
@@ -461,17 +456,13 @@ class HaMqttBridge:
                         "model": dev.model or f"BLE Mesh ({dev.category})",
                     },
                 }
-                raw_doc = json.dumps(doc, separators=(",", ":")).encode("utf-8")
-                self._discovered[(node, "mesh_event")] = cfg_topic
-                self._discovery_docs[cfg_topic] = raw_doc
-                self._pending_discovery[cfg_topic] = raw_doc
+                self._queue_discovery_locked((node, "mesh_event"), cfg_topic, doc)
             val = f"{siid}:{eiid}:{data_hex}" if data_hex else f"{siid}:{eiid}"
             self._queue.append((state_topic, val.encode("utf-8"), False))
 
     def _handle_incoming_publish(self, topic: str, payload: bytes) -> None:
         with self._lock:
-            disc_prefix = str(self._cfg.get("discovery_prefix") or "homeassistant")
-            topic_prefix = str(self._cfg.get("topic_prefix") or "esphome_xiaomi_mesh")
+            disc_prefix, topic_prefix, _ = self._topic_prefixes_locked()
             node_map = dict(self._node_to_did)
 
         # Home Assistant birth message -> re-announce all discovery docs & states
@@ -657,7 +648,7 @@ class HaMqttBridge:
                             rx_buf.extend(chunk)
                             for ptype, flags, body in parse_mqtt_packets(rx_buf):
                                 if ptype == 3 and len(body) >= 2:  # PUBLISH
-                                    tlen = struct.unpack_from(">H", body, 0)[0]
+                                    tlen = _ST_U16_BE.unpack_from(body, 0)[0]
                                     if 2 + tlen <= len(body):
                                         topic_s = body[2 : 2 + tlen].decode("utf-8", errors="replace")
                                         qos = (flags >> 1) & 0x03
@@ -672,10 +663,8 @@ class HaMqttBridge:
             finally:
                 sel.close()
                 if sock is not None:
-                    try:
+                    with contextlib.suppress(OSError):
                         sock.close()
-                    except OSError:
-                        pass
                 self.connected = False
             self._stop.wait(_RECONNECT_S)
 

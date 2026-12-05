@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import logging
 import time
 from datetime import datetime
@@ -13,7 +14,7 @@ from .ble_bleak import LocalBleakBackend
 from .esphome_pool import ActiveGattSession, EspHomeProxyPool, ProxyConfig, discover_esphome_mdns
 from .ha_mqtt import HaMqttBridge
 from .key_store import KeyStore, normalize_mac, parse_address
-from .mesh_crypto import MeshDevice, MeshEngine
+from .mesh_crypto import MeshEngine
 from .mesh_provisioner import ProvisioningError, configure_provisioned_node
 from .mi_cloud import MiCloudQrManager
 from .mibeacon import (
@@ -108,11 +109,10 @@ class BridgeApp:
     def reload_mesh_config(self, *, force_mqtt: bool = False) -> bool:
         m = self.store.config["mesh"]
         prev_unsaved = [d for d in self.mesh.devices_by_did.values() if not d.saved]
-        prev_values = {did: dict(d.last_values) for did, d in self.mesh.devices_by_did.items()}
-        prev_seen = {did: d.last_seen for did, d in self.mesh.devices_by_did.items()}
-        prev_events = {did: d.last_event for did, d in self.mesh.devices_by_did.items()}
-        prev_learned_proto = {did: d.learned_proto for did, d in self.mesh.devices_by_did.items()}
-        prev_learned_rules = {did: dict(d.learned_rules) for did, d in self.mesh.devices_by_did.items()}
+        prev_state = {
+            did: (dict(d.last_values), d.last_seen, d.last_event, d.learned_proto, dict(d.learned_rules))
+            for did, d in self.mesh.devices_by_did.items()
+        }
         prev_net_id = self._last_net_id
 
         self.mesh.devices_by_did.clear()
@@ -140,17 +140,14 @@ class BridgeApp:
         self._last_net_id = new_net_id
 
         for dev in self.store.mesh_devices():
-            if not network_changed:
-                if dev.did in prev_values:
-                    dev.last_values = prev_values[dev.did]
-                if dev.did in prev_seen:
-                    dev.last_seen = prev_seen[dev.did]
-                if dev.did in prev_events:
-                    dev.last_event = prev_events[dev.did]
-                if dev.did in prev_learned_proto:
-                    dev.learned_proto = prev_learned_proto[dev.did]
-                if dev.did in prev_learned_rules:
-                    dev.learned_rules = prev_learned_rules[dev.did]
+            if not network_changed and dev.did in prev_state:
+                (
+                    dev.last_values,
+                    dev.last_seen,
+                    dev.last_event,
+                    dev.learned_proto,
+                    dev.learned_rules,
+                ) = prev_state[dev.did]
             self.mesh.register_device(dev)
             self.mqtt.register_mesh_device(dev, force=force_mqtt)
 
@@ -889,9 +886,10 @@ class BridgeApp:
 
     def status_snapshot(self) -> dict:
         pool_snap = self.pool.snapshot()
+        redacted = self.store.redacted_config()
         saved_mb = self.store.mibeacon_keys_by_mac()
         mb_list = []
-        for d in self.store.redacted_config()["mibeacon"]["devices"]:
+        for d in redacted["mibeacon"]["devices"]:
             item = dict(d)
             item["readings"] = dict(self._mb_readings.get(d["mac"], {}))
             mb_list.append(item)
@@ -908,7 +906,7 @@ class BridgeApp:
         next_addr = self.store.next_free_unicast_address(extra_used=set(self.mesh.addr_to_dev.keys()))
         return {
             "version": __version__,
-            "config": self.store.redacted_config(),
+            "config": redacted,
             "pool": pool_snap,
             "diagnostics": self._build_diagnostics(pool_snap),
             "mesh": {
@@ -976,37 +974,25 @@ class BridgeApp:
         try:
             if self._sync_task is not None and not self._sync_task.done():
                 self._sync_task.cancel()
-                try:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
                     await self._sync_task
-                except (asyncio.CancelledError, Exception):
-                    pass
                 self._sync_task = None
             if self._web_server is not None:
                 srv = self._web_server
                 self._web_server = None
-                try:
+                with contextlib.suppress(Exception):
                     await asyncio.wait_for(asyncio.to_thread(srv.shutdown), timeout=3.0)
-                except Exception:  # noqa: BLE001
-                    pass
-                try:
+                with contextlib.suppress(Exception):
                     srv.server_close()
-                except Exception:  # noqa: BLE001
-                    pass
-            try:
+            with contextlib.suppress(Exception):
                 self.mqtt.stop()
-            except Exception:  # noqa: BLE001
-                pass
             if self.local_ble is not None:
                 ble = self.local_ble
                 self.local_ble = None
-                try:
+                with contextlib.suppress(Exception):
                     await ble.stop()
-                except Exception:  # noqa: BLE001
-                    pass
-            try:
+            with contextlib.suppress(Exception):
                 self.cloud_qr.clear()
                 await self.pool.stop()
-            except Exception:  # noqa: BLE001
-                pass
         finally:
             self._maybe_persist_mesh_state(force=True)

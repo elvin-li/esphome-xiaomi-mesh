@@ -12,7 +12,6 @@ WORKDIR /app
 RUN apk add --no-cache python3 py3-cryptography \
  && python3 -c "from cryptography.hazmat.primitives.ciphers.aead import AESCCM, ChaCha20Poly1305"
 
-COPY pyproject.toml README.md /app/
 COPY xiaomi_mesh /app/xiaomi_mesh
 
 RUN mkdir -p /data

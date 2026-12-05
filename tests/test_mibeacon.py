@@ -47,7 +47,7 @@ class TestMiBeaconAndRawAdv(unittest.TestCase):
         self.assertEqual(parsed.rssi, -62)
 
     def test_parse_raw_ble_adv_legacy_0x2b_mesh_pdu_compat(self) -> None:
-        # Legacy non-beacon 0x2B payload (not starting with 0x00/0x01 beacon layout) still routes to mesh_pdus
+        # Non-beacon 0x2B payload (not matching 0x00/0x01 beacon layout) routes to mesh_pdus
         legacy_pdu = b"\x7f" + bytes(range(2, 18))
         raw_ad = bytes([1 + len(legacy_pdu), 0x2B]) + legacy_pdu
         parsed = parse_raw_ble_adv("AA:BB:CC:DD:EE:01", -60, raw_ad)
@@ -90,10 +90,11 @@ class TestMiBeaconAndRawAdv(unittest.TestCase):
         objs = parse_mibeacon_objects(pt)
         self.assertEqual(len(objs), 2)
 
-        readings = {}
-        for obj in objs:
-            for key, val, _comp, _meta in decode_mibeacon_eid(obj.eid, obj.edata):
-                readings[key] = val
+        readings = {
+            key: val
+            for obj in objs
+            for key, val, _comp, _meta in decode_mibeacon_eid(obj.eid, obj.edata)
+        }
         self.assertEqual(readings["temperature"], 24.5)
         self.assertEqual(readings["humidity"], 56.2)
         self.assertEqual(readings["battery"], 93)

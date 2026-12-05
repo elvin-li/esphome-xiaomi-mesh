@@ -28,6 +28,6 @@ async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     cg.add(var.set_tx_duration_ms(config[CONF_TX_DURATION_MS]))
-    # Ensure Bluedroid legacy BLE 4.2 raw advertising APIs are compiled on ESP-IDF 5.x (C3/S3/C6)
+    # Enable Bluedroid BLE 4.2 raw advertising APIs on ESP-IDF 5.x (C3/S3/C6)
     esp32.add_idf_sdkconfig_option("CONFIG_BT_BLE_42_FEATURES_SUPPORTED", True)
     esp32.add_idf_sdkconfig_option("CONFIG_BT_BLE_42_ADV_EN", True)

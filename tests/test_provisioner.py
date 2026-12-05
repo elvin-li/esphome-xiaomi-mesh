@@ -31,8 +31,6 @@ from xiaomi_mesh.mesh_crypto import (
     aes_cmac,
     decrypt_access_payload,
     decrypt_network_pdu,
-    encrypt_access_payload,
-    encrypt_network_pdu,
     k1,
     parse_composition_data_page0,
     s1,
