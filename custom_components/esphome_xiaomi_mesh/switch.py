@@ -4,31 +4,30 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from ._entity_base import (
+from .const import DOMAIN
+from .core import (
+    XiaomiMeshConfigEntry,
+    XiaomiMeshCoordinator,
     config_entity_category,
     iter_spec_properties,
     mesh_device_info,
     prune_unexposed_keys,
 )
-from ._mesh_crypto import MeshDevice
-from ._miot_spec import MiotSpecProperty
-from .const import DOMAIN
-from .coordinator import XiaomiMeshCoordinator
+from .mesh import MeshDevice, MiotSpecProperty
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: XiaomiMeshConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    coordinator: XiaomiMeshCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
     created: set[tuple[str, int]] = set()
     created_spec: set[tuple[str, int, int]] = set()
 
@@ -63,6 +62,7 @@ async def async_setup_entry(
 class XiaomiMeshSwitch(RestoreEntity, SwitchEntity):
     """Single channel of a Xiaomi BLE Mesh switch or smart plug."""
 
+    _attr_has_entity_name = True
     _attr_should_poll = False
 
     def __init__(
@@ -77,9 +77,13 @@ class XiaomiMeshSwitch(RestoreEntity, SwitchEntity):
         self._did = dev.did
         self._siid = siid if siid is not None else (2 + elem_idx)
         total = total_channels if total_channels is not None else max(1, dev.ele_num)
-        suffix = f" Ch{elem_idx + 1}" if total > 1 else ""
+        self._label = f"{dev.name or dev.did} Ch{elem_idx + 1}" if total > 1 else (dev.name or dev.did)
         self._attr_unique_id = f"{DOMAIN}_{dev.did}_ch{self._siid}"
-        self._attr_name = f"{dev.name or dev.did}{suffix}"
+        if total > 1:
+            self._attr_translation_key = "channel"
+            self._attr_translation_placeholders = {"channel": str(elem_idx + 1)}
+        else:
+            self._attr_name = None
         self._attr_device_class = SwitchDeviceClass.OUTLET if dev.category == "plug" else SwitchDeviceClass.SWITCH
         self._attr_device_info = mesh_device_info(dev)
 
@@ -106,17 +110,18 @@ class XiaomiMeshSwitch(RestoreEntity, SwitchEntity):
     async def async_turn_on(self, **kwargs: Any) -> None:
         ok, reason = await self._coordinator.async_set_property_detailed(self._did, self._siid, 1, True)
         if not ok:
-            raise HomeAssistantError(f"Failed to turn on {self._attr_name}: {reason}")
+            raise HomeAssistantError(f"Failed to turn on {self._label}: {reason}")
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         ok, reason = await self._coordinator.async_set_property_detailed(self._did, self._siid, 1, False)
         if not ok:
-            raise HomeAssistantError(f"Failed to turn off {self._attr_name}: {reason}")
+            raise HomeAssistantError(f"Failed to turn off {self._label}: {reason}")
 
 
 class XiaomiMeshSpecSwitch(RestoreEntity, SwitchEntity):
     """Writable MIoT-Spec boolean setting (indicator light, night mode, relay lock, etc.)."""
 
+    _attr_has_entity_name = True
     _attr_should_poll = False
 
     def __init__(
@@ -129,7 +134,7 @@ class XiaomiMeshSpecSwitch(RestoreEntity, SwitchEntity):
         self._did = dev.did
         self._prop = prop
         self._attr_unique_id = f"{DOMAIN}_{dev.did}_spec_sw_{prop.siid}_{prop.piid}"
-        self._attr_name = f"{dev.name or dev.did} {prop.name}"
+        self._attr_name = prop.name
         self._attr_entity_category = config_entity_category(prop.is_config)
         self._attr_device_info = mesh_device_info(dev)
 

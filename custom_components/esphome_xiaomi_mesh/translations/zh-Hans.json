@@ -146,5 +146,28 @@
       "no_devices": "当前没有已保存的 Mesh 设备。",
       "no_mibeacon": "当前没有已保存的 MiBeacon 传感器。"
     }
+  },
+  "entity": {
+    "binary_sensor": {
+      "gas": { "name": "燃气" },
+      "light": { "name": "光照" },
+      "moisture": { "name": "水浸" },
+      "occupancy": { "name": "有人" },
+      "opening": { "name": "门窗" },
+      "smoke": { "name": "烟雾" }
+    },
+    "sensor": {
+      "action": { "name": "按键事件" },
+      "active_proxy": { "name": "当前 GATT 代理" },
+      "battery": { "name": "电量" },
+      "event": { "name": "事件" },
+      "humidity": { "name": "湿度" },
+      "illuminance": { "name": "光照度" },
+      "no_motion_seconds": { "name": "无人时长" },
+      "temperature": { "name": "温度" }
+    },
+    "switch": {
+      "channel": { "name": "第 {channel} 路" }
+    }
   }
 }

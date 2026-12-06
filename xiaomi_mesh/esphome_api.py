@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 try:
     from .mibeacon import ParsedBleAdv, mac_int_to_str, parse_raw_ble_adv
 except ImportError:
-    from ._mibeacon import ParsedBleAdv, mac_int_to_str, parse_raw_ble_adv
+    from ..mesh._mibeacon import ParsedBleAdv, mac_int_to_str, parse_raw_ble_adv
 
 _LOGGER = logging.getLogger(__name__)
 

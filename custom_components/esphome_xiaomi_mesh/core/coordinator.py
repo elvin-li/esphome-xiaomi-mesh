@@ -23,7 +23,7 @@ import hashlib
 import logging
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, TypeAlias
 
 try:
     from homeassistant.components import bluetooth
@@ -35,42 +35,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.storage import Store
 
-from ._entity_base import strip_device_identifiers_from_config, update_config_entry_data
-from ._esphome_pool import (
-    ActiveGattSession,
-    EspHomeProxyPool,
-    ProxyConfig,
-    discover_esphome_mdns,
-)
-from ._mesh_crypto import (
-    GATT_PROV_DATA_IN_UUID,
-    GATT_PROV_DATA_OUT_UUID,
-    GATT_PROXY_DATA_IN_UUID,
-    GATT_PROXY_DATA_OUT_UUID,
-    PROXY_MSG_NETWORK,
-    PROXY_MSG_PROV,
-    MeshDevice,
-    MeshEngine,
-    MeshSpecRule,
-    ProxySarAssembler,
-    sar_encode,
-)
-from ._mesh_provisioner import (
-    PbGattProvisioner,
-    ProvisioningError,
-    configure_provisioned_node,
-    frame_prov_pdu,
-    make_prov_sar_assembler,
-)
-from ._mibeacon import (
-    decode_mibeacon_eid,
-    decrypt_mibeacon,
-    parse_mibeacon,
-    parse_mibeacon_objects,
-    parse_raw_ble_adv,
-)
-from ._miot_spec import MiotSpecRegistry
-from .const import (
+from ..const import (
     CONF_APP_KEY,
     CONF_AUTO_DISCOVER,
     CONF_DEVICES,
@@ -82,6 +47,39 @@ from .const import (
     CONF_UNICAST_ADDRESS,
     DOMAIN,
 )
+from ..esphome import (
+    ActiveGattSession,
+    EspHomeProxyPool,
+    ProxyConfig,
+    discover_esphome_mdns,
+)
+from ..mesh import (
+    GATT_PROV_DATA_IN_UUID,
+    GATT_PROV_DATA_OUT_UUID,
+    GATT_PROXY_DATA_IN_UUID,
+    GATT_PROXY_DATA_OUT_UUID,
+    PROXY_MSG_NETWORK,
+    PROXY_MSG_PROV,
+    MeshDevice,
+    MeshEngine,
+    MeshSpecRule,
+    MiotSpecRegistry,
+    PbGattProvisioner,
+    ProvisioningError,
+    ProxySarAssembler,
+    configure_provisioned_node,
+    decode_mibeacon_eid,
+    decrypt_mibeacon,
+    frame_prov_pdu,
+    make_prov_sar_assembler,
+    parse_mibeacon,
+    parse_mibeacon_objects,
+    parse_raw_ble_adv,
+    sar_encode,
+)
+from ._entity_base import strip_device_identifiers_from_config, update_config_entry_data
+
+XiaomiMeshConfigEntry: TypeAlias = ConfigEntry["XiaomiMeshCoordinator"]
 
 _LOGGER = logging.getLogger(__name__)
 _SEQ_STARTUP_STRIDE = 64
@@ -203,7 +201,7 @@ def _parse_proxy_configs(raw_list: Any) -> list[ProxyConfig]:
 class XiaomiMeshCoordinator:
     """Bridges HA Bluetooth + optional direct ESPHome `:6053` proxies with `MeshEngine`."""
 
-    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+    def __init__(self, hass: HomeAssistant, entry: XiaomiMeshConfigEntry) -> None:
         self.hass = hass
         self.entry = entry
         self.mesh = MeshEngine()
@@ -642,26 +640,20 @@ class XiaomiMeshCoordinator:
                 cb(dev.did, siid, eiid, ev_out)
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("Error notifying event entity listener")
-        bus = getattr(self.hass, "bus", None)
-        fire_fn = getattr(bus, "async_fire", None)
-        if callable(fire_fn):
-            try:
-                fire_fn(
-                    f"{DOMAIN}_event",
-                    {
-                        "did": dev.did,
-                        "name": dev.name,
-                        "mac": dev.mac,
-                        "model": dev.model,
-                        "siid": siid,
-                        "eiid": eiid,
-                        "event": str(ev_out.get("event_slug") or f"{siid}:{eiid}"),
-                        "event_name": str(ev_out.get("event_name") or dev.last_event),
-                        "data_hex": str(ev_out.get("data_hex") or ""),
-                    },
-                )
-            except Exception:  # noqa: BLE001
-                pass
+        self.hass.bus.async_fire(
+            f"{DOMAIN}_event",
+            {
+                "did": dev.did,
+                "name": dev.name,
+                "mac": dev.mac,
+                "model": dev.model,
+                "siid": siid,
+                "eiid": eiid,
+                "event": str(ev_out.get("event_slug") or f"{siid}:{eiid}"),
+                "event_name": str(ev_out.get("event_name") or dev.last_event),
+                "data_hex": str(ev_out.get("data_hex") or ""),
+            },
+        )
 
     @callback
     def _notify_listeners(self) -> None:
@@ -1490,13 +1482,7 @@ class XiaomiMeshCoordinator:
                 return False
 
     async def _send_via_ha_esphome_adv_service(self, pdus: list[bytes]) -> bool:
-        services_reg = getattr(self.hass, "services", None)
-        if services_reg is None or not hasattr(services_reg, "async_services"):
-            return False
-        try:
-            esphome_svcs = services_reg.async_services().get("esphome") or {}
-        except Exception:  # noqa: BLE001
-            return False
+        esphome_svcs = self.hass.services.async_services_for_domain("esphome")
         adv_svcs = [name for name in esphome_svcs if str(name).endswith("_send_mesh_pdu")]
         if not adv_svcs:
             return False
@@ -1505,7 +1491,7 @@ class XiaomiMeshCoordinator:
             try:
                 ok_one = False
                 for net_pdu in pdus:
-                    await services_reg.async_call(
+                    await self.hass.services.async_call(
                         "esphome",
                         svc_name,
                         {"pdu_hex": net_pdu.hex()},

@@ -1,6 +1,8 @@
 """Constants for the ESPHome Xiaomi BLE Mesh Home Assistant integration."""
 from __future__ import annotations
 
+from homeassistant.const import Platform
+
 DOMAIN = "esphome_xiaomi_mesh"
 
 CONF_NET_KEY = "net_key"
@@ -14,4 +16,12 @@ CONF_IMPORT_JSON = "import_json"
 CONF_PROXIES = "proxies"
 CONF_AUTO_DISCOVER = "auto_discover"
 
-PLATFORMS = ["light", "switch", "sensor", "binary_sensor", "select", "number", "event"]
+PLATFORMS: list[Platform] = [
+    Platform.LIGHT,
+    Platform.SWITCH,
+    Platform.SENSOR,
+    Platform.BINARY_SENSOR,
+    Platform.SELECT,
+    Platform.NUMBER,
+    Platform.EVENT,
+]

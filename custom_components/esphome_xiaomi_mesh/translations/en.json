@@ -146,5 +146,28 @@
       "no_devices": "No Mesh devices are currently saved.",
       "no_mibeacon": "No MiBeacon sensors are currently saved."
     }
+  },
+  "entity": {
+    "binary_sensor": {
+      "gas": { "name": "Gas" },
+      "light": { "name": "Light" },
+      "moisture": { "name": "Moisture" },
+      "occupancy": { "name": "Occupancy" },
+      "opening": { "name": "Opening" },
+      "smoke": { "name": "Smoke" }
+    },
+    "sensor": {
+      "action": { "name": "Action" },
+      "active_proxy": { "name": "Active GATT Proxy" },
+      "battery": { "name": "Battery" },
+      "event": { "name": "Event" },
+      "humidity": { "name": "Humidity" },
+      "illuminance": { "name": "Illuminance" },
+      "no_motion_seconds": { "name": "No Motion Duration" },
+      "temperature": { "name": "Temperature" }
+    },
+    "switch": {
+      "channel": { "name": "Channel {channel}" }
+    }
   }
 }

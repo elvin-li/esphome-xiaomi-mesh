@@ -1,21 +1,19 @@
 """Config flow and menu-based Options flow for ESPHome Xiaomi BLE Mesh."""
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import re
 import secrets
+from functools import partial
 from typing import Any
 
 import voluptuous as vol
 from homeassistant import config_entries
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 
-from ._esphome_pool import discover_esphome_mdns
-from ._mesh_crypto import generate_local_mesh_keys
-from ._mi_cloud import CLOUD_REGIONS, MiCloudError, MiCloudQrManager, MiCloudQrSession
+from .cloud import CLOUD_REGIONS, MiCloudError, MiCloudQrManager, MiCloudQrSession
 from .const import (
     CONF_APP_KEY,
     CONF_AUTO_DISCOVER,
@@ -29,6 +27,9 @@ from .const import (
     CONF_UNICAST_ADDRESS,
     DOMAIN,
 )
+from .core import XiaomiMeshConfigEntry, XiaomiMeshCoordinator
+from .esphome import discover_esphome_mdns
+from .mesh import generate_local_mesh_keys
 
 _LOGGER = logging.getLogger(__name__)
 _MAC_SEP_RE = re.compile(r"[:\-\.\s]")
@@ -40,14 +41,11 @@ _VALID_PROTOS = ("auto", "miot", "sig")
 _QR_MANAGER = MiCloudQrManager()
 
 
-async def _run_blocking(hass: Any, fn: Any, *args: Any, **kwargs: Any) -> Any:
-    exec_job = getattr(hass, "async_add_executor_job", None) if hass is not None else None
-    if callable(exec_job):
-        return await exec_job(lambda: fn(*args, **kwargs))
-    return await asyncio.to_thread(fn, *args, **kwargs)
+async def _run_blocking(hass: HomeAssistant, fn: Any, *args: Any, **kwargs: Any) -> Any:
+    return await hass.async_add_executor_job(partial(fn, *args, **kwargs))
 
 
-async def _try_start_qr_session(hass: Any, region: str) -> tuple[MiCloudQrSession | None, str]:
+async def _try_start_qr_session(hass: HomeAssistant, region: str) -> tuple[MiCloudQrSession | None, str]:
     try:
         return await _run_blocking(hass, _QR_MANAGER.start_session, region), ""
     except Exception as exc:  # noqa: BLE001
@@ -607,27 +605,22 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     @staticmethod
     @callback
-    def async_get_options_flow(config_entry: config_entries.ConfigEntry):
-        return EspHomeXiaomiMeshOptionsFlow(config_entry)
+    def async_get_options_flow(config_entry: XiaomiMeshConfigEntry) -> EspHomeXiaomiMeshOptionsFlow:
+        return EspHomeXiaomiMeshOptionsFlow()
 
 
 class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
     """Menu-based OptionsFlow to add/remove/provision Mesh devices, MiBeacon sensors & keys."""
 
-    def __init__(self, config_entry: config_entries.ConfigEntry | None = None) -> None:
-        self._entry = config_entry
+    def __init__(self) -> None:
         self._qr_flow_id: str = ""
         self._qr_region: str = "cn"
 
-    @property
-    def _active_entry(self) -> config_entries.ConfigEntry:
-        return self._entry if self._entry is not None else self.config_entry
-
-    def _coordinator(self):
-        return self.hass.data.get(DOMAIN, {}).get(self._active_entry.entry_id)
+    def _coordinator(self) -> XiaomiMeshCoordinator | None:
+        return getattr(self.config_entry, "runtime_data", None)
 
     def _current(self) -> dict[str, Any]:
-        entry = self._active_entry
+        entry = self.config_entry
         merged = {**entry.data, **entry.options}
         merged.pop(CONF_SEQ, None)
         return merged

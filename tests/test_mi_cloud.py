@@ -159,7 +159,7 @@ def _make_fake_mi_cloud_server(state: dict[str, Any]) -> tuple[ThreadingHTTPServ
                                 "did": "123456",
                                 "name": "WiFi Router",
                                 "model": "xiaomi.router.be6500",
-                                "localip": "192.168.1.1",
+                                "localip": "192.0.2.1",
                                 "pid": 0,
                             },
                         ]
@@ -336,7 +336,7 @@ class TestMiCloudQrExtractor(unittest.IsolatedAsyncioTestCase):
                     flow = cf_mod.EspHomeXiaomiMeshConfigFlow()
                     flow.hass = _FakeHass(asyncio.get_running_loop())
                     step_qr = await flow.async_step_user(
-                        {"qr_cloud_sync": True, "cloud_region": "cn", "esphome_proxy": "192.168.1.50"}
+                        {"qr_cloud_sync": True, "cloud_region": "cn", "esphome_proxy": "192.0.2.50"}
                     )
                     self.assertEqual(step_qr["type"], "form")
                     self.assertEqual(step_qr["step_id"], "cloud_qr")
@@ -354,7 +354,7 @@ class TestMiCloudQrExtractor(unittest.IsolatedAsyncioTestCase):
                     dids = {d["did"] for d in created["data"][const.CONF_DEVICES]}
                     self.assertEqual(dids, {"900001", "900099"})
                     self.assertEqual(created["data"][const.CONF_MIBEACON_DEVICES][0]["mac"], "11:22:33:44:55:66")
-                    self.assertEqual(created["data"][const.CONF_PROXIES][0]["host"], "192.168.1.50")
+                    self.assertEqual(created["data"][const.CONF_PROXIES][0]["host"], "192.0.2.50")
 
                     # Verify notificationUrl security check surfaces exact detail in HACS instead of looping pending
                     state["confirm_event"] = None
@@ -372,8 +372,10 @@ class TestMiCloudQrExtractor(unittest.IsolatedAsyncioTestCase):
                     state["lp_calls"] = 0
                     state["confirm_on_call"] = 1
                     entry = ha_ce.ConfigEntry("e_qr", created["data"])
+                    flow.hass.register_entry(entry)
                     opt = cf_mod.EspHomeXiaomiMeshConfigFlow.async_get_options_flow(entry)
                     opt.hass = flow.hass
+                    opt.handler = entry.entry_id
                     opt_qr = await opt.async_step_cloud_qr_sync(None)
                     self.assertEqual(opt_qr["step_id"], "cloud_qr_sync")
                     opt_done = await opt.async_step_cloud_qr_sync({"cloud_region": "cn"})

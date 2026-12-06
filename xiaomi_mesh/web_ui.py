@@ -229,7 +229,7 @@ dialog h1{margin:0;font-size:16px}
       <div class="row">
         <div class="field">
           <label for="pHost">ESP32 IP 或主机名 *</label>
-          <input id="pHost" name="host" required autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="如 192.168.1.50">
+          <input id="pHost" name="host" required autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="如 192.0.2.50">
         </div>
         <div class="field">
           <label for="pPort">API 端口</label>
@@ -456,7 +456,7 @@ dialog h1{margin:0;font-size:16px}
       <div class="row">
         <div class="field">
           <label for="mHost">MQTT Broker IP / 主机名</label>
-          <input id="mHost" name="host" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="如 192.168.1.10">
+          <input id="mHost" name="host" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="如 192.0.2.10">
         </div>
         <div class="field">
           <label for="mPort">端口</label>

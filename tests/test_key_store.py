@@ -15,7 +15,7 @@ class TestKeyStore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg_path = Path(td) / "config.json"
             ks = KeyStore(cfg_path)
-            ks.upsert_proxy("192.168.1.50", 6053, noise_psk="secret_psk_value", name="Living Room")
+            ks.upsert_proxy("192.0.2.50", 6053, noise_psk="secret_psk_value", name="Living Room")
             ks.generate_offline_mesh()
             ks.upsert_mesh_device({"name": "Ceiling Lamp", "pri_address": "0x0012", "category": "cct_light"})
             ks.upsert_mibeacon_device("a4:c1:38:01:02:03", name="Temp Sensor", beaconkey="00112233445566778899aabbccddeeff")

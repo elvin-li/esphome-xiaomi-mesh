@@ -9,25 +9,28 @@ from homeassistant.components.light import (
     ColorMode,
     LightEntity,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from ._entity_base import mesh_device_info, prune_unexposed_keys
-from ._mesh_crypto import MeshDevice
 from .const import DOMAIN
-from .coordinator import XiaomiMeshCoordinator
+from .core import (
+    XiaomiMeshConfigEntry,
+    XiaomiMeshCoordinator,
+    mesh_device_info,
+    prune_unexposed_keys,
+)
+from .mesh import MeshDevice
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: XiaomiMeshConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    coordinator: XiaomiMeshCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
     created: set[str] = set()
 
     @callback
@@ -51,6 +54,8 @@ async def async_setup_entry(
 class XiaomiMeshLight(RestoreEntity, LightEntity):
     """Xiaomi BLE Mesh Light / Dimmer / CCT Light entity."""
 
+    _attr_has_entity_name = True
+    _attr_name = None
     _attr_should_poll = False
     _attr_min_color_temp_kelvin = 2700
     _attr_max_color_temp_kelvin = 6500
@@ -58,8 +63,8 @@ class XiaomiMeshLight(RestoreEntity, LightEntity):
     def __init__(self, coordinator: XiaomiMeshCoordinator, dev: MeshDevice) -> None:
         self._coordinator = coordinator
         self._did = dev.did
+        self._label = dev.name or dev.did
         self._attr_unique_id = f"{DOMAIN}_{dev.did}_light"
-        self._attr_name = dev.name or dev.did
         if dev.category == "cct_light":
             self._attr_supported_color_modes = {ColorMode.COLOR_TEMP}
             self._attr_color_mode = ColorMode.COLOR_TEMP
@@ -132,18 +137,18 @@ class XiaomiMeshLight(RestoreEntity, LightEntity):
             pct = max(1, min(100, int(round(int(kwargs[ATTR_BRIGHTNESS]) * 100 / 255))))
             ok, reason = await self._coordinator.async_set_property_detailed(self._did, 2, 2, pct)
             if not ok:
-                raise HomeAssistantError(f"Failed to set brightness on {self._attr_name}: {reason}")
+                raise HomeAssistantError(f"Failed to set brightness on {self._label}: {reason}")
         if ATTR_COLOR_TEMP_KELVIN in kwargs and self._attr_color_mode == ColorMode.COLOR_TEMP:
             ok, reason = await self._coordinator.async_set_property_detailed(
                 self._did, 2, 3, int(kwargs[ATTR_COLOR_TEMP_KELVIN])
             )
             if not ok:
-                raise HomeAssistantError(f"Failed to set color temp on {self._attr_name}: {reason}")
+                raise HomeAssistantError(f"Failed to set color temp on {self._label}: {reason}")
         ok, reason = await self._coordinator.async_set_property_detailed(self._did, 2, 1, True)
         if not ok:
-            raise HomeAssistantError(f"Failed to turn on {self._attr_name}: {reason}")
+            raise HomeAssistantError(f"Failed to turn on {self._label}: {reason}")
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         ok, reason = await self._coordinator.async_set_property_detailed(self._did, 2, 1, False)
         if not ok:
-            raise HomeAssistantError(f"Failed to turn off {self._attr_name}: {reason}")
+            raise HomeAssistantError(f"Failed to turn off {self._label}: {reason}")

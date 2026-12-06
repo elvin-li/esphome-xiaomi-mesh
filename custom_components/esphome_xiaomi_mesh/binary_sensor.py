@@ -1,40 +1,67 @@
 """Binary sensor entities for Xiaomi MiBeacon & BLE Mesh occupancy/presence/door/moisture/smoke/gas sensors."""
 from __future__ import annotations
 
-from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.components.binary_sensor import (
+    BinarySensorDeviceClass,
+    BinarySensorEntity,
+    BinarySensorEntityDescription,
+)
 from homeassistant.const import STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from ._entity_base import (
+from .const import DOMAIN
+from .core import (
+    XiaomiMeshConfigEntry,
+    XiaomiMeshCoordinator,
     iter_spec_properties,
     mesh_device_info,
     mibeacon_device_info,
     prune_unexposed_keys,
 )
-from ._mesh_crypto import MeshDevice
-from ._miot_spec import MiotSpecProperty
-from .const import DOMAIN
-from .coordinator import XiaomiMeshCoordinator
+from .mesh import MeshDevice, MiotSpecProperty
 
-_BINARY_META = {
-    "occupancy": BinarySensorDeviceClass.OCCUPANCY,
-    "opening": BinarySensorDeviceClass.DOOR,
-    "light": BinarySensorDeviceClass.LIGHT,
-    "moisture": BinarySensorDeviceClass.MOISTURE,
-    "smoke": BinarySensorDeviceClass.SMOKE,
-    "gas": BinarySensorDeviceClass.GAS,
-}
+_MIBEACON_BINARY_DESCRIPTIONS: tuple[BinarySensorEntityDescription, ...] = (
+    BinarySensorEntityDescription(
+        key="occupancy",
+        translation_key="occupancy",
+        device_class=BinarySensorDeviceClass.OCCUPANCY,
+    ),
+    BinarySensorEntityDescription(
+        key="opening",
+        translation_key="opening",
+        device_class=BinarySensorDeviceClass.DOOR,
+    ),
+    BinarySensorEntityDescription(
+        key="light",
+        translation_key="light",
+        device_class=BinarySensorDeviceClass.LIGHT,
+    ),
+    BinarySensorEntityDescription(
+        key="moisture",
+        translation_key="moisture",
+        device_class=BinarySensorDeviceClass.MOISTURE,
+    ),
+    BinarySensorEntityDescription(
+        key="smoke",
+        translation_key="smoke",
+        device_class=BinarySensorDeviceClass.SMOKE,
+    ),
+    BinarySensorEntityDescription(
+        key="gas",
+        translation_key="gas",
+        device_class=BinarySensorDeviceClass.GAS,
+    ),
+)
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: XiaomiMeshConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    coordinator: XiaomiMeshCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
     created_mesh: set[str] = set()
     created_spec: set[tuple[str, int, int]] = set()
     initial: list[BinarySensorEntity] = []
@@ -48,8 +75,8 @@ async def async_setup_entry(
     for mac, meta in coordinator.mibeacon_keys.items():
         name = str(meta.get("name") or f"MiBeacon {mac[-5:]}")
         initial.extend(
-            XiaomiMiBeaconBinarySensor(coordinator, mac, name, key, dc)
-            for key, dc in _BINARY_META.items()
+            XiaomiMiBeaconBinarySensor(coordinator, mac, name, desc)
+            for desc in _MIBEACON_BINARY_DESCRIPTIONS
         )
     async_add_entities(initial)
 
@@ -78,14 +105,15 @@ async def async_setup_entry(
 class XiaomiMeshOccupancyBinarySensor(RestoreEntity, BinarySensorEntity):
     """BLE Mesh presence/occupancy sensor (`category='sensor'`, primary property `2:1`)."""
 
+    _attr_has_entity_name = True
     _attr_should_poll = False
+    _attr_translation_key = "occupancy"
     _attr_device_class = BinarySensorDeviceClass.OCCUPANCY
 
     def __init__(self, coordinator: XiaomiMeshCoordinator, dev: MeshDevice) -> None:
         self._coordinator = coordinator
         self._did = dev.did
         self._attr_unique_id = f"{DOMAIN}_{dev.did}_occupancy"
-        self._attr_name = f"{dev.name or dev.did} Occupancy"
         self._attr_device_info = mesh_device_info(dev, default_model="BLE Mesh Sensor")
 
     @property
@@ -118,6 +146,7 @@ class XiaomiMeshOccupancyBinarySensor(RestoreEntity, BinarySensorEntity):
 class XiaomiMiBeaconBinarySensor(RestoreEntity, BinarySensorEntity):
     """Passive MiBeacon 0xFE95 binary sensor entity."""
 
+    _attr_has_entity_name = True
     _attr_should_poll = False
 
     def __init__(
@@ -125,21 +154,18 @@ class XiaomiMiBeaconBinarySensor(RestoreEntity, BinarySensorEntity):
         coordinator: XiaomiMeshCoordinator,
         mac: str,
         dev_name: str,
-        key: str,
-        device_class: BinarySensorDeviceClass,
+        description: BinarySensorEntityDescription,
     ) -> None:
         self._coordinator = coordinator
         self._mac = mac
-        self._key = key
+        self.entity_description = description
         self._restored: bool | None = None
-        self._attr_device_class = device_class
-        self._attr_unique_id = f"{DOMAIN}_{mac.replace(':', '').lower()}_{key}"
-        self._attr_name = f"{dev_name} {key}"
+        self._attr_unique_id = f"{DOMAIN}_{mac.replace(':', '').lower()}_{description.key}"
         self._attr_device_info = mibeacon_device_info(mac, dev_name)
 
     @property
     def is_on(self) -> bool | None:
-        val = self._coordinator.mibeacon_states.get(self._mac, {}).get(self._key)
+        val = self._coordinator.mibeacon_states.get(self._mac, {}).get(self.entity_description.key)
         if val is not None:
             return str(val).upper() == "ON"
         return self._restored
@@ -155,6 +181,7 @@ class XiaomiMiBeaconBinarySensor(RestoreEntity, BinarySensorEntity):
 class XiaomiMeshSpecBinarySensor(RestoreEntity, BinarySensorEntity):
     """Read-only MIoT-Spec boolean sensor (e.g. proximity/occupy on screen switches)."""
 
+    _attr_has_entity_name = True
     _attr_should_poll = False
 
     def __init__(
@@ -168,7 +195,7 @@ class XiaomiMeshSpecBinarySensor(RestoreEntity, BinarySensorEntity):
         self._prop = prop
         self._restored: bool | None = None
         self._attr_unique_id = f"{DOMAIN}_{dev.did}_spec_bs_{prop.siid}_{prop.piid}"
-        self._attr_name = f"{dev.name or dev.did} {prop.name}"
+        self._attr_name = prop.name
         if "occupy" in prop.prop_type or "occupancy" in prop.prop_type or "motion" in prop.prop_type:
             self._attr_device_class = BinarySensorDeviceClass.OCCUPANCY
         self._attr_device_info = mesh_device_info(dev)

@@ -14,6 +14,8 @@ import sys
 import time
 import types
 import unittest
+from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -62,6 +64,17 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     ha_const.STATE_UNAVAILABLE = "unavailable"  # type: ignore[attr-defined]
     ha_const.EntityCategory = SimpleNamespace(CONFIG="config", DIAGNOSTIC="diagnostic")  # type: ignore[attr-defined]
 
+    class Platform(StrEnum):
+        BINARY_SENSOR = "binary_sensor"
+        EVENT = "event"
+        LIGHT = "light"
+        NUMBER = "number"
+        SELECT = "select"
+        SENSOR = "sensor"
+        SWITCH = "switch"
+
+    ha_const.Platform = Platform  # type: ignore[attr-defined]
+
     ha_exc = _reg("homeassistant.exceptions", types.ModuleType("homeassistant.exceptions"))
 
     class HomeAssistantError(Exception):
@@ -77,10 +90,14 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     ha_ce = _reg("homeassistant.config_entries", types.ModuleType("homeassistant.config_entries"))
 
     class ConfigEntry:
+        def __class_getitem__(cls, _item: Any) -> type:
+            return cls
+
         def __init__(self, entry_id: str, data: dict[str, Any], options: dict[str, Any] | None = None) -> None:
             self.entry_id = entry_id
             self.data = dict(data)
             self.options = dict(options or {})
+            self.runtime_data: Any = None
             self._unloads: list[Any] = []
             self._update_listeners: list[Any] = []
 
@@ -117,7 +134,11 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
 
     class OptionsFlow:
         hass: Any = None
-        config_entry: Any = None
+        handler: str = ""
+
+        @property
+        def config_entry(self) -> Any:
+            return self.hass.config_entries.async_get_known_entry(self.handler)
 
         def async_show_menu(self, *, step_id: str, menu_options: list[str]) -> dict[str, Any]:
             return {"type": "menu", "step_id": step_id, "menu_options": list(menu_options)}
@@ -275,6 +296,15 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         ENERGY="energy",
     )  # type: ignore[attr-defined]
     ha_sn.SensorStateClass = SimpleNamespace(MEASUREMENT="measurement")  # type: ignore[attr-defined]
+    @dataclass(frozen=True)
+    class SensorEntityDescription:
+        key: str
+        translation_key: str | None = None
+        device_class: Any = None
+        native_unit_of_measurement: str | None = None
+        state_class: Any = None
+
+    ha_sn.SensorEntityDescription = SensorEntityDescription  # type: ignore[attr-defined]
     ha_sn.SensorEntity = _BaseEntity  # type: ignore[attr-defined]
 
     ha_bs = _reg("homeassistant.components.binary_sensor", types.ModuleType("homeassistant.components.binary_sensor"))
@@ -286,6 +316,14 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         SMOKE="smoke",
         GAS="gas",
     )  # type: ignore[attr-defined]
+
+    @dataclass(frozen=True)
+    class BinarySensorEntityDescription:
+        key: str
+        translation_key: str | None = None
+        device_class: Any = None
+
+    ha_bs.BinarySensorEntityDescription = BinarySensorEntityDescription  # type: ignore[attr-defined]
     ha_bs.BinarySensorEntity = _BaseEntity  # type: ignore[attr-defined]
 
     ha_sel = _reg("homeassistant.components.select", types.ModuleType("homeassistant.components.select"))
@@ -336,6 +374,9 @@ class _FakeServices:
     def async_services(self) -> dict[str, dict[str, Any]]:
         return self.registered
 
+    def async_services_for_domain(self, domain: str) -> dict[str, Any]:
+        return dict(self.registered.get(domain, {}))
+
     async def async_call(
         self,
         domain: str,
@@ -358,17 +399,26 @@ class _FakeHass:
             async_fire=lambda ev_type, ev_data=None: self.fired_events.append((str(ev_type), dict(ev_data or {}))),
         )
         self.services = _FakeServices()
+        self._entries: dict[str, Any] = {}
         self.config_entries = SimpleNamespace(
             async_forward_entry_setups=self._forward_setups,
             async_unload_platforms=self._unload_platforms,
             async_reload=self._reload,
             async_update_entry=self._update_entry,
+            async_get_known_entry=self._get_known_entry,
         )
         self.forwarded: list[str] = []
         self.reloaded: list[str] = []
 
-    async def _forward_setups(self, _entry: Any, platforms: list[str]) -> None:
-        self.forwarded = list(platforms)
+    def register_entry(self, entry: Any) -> None:
+        self._entries[entry.entry_id] = entry
+
+    def _get_known_entry(self, entry_id: str) -> Any:
+        return self._entries[entry_id]
+
+    async def _forward_setups(self, entry: Any, platforms: list[str]) -> None:
+        self._entries[entry.entry_id] = entry
+        self.forwarded = [str(p) for p in platforms]
 
     async def _unload_platforms(self, _entry: Any, _platforms: list[str]) -> bool:
         return True
@@ -412,7 +462,11 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         for mod_name in (
             "custom_components.esphome_xiaomi_mesh",
             "custom_components.esphome_xiaomi_mesh.const",
-            "custom_components.esphome_xiaomi_mesh.coordinator",
+            "custom_components.esphome_xiaomi_mesh.core",
+            "custom_components.esphome_xiaomi_mesh.core.coordinator",
+            "custom_components.esphome_xiaomi_mesh.mesh",
+            "custom_components.esphome_xiaomi_mesh.esphome",
+            "custom_components.esphome_xiaomi_mesh.cloud",
             "custom_components.esphome_xiaomi_mesh.config_flow",
             "custom_components.esphome_xiaomi_mesh.switch",
             "custom_components.esphome_xiaomi_mesh.light",
@@ -427,7 +481,7 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
         cf_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.config_flow")
         const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
-        crypto = importlib.import_module("custom_components.esphome_xiaomi_mesh._mesh_crypto")
+        crypto = importlib.import_module("custom_components.esphome_xiaomi_mesh.mesh._mesh_crypto")
         sw_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.switch")
         lt_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.light")
         sn_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.sensor")
@@ -487,7 +541,8 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         }
         entry = ha_ce.ConfigEntry("entry_1", entry_data)
         self.assertTrue(await cc.async_setup_entry(hass, entry))
-        coord = hass.data[const.DOMAIN][entry.entry_id]
+        coord = entry.runtime_data
+        self.assertNotIn(const.DOMAIN, hass.data)
 
         # Simulate learned MeshSpecRule + SEQ advance -> stop -> reload and verify restoration!
         sw_dev = coord.mesh.devices_by_did["sw_tri"]
@@ -498,7 +553,7 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
 
         entry2 = ha_ce.ConfigEntry("entry_1", entry_data)
         self.assertTrue(await cc.async_setup_entry(hass, entry2))
-        coord2 = hass.data[const.DOMAIN][entry2.entry_id]
+        coord2 = entry2.runtime_data
         # Restored SEQ jumps forward by startup stride (250 + 64 = 314)
         self.assertEqual(coord2.mesh.seq, 250 + 64)
         restored_sw = coord2.mesh.devices_by_did["sw_tri"]
@@ -510,6 +565,7 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         entry2.options[const.CONF_SEQ] = 999999  # stale option value must be ignored
         opt_flow = cf_mod.EspHomeXiaomiMeshConfigFlow.async_get_options_flow(entry2)
         opt_flow.hass = hass
+        opt_flow.handler = entry2.entry_id
         menu = await opt_flow.async_step_init()
         self.assertEqual(menu["type"], "menu")
         self.assertIn("rotate_controller_address", menu["menu_options"])
@@ -524,22 +580,26 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         sw_entities: list[Any] = []
         await sw_mod.async_setup_entry(hass, entry2, sw_entities.extend)
         self.assertEqual(len(sw_entities), 3)
+        self.assertTrue(all(e._attr_has_entity_name for e in sw_entities))
         with self.assertRaises(ha_exc.HomeAssistantError):
             await sw_entities[0].async_turn_on()
 
         lt_entities: list[Any] = []
         await lt_mod.async_setup_entry(hass, entry2, lt_entities.extend)
         self.assertEqual(len(lt_entities), 1)
+        self.assertTrue(lt_entities[0]._attr_has_entity_name)
         self.assertIsNone(lt_entities[0].color_temp_kelvin)
 
         sn_entities: list[Any] = []
         await sn_mod.async_setup_entry(hass, entry2, sn_entities.extend)
+        self.assertTrue(all(e._attr_has_entity_name for e in sn_entities))
         evt_sensors = [e for e in sn_entities if isinstance(e, sn_mod.XiaomiMeshEventSensor)]
         self.assertEqual(len(evt_sensors), 1)
         self.assertTrue(evt_sensors[0]._attr_force_update)
 
         bs_entities: list[Any] = []
         await bs_mod.async_setup_entry(hass, entry2, bs_entities.extend)
+        self.assertTrue(all(e._attr_has_entity_name for e in bs_entities))
         self.assertTrue(any(isinstance(e, bs_mod.XiaomiMeshOccupancyBinarySensor) for e in bs_entities))
 
         # 5. Removing MiBeacon and saved Mesh device via Device Registry returns True cleanly
@@ -558,22 +618,35 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         root = Path(__file__).resolve().parent.parent
         cc_dir = root / "custom_components" / "esphome_xiaomi_mesh"
         xm_dir = root / "xiaomi_mesh"
-        for src_name, dst_name in (
-            ("mesh_crypto.py", "_mesh_crypto.py"),
-            ("mesh_provisioner.py", "_mesh_provisioner.py"),
-            ("mibeacon.py", "_mibeacon.py"),
-            ("esphome_api.py", "_esphome_api.py"),
-            ("esphome_pool.py", "_esphome_pool.py"),
-            ("mi_cloud.py", "_mi_cloud.py"),
-            ("miot_spec.py", "_miot_spec.py"),
-            ("miot_mesh_catalog.json.gz", "_miot_mesh_catalog.json.gz"),
+        for src_name, dst_rel in (
+            ("mesh_crypto.py", "mesh/_mesh_crypto.py"),
+            ("mesh_provisioner.py", "mesh/_mesh_provisioner.py"),
+            ("mibeacon.py", "mesh/_mibeacon.py"),
+            ("miot_spec.py", "mesh/_miot_spec.py"),
+            ("miot_mesh_catalog.json.gz", "mesh/_miot_mesh_catalog.json.gz"),
+            ("esphome_api.py", "esphome/_esphome_api.py"),
+            ("esphome_pool.py", "esphome/_esphome_pool.py"),
+            ("mi_cloud.py", "cloud/_mi_cloud.py"),
         ):
             self.assertEqual(
                 (xm_dir / src_name).read_bytes(),
-                (cc_dir / dst_name).read_bytes(),
-                f"{src_name} and {dst_name} drifted out of sync",
+                (cc_dir / dst_rel).read_bytes(),
+                f"{src_name} and {dst_rel} drifted out of sync",
             )
+        flat_private = [p.name for p in cc_dir.glob("_*.py") if p.name != "__init__.py"]
+        self.assertEqual(flat_private, [], f"Unexpected flat internal modules at component root: {flat_private}")
+        for py_file in cc_dir.rglob("*.py"):
+            self.assertNotIn("hass.data", py_file.read_text(encoding="utf-8"), f"Legacy hass.data in {py_file}")
+
+        hacs_meta = json.loads((root / "hacs.json").read_text(encoding="utf-8"))
+        self.assertEqual(hacs_meta["homeassistant"], "2026.9.0")
+        self.assertIn("2026.9.0", (root / "README.md").read_text(encoding="utf-8"))
+
         manifest = json.loads((cc_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertNotIn("homeassistant", manifest)
+        m_keys = list(manifest.keys())
+        self.assertEqual(m_keys[:2], ["domain", "name"])
+        self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
         self.assertEqual(manifest["version"], "0.6.1")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
@@ -597,7 +670,7 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
         cf_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.config_flow")
         const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
-        crypto = importlib.import_module("custom_components.esphome_xiaomi_mesh._mesh_crypto")
+        crypto = importlib.import_module("custom_components.esphome_xiaomi_mesh.mesh._mesh_crypto")
         sw_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.switch")
         lt_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.light")
         ha_ce = sys.modules["homeassistant.config_entries"]
@@ -616,14 +689,14 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
                     "app_key": app_key_hex,
                     "unicast_address": "0x7E88",
                 },
-                "proxies": [{"host": "10.0.0.55", "port": 6053, "noise_psk": "abc=", "name": "living_proxy"}],
+                "proxies": [{"host": "198.51.100.55", "port": 6053, "noise_psk": "abc=", "name": "living_proxy"}],
             }
         )
         flow = cf_mod.EspHomeXiaomiMeshConfigFlow()
         res_cfg = await flow.async_step_user({const.CONF_IMPORT_JSON: bundle, const.CONF_AUTO_DISCOVER: True})
         self.assertEqual(res_cfg["type"], "create_entry")
         self.assertEqual(len(res_cfg["data"][const.CONF_PROXIES]), 1)
-        self.assertEqual(res_cfg["data"][const.CONF_PROXIES][0]["host"], "10.0.0.55")
+        self.assertEqual(res_cfg["data"][const.CONF_PROXIES][0]["host"], "198.51.100.55")
         self.assertTrue(res_cfg["data"][const.CONF_AUTO_DISCOVER])
 
         # Prepare runtime test without real sockets by disabling direct proxies in entry
@@ -677,7 +750,7 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         hass = _FakeHass(asyncio.get_running_loop())
         entry = ha_ce.ConfigEntry("entry_auto", entry_data)
         self.assertTrue(await cc.async_setup_entry(hass, entry))
-        coord = hass.data[const.DOMAIN][entry.entry_id]
+        coord = entry.runtime_data
 
         # 2. Verify static 0x1828 candidate stays retained across >60s refresh cycles
         self.assertIn(proxy_mac, coord._proxy_candidates)
@@ -766,7 +839,7 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         await cc.async_unload_entry(hass, entry)
         entry_reloaded = ha_ce.ConfigEntry("entry_auto", entry.data, options=entry.options)
         self.assertTrue(await cc.async_setup_entry(hass, entry_reloaded))
-        coord_reloaded = hass.data[const.DOMAIN][entry_reloaded.entry_id]
+        coord_reloaded = entry_reloaded.runtime_data
         self.assertIn("mesh_0033", coord_reloaded.mesh.devices_by_did)
         self.assertIn("mesh_0044", coord_reloaded.mesh.devices_by_did)
 
@@ -856,12 +929,13 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         # 7. OptionsFlow manage_proxies + pick_discovered on remaining discovered light mesh_0044
         opt_flow = cf_mod.EspHomeXiaomiMeshConfigFlow.async_get_options_flow(entry_reloaded)
         opt_flow.hass = hass
+        opt_flow.handler = entry_reloaded.entry_id
         px_res = await opt_flow.async_step_manage_proxies(
-            {const.CONF_AUTO_DISCOVER: False, "esphome_proxy": "192.168.1.99:6053", "noise_psk": "testpsk="}
+            {const.CONF_AUTO_DISCOVER: False, "esphome_proxy": "192.0.2.99:6053", "noise_psk": "testpsk="}
         )
         self.assertEqual(px_res["type"], "create_entry")
         self.assertFalse(px_res["data"][const.CONF_AUTO_DISCOVER])
-        self.assertEqual(px_res["data"][const.CONF_PROXIES][0]["host"], "192.168.1.99")
+        self.assertEqual(px_res["data"][const.CONF_PROXIES][0]["host"], "192.0.2.99")
 
         pick_res = await opt_flow.async_step_add_mesh_device(
             {"pick_discovered": "mesh_0044", "device_name": "Dining Light"}
@@ -872,7 +946,7 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
 
         # 8. Direct :6053 EspHomeProxyPool TX path in coordinator
         pool_writes: list[bytes] = []
-        pool_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh._esphome_pool")
+        pool_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.esphome._esphome_pool")
 
         class _FakePoolClient:
             connected = True
@@ -882,9 +956,9 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
                 pool_writes.append(bytes(data))
 
         coord_reloaded.pool._running = True
-        coord_reloaded.pool._clients = {"10.0.0.55:6053": _FakePoolClient()}
+        coord_reloaded.pool._clients = {"198.51.100.55:6053": _FakePoolClient()}
         coord_reloaded.pool._session = pool_mod.ActiveGattSession(
-            proxy_key="10.0.0.55:6053",
+            proxy_key="198.51.100.55:6053",
             ble_mac=proxy_mac,
             ble_addr_int=0xAABBCCDDEE01,
             mtu=69,

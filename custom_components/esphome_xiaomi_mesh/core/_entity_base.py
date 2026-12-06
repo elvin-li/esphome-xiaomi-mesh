@@ -5,22 +5,27 @@ from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 
-from ._mesh_crypto import MeshDevice
-from ._miot_spec import MiotSpecProperty
-from .const import CONF_DEVICES, CONF_MIBEACON_DEVICES, DOMAIN
-
-try:
-    from homeassistant.const import EntityCategory
-except ImportError:  # pragma: no cover - lightweight test stubs
-    EntityCategory = None  # type: ignore[assignment,misc]
+from ..const import CONF_DEVICES, CONF_MIBEACON_DEVICES, DOMAIN
+from ..mesh import MeshDevice, MiotSpecProperty
 
 if TYPE_CHECKING:
     from .coordinator import XiaomiMeshCoordinator
 
 _K = TypeVar("_K")
+
+
+def hub_device_info(entry_id: str) -> DeviceInfo:
+    """Build Home Assistant `DeviceInfo` for the integration hub diagnostics device."""
+    return DeviceInfo(
+        identifiers={(DOMAIN, f"hub_{entry_id}")},
+        name="ESPHome Xiaomi BLE Mesh",
+        manufacturer="ESPHome Xiaomi Mesh",
+        model="BLE Mesh Bridge",
+    )
 
 
 def mesh_device_info(dev: MeshDevice, *, default_model: str | None = None) -> DeviceInfo:
@@ -94,26 +99,17 @@ def strip_device_identifiers_from_config(
 
 def update_config_entry_data(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: ConfigEntry[Any],
     data: dict[str, Any],
     options: dict[str, Any],
 ) -> None:
-    """Update ConfigEntry `data` and `options`, supporting both HA Core and lightweight stubs."""
-    update_fn = getattr(hass.config_entries, "async_update_entry", None)
-    if update_fn is not None:
-        update_fn(entry, data=data, options=options)
-    else:
-        entry.data.clear()
-        entry.data.update(data)
-        entry.options.clear()
-        entry.options.update(options)
+    """Update ConfigEntry `data` and `options` through Home Assistant's native API."""
+    hass.config_entries.async_update_entry(entry, data=data, options=options)
 
 
-def config_entity_category(is_config: bool) -> Any:
-    """Return `EntityCategory.CONFIG` for configuration settings when available."""
-    if is_config and EntityCategory is not None:
-        return EntityCategory.CONFIG
-    return None
+def config_entity_category(is_config: bool) -> EntityCategory | None:
+    """Return `EntityCategory.CONFIG` for configuration settings."""
+    return EntityCategory.CONFIG if is_config else None
 
 
 def iter_spec_properties(

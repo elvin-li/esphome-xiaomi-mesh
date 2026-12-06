@@ -47,8 +47,7 @@ try:
     )
     from .mibeacon import ParsedBleAdv, mac_str_to_int, parse_mibeacon
 except ImportError:
-    from ._esphome_api import EspHomeApiError, EspHomeProxyClient
-    from ._mesh_crypto import (
+    from ..mesh._mesh_crypto import (
         GATT_PROV_DATA_IN_UUID,
         GATT_PROV_DATA_OUT_UUID,
         GATT_PROV_SERVICE_UUID,
@@ -61,14 +60,15 @@ except ImportError:
         ProxySarAssembler,
         sar_encode,
     )
-    from ._mesh_provisioner import (
+    from ..mesh._mesh_provisioner import (
         PbGattProvisioner,
         ProvisioningError,
         ProvisioningResult,
         frame_prov_pdu,
         make_prov_sar_assembler,
     )
-    from ._mibeacon import ParsedBleAdv, mac_str_to_int, parse_mibeacon
+    from ..mesh._mibeacon import ParsedBleAdv, mac_str_to_int, parse_mibeacon
+    from ._esphome_api import EspHomeApiError, EspHomeProxyClient
 
 _LOGGER = logging.getLogger(__name__)
 

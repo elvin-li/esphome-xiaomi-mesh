@@ -299,8 +299,8 @@ class TestMiotSpecHacsEndToEnd(unittest.IsolatedAsyncioTestCase):
     async def test_hacs_spec_entities_control_events_and_store_cache(self) -> None:
         cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
         const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
-        crypto = importlib.import_module("custom_components.esphome_xiaomi_mesh._mesh_crypto")
-        pool_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh._esphome_pool")
+        crypto = importlib.import_module("custom_components.esphome_xiaomi_mesh.mesh._mesh_crypto")
+        pool_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.esphome._esphome_pool")
         sw_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.switch")
         sel_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.select")
         num_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.number")
@@ -359,7 +359,7 @@ class TestMiotSpecHacsEndToEnd(unittest.IsolatedAsyncioTestCase):
             hass.forwarded,
             ["light", "switch", "sensor", "binary_sensor", "select", "number", "event"],
         )
-        coord = hass.data[const.DOMAIN][entry.entry_id]
+        coord = entry.runtime_data
 
         # Attach a fake connected direct proxy to capture outgoing GATT Proxy PDUs
         written_pdus: list[bytes] = []
@@ -372,9 +372,9 @@ class TestMiotSpecHacsEndToEnd(unittest.IsolatedAsyncioTestCase):
                 written_pdus.append(bytes(data))
 
         coord.pool._running = True
-        coord.pool._clients = {"10.0.0.10:6053": _FakeClient()}
+        coord.pool._clients = {"198.51.100.10:6053": _FakeClient()}
         coord.pool._session = pool_mod.ActiveGattSession(
-            proxy_key="10.0.0.10:6053",
+            proxy_key="198.51.100.10:6053",
             ble_mac="AA:BB:CC:DD:EE:FF",
             ble_addr_int=0xAABBCCDDEEFF,
             mtu=69,
@@ -493,7 +493,7 @@ class TestMiotSpecHacsEndToEnd(unittest.IsolatedAsyncioTestCase):
 
         entry2 = ha_ce.ConfigEntry("entry_spec", entry.data)
         self.assertTrue(await cc.async_setup_entry(hass, entry2))
-        coord2 = hass.data[const.DOMAIN][entry2.entry_id]
+        coord2 = entry2.runtime_data
         self.assertEqual(coord2.spec_registry.resolve_urn("demo.switch.x"), demo_urn)
         self.assertIsNotNone(coord2.spec_registry.get_cached_spec(model="demo.switch.x"))
         await cc.async_unload_entry(hass, entry2)

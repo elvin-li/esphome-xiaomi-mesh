@@ -2,23 +2,25 @@
 from __future__ import annotations
 
 from homeassistant.components.event import EventDeviceClass, EventEntity
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from ._entity_base import mesh_device_info, prune_unexposed_keys
-from ._mesh_crypto import MeshDevice
-from ._miot_spec import MiotEventGroup
 from .const import DOMAIN
-from .coordinator import XiaomiMeshCoordinator
+from .core import (
+    XiaomiMeshConfigEntry,
+    XiaomiMeshCoordinator,
+    mesh_device_info,
+    prune_unexposed_keys,
+)
+from .mesh import MeshDevice, MiotEventGroup
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: XiaomiMeshConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    coordinator: XiaomiMeshCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
     created: set[tuple[str, int]] = set()
 
     @callback
@@ -44,6 +46,7 @@ async def async_setup_entry(
 class XiaomiMeshEventEntity(EventEntity):
     """Home Assistant `event` entity triggered on incoming MIoT `0xC8`/`0xCB` events."""
 
+    _attr_has_entity_name = True
     _attr_should_poll = False
 
     def __init__(
@@ -57,7 +60,7 @@ class XiaomiMeshEventEntity(EventEntity):
         self._group = group
         self._eiid_to_slug = {ev.eiid: ev.slug for ev in group.events}
         self._attr_unique_id = f"{DOMAIN}_{dev.did}_ev_{group.siid}"
-        self._attr_name = f"{dev.name or dev.did} {group.name}"
+        self._attr_name = group.name
         self._attr_event_types = list(group.event_types)
         if group.service_type in ("switch-sensor", "switch", "gateway"):
             self._attr_device_class = EventDeviceClass.BUTTON

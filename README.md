@@ -79,7 +79,7 @@ flowchart LR
 
 ## 三种部署方式（任选其一）
 
-### 方式 A：Home Assistant HACS 原生集成（最推荐）
+### 方式 A：Home Assistant HACS 原生集成（最推荐，要求 Home Assistant `2026.9.0+`）
 
 **最大优势**：直接接入 Home Assistant 内置的 `bluetooth` 栈，**零配置自动复用你在 HA 中已接入的所有 ESPHome Bluetooth Proxy 和本机蓝牙适配器**，无需再填 ESP32 IP 或 Noise 密钥！
 
@@ -260,7 +260,7 @@ python3 -m unittest discover -s tests -v
 
 **esphome-xiaomi-mesh** turns any stock ESP32 running **ESPHome `bluetooth_proxy` (`active: true`)** into a fully local **Xiaomi BLE Mesh 1.0 / 2.0 & MiBeacon (`0xFE95`)** bridge for Home Assistant — coexisting seamlessly with BTHome and existing HA Bluetooth integrations.
 
-- **3 deployment options**: Native **HACS** integration (reuses HA's built-in Bluetooth / ESPHome proxies automatically), standalone **Docker** container with Web UI (`:18090`) & HA MQTT Auto-Discovery, or **HAOS Add-on**.
+- **3 deployment options**: Native **HACS** integration (requires Home Assistant `2026.9.0+`; reuses HA's built-in Bluetooth / ESPHome proxies automatically), standalone **Docker** container with Web UI (`:18090`) & HA MQTT Auto-Discovery, or **HAOS Add-on**.
 - **Pure-Python ESPHome Native API (`:6053`)**: Supports both Plaintext and **Noise encryption (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`)**, raw BLE advertisement streaming (`0xFE95`, `0x1828`, `0x2A` Mesh Message, `0x2B` Mesh Beacon), GATT Proxy sessions (`0x2ADD` / `0x2ADE` + `0x2902` CCCD), and optional `0x2A` ADV-Bearer TX via `esphome/components/xiaomi_mesh_adv`.
 - **Standard SIG Mesh 1.0/2.0 + Xiaomi `0x038F` MIoT-Spec v2 Library**: Auto-learns MIoT vs SIG protocol per device with dual-protocol fallback, replay-safe independent controller address rotation (`0x7E88`), and a full MIoT-Spec v2 catalog (4,498 BLE Mesh models indexed, 337 bundled offline specs including all Linptech/Xiaomi/Zimi switches & presence sensors, plus on-demand `miot-spec.org` caching) exposing native `event` (button clicks), `select` (switch modes / power-on state), `switch` (indicator lights / night mode), `number` (timers / brightness / radar distance), `sensor`, and `binary_sensor` entities across HACS, MQTT, and Web UI.
 

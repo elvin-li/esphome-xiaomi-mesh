@@ -64,9 +64,9 @@ class TestSigMeshVectors(unittest.TestCase):
     def test_hacs_bundled_crypto_parity(self) -> None:
         root = Path(__file__).resolve().parents[1]
         for a, b in (
-            (root / "xiaomi_mesh/mesh_crypto.py", root / "custom_components/esphome_xiaomi_mesh/_mesh_crypto.py"),
-            (root / "xiaomi_mesh/mibeacon.py", root / "custom_components/esphome_xiaomi_mesh/_mibeacon.py"),
-            (root / "xiaomi_mesh/mesh_provisioner.py", root / "custom_components/esphome_xiaomi_mesh/_mesh_provisioner.py"),
+            (root / "xiaomi_mesh/mesh_crypto.py", root / "custom_components/esphome_xiaomi_mesh/mesh/_mesh_crypto.py"),
+            (root / "xiaomi_mesh/mibeacon.py", root / "custom_components/esphome_xiaomi_mesh/mesh/_mibeacon.py"),
+            (root / "xiaomi_mesh/mesh_provisioner.py", root / "custom_components/esphome_xiaomi_mesh/mesh/_mesh_provisioner.py"),
         ):
             self.assertEqual(
                 hashlib.sha256(a.read_bytes()).hexdigest(),
