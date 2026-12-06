@@ -344,7 +344,6 @@ class XiaomiMeshCoordinator:
                 dev_key=str(item.get("dev_key") or "").strip().lower(),
                 saved=True,
             )
-            self._attach_cached_spec(dev_obj)
             self.mesh.register_device(dev_obj)
         for mb in data.get(CONF_MIBEACON_DEVICES, []):
             if isinstance(mb, dict) and mb.get("mac"):
@@ -762,7 +761,11 @@ class XiaomiMeshCoordinator:
         if self._running:
             return
         self._running = True
+        # Offload gzipped MIoT catalog decompression to the executor thread pool
+        await self.hass.async_add_executor_job(self.spec_registry.preload_catalog)
         await self._async_load_runtime_state()
+        for dev in list(self.mesh.devices_by_did.values()):
+            self._attach_cached_spec(dev)
 
         # Subscribe HA Bluetooth global change callback (guarded so disabled BT does not fail)
         if bluetooth is not None and hasattr(bluetooth, "async_register_callback"):

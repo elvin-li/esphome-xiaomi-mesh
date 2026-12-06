@@ -409,6 +409,7 @@ class _FakeHass:
         )
         self.forwarded: list[str] = []
         self.reloaded: list[str] = []
+        self.executor_jobs: list[Any] = []
 
     def register_entry(self, entry: Any) -> None:
         self._entries[entry.entry_id] = entry
@@ -441,6 +442,7 @@ class _FakeHass:
             self.loop.create_task(fn(self, entry))
 
     async def async_add_executor_job(self, func: Any, *args: Any) -> Any:
+        self.executor_jobs.append(func)
         return func(*args)
 
     def async_create_background_task(self, coro: Any, name: str = "") -> asyncio.Task:
@@ -647,13 +649,13 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "0.6.2")
+        self.assertEqual(manifest["version"], "0.6.3")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.6.2"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.6.2"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.6.2"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
-        self.assertIn("v0.6.2", (xm_dir / "web_ui.py").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.6.3"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.6.3"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.6.3"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn("v0.6.3", (xm_dir / "web_ui.py").read_text(encoding="utf-8"))
 
         def _key_tree(obj: Any) -> Any:
             if isinstance(obj, dict):

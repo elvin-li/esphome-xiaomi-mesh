@@ -717,6 +717,11 @@ class MiotSpecRegistry:
                     _LOGGER.debug("Failed loading bundled MIoT catalog %s: %s", cand.name, exc)
                 break
 
+    def preload_catalog(self) -> None:
+        """Load the bundled offline MIoT catalog into memory (safe to run in an executor thread)."""
+        with self._lock:
+            self._ensure_catalog_loaded()
+
     @property
     def catalog_model_count(self) -> int:
         with self._lock:

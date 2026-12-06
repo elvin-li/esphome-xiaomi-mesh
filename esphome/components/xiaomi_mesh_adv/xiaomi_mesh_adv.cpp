@@ -1,4 +1,5 @@
 #include "xiaomi_mesh_adv.h"
+#include <cinttypes>
 #include <cstring>
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
@@ -19,7 +20,7 @@ static int hex_nibble(char c) {
 }
 
 void XiaomiMeshAdvComponent::setup() {
-#if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
+#if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED) && !defined(USE_XIAOMI_MESH_ADV_STATIC_GAP_CB)
   esp32_ble::global_ble->register_gap_event_handler(this);
 #endif
 }
@@ -36,7 +37,7 @@ void XiaomiMeshAdvComponent::on_shutdown() {
 
 void XiaomiMeshAdvComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "Xiaomi Mesh ADV-Bearer TX (AD Type 0x2A Mesh Message):");
-  ESP_LOGCONFIG(TAG, "  Burst duration: %u ms", this->tx_duration_ms_);
+  ESP_LOGCONFIG(TAG, "  Burst duration: %" PRIu32 " ms", this->tx_duration_ms_);
 }
 
 bool XiaomiMeshAdvComponent::enqueue_pdu_(const uint8_t *data, size_t len) {
@@ -87,7 +88,7 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
       if (this->state_ != AdvTxState::CONFIGURING_DATA)
         return;
       if (param != nullptr && param->adv_data_raw_cmpl.status != ESP_BT_STATUS_SUCCESS) {
-        ESP_LOGW(TAG, "GAP raw adv data set failed: status=%d", param->adv_data_raw_cmpl.status);
+        ESP_LOGW(TAG, "GAP raw adv data set failed: status=%d", static_cast<int>(param->adv_data_raw_cmpl.status));
         this->state_ = AdvTxState::IDLE;
         return;
       }
@@ -101,7 +102,7 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
 
       esp_err_t err = esp_ble_gap_start_advertising(&params);
       if (err != ESP_OK) {
-        ESP_LOGW(TAG, "esp_ble_gap_start_advertising failed: %d", err);
+        ESP_LOGW(TAG, "esp_ble_gap_start_advertising failed: %d", static_cast<int>(err));
         this->state_ = AdvTxState::IDLE;
         return;
       }
@@ -113,7 +114,7 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
       if (this->state_ != AdvTxState::STARTING)
         return;
       if (param != nullptr && param->adv_start_cmpl.status != ESP_BT_STATUS_SUCCESS) {
-        ESP_LOGW(TAG, "GAP adv start failed: status=%d", param->adv_start_cmpl.status);
+        ESP_LOGW(TAG, "GAP adv start failed: status=%d", static_cast<int>(param->adv_start_cmpl.status));
         this->state_ = AdvTxState::IDLE;
         return;
       }
@@ -182,12 +183,12 @@ bool XiaomiMeshAdvComponent::start_next_tx_() {
   this->state_deadline_ms_ = millis() + GAP_OP_WATCHDOG_MS;
   esp_err_t err = esp_ble_gap_config_adv_data_raw(adv_raw, adv_len);
   if (err != ESP_OK) {
-    ESP_LOGW(TAG, "esp_ble_gap_config_adv_data_raw failed: %d", err);
+    ESP_LOGW(TAG, "esp_ble_gap_config_adv_data_raw failed: %d", static_cast<int>(err));
     this->state_ = AdvTxState::IDLE;
     return false;
   }
 
-  ESP_LOGD(TAG, "Queued 0x2A Mesh Message PDU (%u bytes, %u ms)", static_cast<unsigned>(entry.len),
+  ESP_LOGD(TAG, "Queued 0x2A Mesh Message PDU (%u bytes, %" PRIu32 " ms)", static_cast<unsigned>(entry.len),
            this->tx_duration_ms_);
   return true;
 #else

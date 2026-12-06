@@ -360,6 +360,15 @@ class TestMiotSpecHacsEndToEnd(unittest.IsolatedAsyncioTestCase):
             ["light", "switch", "sensor", "binary_sensor", "select", "number", "event"],
         )
         coord = entry.runtime_data
+        # Bundled MIoT catalog must be preloaded via HA executor thread, never blocking __init__
+        self.assertIn(coord.spec_registry.preload_catalog, hass.executor_jobs)
+        self.assertIsNotNone(coord.mesh.devices_by_did["qh1_sw"].spec)
+
+        # Verify constructing a fresh coordinator performs zero disk reads on the event loop
+        coord_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.core.coordinator")
+        fresh_coord = coord_mod.XiaomiMeshCoordinator(hass, entry)
+        self.assertFalse(fresh_coord.spec_registry._catalog_loaded)
+        self.assertIsNone(fresh_coord.mesh.devices_by_did["qh1_sw"].spec)
 
         # Attach a fake connected direct proxy to capture outgoing GATT Proxy PDUs
         written_pdus: list[bytes] = []
@@ -608,6 +617,19 @@ class TestMiotSpecMqttAndWebUi(unittest.IsolatedAsyncioTestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+
+        # Verify ESPHome external component supports ESPHome 2026.x static GAP callbacks & PRIu32
+        root = Path(__file__).resolve().parent.parent
+        adv_dir = root / "esphome" / "components" / "xiaomi_mesh_adv"
+        adv_py = (adv_dir / "__init__.py").read_text(encoding="utf-8")
+        adv_h = (adv_dir / "xiaomi_mesh_adv.h").read_text(encoding="utf-8")
+        adv_cpp = (adv_dir / "xiaomi_mesh_adv.cpp").read_text(encoding="utf-8")
+        self.assertIn("register_gap_event_handler", adv_py)
+        self.assertIn("USE_XIAOMI_MESH_ADV_STATIC_GAP_CB", adv_py)
+        self.assertIn("USE_XIAOMI_MESH_ADV_STATIC_GAP_CB", adv_h)
+        self.assertIn("PRIu32", adv_cpp)
+        self.assertNotIn('"%u ms"', adv_cpp)
 
 
 if __name__ == "__main__":

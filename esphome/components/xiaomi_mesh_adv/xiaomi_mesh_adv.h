@@ -28,7 +28,7 @@ enum class AdvTxState : uint8_t {
 /// using an event-driven Bluedroid GAP state machine so back-to-back multi-PDU bursts
 /// (e.g., SIG+MIoT dual fallback or segmented PDUs) never collide.
 class XiaomiMeshAdvComponent : public Component
-#if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
+#if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED) && !defined(USE_XIAOMI_MESH_ADV_STATIC_GAP_CB)
     ,
                                public esp32_ble::GAPEventHandler
 #endif
@@ -49,7 +49,11 @@ class XiaomiMeshAdvComponent : public Component
   bool send_mesh_pdu(const std::vector<uint8_t> &net_pdu);
 
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
+#if defined(USE_XIAOMI_MESH_ADV_STATIC_GAP_CB)
+  void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param);
+#else
   void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) override;
+#endif
 #endif
 
  protected:

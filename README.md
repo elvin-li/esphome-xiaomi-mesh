@@ -125,8 +125,8 @@ docker compose up -d
 esp32_ble_tracker:
   scan_parameters:
     active: true
-    interval: 1100ms
-    window: 1100ms
+    interval: 320ms
+    window: 300ms
 
 bluetooth_proxy:
   active: true
