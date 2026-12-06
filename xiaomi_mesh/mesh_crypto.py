@@ -75,7 +75,11 @@ PROXY_MSG_PROV = 0x03
 
 PROXY_CFG_SET_FILTER_TYPE = 0x00
 PROXY_CFG_FILTER_STATUS = 0x03
+PROXY_FILTER_WHITELIST = 0x00
 PROXY_FILTER_BLACKLIST = 0x01
+
+MESH_GROUP_ADDR_MIN = 0xC000
+MESH_GROUP_ADDR_MAX = 0xFEFF
 
 # Xiaomi Vendor Model (Company ID 0x038F -> LE bytes 0x8F 0x03)
 XIAOMI_COMPANY_LE = b"\x8f\x03"
@@ -106,6 +110,7 @@ OP_LIGHTNESS_STATUS = b"\x82\x4e"
 
 OP_CTL_GET = b"\x82\x5d"
 OP_CTL_SET = b"\x82\x5e"
+OP_CTL_SET_UNACK = b"\x82\x5f"
 OP_CTL_STATUS = b"\x82\x60"
 
 OP_CTL_TEMP_GET = b"\x82\x61"
@@ -127,6 +132,7 @@ _ST_F32_LE = struct.Struct("<f")
 _ST_HB_LE = struct.Struct("<HB")
 _ST_hB_LE = struct.Struct("<hB")
 _ST_HhB_LE = struct.Struct("<HhB")
+_ST_HHhB_LE = struct.Struct("<HHhB")
 _ST_2H_LE = struct.Struct("<HH")
 _ST_5H_LE = struct.Struct("<HHHHH")
 _ST_HBB_LE = struct.Struct("<HBB")
@@ -565,6 +571,15 @@ class MeshSpecRule:
     name: str = ""
 
 
+def is_group_address(addr: int) -> bool:
+    """Return True if `addr` is a SIG Mesh group multicast address (`0xC000..0xFEFF`)."""
+    try:
+        val = int(addr)
+    except (TypeError, ValueError):
+        return False
+    return MESH_GROUP_ADDR_MIN <= val <= MESH_GROUP_ADDR_MAX
+
+
 @dataclass(slots=True)
 class MeshDevice:
     """Known Xiaomi BLE Mesh 1.0 / 2.0 or standard SIG Mesh device."""
@@ -590,6 +605,11 @@ class MeshDevice:
     learned_rules: dict[tuple[int, int], MeshSpecRule] = field(default_factory=dict)
     seen_addrs: set[int] = field(default_factory=set)
     spec: Any = field(default=None, repr=False, compare=False)
+
+    @property
+    def is_group(self) -> bool:
+        """True when `pri_address` is a SIG Mesh group multicast address (`0xC000..0xFEFF`)."""
+        return is_group_address(self.pri_address)
 
     def switch_siids(self) -> list[int]:
         """Return ordered controllable `siid` channels for switch/plug devices (including non-consecutive MIoT siids)."""
@@ -618,6 +638,7 @@ class MeshDevice:
             "model": self.model,
             "urn": self.urn,
             "pri_address": self.pri_address,
+            "is_group": self.is_group,
             "ele_num": self.ele_num,
             "mesh_type": self.mesh_type,
             "category": self.category,
@@ -1149,6 +1170,7 @@ class MeshEngine:
         self.last_error: str = ""
         self._sar = ProxySarAssembler()
         self._segs: dict[tuple[int, int], _SegBuffer] = {}
+        self._pending_seg_acks: collections.deque[bytes] = collections.deque(maxlen=16)
         self._net_dedup: collections.OrderedDict[tuple[int, int, int, bytes], None] = collections.OrderedDict()
         self._replay: collections.OrderedDict[int, tuple[int, int]] = collections.OrderedDict()  # src -> (iv_index, max_seq_auth)
         self._registered_spans: dict[str, tuple[int, int, str]] = {}  # did -> (pri_address, ele_num, mac)
@@ -1158,6 +1180,11 @@ class MeshEngine:
         self.dev_keys_by_addr: dict[int, bytes] = {}
         self.rules_by_pdid: dict[int, dict[tuple[int, int], MeshSpecRule]] = {}
         self.rules_by_notify: dict[tuple[int, int, str], MeshSpecRule] = {}
+
+    @property
+    def controller_addr(self) -> int:
+        """Controller unicast address (`0x0001..0x7FFF`)."""
+        return self.unicast_address
 
     @property
     def tx_iv_index(self) -> int:
@@ -1221,6 +1248,7 @@ class MeshEngine:
         self._replay.clear()
         self._net_dedup.clear()
         self._segs.clear()
+        self._pending_seg_acks.clear()
         self._sar.reset()
         self.keys_ready = True
         self.last_error = ""
@@ -1323,17 +1351,24 @@ class MeshEngine:
         if rule is not None:
             return rule
         # Extended MIoT-Spec properties (indicator light, switch mode, power-on state, etc.)
-        # always use Xiaomi 0x038F (C5) with their exact MIoT-Spec wire format on element 0.
+        # and curtain/window-opener/motor services always use Xiaomi 0x038F (C5) with their exact wire format.
         if dev.spec is not None:
             sp = dev.spec.get_property(siid, piid)
-            if sp is not None and sp.entity_kind != "primary":
+            if sp is not None and (
+                sp.entity_kind != "primary"
+                or dev.category == "curtain"
+                or sp.service_type in ("curtain", "window-opener", "motor-controller")
+            ):
                 return MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
         # Explicit user override takes priority over auto-learning
         if dev.proto == "miot":
             lrule = dev.learned_rules.get((siid, piid))
             if lrule is not None and lrule.notify.upper() == "C5":
                 return lrule
-            fmt = "bool" if piid == 1 else ("uint16" if piid == 3 else "uint8")
+            if dev.category == "curtain":
+                fmt = "uint8"
+            else:
+                fmt = "bool" if piid == 1 else ("uint16" if piid == 3 else "uint8")
             return MeshSpecRule(siid=siid, piid=piid, fmt=fmt, index=0, notify="C5")
         if dev.proto == "sig":
             lrule = dev.learned_rules.get((siid, piid))
@@ -1345,7 +1380,10 @@ class MeshEngine:
             if lrule is not None:
                 return lrule
             if dev.learned_proto == "miot":
-                fmt = "bool" if piid == 1 else ("uint16" if piid == 3 else "uint8")
+                if dev.category == "curtain":
+                    fmt = "uint8"
+                else:
+                    fmt = "bool" if piid == 1 else ("uint16" if piid == 3 else "uint8")
                 return MeshSpecRule(siid=siid, piid=piid, fmt=fmt, index=0, notify="C5")
         # Multi-gang switches & plugs: siid 2..(2+ele_num-1) map to element index 0..(ele_num-1) with SIG OnOff 8204
         if dev.category in ("switch", "plug") and piid == 1 and 2 <= siid < 2 + max(1, dev.ele_num):
@@ -1386,11 +1424,11 @@ class MeshEngine:
             )
         return False, None
 
-    def build_proxy_set_filter_blacklist(self, mtu: int = 23) -> list[bytes]:
-        """Build GATT Proxy Config PDU setting filter to Blacklist (receive all traffic)."""
+    def _build_proxy_set_filter_net_pdu(self, filter_type: int = PROXY_FILTER_BLACKLIST) -> bytes:
+        """Build an encrypted Proxy Configuration Set Filter Type PDU using Proxy Nonce (`0x03`)."""
         if not self.keys_ready:
-            return []
-        cfg_pdu = bytes([PROXY_CFG_SET_FILTER_TYPE, PROXY_FILTER_BLACKLIST])
+            return b""
+        cfg_pdu = bytes([PROXY_CFG_SET_FILTER_TYPE, filter_type & 0xFF])
         net_pdu = encrypt_network_pdu(
             nid=self.nid,
             enc_key=self.enc_key,
@@ -1407,7 +1445,61 @@ class MeshEngine:
             priv_ecb=self._priv_ecb,
         )
         self.tx_pdus += 1
+        return net_pdu
+
+    def build_proxy_set_filter_type_pdu(self, filter_type: int = PROXY_FILTER_BLACKLIST) -> bytes:
+        """Build a complete GATT Proxy SAR Type `0x02` Proxy Configuration Set Filter Type PDU."""
+        net_pdu = self._build_proxy_set_filter_net_pdu(filter_type)
+        if not net_pdu:
+            return b""
+        return bytes([(0b00 << 6) | PROXY_MSG_CONFIG]) + net_pdu
+
+    def build_proxy_set_filter_blacklist(self, mtu: int = 23) -> list[bytes]:
+        """Build GATT Proxy Config PDU setting filter to Blacklist (receive all traffic)."""
+        net_pdu = self._build_proxy_set_filter_net_pdu(PROXY_FILTER_BLACKLIST)
+        if not net_pdu:
+            return []
         return sar_encode(PROXY_MSG_CONFIG, net_pdu, mtu=mtu)
+
+    def build_segment_ack_pdu(
+        self,
+        dst: int,
+        seq_zero: int,
+        block_ack: int,
+        *,
+        obo: bool = False,
+        ttl: int = 7,
+    ) -> bytes:
+        """Build an encrypted SIG Mesh Lower Transport Segment Acknowledgment Network PDU (`CTL=1`)."""
+        if not self.keys_ready or not (1 <= dst <= 0x7FFF):
+            return b""
+        obo_seq_zero = ((1 if obo else 0) << 15) | ((seq_zero & 0x1FFF) << 2)
+        lt_pdu = b"\x00" + _ST_U16_BE.pack(obo_seq_zero) + _ST_U32_BE.pack(block_ack & 0xFFFFFFFF)
+        net_pdu = encrypt_network_pdu(
+            nid=self.nid,
+            enc_key=self.enc_key,
+            priv_key=self.priv_key,
+            iv_index=self.tx_iv_index,
+            ctl=True,
+            ttl=ttl,
+            seq=self.next_seq(),
+            src=self.unicast_address,
+            dst=dst,
+            transport_pdu=lt_pdu,
+            is_proxy_config=False,
+            enc_ccm=self._enc_ccm8,
+            priv_ecb=self._priv_ecb,
+        )
+        self.tx_pdus += 1
+        return net_pdu
+
+    def pop_pending_segment_acks(self) -> list[bytes]:
+        """Drain queued inbound unicast Segment Acknowledgment Network PDUs."""
+        if not self._pending_seg_acks:
+            return []
+        out = list(self._pending_seg_acks)
+        self._pending_seg_acks.clear()
+        return out
 
     def build_network_pdus_for_access(
         self,
@@ -1421,6 +1513,8 @@ class MeshEngine:
         """Encrypt an Access PDU into one or more raw Mesh Network PDUs (usable over GATT Proxy OR `0x2A` ADV)."""
         if not self.keys_ready or not access_payload or not (1 <= dst <= 0xFFFF):
             return []
+        if is_group_address(dst):
+            is_dev_key = False
         key_bytes = (dev_key or self.dev_keys_by_addr.get(dst, b"")) if is_dev_key else self.app_key
         if len(key_bytes) != 16:
             return []
@@ -1542,6 +1636,8 @@ class MeshEngine:
             )
             return miot_rule, dev.pri_address
         if dev.category in ("switch", "plug") and piid == 1 and 2 <= siid < 2 + max(1, dev.ele_num):
+            if dev.is_group:
+                return MeshSpecRule(siid=siid, piid=1, fmt="bool", index=0, notify="8204", name="on"), dev.pri_address
             sig_dst = dev.pri_address + (siid - 2)
             owner = self.addr_to_dev.get(sig_dst)
             if sig_dst <= 0x7FFF and (owner is None or owner[0].did == dev.did):
@@ -1549,7 +1645,8 @@ class MeshEngine:
             return None
         for cr in CATEGORY_DEFAULT_RULES.get(dev.category, ()):
             if cr.siid == siid and cr.piid == piid and cr.notify.upper() != "C5":
-                return cr, dev.pri_address + cr.index
+                fb_dst = dev.pri_address if dev.is_group else (dev.pri_address + cr.index)
+                return cr, fb_dst
         return None
 
     def build_set_property_pdus(
@@ -1568,24 +1665,77 @@ class MeshEngine:
         When `dual_fallback=True` and a device's protocol (`sig` vs Xiaomi `0x038F` `miot`) has
         not yet been learned from status reports, emits BOTH SIG and Xiaomi `0x038F` PDUs so
         both Mesh 1.0 SIG switches and Mesh 2.0 MIoT-only (e.g. Linptech) switches respond
-        immediately on first click.
+        immediately on first click. Group targets (`0xC000..0xFEFF`) always use unacknowledged
+        AppKey multicast (`ack=False`).
         """
         dev = self.devices_by_did.get(did)
         if dev is None or not self.keys_ready or dev.pri_address <= 0:
             return []
+        is_grp = dev.is_group
+        eff_ack = False if is_grp else ack
         rule = self.get_rule(dev, siid, piid)
-        access = encode_property_set(rule, siid, piid, value, self.next_tid(), ack=ack)
+        access = encode_property_set(rule, siid, piid, value, self.next_tid(), ack=eff_ack)
         if not access:
             return []
-        dst = dev.pri_address + (rule.index if rule is not None else 0)
+        dst = dev.pri_address if is_grp else (dev.pri_address + (rule.index if rule is not None else 0))
         pdus = self.build_network_pdus_for_access(dst, access, ttl=ttl)
         if dual_fallback:
             fb = self._dual_fallback_target(dev, siid, piid, rule)
             if fb is not None:
                 fb_rule, fb_dst = fb
-                fb_access = encode_property_set(fb_rule, siid, piid, value, self.next_tid(), ack=ack)
+                fb_access = encode_property_set(fb_rule, siid, piid, value, self.next_tid(), ack=eff_ack)
                 if fb_access:
                     pdus.extend(self.build_network_pdus_for_access(fb_dst, fb_access, ttl=ttl))
+        return pdus
+
+    def build_group_command_pdus(
+        self,
+        group_addr: int,
+        *,
+        siid: int = 2,
+        piid: int = 1,
+        value: Any = True,
+        props: list[tuple[int, int, Any]] | None = None,
+        onoff: bool | None = None,
+        brightness_pct: int | None = None,
+        color_temp_k: int | None = None,
+        ttl: int = 7,
+    ) -> list[bytes]:
+        """Build unacknowledged AppKey-encrypted Mesh Network PDUs for a group address (`0xC000..0xFEFF`)."""
+        if not self.keys_ready or not is_group_address(group_addr):
+            return []
+        pdus: list[bytes] = []
+        used_explicit = False
+        if onoff is not None:
+            used_explicit = True
+            access = OP_GEN_ONOFF_SET_UNACK + bytes([1 if _parse_bool(onoff) else 0, self.next_tid()])
+            pdus.extend(self.build_network_pdus_for_access(group_addr, access, ttl=ttl))
+        if brightness_pct is not None and color_temp_k is not None:
+            used_explicit = True
+            lightness_u16 = _pct_to_lightness(int(brightness_pct), "uint8")
+            kelvin = max(800, min(20000, int(color_temp_k)))
+            access = OP_CTL_SET_UNACK + _ST_HHhB_LE.pack(lightness_u16, kelvin, 0, self.next_tid())
+            pdus.extend(self.build_network_pdus_for_access(group_addr, access, ttl=ttl))
+        elif brightness_pct is not None:
+            used_explicit = True
+            lightness_u16 = _pct_to_lightness(int(brightness_pct), "uint8")
+            access = OP_LIGHTNESS_SET_UNACK + _ST_HB_LE.pack(lightness_u16, self.next_tid())
+            pdus.extend(self.build_network_pdus_for_access(group_addr, access, ttl=ttl))
+        elif color_temp_k is not None:
+            used_explicit = True
+            kelvin = max(800, min(20000, int(color_temp_k)))
+            access = OP_CTL_TEMP_SET_UNACK + _ST_HhB_LE.pack(kelvin, 0, self.next_tid())
+            pdus.extend(self.build_network_pdus_for_access(group_addr, access, ttl=ttl))
+        if props is not None:
+            used_explicit = True
+            for p_siid, p_piid, p_val in props:
+                access = encode_property_set(None, int(p_siid), int(p_piid), p_val, self.next_tid(), ack=False)
+                if access:
+                    pdus.extend(self.build_network_pdus_for_access(group_addr, access, ttl=ttl))
+        if not used_explicit:
+            access = encode_property_set(None, int(siid), int(piid), value, self.next_tid(), ack=False)
+            if access:
+                pdus.extend(self.build_network_pdus_for_access(group_addr, access, ttl=ttl))
         return pdus
 
     def build_get_property_pdus(
@@ -1598,7 +1748,7 @@ class MeshEngine:
         dual_fallback: bool = False,
     ) -> list[bytes]:
         dev = self.devices_by_did.get(did)
-        if dev is None or not self.keys_ready or dev.pri_address <= 0:
+        if dev is None or not self.keys_ready or dev.pri_address <= 0 or dev.is_group:
             return []
         rule = self.get_rule(dev, siid, piid)
         access = encode_property_get(rule, siid, piid)
@@ -1784,6 +1934,11 @@ class MeshEngine:
             return []
         if not self._check_replay(buf.src, buf.iv_index, buf.seq_auth):
             return []
+        if buf.dst == self.unicast_address and not is_group_address(buf.dst) and 1 <= buf.src <= 0x7FFF:
+            block_ack = (1 << (buf.seg_n + 1)) - 1
+            ack_pdu = self.build_segment_ack_pdu(buf.src, buf.seq_auth & 0x1FFF, block_ack)
+            if ack_pdu:
+                self._pending_seg_acks.append(ack_pdu)
         decoded = decode_access_message(buf.src, buf.dst, access)
         if decoded is not None:
             decoded["bearer"] = source_bearer
@@ -2031,20 +2186,22 @@ class MeshEngine:
                 inferred_fmt = spec_prop.fmt if (spec_prop is not None and spec_prop.fmt) else ""
                 if known_rule is None and not inferred_fmt:
                     if len(raw) == 1:
-                        inferred_fmt = "bool" if (piid == 1 and raw[0] in (0, 1)) else "uint8"
+                        inferred_fmt = (
+                            "bool" if (piid == 1 and raw[0] in (0, 1) and dev.category != "curtain") else "uint8"
+                        )
                     elif len(raw) == 2:
                         inferred_fmt = "uint16"
                     elif len(raw) == 4:
                         if prev_learned is not None and prev_learned.fmt == "float" and raw == b"\x00\x00\x00\x00":
                             inferred_fmt = "float"
-                        elif piid == 1 and raw[0] in (0, 1) and raw[1:] == b"\x00\x00\x00":
+                        elif piid == 1 and dev.category != "curtain" and raw[0] in (0, 1) and raw[1:] == b"\x00\x00\x00":
                             inferred_fmt = "bool"
                         elif _looks_like_ieee_float(raw):
                             inferred_fmt = "float"
                         else:
                             inferred_fmt = "uint32"
                     else:
-                        inferred_fmt = "bool" if piid == 1 else ""
+                        inferred_fmt = "bool" if (piid == 1 and dev.category != "curtain") else ""
                 if known_rule is None:
                     _set_learned_rule(
                         (siid, piid),

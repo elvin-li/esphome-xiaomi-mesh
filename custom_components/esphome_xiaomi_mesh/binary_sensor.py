@@ -62,6 +62,43 @@ _MIBEACON_BINARY_DESCRIPTIONS: tuple[BinarySensorEntityDescription, ...] = (
 )
 
 
+_DYNAMIC_MIBEACON_BINARY_DESCRIPTIONS: tuple[tuple[BinarySensorEntityDescription, str, bool], ...] = (
+    (
+        BinarySensorEntityDescription(
+            key="tamper",
+            translation_key="tamper",
+            device_class=BinarySensorDeviceClass.TAMPER,
+        ),
+        "tamper",
+        False,
+    ),
+    (
+        BinarySensorEntityDescription(
+            key="locked",
+            translation_key="lock",
+            device_class=BinarySensorDeviceClass.LOCK,
+        ),
+        "lock",
+        True,
+    ),
+    (
+        BinarySensorEntityDescription(
+            key="occupancy_close_range",
+            translation_key="occupancy_close_range",
+            device_class=BinarySensorDeviceClass.OCCUPANCY,
+        ),
+        "close_range",
+        False,
+    ),
+)
+
+
+def _parse_mibeacon_bool(val: object) -> bool:
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().upper() in ("ON", "TRUE", "1")
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: XiaomiMeshConfigEntry,
@@ -70,6 +107,7 @@ async def async_setup_entry(
     coordinator = entry.runtime_data
     created_mesh: set[str] = set()
     created_spec: set[tuple[str, int, int]] = set()
+    created_dyn_mibeacon: set[tuple[str, str]] = set()
 
     initial: list[BinarySensorEntity] = []
     for mac, meta in coordinator.mibeacon_keys.items():
@@ -90,6 +128,32 @@ async def async_setup_entry(
         new_entities.extend(
             collect_new_spec_entities(coordinator, "binary_sensor", created_spec, XiaomiMeshSpecBinarySensor)
         )
+        for key in list(created_dyn_mibeacon):
+            if key[0] not in coordinator.mibeacon_keys:
+                created_dyn_mibeacon.discard(key)
+        for mac, meta in list(coordinator.mibeacon_keys.items()):
+            mb_state = coordinator.mibeacon_states.get(mac)
+            if not mb_state:
+                continue
+            dev_name = str(meta.get("name") or f"MiBeacon {mac[-5:]}")
+            mac_flat = mac.replace(":", "").lower()
+            for desc, uid_suffix, invert in _DYNAMIC_MIBEACON_BINARY_DESCRIPTIONS:
+                if desc.key not in mb_state or mb_state[desc.key] is None:
+                    continue
+                dkey = (mac, desc.key)
+                if dkey in created_dyn_mibeacon:
+                    continue
+                created_dyn_mibeacon.add(dkey)
+                new_entities.append(
+                    XiaomiMiBeaconBinarySensor(
+                        coordinator,
+                        mac,
+                        dev_name,
+                        desc,
+                        unique_id=f"{DOMAIN}_mb_{mac_flat}_{uid_suffix}",
+                        invert=invert,
+                    )
+                )
         return new_entities
 
     async_setup_mesh_platform(entry, async_add_entities, _collect_binary_sensors, initial_entities=initial)
@@ -147,12 +211,16 @@ class XiaomiMiBeaconBinarySensor(XiaomiMiBeaconEntityMixin, RestoreEntity, Binar
         mac: str,
         dev_name: str,
         description: BinarySensorEntityDescription,
+        *,
+        unique_id: str | None = None,
+        invert: bool = False,
     ) -> None:
         self._coordinator = coordinator
         self._mac = mac
         self.entity_description = description
+        self._invert = invert
         self._restored: bool | None = None
-        self._attr_unique_id = f"{DOMAIN}_{mac.replace(':', '').lower()}_{description.key}"
+        self._attr_unique_id = unique_id or f"{DOMAIN}_{mac.replace(':', '').lower()}_{description.key}"
         self._attr_device_info = mibeacon_device_info(mac, dev_name)
 
     @property
@@ -160,7 +228,8 @@ class XiaomiMiBeaconBinarySensor(XiaomiMiBeaconEntityMixin, RestoreEntity, Binar
         val = self._coordinator.mibeacon_states.get(self._mac, {}).get(self.entity_description.key)
         if val is not None:
             self._restored = None
-            return str(val).upper() == "ON"
+            raw_on = _parse_mibeacon_bool(val)
+            return (not raw_on) if self._invert else raw_on
         return self._restored
 
     def _state_snapshot(self) -> tuple[bool, bool | None]:

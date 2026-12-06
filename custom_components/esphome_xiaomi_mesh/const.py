@@ -16,9 +16,12 @@ CONF_IMPORT_JSON = "import_json"
 CONF_PROXIES = "proxies"
 CONF_AUTO_DISCOVER = "auto_discover"
 
+SERVICE_SEND_GROUP_COMMAND = "send_group_command"
+
 PLATFORMS: list[Platform] = [
     Platform.LIGHT,
     Platform.SWITCH,
+    Platform.COVER,
     Platform.SENSOR,
     Platform.BINARY_SENSOR,
     Platform.SELECT,

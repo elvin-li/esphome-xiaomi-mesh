@@ -15,7 +15,7 @@ import time
 import types
 import unittest
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import IntFlag, StrEnum
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -52,6 +52,7 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         vol.Required = _Marker  # type: ignore[attr-defined]
         vol.Optional = _Marker  # type: ignore[attr-defined]
         vol.In = lambda items: items  # type: ignore[attr-defined]
+        vol.Invalid = ValueError  # type: ignore[attr-defined]
         _reg("voluptuous", vol)
 
     # homeassistant package hierarchy
@@ -63,9 +64,12 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     ha_const.STATE_UNKNOWN = "unknown"  # type: ignore[attr-defined]
     ha_const.STATE_UNAVAILABLE = "unavailable"  # type: ignore[attr-defined]
     ha_const.EntityCategory = SimpleNamespace(CONFIG="config", DIAGNOSTIC="diagnostic")  # type: ignore[attr-defined]
+    ha_const.UnitOfLength = SimpleNamespace(METERS="m", CENTIMETERS="cm", MILLIMETERS="mm")  # type: ignore[attr-defined]
+    ha_const.UnitOfRatio = SimpleNamespace(PARTS_PER_MILLION="ppm")  # type: ignore[attr-defined]
 
     class Platform(StrEnum):
         BINARY_SENSOR = "binary_sensor"
+        COVER = "cover"
         EVENT = "event"
         LIGHT = "light"
         NUMBER = "number"
@@ -85,6 +89,14 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     ha_core = _reg("homeassistant.core", types.ModuleType("homeassistant.core"))
     ha_core.HomeAssistant = object  # type: ignore[attr-defined]
     ha_core.Event = object  # type: ignore[attr-defined]
+
+    class ServiceCall:
+        def __init__(self, domain: str, service: str, data: dict[str, Any] | None = None) -> None:
+            self.domain = domain
+            self.service = service
+            self.data = dict(data or {})
+
+    ha_core.ServiceCall = ServiceCall  # type: ignore[attr-defined]
     ha_core.callback = lambda fn: fn  # type: ignore[attr-defined]
 
     ha_ce = _reg("homeassistant.config_entries", types.ModuleType("homeassistant.config_entries"))
@@ -261,7 +273,7 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     ha_loader = _reg("homeassistant.loader", types.ModuleType("homeassistant.loader"))
 
     async def _async_get_integration(_hass: Any, _domain: str) -> Any:
-        return SimpleNamespace(version="0.7.0")
+        return SimpleNamespace(version="0.8.0")
 
     ha_loader.async_get_integration = _async_get_integration  # type: ignore[attr-defined]
 
@@ -309,6 +321,20 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     ha_lt.ColorMode = SimpleNamespace(COLOR_TEMP="color_temp", BRIGHTNESS="brightness")  # type: ignore[attr-defined]
     ha_lt.LightEntity = _BaseEntity  # type: ignore[attr-defined]
 
+    ha_cv = _reg("homeassistant.components.cover", types.ModuleType("homeassistant.components.cover"))
+    ha_cv.ATTR_CURRENT_POSITION = "current_position"  # type: ignore[attr-defined]
+    ha_cv.ATTR_POSITION = "position"  # type: ignore[attr-defined]
+    ha_cv.CoverDeviceClass = SimpleNamespace(CURTAIN="curtain", WINDOW="window", BLIND="blind", SHADE="shade")  # type: ignore[attr-defined]
+
+    class CoverEntityFeature(IntFlag):
+        OPEN = 1
+        CLOSE = 2
+        SET_POSITION = 4
+        STOP = 8
+
+    ha_cv.CoverEntityFeature = CoverEntityFeature  # type: ignore[attr-defined]
+    ha_cv.CoverEntity = _BaseEntity  # type: ignore[attr-defined]
+
     ha_sn = _reg("homeassistant.components.sensor", types.ModuleType("homeassistant.components.sensor"))
     ha_sn.SensorDeviceClass = SimpleNamespace(
         TEMPERATURE="temperature",
@@ -317,6 +343,7 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         ILLUMINANCE="illuminance",
         DURATION="duration",
         DISTANCE="distance",
+        CO2="carbon_dioxide",
         POWER="power",
         VOLTAGE="voltage",
         ENERGY="energy",
@@ -334,6 +361,7 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         device_class: Any = None
         native_unit_of_measurement: str | None = None
         state_class: Any = None
+        suggested_display_precision: int | None = None
 
     ha_sn.SensorEntityDescription = SensorEntityDescription  # type: ignore[attr-defined]
     ha_sn.SensorEntity = _BaseEntity  # type: ignore[attr-defined]
@@ -343,8 +371,12 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         OCCUPANCY="occupancy",
         DOOR="door",
         LIGHT="light",
+        LOCK="lock",
         MOISTURE="moisture",
+        PROBLEM="problem",
         SMOKE="smoke",
+        TAMPER="tamper",
+        VIBRATION="vibration",
         GAS="gas",
     )  # type: ignore[attr-defined]
 
@@ -433,6 +465,7 @@ def _restore_modules(saved: dict[str, Any]) -> None:
 class _FakeServices:
     def __init__(self) -> None:
         self.registered: dict[str, dict[str, Any]] = {}
+        self._schemas: dict[tuple[str, str], Any] = {}
         self.calls: list[tuple[str, str, dict[str, Any], bool]] = []
 
     def async_services(self) -> dict[str, dict[str, Any]]:
@@ -440,6 +473,28 @@ class _FakeServices:
 
     def async_services_for_domain(self, domain: str) -> dict[str, Any]:
         return dict(self.registered.get(domain, {}))
+
+    def has_service(self, domain: str, service: str) -> bool:
+        return service in self.registered.get(domain, {})
+
+    def async_register(
+        self,
+        domain: str,
+        service: str,
+        service_func: Any,
+        schema: Any = None,
+    ) -> None:
+        self.registered.setdefault(domain, {})[service] = service_func
+        if schema is not None:
+            self._schemas[(domain, service)] = schema
+
+    def async_remove(self, domain: str, service: str) -> None:
+        dom = self.registered.get(domain)
+        if dom is not None:
+            dom.pop(service, None)
+            if not dom:
+                self.registered.pop(domain, None)
+        self._schemas.pop((domain, service), None)
 
     async def async_call(
         self,
@@ -449,7 +504,21 @@ class _FakeServices:
         blocking: bool = False,
         **_kwargs: Any,
     ) -> None:
-        self.calls.append((domain, service, dict(service_data or {}), bool(blocking)))
+        payload = dict(service_data or {})
+        self.calls.append((domain, service, payload, bool(blocking)))
+        handler = self.registered.get(domain, {}).get(service)
+        if callable(handler):
+            schema = self._schemas.get((domain, service))
+            if callable(schema):
+                payload = schema(payload)
+            ha_core = sys.modules.get("homeassistant.core")
+            sc_cls = getattr(ha_core, "ServiceCall", None)
+            call_obj = sc_cls(domain, service, payload) if sc_cls is not None else SimpleNamespace(
+                domain=domain, service=service, data=payload
+            )
+            res = handler(call_obj)
+            if asyncio.iscoroutine(res):
+                await res
 
 
 class _FakeHass:
@@ -464,6 +533,7 @@ class _FakeHass:
         )
         self.services = _FakeServices()
         self._entries: dict[str, Any] = {}
+        self._loaded_entry_ids: set[str] = set()
         self.config_entries = SimpleNamespace(
             async_forward_entry_setups=self._forward_setups,
             async_unload_platforms=self._unload_platforms,
@@ -471,6 +541,9 @@ class _FakeHass:
             async_update_entry=self._update_entry,
             async_get_known_entry=self._get_known_entry,
             async_entries=lambda _domain=None: list(self._entries.values()),
+            async_loaded_entries=lambda _domain=None: [
+                e for eid, e in self._entries.items() if eid in self._loaded_entry_ids
+            ],
         )
         self.forwarded: list[str] = []
         self.reloaded: list[str] = []
@@ -484,9 +557,11 @@ class _FakeHass:
 
     async def _forward_setups(self, entry: Any, platforms: list[str]) -> None:
         self._entries[entry.entry_id] = entry
+        self._loaded_entry_ids.add(entry.entry_id)
         self.forwarded = [str(p) for p in platforms]
 
-    async def _unload_platforms(self, _entry: Any, _platforms: list[str]) -> bool:
+    async def _unload_platforms(self, entry: Any, _platforms: list[str]) -> bool:
+        self._loaded_entry_ids.discard(entry.entry_id)
         return True
 
     async def _reload(self, entry_id: str) -> None:
@@ -539,6 +614,7 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
             "custom_components.esphome_xiaomi_mesh.system_health",
             "custom_components.esphome_xiaomi_mesh.switch",
             "custom_components.esphome_xiaomi_mesh.light",
+            "custom_components.esphome_xiaomi_mesh.cover",
             "custom_components.esphome_xiaomi_mesh.sensor",
             "custom_components.esphome_xiaomi_mesh.binary_sensor",
             "custom_components.esphome_xiaomi_mesh.select",
@@ -716,12 +792,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "0.7.0")
+        self.assertEqual(manifest["version"], "0.8.0")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.7.0"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.7.0"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.7.0"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.8.0"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.8.0"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.8.0"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         web_ui_mod = importlib.import_module("xiaomi_mesh.web_ui")
         self.assertIn(f"v{manifest['version']}", web_ui_mod._INDEX_HTML)
         self.assertIn(f"const APP_VER = '{manifest['version']}';", web_ui_mod._INDEX_HTML)
@@ -1190,7 +1266,7 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         sh_mod.async_register(hass, SimpleNamespace(async_register_info=registered.append))
         self.assertEqual(registered, [sh_mod.system_health_info])
         sh = await sh_mod.system_health_info(hass)
-        self.assertEqual(sh["version"], "0.7.0")
+        self.assertEqual(sh["version"], "0.8.0")
         self.assertEqual(sh["proxies_online"], 2)
         self.assertEqual(sh["gatt_link"], "esphome_pool")
         self.assertEqual(sh["mesh_devices"], 1)
@@ -1265,6 +1341,306 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         results = await asyncio.gather(t1, t2, t3, t4)
         self.assertTrue(all(ok for ok, _ in results))
         self.assertEqual(sent_vals, [10, 90])
+
+    async def test_v080_cover_outlet_group_service_and_dynamic_mibeacon(self) -> None:
+        cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
+        const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+        bundle_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.core._bundle")
+        cf_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.config_flow")
+        cv_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.cover")
+        sw_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.switch")
+        lt_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.light")
+        sn_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.sensor")
+        bs_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.binary_sensor")
+        diag_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.diagnostics")
+        spec_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.mesh._miot_spec")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+        ha_cv = sys.modules["homeassistant.components.cover"]
+        ha_sw = sys.modules["homeassistant.components.switch"]
+        ha_sn = sys.modules["homeassistant.components.sensor"]
+        ha_bs = sys.modules["homeassistant.components.binary_sensor"]
+        ha_const = sys.modules["homeassistant.const"]
+        ha_exc = sys.modules["homeassistant.exceptions"]
+
+        # 1. Group address validation in core/_bundle.py
+        self.assertTrue(bundle_mod.is_group_address(0xC001))
+        self.assertFalse(bundle_mod.is_group_address(0x0010))
+        self.assertEqual(bundle_mod.parse_unicast("0xC001", allow_group=True), 0xC001)
+        self.assertEqual(bundle_mod.parse_mesh_address("0xFEFF"), 0xFEFF)
+        with self.assertRaises(ValueError):
+            bundle_mod.parse_unicast("0xC001")
+        parsed_bundle = bundle_mod.parse_bundle_dict(
+            {
+                "mesh": {
+                    "net_key": "00112233445566778899aabbccddeeff",
+                    "app_key": "ffeeddccbbaa99887766554433221100",
+                    "devices": [
+                        {"did": "grp_l", "name": "All Lights", "pri_address": "0xC001", "ele_num": 4, "category": "light"},
+                    ],
+                }
+            }
+        )
+        self.assertEqual(parsed_bundle[const.CONF_DEVICES][0]["pri_address"], 0xC001)
+        self.assertEqual(parsed_bundle[const.CONF_DEVICES][0]["ele_num"], 1)
+
+        hass = _FakeHass(asyncio.get_running_loop())
+        mb_mac = "A4:C1:38:77:88:99"
+        entry = ha_ce.ConfigEntry(
+            "entry_v08",
+            {
+                const.CONF_NET_KEY: "00112233445566778899aabbccddeeff",
+                const.CONF_APP_KEY: "ffeeddccbbaa99887766554433221100",
+                const.CONF_IV_INDEX: 0,
+                const.CONF_UNICAST_ADDRESS: 0x7E88,
+                const.CONF_DEVICES: [
+                    {"did": "curt_1", "name": "Living Curtain", "pri_address": 0x0010, "category": "curtain"},
+                    {"did": "win_1", "name": "Balcony Window", "pri_address": 0x0011, "category": "curtain"},
+                    {"did": "curt_pos", "name": "Pos Only Curtain", "pri_address": 0x0012, "category": "curtain"},
+                    {"did": "plug_1", "name": "Smart Plug", "pri_address": 0x0013, "category": "switch"},
+                    {"did": "sw_1", "name": "Wall Switch", "pri_address": 0x0014, "category": "switch"},
+                    {"did": "grp_l", "name": "Group Lights", "pri_address": 0xC001, "category": "light"},
+                    {"did": "grp_c", "name": "Group Curtains", "pri_address": 0xC002, "category": "curtain"},
+                    {"did": "grp_s", "name": "Group Switches", "pri_address": 0xC003, "category": "switch"},
+                ],
+                const.CONF_MIBEACON_DEVICES: [
+                    {"mac": mb_mac, "did": "ble_a4c138778899", "name": "ES3 Multi", "beaconkey": ""},
+                ],
+            },
+        )
+        self.assertTrue(await cc.async_setup_entry(hass, entry))
+        coord = entry.runtime_data
+
+        # Attach rich specs for window-opener, position-only curtain, and outlet
+        win_spec = spec_mod.build_device_spec(
+            {
+                "s": [
+                    {
+                        "i": 2,
+                        "t": "window-opener",
+                        "p": [
+                            {"i": 1, "t": "motor-control", "f": "uint8", "a": "w", "vl": [[0, "Pause"], [1, "Open"], [2, "Close"]]},
+                            {"i": 2, "t": "target-position", "f": "uint8", "a": "rwn", "vr": [0, 100, 1]},
+                            {"i": 3, "t": "current-position", "f": "uint8", "a": "rn", "vr": [0, 100, 1]},
+                            {"i": 4, "t": "status", "f": "uint8", "a": "rn", "vl": [[0, "Stopped"], [1, "Opening"], [2, "Closing"]]},
+                        ],
+                    }
+                ]
+            },
+            urn="urn:miot-spec-v2:device:window-opener:0000A0A1:demo-w1:1",
+            model="demo.wopener.w1",
+        )
+        pos_only_spec = spec_mod.build_device_spec(
+            {
+                "s": [
+                    {
+                        "i": 2,
+                        "t": "curtain",
+                        "p": [
+                            {"i": 2, "t": "target-position", "f": "uint8", "a": "rwn", "vr": [0, 100, 1]},
+                            {"i": 3, "t": "current-position", "f": "uint8", "a": "rn", "vr": [0, 100, 1]},
+                        ],
+                    }
+                ]
+            },
+            urn="urn:miot-spec-v2:device:curtain:0000A00C:demo-p1:1",
+            model="demo.curtain.posonly",
+        )
+        outlet_spec = spec_mod.build_device_spec(
+            {"s": [{"i": 2, "t": "outlet", "p": [{"i": 1, "t": "on", "f": "bool", "a": "rwn"}]}]},
+            urn="urn:miot-spec-v2:device:outlet:0000A002:demo-o1:1",
+            model="demo.plug.p1",
+        )
+        coord.mesh.devices_by_did["win_1"].spec = win_spec
+        coord.mesh.devices_by_did["curt_pos"].spec = pos_only_spec
+        coord.mesh.devices_by_did["plug_1"].model = "demo.plug.p1"
+        coord.mesh.devices_by_did["plug_1"].spec = outlet_spec
+
+        # 2. Cover platform: open/close/stop/set_position/restore/assumed_state & switch exclusion
+        miot_calls: list[tuple[str, int, int, object]] = []
+
+        async def _mock_miot_set(did: str, siid: int, piid: int, val: object) -> tuple[bool, str]:
+            miot_calls.append((did, siid, piid, val))
+            coord.mesh.devices_by_did[did].last_values[(siid, piid)] = val
+            return True, "mock"
+
+        coord.async_send_miot_set = _mock_miot_set  # type: ignore[method-assign]
+
+        covers: list[Any] = []
+        await cv_mod.async_setup_entry(hass, entry, covers.extend)
+        by_did = {c._did: c for c in covers}
+        self.assertEqual(set(by_did.keys()), {"curt_1", "win_1", "curt_pos", "grp_c"})
+        self.assertEqual(by_did["curt_1"]._attr_device_class, ha_cv.CoverDeviceClass.CURTAIN)
+        self.assertEqual(by_did["win_1"]._attr_device_class, ha_cv.CoverDeviceClass.WINDOW)
+        self.assertTrue(getattr(by_did["grp_c"], "_attr_assumed_state", False))
+        self.assertFalse(getattr(by_did["curt_1"], "_attr_assumed_state", False))
+        self.assertFalse(bool(by_did["curt_pos"]._attr_supported_features & ha_cv.CoverEntityFeature.STOP))
+
+        # RestoreEntity position restoration
+        by_did["curt_1"]._mock_last_state = SimpleNamespace(state="open", attributes={"current_position": 62})
+        await by_did["curt_1"].async_added_to_hass()
+        self.assertEqual(by_did["curt_1"].current_cover_position, 62)
+        self.assertIs(by_did["curt_1"].is_closed, False)
+
+        await by_did["win_1"].async_open_cover()
+        await by_did["win_1"].async_close_cover()
+        await by_did["win_1"].async_stop_cover()
+        await by_did["win_1"].async_set_cover_position(position=35)
+        await by_did["curt_pos"].async_open_cover()
+        await by_did["curt_pos"].async_close_cover()
+        self.assertEqual(
+            miot_calls,
+            [
+                ("win_1", 2, 1, 1),
+                ("win_1", 2, 1, 2),
+                ("win_1", 2, 1, 0),
+                ("win_1", 2, 2, 35),
+                ("curt_pos", 2, 2, 100),
+                ("curt_pos", 2, 2, 0),
+            ],
+        )
+        coord.mesh.devices_by_did["win_1"].last_values[(2, 3)] = 0
+        coord.mesh.devices_by_did["win_1"].last_values[(2, 4)] = 1
+        self.assertEqual(by_did["win_1"].current_cover_position, 0)
+        self.assertIs(by_did["win_1"].is_closed, True)
+        self.assertIs(by_did["win_1"].is_opening, True)
+        self.assertIs(by_did["win_1"].is_closing, False)
+
+        # 3. Switch OUTLET device_class, curtain exclusion, and group assumed_state on switch & light
+        switches: list[Any] = []
+        await sw_mod.async_setup_entry(hass, entry, switches.extend)
+        sw_by_did = {s._did: s for s in switches}
+        self.assertNotIn("curt_1", sw_by_did)
+        self.assertEqual(sw_by_did["plug_1"]._attr_device_class, ha_sw.SwitchDeviceClass.OUTLET)
+        self.assertEqual(sw_by_did["sw_1"]._attr_device_class, ha_sw.SwitchDeviceClass.SWITCH)
+        self.assertTrue(getattr(sw_by_did["grp_s"], "_attr_assumed_state", False))
+
+        lights: list[Any] = []
+        await lt_mod.async_setup_entry(hass, entry, lights.extend)
+        self.assertEqual(len(lights), 1)
+        self.assertTrue(getattr(lights[0], "_attr_assumed_state", False))
+
+        # 4. send_group_command service registration, execution, error handling, multi-entry & unregister
+        self.assertTrue(hass.services.has_service(const.DOMAIN, const.SERVICE_SEND_GROUP_COMMAND))
+        grp_sent: list[dict[str, Any]] = []
+
+        async def _mock_grp_cmd(group_addr: int, **kwargs: Any) -> bool:
+            grp_sent.append({"group_addr": group_addr, **kwargs})
+            return True
+
+        coord.async_send_group_command = _mock_grp_cmd  # type: ignore[method-assign]
+        await hass.services.async_call(
+            const.DOMAIN,
+            const.SERVICE_SEND_GROUP_COMMAND,
+            {"group_address": "0xC001", "on": True, "brightness_pct": 80, "color_temp_k": 4000},
+            blocking=True,
+        )
+        self.assertEqual(len(grp_sent), 1)
+        self.assertEqual(grp_sent[0]["group_addr"], 0xC001)
+        self.assertIs(grp_sent[0]["onoff"], True)
+        self.assertEqual(grp_sent[0]["brightness_pct"], 80)
+        self.assertEqual(grp_sent[0]["color_temp_k"], 4000)
+
+        with self.assertRaises((ValueError, ha_exc.HomeAssistantError)):
+            await hass.services.async_call(
+                const.DOMAIN,
+                const.SERVICE_SEND_GROUP_COMMAND,
+                {"group_address": "0x0010", "on": True},
+                blocking=True,
+            )
+
+        # Validate services.yaml contains send_group_command and expected fields
+        svc_yaml = (
+            Path(__file__).resolve().parent.parent / "custom_components" / "esphome_xiaomi_mesh" / "services.yaml"
+        ).read_text(encoding="utf-8")
+        for tok in ("send_group_command:", "group_address:", '"on":', "brightness_pct:", "color_temp_k:", "siid:", "piid:", "value:"):
+            self.assertIn(tok, svc_yaml)
+
+        # 5. OptionsFlow accepts group 0xC004 without MAC (ele_num forced to 1) & rejects group in controller rotate
+        opt_flow = cf_mod.EspHomeXiaomiMeshConfigFlow.async_get_options_flow(entry)
+        opt_flow.hass = hass
+        opt_flow.handler = entry.entry_id
+        add_grp = await opt_flow.async_step_add_mesh_device(
+            {
+                "device_name": "Kitchen Group",
+                "mac": "",
+                "pri_address": "0xC004",
+                "category": "curtain",
+                "ele_num": 3,
+                "proto": "auto",
+            }
+        )
+        self.assertEqual(add_grp["type"], "create_entry")
+        added_rec = next(d for d in add_grp["data"][const.CONF_DEVICES] if d["pri_address"] == 0xC004)
+        self.assertEqual(added_rec["ele_num"], 1)
+
+        bad_rot = await opt_flow.async_step_rotate_controller_address({const.CONF_UNICAST_ADDRESS: "0xC001"})
+        self.assertEqual(bad_rot["type"], "form")
+        self.assertEqual(bad_rot["errors"].get("base"), "invalid_keys")
+
+        # 6. Dynamic MiBeacon entities are NOT created until observed, then appear with exact metadata & polarity
+        sensors: list[Any] = []
+        bsensors: list[Any] = []
+        await sn_mod.async_setup_entry(hass, entry, sensors.extend)
+        await bs_mod.async_setup_entry(hass, entry, bsensors.extend)
+        mac_flat = mb_mac.replace(":", "").lower()
+        dyn_uids = {
+            f"{const.DOMAIN}_mb_{mac_flat}_co2",
+            f"{const.DOMAIN}_mb_{mac_flat}_distance",
+            f"{const.DOMAIN}_mb_{mac_flat}_tamper",
+            f"{const.DOMAIN}_mb_{mac_flat}_lock",
+            f"{const.DOMAIN}_mb_{mac_flat}_close_range",
+        }
+        self.assertTrue(dyn_uids.isdisjoint({e._attr_unique_id for e in sensors + bsensors}))
+
+        coord.mibeacon_states[mb_mac] = {
+            "co2": 720,
+            "occupancy_distance_m": 2.25,
+            "tamper": "ON",
+            "locked": "OFF",
+            "occupancy_close_range": "ON",
+        }
+        coord._notify_listeners(mac=mb_mac)
+
+        sn_by_uid = {e._attr_unique_id: e for e in sensors}
+        bs_by_uid = {e._attr_unique_id: e for e in bsensors}
+        co2_ent = sn_by_uid[f"{const.DOMAIN}_mb_{mac_flat}_co2"]
+        dist_ent = sn_by_uid[f"{const.DOMAIN}_mb_{mac_flat}_distance"]
+        self.assertEqual(co2_ent.entity_description.device_class, ha_sn.SensorDeviceClass.CO2)
+        self.assertEqual(co2_ent.entity_description.native_unit_of_measurement, ha_const.UnitOfRatio.PARTS_PER_MILLION)
+        self.assertEqual(co2_ent.native_value, 720)
+        self.assertEqual(dist_ent.entity_description.device_class, ha_sn.SensorDeviceClass.DISTANCE)
+        self.assertEqual(dist_ent.entity_description.native_unit_of_measurement, ha_const.UnitOfLength.METERS)
+        self.assertEqual(dist_ent.native_value, 2.25)
+
+        tamper_ent = bs_by_uid[f"{const.DOMAIN}_mb_{mac_flat}_tamper"]
+        lock_ent = bs_by_uid[f"{const.DOMAIN}_mb_{mac_flat}_lock"]
+        cr_ent = bs_by_uid[f"{const.DOMAIN}_mb_{mac_flat}_close_range"]
+        self.assertEqual(tamper_ent.entity_description.device_class, ha_bs.BinarySensorDeviceClass.TAMPER)
+        self.assertIs(tamper_ent.is_on, True)
+        self.assertEqual(lock_ent.entity_description.device_class, ha_bs.BinarySensorDeviceClass.LOCK)
+        self.assertIs(lock_ent.is_on, True)  # locked="OFF" -> HA LOCK ON (Unlocked)
+        coord.mibeacon_states[mb_mac]["locked"] = "ON"
+        self.assertIs(lock_ent.is_on, False)  # locked="ON" -> HA LOCK OFF (Locked)
+        self.assertEqual(cr_ent.entity_description.device_class, ha_bs.BinarySensorDeviceClass.OCCUPANCY)
+        self.assertIs(cr_ent.is_on, True)
+
+        # 7. Diagnostics & Proxy status sensor surface is_group & subscription_conflicts
+        dev_grp_diag = await diag_mod.async_get_device_diagnostics(
+            hass,
+            entry,
+            SimpleNamespace(id="dg", name="Group Lights", manufacturer="Xiaomi", model="light", identifiers={(const.DOMAIN, "grp_l")}),
+        )
+        self.assertTrue(dev_grp_diag["mesh_device"]["is_group"])
+        proxy_sensor = next(e for e in sensors if isinstance(e, sn_mod.XiaomiMeshProxyStatusSensor))
+        self.assertIn("subscription_conflicts", proxy_sensor.extra_state_attributes)
+
+        # 8. Service stays registered while a second entry is loaded, then unregisters when last entry unloads
+        entry2 = ha_ce.ConfigEntry("entry_v08_b", dict(entry.data))
+        self.assertTrue(await cc.async_setup_entry(hass, entry2))
+        await cc.async_unload_entry(hass, entry)
+        self.assertTrue(hass.services.has_service(const.DOMAIN, const.SERVICE_SEND_GROUP_COMMAND))
+        await cc.async_unload_entry(hass, entry2)
+        self.assertFalse(hass.services.has_service(const.DOMAIN, const.SERVICE_SEND_GROUP_COMMAND))
 
 
 if __name__ == "__main__":

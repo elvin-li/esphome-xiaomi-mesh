@@ -22,6 +22,13 @@ HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 HEX24_OR_32_RE = re.compile(r"^[0-9a-fA-F]{24}$|^[0-9a-fA-F]{32}$")
 VALID_CATEGORIES: tuple[str, ...] = ("switch", "plug", "light", "dimmer", "cct_light", "sensor", "curtain")
 VALID_PROTOS: tuple[str, ...] = ("auto", "miot", "sig")
+GROUP_ADDR_MIN = 0xC000
+GROUP_ADDR_MAX = 0xFEFF
+
+
+def is_group_address(addr: int) -> bool:
+    """Return True when `addr` is a valid SIG Mesh group address (`0xC000..0xFEFF`)."""
+    return GROUP_ADDR_MIN <= int(addr) <= GROUP_ADDR_MAX
 
 
 def parse_hex32(val: str) -> str:
@@ -41,17 +48,31 @@ def normalize_mac(mac: str) -> str:
     return ":".join(clean[i : i + 2] for i in range(0, 12, 2))
 
 
-def parse_unicast(raw: object) -> int:
+def parse_unicast(raw: object, *, allow_group: bool = False) -> int:
     if isinstance(raw, int) and not isinstance(raw, bool):
         val = raw
     elif isinstance(raw, str):
         s = raw.strip().lower()
-        val = int(s, 16) if s.startswith("0x") else int(s, 10)
+        if not s:
+            raise ValueError("empty mesh address")
+        if s.startswith("0x") or any(ch in s for ch in "abcdef"):
+            val = int(s, 16)
+        else:
+            val = int(s, 10)
     else:
-        raise ValueError("invalid unicast address")
-    if not (1 <= val <= 0x7FFF):
-        raise ValueError("unicast address out of 0x0001..0x7FFF")
-    return val
+        raise ValueError("invalid mesh address")
+    if 1 <= val <= 0x7FFF:
+        return val
+    if allow_group and is_group_address(val):
+        return val
+    if allow_group:
+        raise ValueError("mesh address out of 0x0001..0x7FFF or group 0xC000..0xFEFF")
+    raise ValueError("unicast address out of 0x0001..0x7FFF")
+
+
+def parse_mesh_address(raw: object) -> int:
+    """Parse a Mesh unicast (`0x0001..0x7FFF`) or group (`0xC000..0xFEFF`) address."""
+    return parse_unicast(raw, allow_group=True)
 
 
 def fmt_unicast(addr: int) -> str:
@@ -59,7 +80,9 @@ def fmt_unicast(addr: int) -> str:
 
 
 def collect_used_unicast(cur: dict[str, Any], extra_used: set[int] | None = None) -> set[int]:
-    used: set[int] = set(extra_used or ()) | {int(cur.get(CONF_UNICAST_ADDRESS, 1))}
+    used: set[int] = {a for a in (extra_used or ()) if 1 <= int(a) <= 0x7FFF} | {
+        int(cur.get(CONF_UNICAST_ADDRESS, 1))
+    }
     for d in cur.get(CONF_DEVICES, []):
         if isinstance(d, dict) and d.get("pri_address"):
             p = int(d["pri_address"])
@@ -101,6 +124,8 @@ def has_addr_conflict(
     exclude_did: str = "",
     exclude_dids: set[str] | None = None,
 ) -> bool:
+    if is_group_address(pri):
+        return False
     lo = pri
     hi = pri + ele_num - 1
     if lo < 1 or hi > 0x7FFF:
@@ -229,7 +254,7 @@ def parse_bundle_dict(obj: Any) -> dict[str, Any]:
             pri = 0
             if addr_raw is not None and not (isinstance(addr_raw, str) and not addr_raw.strip()) and addr_raw != 0:
                 try:
-                    pri = parse_unicast(addr_raw)
+                    pri = parse_unicast(addr_raw, allow_group=True)
                 except ValueError:
                     continue
             if pri == 0 and not mac:
@@ -244,7 +269,11 @@ def parse_bundle_dict(obj: Any) -> dict[str, Any]:
             if dkey and not HEX32_RE.fullmatch(dkey):
                 dkey = ""
             default_did = f"mesh_{pri:04x}" if pri > 0 else f"mesh_{mac.replace(':', '').lower()}"
-            default_name = f"Mesh 0x{pri:04X}" if pri > 0 else f"Mesh {mac[-5:]}"
+            default_name = (
+                f"Mesh Group 0x{pri:04X}"
+                if is_group_address(pri)
+                else (f"Mesh 0x{pri:04X}" if pri > 0 else f"Mesh {mac[-5:]}")
+            )
             devs.append(
                 {
                     "did": str(d.get("did") or default_did).strip(),
@@ -253,7 +282,7 @@ def parse_bundle_dict(obj: Any) -> dict[str, Any]:
                     "model": str(d.get("model") or "").strip()[:64],
                     "urn": str(d.get("urn") or d.get("spec_type") or "").strip()[:128],
                     "pri_address": pri,
-                    "ele_num": max(1, min(16, int(d.get("ele_num") or 1))),
+                    "ele_num": 1 if is_group_address(pri) else max(1, min(16, int(d.get("ele_num") or 1))),
                     "category": cat,
                     "proto": proto,
                     "dev_key": dkey,

@@ -257,6 +257,140 @@ class TestHaMqttBridge(unittest.TestCase):
         self.assertNotIn(prop_topic, bridge._discovery_docs)
         self.assertNotIn(evt_topic, bridge._discovery_docs)
 
+    def test_v080_mqtt_cover_outlet_group_and_dynamic_mibeacon(self) -> None:
+        cmds: list[tuple[str, int, int, object]] = []
+        bridge = HaMqttBridge(
+            {
+                "enabled": True,
+                "host": "192.0.2.21",
+                "port": 1883,
+                "discovery_prefix": "homeassistant",
+                "topic_prefix": "exm",
+            },
+            on_mesh_command=lambda did, s, p, v: cmds.append((did, s, p, v)),
+        )
+
+        # 1. MQTT Cover discovery, commands, state publishing, and force=True purge
+        curt_spec = build_device_spec(
+            {
+                "s": [
+                    {
+                        "i": 2,
+                        "t": "window-opener",
+                        "p": [
+                            {"i": 1, "t": "motor-control", "f": "uint8", "a": "w", "vl": [[0, "Pause"], [1, "Open"], [2, "Close"]]},
+                            {"i": 2, "t": "target-position", "f": "uint8", "a": "rwn", "vr": [0, 100, 1]},
+                            {"i": 3, "t": "current-position", "f": "uint8", "a": "rn", "vr": [0, 100, 1]},
+                            {"i": 4, "t": "status", "f": "uint8", "a": "rn", "vl": [[0, "Stopped"], [1, "Opening"], [2, "Closing"]]},
+                        ],
+                    }
+                ]
+            },
+            urn="urn:miot-spec-v2:device:window-opener:0000A0A1:demo-w1:1",
+            model="demo.wopener.w1",
+        )
+        curt = MeshDevice(did="curt_1", name="Balcony Window", pri_address=0x0031, category="curtain", spec=curt_spec)
+        bridge.register_mesh_device(curt, force=True)
+        cnode = node_id_for_did("curt_1")
+        cover_cfg_topic = f"homeassistant/cover/{cnode}/mesh_cover/config"
+        self.assertIn(cover_cfg_topic, bridge._discovery_docs)
+        cdoc = json.loads(bridge._discovery_docs[cover_cfg_topic].decode("utf-8"))
+        self.assertEqual(cdoc["device_class"], "window")
+        self.assertEqual(cdoc["payload_open"], "OPEN")
+        self.assertEqual(cdoc["payload_close"], "CLOSE")
+        self.assertEqual(cdoc["payload_stop"], "STOP")
+        self.assertEqual(cdoc["position_topic"], f"exm/mesh/{cnode}/cover/position")
+        self.assertEqual(cdoc["set_position_topic"], f"exm/mesh/{cnode}/cover_pos/set")
+        self.assertEqual(cdoc["state_topic"], f"exm/mesh/{cnode}/cover/state")
+        self.assertNotIn("optimistic", cdoc)
+
+        bridge._handle_incoming_publish(f"exm/mesh/{cnode}/cover/set", b"OPEN")
+        bridge._handle_incoming_publish(f"exm/mesh/{cnode}/cover/set", b"STOP")
+        bridge._handle_incoming_publish(f"exm/mesh/{cnode}/cover/set", b"CLOSE")
+        bridge._handle_incoming_publish(f"exm/mesh/{cnode}/cover_pos/set", b"65")
+        self.assertEqual(
+            cmds,
+            [
+                ("curt_1", 2, 1, 1),
+                ("curt_1", 2, 1, 0),
+                ("curt_1", 2, 1, 2),
+                ("curt_1", 2, 2, 65),
+            ],
+        )
+
+        bridge._queue.clear()
+        bridge.publish_mesh_state(curt, 2, 3, 42)
+        bridge.publish_mesh_state(curt, 2, 4, 1)
+        bridge.publish_mesh_state(curt, 2, 4, 2)
+        bridge.publish_mesh_state(curt, 2, 4, 0)
+        q_list = [(t, p) for t, p, _r in bridge._queue]
+        self.assertIn((f"exm/mesh/{cnode}/cover/position", b"42"), q_list)
+        self.assertIn((f"exm/mesh/{cnode}/cover/state", b"opening"), q_list)
+        self.assertIn((f"exm/mesh/{cnode}/cover/state", b"closing"), q_list)
+        self.assertIn((f"exm/mesh/{cnode}/cover/state", b"stopped"), q_list)
+
+        # Changing category with force=True purges mesh_cover
+        curt.category = "switch"
+        bridge.register_mesh_device(curt, force=True)
+        self.assertEqual(bridge._pending_discovery.get(cover_cfg_topic), b"")
+        self.assertNotIn(cover_cfg_topic, bridge._discovery_docs)
+
+        # 2. Switch outlet device_class & group optimistic: True
+        outlet_spec = build_device_spec(
+            {"s": [{"i": 2, "t": "outlet", "p": [{"i": 1, "t": "on", "f": "bool", "a": "rwn"}]}]},
+            urn="urn:miot-spec-v2:device:outlet:0000A002:demo-o1:1",
+            model="demo.plug.o1",
+        )
+        plug = MeshDevice(did="plug_1", name="Wall Outlet", pri_address=0x0032, category="switch", spec=outlet_spec)
+        bridge.register_mesh_device(plug, force=True)
+        pnode = node_id_for_did("plug_1")
+        pdoc = json.loads(bridge._discovery_docs[f"homeassistant/switch/{pnode}/switch_2/config"].decode("utf-8"))
+        self.assertEqual(pdoc["device_class"], "outlet")
+
+        grp_light = MeshDevice(did="grp_l", name="Group Lights", pri_address=0xC001, category="cct_light")
+        grp_cover = MeshDevice(did="grp_c", name="Group Curtains", pri_address=0xC002, category="curtain")
+        grp_sw = MeshDevice(did="grp_s", name="Group Switches", pri_address=0xC003, category="switch")
+        for gdev in (grp_light, grp_cover, grp_sw):
+            bridge.register_mesh_device(gdev, force=True)
+        self.assertTrue(
+            json.loads(bridge._discovery_docs[f"homeassistant/light/{node_id_for_did('grp_l')}/light/config"])["optimistic"]
+        )
+        self.assertTrue(
+            json.loads(bridge._discovery_docs[f"homeassistant/cover/{node_id_for_did('grp_c')}/mesh_cover/config"])["optimistic"]
+        )
+        self.assertTrue(
+            json.loads(bridge._discovery_docs[f"homeassistant/switch/{node_id_for_did('grp_s')}/switch_2/config"])["optimistic"]
+        )
+
+        # 3. Dynamic MiBeacon MQTT discovery for co2, distance, tamper, lock, close_range
+        mb_did = "ble_a4c138998877"
+        mb_node = node_id_for_did(mb_did)
+        bridge.publish_mibeacon_reading(mb_did, "MultiSensor", "co2", 910, "sensor", {})
+        bridge.publish_mibeacon_reading(mb_did, "MultiSensor", "occupancy_distance_m", 1.5, "sensor", {})
+        bridge.publish_mibeacon_reading(mb_did, "MultiSensor", "tamper", "ON", "binary_sensor", {})
+        bridge.publish_mibeacon_reading(mb_did, "MultiSensor", "locked", "OFF", "binary_sensor", {})
+        bridge.publish_mibeacon_reading(mb_did, "MultiSensor", "occupancy_close_range", "ON", "binary_sensor", {})
+
+        co2_doc = json.loads(bridge._discovery_docs[f"homeassistant/sensor/{mb_node}/co2/config"])
+        self.assertEqual(co2_doc["device_class"], "carbon_dioxide")
+        self.assertEqual(co2_doc["unit_of_measurement"], "ppm")
+        self.assertEqual(co2_doc["state_class"], "measurement")
+
+        dist_doc = json.loads(bridge._discovery_docs[f"homeassistant/sensor/{mb_node}/distance/config"])
+        self.assertEqual(dist_doc["device_class"], "distance")
+        self.assertEqual(dist_doc["unit_of_measurement"], "m")
+
+        tamper_doc = json.loads(bridge._discovery_docs[f"homeassistant/binary_sensor/{mb_node}/tamper/config"])
+        self.assertEqual(tamper_doc["device_class"], "tamper")
+
+        lock_doc = json.loads(bridge._discovery_docs[f"homeassistant/binary_sensor/{mb_node}/lock/config"])
+        self.assertEqual(lock_doc["device_class"], "lock")
+        self.assertEqual(lock_doc["payload_on"], "OFF")
+        self.assertEqual(lock_doc["payload_off"], "ON")
+
+        cr_doc = json.loads(bridge._discovery_docs[f"homeassistant/binary_sensor/{mb_node}/close_range/config"])
+        self.assertEqual(cr_doc["device_class"], "occupancy")
+
 
 if __name__ == "__main__":
     unittest.main()

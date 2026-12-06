@@ -19,7 +19,7 @@ import struct
 from dataclasses import dataclass, field
 
 _MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
-_BUTTON_NAMES = {0: "single", 1: "double", 2: "long", 3: "triple"}
+_BUTTON_NAMES = {0: "single", 1: "double", 2: "long", 3: "triple", 4: "rotate", 5: "hold"}
 _ACTION_EID_MAP = {
     0x4E01: "single",
     0x4E02: "double",
@@ -54,6 +54,14 @@ _META_MOISTURE = {"device_class": "moisture"}
 _META_SMOKE = {"device_class": "smoke"}
 _META_GAS = {"device_class": "gas"}
 _META_ACTION = {"icon": "mdi:gesture-tap-button"}
+_META_CO2 = {"device_class": "carbon_dioxide", "unit_of_measurement": "ppm", "state_class": "measurement"}
+_META_DIST = {"device_class": "distance", "unit_of_measurement": "m", "state_class": "measurement"}
+_META_ZONES = {"icon": "mdi:radar"}
+_META_PROBLEM = {"device_class": "problem"}
+_META_VIBRATION = {"device_class": "vibration"}
+_META_TAMPER = {"device_class": "tamper"}
+_META_LOCK = {"device_class": "lock", "payload_on": "OFF", "payload_off": "ON"}
+_META_LOCK_INFO = {"icon": "mdi:lock"}
 
 _MB_CRYPTO_CACHE: tuple | None = None
 _MB_CRYPTO_CHECKED = False
@@ -646,11 +654,60 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
             if 0.0 <= lux_f <= 200000.0:
                 out.append(("illuminance", lux_f, "sensor", _META_LUX))
     elif eid == 0x1019 and n >= 1:
-        # 0 = open, 1 = closed, 2 = open too long, 3 = device reset (ignored)
-        if edata[0] in (0, 2):
+        # 0 = open, 1 = closed, 2 = open too long, >2 = unknown/reset (ignored)
+        code = edata[0]
+        if code == 0:
             out.append(("opening", "ON", "binary_sensor", _META_DOOR))
-        elif edata[0] == 1:
+        elif code == 1:
             out.append(("opening", "OFF", "binary_sensor", _META_DOOR))
+            out.append(("door_left_open", "OFF", "binary_sensor", _META_PROBLEM))
+        elif code == 2:
+            out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+            out.append(("door_left_open", "ON", "binary_sensor", _META_PROBLEM))
+    elif eid == 0x0007 and n >= 1:
+        code = edata[0]
+        if code == 0x00:
+            out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+            out.append(("door_stuck", "OFF", "binary_sensor", _META_PROBLEM))
+            out.append(("knock", "OFF", "binary_sensor", _META_VIBRATION))
+        elif code == 0x01:
+            out.append(("opening", "OFF", "binary_sensor", _META_DOOR))
+            out.append(("door_stuck", "OFF", "binary_sensor", _META_PROBLEM))
+        elif code == 0x02:
+            out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+            out.append(("door_left_open", "ON", "binary_sensor", _META_PROBLEM))
+        elif code == 0x03:
+            out.append(("knock", "ON", "binary_sensor", _META_VIBRATION))
+        elif code == 0x04:
+            out.append(("tamper", "ON", "binary_sensor", _META_TAMPER))
+        elif code == 0x05:
+            out.append(("door_stuck", "ON", "binary_sensor", _META_PROBLEM))
+    elif eid == 0x000B and n >= 9:
+        action = edata[0] & 0x0F
+        method = (edata[0] >> 4) & 0x0F
+        key_id = _ST_U32_LE.unpack_from(edata, 1)[0]
+        out.append(("lock_action", action, "sensor", _META_LOCK_INFO))
+        out.append(("lock_method", method, "sensor", _META_LOCK_INFO))
+        out.append(("lock_key_id", key_id, "sensor", _META_LOCK_INFO))
+        if action == 0x00:
+            out.append(("locked", "OFF", "binary_sensor", _META_LOCK))
+        elif action in (0x01, 0x02, 0x05, 0x06, 0x07):
+            out.append(("locked", "ON", "binary_sensor", _META_LOCK))
+    elif eid == 0x484E and n >= 1:
+        mask = edata[0]
+        out.append(("occupancy", "ON" if mask > 0 else "OFF", "binary_sensor", _META_OCC))
+        out.append(("occupancy_zones_mask", mask, "sensor", _META_ZONES))
+        if mask > 0:
+            low_bit = (mask & -mask).bit_length() - 1
+            dist_m = round((low_bit + 1) * 0.75, 2)
+            if math.isfinite(dist_m) and 0.0 < dist_m <= 10.0:
+                out.append(("occupancy_distance_m", dist_m, "sensor", _META_DIST))
+    elif eid == 0x5413 and n >= 1:
+        out.append(("occupancy_close_range", "ON" if edata[0] > 0 else "OFF", "binary_sensor", _META_OCC))
+    elif eid == 0x4C1D and n >= 2:
+        co2 = _ST_U16_LE.unpack_from(edata, 0)[0]
+        if 200 <= co2 <= 10000:
+            out.append(("co2", co2, "sensor", _META_CO2))
     elif eid == 0x4A08 and n >= 1:
         if n >= 4:
             # Xiaomi Motion 2S / Human Presence: 4-byte float lux implies motion/presence detected
@@ -696,10 +753,11 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
     elif eid == 0x1016 and n >= 1:
         out.append(("gas", "ON" if edata[0] != 0 else "OFF", "binary_sensor", _META_GAS))
     elif eid == 0x1001 and n >= 3:
+        btn_type = _BUTTON_NAMES.get(edata[2])
         btn_idx = edata[0]
-        btn_type = _BUTTON_NAMES.get(edata[2], f"type_{edata[2]}")
-        act = f"button_{btn_idx}_{btn_type}" if btn_idx > 0 else btn_type
-        out.append(("action", act, "sensor", _META_ACTION))
+        if btn_type is not None and btn_idx <= 16:
+            act = f"button_{btn_idx}_{btn_type}" if btn_idx > 0 else btn_type
+            out.append(("action", act, "sensor", _META_ACTION))
     elif eid in _ACTION_EID_MAP:
         suffix = f"_{edata[0]}" if n >= 1 and edata[0] not in (0, 1) else ""
         out.append(("action", f"{_ACTION_EID_MAP[eid]}{suffix}", "sensor", _META_ACTION))

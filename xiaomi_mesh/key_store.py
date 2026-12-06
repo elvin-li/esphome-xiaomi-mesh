@@ -30,7 +30,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from .mesh_crypto import MeshDevice, generate_local_mesh_keys
+from .mesh_crypto import MeshDevice, generate_local_mesh_keys, is_group_address
 
 _LOGGER = logging.getLogger(__name__)
 _MAX_CONFIG_BYTES = 256 * 1024
@@ -40,6 +40,10 @@ _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _HEX24_OR_32_RE = re.compile(r"^[0-9a-fA-F]{24}$|^[0-9a-fA-F]{32}$")
 _VALID_CATEGORIES = frozenset({"switch", "plug", "light", "dimmer", "cct_light", "sensor", "curtain"})
 _VALID_PROTOS = frozenset({"auto", "sig", "miot"})
+
+
+def _is_valid_device_address(addr: int) -> bool:
+    return (1 <= addr <= 0x7FFF) or is_group_address(addr)
 
 
 def default_config() -> dict:
@@ -234,7 +238,7 @@ def parse_address(val: object) -> int:
         if s.startswith("0x"):
             return int(s, 16)
         return int(s, 10)
-    raise ValueError(f"invalid unicast address: {val!r}")
+    raise ValueError(f"invalid mesh address: {val!r}")
 
 
 def parse_import_bundle(payload: dict) -> dict:
@@ -303,17 +307,18 @@ def parse_import_bundle(payload: dict) -> dict:
                 pri = parse_address(addr_raw)
             except ValueError:
                 continue
-        if pri != 0 and not (1 <= pri <= 0x7FFF):
+        if pri != 0 and not _is_valid_device_address(pri):
             continue
         if pri == 0 and not mac:
             continue
+        is_grp = is_group_address(pri)
         default_did = f"mesh_{pri:04x}" if pri > 0 else f"mesh_{mac.replace(':', '').lower()}"
-        default_name = f"Mesh 0x{pri:04X}" if pri > 0 else f"Mesh {mac[-5:]}"
+        default_name = f"Group 0x{pri:04X}" if is_grp else (f"Mesh 0x{pri:04X}" if pri > 0 else f"Mesh {mac[-5:]}")
         did = str(item.get("did") or default_did).strip()
         name = str(item.get("name") or default_name).strip()[:64]
         cat = _norm_category(item.get("category"))
-        ele_num = _clamp_ele_num(item.get("ele_num"), 1)
-        if pri > 0 and pri + ele_num - 1 > 0x7FFF:
+        ele_num = 1 if is_grp else _clamp_ele_num(item.get("ele_num"), 1)
+        if not is_grp and pri > 0 and pri + ele_num - 1 > 0x7FFF:
             continue
         pdid = int(item.get("pdid") or 0)
         dkey = str(item.get("dev_key") or item.get("device_key") or "").strip().lower()
@@ -458,8 +463,10 @@ class KeyStore:
                 if "unicast_address" in m:
                     for d in by_did.values():
                         p = int(d.get("pri_address") or 0)
+                        if not (1 <= p <= 0x7FFF):
+                            continue
                         n = max(1, min(16, int(d.get("ele_num") or 1)))
-                        if p > 0 and p <= new_uni <= p + n - 1:
+                        if p <= new_uni <= p + n - 1:
                             raise ValueError(
                                 f"网关单播地址 0x{new_uni:04X} 与设备「{d.get('name') or d.get('did')}」(0x{p:04X}) 冲突"
                             )
@@ -549,7 +556,7 @@ class KeyStore:
         extra_used: set[int] | None = None,
         include_gateway: bool = False,
     ) -> set[int]:
-        used: set[int] = set(extra_used or ())
+        used: set[int] = {a for a in (extra_used or ()) if 1 <= a <= 0x7FFF}
         if include_gateway:
             used.add(int(self.config["mesh"].get("unicast_address") or 1))
         for d in self.config["mesh"].get("devices", []):
@@ -637,20 +644,35 @@ class KeyStore:
         *,
         exclude_did: str = "",
         exclude_dids: set[str] | None = None,
+        allow_group: bool = True,
     ) -> str | None:
         """Check whether `[pri_address, pri_address + ele_num - 1]` overlaps gateway or another saved device."""
         with self._lock:
+            skip = set(exclude_dids or ())
+            if exclude_did:
+                skip.add(exclude_did)
+            if is_group_address(pri_address):
+                if not allow_group:
+                    return f"单播地址 0x{pri_address:04X} 超出有效单播范围 (0x0001..0x7FFF)"
+                for d in self.config["mesh"].get("devices", []):
+                    if not isinstance(d, dict) or (skip and d.get("did") in skip):
+                        continue
+                    p = int(d.get("pri_address") or 0)
+                    if p == pri_address:
+                        other_name = str(d.get("name") or d.get("did") or f"0x{p:04X}")
+                        return f"组控地址 0x{pri_address:04X} 已被已有设备「{other_name}」占用"
+                return None
+
             n = max(1, min(16, int(ele_num)))
             lo = pri_address
             hi = pri_address + n - 1
             if lo < 1 or hi > 0x7FFF:
+                if allow_group:
+                    return f"地址 0x{lo:04X} 超出有效范围（单播 0x0001..0x7FFF 或组控 0xC000..0xFEFF）"
                 return f"单播地址范围 0x{lo:04X}..0x{hi:04X} 超出有效范围 (0x0001..0x7FFF)"
             gw_addr = int(self.config["mesh"].get("unicast_address") or 1)
             if lo <= gw_addr <= hi:
                 return f"单播地址 0x{lo:04X} 与网关自身地址 0x{gw_addr:04X} 冲突"
-            skip = set(exclude_dids or ())
-            if exclude_did:
-                skip.add(exclude_did)
             for d in self.config["mesh"].get("devices", []):
                 if not isinstance(d, dict) or (skip and d.get("did") in skip):
                     continue
@@ -676,10 +698,10 @@ class KeyStore:
                 pri = 0
             else:
                 pri = parse_address(pri_raw)
-                if not (1 <= pri <= 0x7FFF):
-                    raise ValueError("pri_address must be in 0x0001..0x7FFF")
+                if not _is_valid_device_address(pri):
+                    raise ValueError("pri_address must be in 0x0001..0x7FFF or 0xC000..0xFEFF")
             if pri == 0 and not mac:
-                raise ValueError("请填写设备 MAC 地址（或展开高级选项填写单播地址）")
+                raise ValueError("请填写设备 MAC 地址（或展开高级选项填写单播 / 组控地址）")
 
             explicit_did = str(dev.get("did") or "").strip()
             existing = _find_mesh_dev(
@@ -689,7 +711,12 @@ class KeyStore:
                 pri=pri,
             )
 
-            ele_num = _clamp_ele_num(dev.get("ele_num"), int((existing.get("ele_num") if existing else 1) or 1))
+            # Keep existing pri_address when editing a MAC-first device without changing address
+            if pri == 0 and existing is not None and int(existing.get("pri_address") or 0) > 0:
+                pri = int(existing["pri_address"])
+
+            is_grp = is_group_address(pri)
+            ele_num = 1 if is_grp else _clamp_ele_num(dev.get("ele_num"), int((existing.get("ele_num") if existing else 1) or 1))
 
             if explicit_did:
                 did = explicit_did
@@ -700,16 +727,12 @@ class KeyStore:
             else:
                 did = f"mesh_{mac.replace(':', '').lower()}"
 
-            # Keep existing pri_address when editing a MAC-first device without changing address
-            if pri == 0 and existing is not None and int(existing.get("pri_address") or 0) > 0:
-                pri = int(existing["pri_address"])
-
             remove_dids = {did}
             if existing is not None and existing.get("did"):
                 remove_dids.add(str(existing["did"]))
 
             if pri > 0:
-                conflict = self.find_address_conflict(pri, ele_num, exclude_dids=remove_dids)
+                conflict = self.find_address_conflict(pri, ele_num, exclude_dids=remove_dids, allow_group=True)
                 if conflict:
                     raise ValueError(conflict)
 
@@ -720,7 +743,7 @@ class KeyStore:
                 raise ValueError("dev_key must be 32 hex characters")
             if not dkey and existing is not None:
                 dkey = str(existing.get("dev_key") or "").strip().lower()
-            default_name = f"Mesh {mac[-5:]}" if mac else f"Mesh 0x{pri:04X}"
+            default_name = f"Mesh {mac[-5:]}" if mac else (f"Group 0x{pri:04X}" if is_grp else f"Mesh 0x{pri:04X}")
             rec = {
                 "did": did,
                 "name": str(dev.get("name") or (existing.get("name") if existing else "") or default_name).strip()[:64],
@@ -936,6 +959,7 @@ class KeyStore:
                         {
                             **{k: v for k, v in d.items() if k != "dev_key"},
                             "has_dev_key": bool(d.get("dev_key")),
+                            "is_group": is_group_address(int(d.get("pri_address") or 0)),
                         }
                         for d in mesh.get("devices", [])
                         if isinstance(d, dict)

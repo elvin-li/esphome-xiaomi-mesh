@@ -1,0 +1,53 @@
+send_group_command:
+  fields:
+    group_address:
+      required: true
+      example: "0xC001"
+      selector:
+        text:
+    "on":
+      example: true
+      selector:
+        boolean:
+    brightness_pct:
+      example: 80
+      selector:
+        number:
+          min: 1
+          max: 100
+          unit_of_measurement: "%"
+          mode: slider
+    color_temp_k:
+      example: 4000
+      selector:
+        number:
+          min: 2000
+          max: 7000
+          step: 100
+          unit_of_measurement: "K"
+          mode: slider
+    siid:
+      default: 2
+      example: 2
+      selector:
+        number:
+          min: 1
+          max: 255
+          mode: box
+    piid:
+      default: 1
+      example: 1
+      selector:
+        number:
+          min: 1
+          max: 255
+          mode: box
+    value:
+      example: true
+      selector:
+        object:
+    entry_id:
+      advanced: true
+      selector:
+        config_entry:
+          integration: esphome_xiaomi_mesh

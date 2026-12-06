@@ -15,19 +15,21 @@
 ## 核心特性
 
 - **零固件魔改，直接复用标准 ESPHome `bluetooth_proxy`**：家中已有的 ESP32 / ESP32-S3 / ESP32-C3 蓝牙代理无需单独刷写专有固件，**与 Home Assistant / BTHome 完美共存**。
-- **双通道覆盖 Mesh 1.0 & Mesh 2.0**：
-  1. **GATT Proxy (`0x1828` / `0x2ADD` / `0x2ADE`)**：自动匹配属于你自家网络的 `NetworkID = k3(NetKey)`（同时支持 `Node Identity` 匹配与完整 `0x2902` CCCD 订阅），在多个 ESP32 代理间按 RSSI 选优并自动故障切换，通过家中任意一个支持 `0x1828` 的常电小米 Mesh 设备实现全屋 Mesh 双向控制。
-  2. **被动 `AD Type 0x2A` Mesh Message 实时解密 + `0x2B` Secure Network Beacon IV Index 追踪**：严格遵循蓝牙官方 Assigned Numbers（`0x2A` = Mesh Message，`0x2B` = Mesh Beacon），所有 ESPHome 代理收到的原始 `0x2A` 广播帧实时汇总、去重、本地解密，零火/单火开关状态无需 GATT 连接也能毫秒级上报。
+- **双通道覆盖 Mesh 1.0 & Mesh 2.0 + 链路自愈**：
+  1. **GATT Proxy (`0x1828` / `0x2ADD` / `0x2ADE`)**：自动匹配属于你自家网络的 `NetworkID = k3(NetKey)`（支持 `Node Identity`、完整 `0x2902` CCCD 订阅与无 CCCD 容错），建链后自动下发 **Mesh Proxy Filter (`Blacklist`)** 并自动回送 **Inbound Unicast Segment Ack**；多代理按断路器/槽位/RSSI/RTT 综合选优，遇 HCI `0x3E` 僵尸连接自动断开重试并无缝切换。
+  2. **被动 `AD Type 0x2A` Mesh Message 实时解密 + `0x2B` Secure Network Beacon IV Index 追踪 + 广播订阅自愈**：严格遵循蓝牙官方 Assigned Numbers（`0x2A` = Mesh Message，`0x2B` = Mesh Beacon），所有 ESPHome 代理收到的原始 `0x2A` 广播帧实时汇总、去重、本地解密；结合 ESPHome `BluetoothScannerStateResponse` 监测与看门狗，断流或冲突时自动重订阅并在 UI / 诊断页告警。
   3. **可选 `0x2A` ADV-Bearer 主动发包组件 (`esphome/components/xiaomi_mesh_adv`)**：针对「附近无广播 `0x1828` GATT Proxy 的常电节点（如部分单火/Mesh 2.0 开关）」场景，只需在 ESPHome YAML 引入该外部组件即可直接发射标准 `0x2A` Mesh 控制广播。
-  4. **MIoT (`0x038F`) + SIG (`0x8202`) 自动学习与双协议控制 + 防重放独立控制地址**：收到 `0xC5 0x8F 0x03` 自动切换为小米 MIoT 控制，未学习前默认双协议下发；支持一键切换高位控制端地址（如 `0x7E88`），彻底解决从在用小米网关导出密钥后与原网关 `0x0001` 的 SEQ 防重放冲突。
+  4. **MIoT (`0x038F`) + SIG (`0x8202`) 自动学习、Mesh 组控多播 (`0xC000–0xFEFF`) 与防重放独立控制地址**：收到 `0xC5 0x8F 0x03` 自动切换为小米 MIoT 控制，未学习前默认双协议下发；支持 **Mesh 组控地址（`0xC000`–`0xFEFF`）** 无 ACK 组播群控（同步提供 `esphome_xiaomi_mesh.send_group_command` HA 服务与 `POST /api/mesh/group` API，避免多灯 ACK 风暴）；支持一键切换高位控制端地址（如 `0x7E88`），彻底解决与在用小米网关 `0x0001` 的 SEQ 防重放冲突。
 - **完整米家 MIoT-Spec v2 物模型库（离线内置 + 全量按需动态同步）**：
-  - 内置压缩索引覆盖米家 **4,498 款** 已发布 BLE Mesh 型号（`:0000C8xx`）及 **337 套** 完整离线物模型（100% 覆盖领普 `linp.*` 全系开关/屏显/人在传感器、小米/紫米/平头熊/乐式/易来/伴宇等热门开关灯具与人在传感器，总包体积仅约 58 KB），无需外网即可离线匹配；其余全量 **16,518 款** 米家型号首次使用时自动从 `miot-spec.org` 按需拉取并持久化缓存到本地，断网后继续生效。
-  - **自动生成完整扩展实体（HACS 原生集成 / HA MQTT / Web UI 三端同步）**：
+  - 内置压缩索引覆盖米家 **4,498 款** 已发布 BLE Mesh 型号（`:0000C8xx`）及 **337 套** 完整离线物模型（100% 覆盖领普 `linp.*` 全系开关/屏显/人在传感器、小米/紫米/平头熊/乐式/易来/伴宇等热门开关灯具、窗帘与人在传感器，总包体积仅约 58 KB），无需外网即可离线匹配；其余全量 **16,518 款** 米家型号首次使用时自动从 `miot-spec.org` 按需拉取并持久化缓存到本地，断网后继续生效。
+  - **自动生成完整原生与扩展实体（HACS 原生集成 / HA MQTT / Web UI 三端同步）**：
+    - `cover`：原生窗帘 / 开窗器 / 电机控制器支持（打开 / 暂停 / 关闭、0–100% 目标位置与实时位置/运动状态，按规格自动匹配 `curtain` / `window` 设备类型）；
+    - `light` / `switch`：调光/色温灯与多键开关，插座/排插自动标注 `device_class: outlet`；
     - `event`：无线开关 / 转无线模式按键事件（`click` 单击 / `double_click` 双击 / `long_press` 长按等，同时触发 `esphome_xiaomi_mesh_event` 总线事件）；
     - `switch`（配置类）：面板指示灯、夜间模式、继电器锁定、防闪烁/兼容模式、断电记忆等布尔设置；
     - `select`（配置类）：各路有线/无线模式切换、通电默认状态、面板背光/指示灯颜色、按键极速/多功能模式、雷达灵敏度等枚举选项；
     - `number`（配置类）：指示灯亮度、亮屏/灭灯时长、无人判定延时、雷达侦测距离等数值参数；
-    - `sensor` / `binary_sensor`：精准单位与设备类型（光照 `lx`、目标距离 `m`、屏显靠近感应等）。
+    - `sensor` / `binary_sensor`：精准单位与设备类型（光照 `lx`、目标距离 `m`、CO₂ `ppm`、门锁/防拆告警、屏显靠近感应等）。
   - 只需通过「米家扫码提取」自动带出设备 `model`（或在添加/编辑设备时填写型号如 `linp.switch.qh1db3`），全部扩展参数与按键事件即刻自动出现。
 - **小白零门槛：MAC 优先 + 按键识别多键开关**：彻底隐藏晦涩的单播地址概念——点击 **「按键识别添加开关 / 灯」**，走过去把领普等双键/三键开关各键按一遍，系统自动识别 **BLE MAC、路数（1/2/3 键）与底层地址**，起个名字即可保存；也支持仅填名称 + MAC 保存并在按键时自动绑定。
 - **内置标准 SIG Mesh PB-GATT (`0x1827`) 纯本地离线配网器 + `DeviceKey` 自动配置**：针对支持标准 SIG Mesh / 开源固件的设备，无需任何云端或手机 App，直接通过 ESPHome 蓝牙代理完成 ECDH P-256 离线入网、自动分配空闲单播地址，并用 `DeviceKey` 自动执行 `Config Composition Data Get` → `Config AppKey Add` → `Config Model App Bind`。
@@ -35,7 +37,7 @@
   - 自动扫描附近 `0x1828`（含 `NetworkID` 匹配 / 密钥不匹配诊断）、`0x1827` 待配网 SIG Mesh 设备、`0xFE95` 小米待入网设备与 MiBeacon 传感器；
   - 导入现有小米密钥后，按键或操作一次设备即可**自动发现其真实单播地址**并一键持久化保存；
   - 网关上线自动拉取设备初始状态，持久化 `SEQ` 并在重启时自动步进，避免重放保护导致重启后控制静默丢包。
-- **同时内置 MiBeacon (`0xFE95` v2–v5) 本地解密**：温湿度、光照、门窗、人体、水浸、烟雾、燃气、无线开关按键事件一次搞定。
+- **同时内置 MiBeacon (`0xFE95` v2–v5) 本地解密**：温湿度、光照、CO₂、领普 ES3 人在/目标距离/近距离感应、门窗告警/防拆、蓝牙门锁事件、人体、水浸、烟雾、燃气、无线开关按键事件一次搞定。
 - **完整协议栈，极简依赖**：
   - 纯 Python 实现 ESPHome Native API (`:6053`) — 同时支持 **明文** 与 **Noise 加密 (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`)**、mDNS 自动发现 (`_esphomelib._tcp.local.`)。
   - 严格遵循 Bluetooth SIG Mesh Profile v1.0.1（`s1/k1/k2/k3/k4`、AES-CCM、Privacy 混淆、SAR 分包重组、分段传输）+ SIG 照明/开关模型 (`0x8201`–`0x8266`) + 小米 `0x038F` Vendor Model MIoT-Spec (`0xC1`–`0xCB`)。
@@ -72,7 +74,7 @@ flowchart LR
   E1 <--> Core
   E2 <--> Core
   E3 <--> Core
-  Core <--> HA["Home Assistant<br/>light / switch / select / number / event / sensor / binary_sensor"]
+  Core <--> HA["Home Assistant<br/>light / switch / cover / select / number / event / sensor / binary_sensor"]
 ```
 
 ---
@@ -82,6 +84,8 @@ flowchart LR
 ### 方式 A：Home Assistant HACS 原生集成（最推荐，要求 Home Assistant `2026.9.0+`）
 
 **最大优势**：直接接入 Home Assistant 内置的 `bluetooth` 栈，**零配置自动复用你在 HA 中已接入的所有 ESPHome Bluetooth Proxy 和本机蓝牙适配器**，无需再填 ESP32 IP 或 Noise 密钥！
+
+> **重要排查提示（避免蓝牙广播订阅冲突）**：**请勿将同一台 ESP32 同时添加到 Home Assistant 内置的 ESPHome 集成和本集成的直连 `:6053` 代理池！** ESPHome `bluetooth_proxy` 同一时间只允许 **1 个**客户端订阅原始 BLE 广播，重复直连会导致广播丢包并触发「订阅冲突」告警。在 Home Assistant 内部使用时，让 `esphome_xiaomi_mesh` 自动复用 HA 的 `ha_bluetooth` 栈即可（直连 `:6053` 代理池仅用于独立 Docker/Add-on 部署、未接入 HA ESPHome 集成的专用 ESP32，或需要额外 `xiaomi_mesh_adv` `0x2A` TX 的节点）。
 
 1. 已安装 HACS 可直接点击按钮一键添加仓库（或手动在 HACS → **自定义存储库** 中添加 `https://github.com/elvin-li/esphome-xiaomi-mesh`，类别选择 **Integration**）：
 
@@ -190,15 +194,16 @@ api:
 3. 点击 **「一键离线配网」**（HACS 中点击 **配置 → 离线配网标准 SIG Mesh 设备**）：系统会自动填入建议的下一个空闲单播地址（如 `0x0010`），通过 ESPHome 蓝牙代理完成 ECDH P-256 离线入网，并在设备切入 `0x1828` 后自动用 `DeviceKey` 下发 `AppKey` 并绑定开关/调光/色温模型。
 4. 如果你是用手机上的 **nRF Mesh** 等外部配网器将这组本地密钥写入设备的，则在添加设备时填入你在 nRF Mesh 里给该设备分配的**同一个单播地址**即可。
 
-### 「设备单播地址 (`pri_address`)」填写规则
+### 「设备单播地址 / Mesh 组控地址 (`pri_address`)」填写规则
 
 | 项目 | 说明 |
 | :--- | :--- |
-| **含义** | SIG Mesh 网络中每台设备的唯一寻址 ID（类似局域网 IP），控制指令与状态回传都靠它定位目标节点。 |
-| **有效范围** | `0x0001` ～ `0x7FFF`（十进制 `1` ～ `32767`）。`0x0001`（`1`）默认留给网关自身，设备不可占用。 |
-| **填写格式** | 十六进制（带 `0x` 前缀，如 `0x0010`）或十进制（如 `16`）均可，系统自动解析。 |
+| **含义** | SIG Mesh 网络中的 16 位目标地址：单播地址定位单台节点，组控地址用于单包无 ACK 群控多台节点。 |
+| **有效范围** | **单播**：`0x0001` ～ `0x7FFF`（十进制 `1` ～ `32767`，`0x0001` 默认留给网关自身）；**Mesh 组控多播**：`0xC000` ～ `0xFEFF`（如 `0xC001`，不与控制端单播地址冲突，也无需填写 MAC）。 |
+| **填写格式** | 十六进制（带 `0x` 前缀，如 `0x0010`、`0xC001`）或十进制（如 `16`）均可，系统自动解析。 |
 | **多路设备** | 双键 / 三键开关（路数 `ele_num` 填 `2` 或 `3`）**只填第 1 路主地址**；其余路会自动按 `pri_address + 1`、`pri_address + 2` 顺延。例如双键开关填 `0x0010` 会占用 `0x0010` 和 `0x0011`，下一台设备应从 `0x0012` 起。 |
-| **自动防冲突** | Web UI 与 HACS 都会自动计算并展示 **建议空闲地址**，保存时自动拦截与网关或已有设备地址段重叠的输入。 |
+| **组控服务 / API** | 除可将组控地址保存为设备实体（`optimistic` / `assumed_state`）外，还可直接调用 HA 服务 `esphome_xiaomi_mesh.send_group_command`（支持 `group_address`、`on`、`brightness_pct`、`color_temp_k` 或任意 `siid`/`piid`/`value`）或独立版 `POST /api/mesh/group`。 |
+| **自动防冲突** | Web UI 与 HACS 都会自动计算并展示 **建议空闲单播地址**，保存时自动拦截与网关或已有单播设备地址段重叠的输入（组控地址独立校验，不占用单播分配池）。 |
 
 > **隐私与安全**：所有密钥（`net_key`、`app_key`、`dev_key`、`noise_psk`、`beaconkey`、MQTT 密码）仅以 `0600` 权限原子写入本地 `/data/config.json`（或 HA ConfigEntry），`/api/status` 与日志均自动脱敏，不向任何第三方上传。
 
@@ -232,10 +237,9 @@ api:
 1. 从 **[XiaomiHub](https://github.com/elvin-li/xiaomihub) / Xiaomi Cloud Token Extractor / Xiaomi Gateway 3** 导出该传感器的 32 位 `BeaconKey`（也叫 `Bindkey`；老款明文传感器留空即可，支持通过「一键导入 JSON」的 `mibeacon` / `bindkeys` 字段批量导入）。
 2. 在 Web UI 的 **「附近 MiBeacon (`0xFE95`) 传感器」** 中找到对应 MAC，点击 **「填入表单」**，粘贴 32 位 `BeaconKey` 并点击 **「保存传感器」**（HACS 集成在 **配置 → 添加 MiBeacon 传感器** 中填入）。
 3. **内置支持的 MiBeacon 数据类型与 HA 实体**：
-   - **人在 / 人体移动**：`occupancy`（`binary_sensor`，支持 `0x000F`、`0x100F`、`0x4A01`、`0x4A08` 含浮点光照、`0x4E16`/`0x4E17` 有人/无人事件）与 `no_motion_seconds`（`0x1017`、`0x4818` 无人时长，时长为 `0` 时自动置为有人、`>0` 置为无人）。
-   - **光照**：`illuminance`（lx，`0x1007`、`0x4807`、`0x000F`、`0x100F`、`0x4A08`）与光照强弱二值 `light`（`0x1018`）。
-   - **温湿度 & 电量**：`temperature`（`0x1004`、`0x100D`、`0x4C01`）、`humidity`（`0x1006`、`0x100D`、`0x4C02`）、`battery`（`0x100A`、`0x4803`、`0x4C03`）。
-   - **安防 & 按键**：门窗 `opening`（`0x1019`）、水浸 `moisture`（`0x1014`、`0x4A12`）、烟雾 `smoke`（`0x1015`）、燃气 `gas`（`0x1016`）、按键事件 `action`（`0x1001`、`0x4E01`–`0x4E0E`、`0x4A0C`–`0x4A0E`）。
+   - **人在 / 人体移动 & 距离**：`occupancy`（`binary_sensor`，支持 `0x000F`、`0x100F`、`0x4A01`、`0x4A08` 含浮点光照、`0x484E` 领普 ES3 区域位图含目标距离 `distance` m、`0x4E16`/`0x4E17` 有人/无人事件）、近距离感应 `close_range`（`0x5413`）与 `no_motion_seconds`（`0x1017`、`0x4818` 无人时长，时长为 `0` 时自动置为有人、`>0` 置为无人）。
+   - **环境 & 电量**：`temperature`（`0x1004`、`0x100D`、`0x4C01`）、`humidity`（`0x1006`、`0x100D`、`0x4C02`）、`co2`（`0x4C1D`，单位 `ppm`）、`illuminance`（lx，`0x1007`、`0x4807`、`0x000F`、`0x100F`、`0x4A08`）、光照强弱二值 `light`（`0x1018`）、`battery`（`0x100A`、`0x4803`、`0x4C03`）。
+   - **门锁 / 安防 & 按键**：门窗与告警 `opening`/`tamper`（`0x1019`、`0x0007` 含超时未关/敲门/防拆/门卡滞）、蓝牙门锁 `lock`（`0x000B` 含开锁方式与钥匙 ID）、水浸 `moisture`（`0x1014`、`0x4A12`）、烟雾 `smoke`（`0x1015`）、燃气 `gas`（`0x1016`）、按键事件 `action`（`0x1001`、`0x4E01`–`0x4E0E`、`0x4A0C`–`0x4A0E`）。CO₂、距离、近距离感应、防拆、门锁等实体仅在设备实际广播对应对象时按需动态创建，避免冗余不可用实体。
 4. **新型号调试**：如果某款新款传感器已填好 `BeaconKey` 并解密成功，但使用了未收录的私有对象 ID，Web UI 的 **「实时解密事件流」** 会直接打印 `raw eid=0xXXXX data=...`，将该行日志反馈到 Issue 即可快速补充适配。
 
 ---
@@ -252,7 +256,7 @@ python3 -m unittest discover -s tests -v
 - MiBeacon v2–v5 加密解密与原始 BLE AD 结构解析（`0xFE95`/`0x1828`/`0x2A`/`0x2B`）
 - 端到端环回 Fake ESPHome `:6053` 服务端测试（同时覆盖 **Plaintext** 与真实 **`Noise_NNpsk0_25519_ChaChaPoly_SHA256`** 握手、原始广播流、GATT 连接/服务发现/`0x2902` CCCD 订阅/Notify/Write、自定义 `send_mesh_pdu` 服务）
 - 多代理 RSSI 选优、跨代理去重、故障转移、MQTT 自动发现环回测试与 Web UI 密钥脱敏测试
-- MIoT-Spec v2 离线物模型目录、环回 HTTP 动态拉取与持久化缓存、HACS 7 平台（`light`/`switch`/`select`/`number`/`event`/`sensor`/`binary_sensor`）及 MQTT/Web UI 端到端测试
+- MIoT-Spec v2 离线物模型目录、环回 HTTP 动态拉取与持久化缓存、HACS 8 平台（`light`/`switch`/`cover`/`select`/`number`/`event`/`sensor`/`binary_sensor`）、Mesh 组控多播及 MQTT/Web UI 端到端测试
 
 ---
 
@@ -260,9 +264,9 @@ python3 -m unittest discover -s tests -v
 
 **esphome-xiaomi-mesh** turns any stock ESP32 running **ESPHome `bluetooth_proxy` (`active: true`)** into a fully local **Xiaomi BLE Mesh 1.0 / 2.0 & MiBeacon (`0xFE95`)** bridge for Home Assistant — coexisting seamlessly with BTHome and existing HA Bluetooth integrations.
 
-- **3 deployment options**: Native **HACS** integration (requires Home Assistant `2026.9.0+`; reuses HA's built-in Bluetooth / ESPHome proxies automatically), standalone **Docker** container with Web UI (`:18090`) & HA MQTT Auto-Discovery, or **HAOS Add-on**.
-- **Pure-Python ESPHome Native API (`:6053`)**: Supports both Plaintext and **Noise encryption (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`)**, raw BLE advertisement streaming (`0xFE95`, `0x1828`, `0x2A` Mesh Message, `0x2B` Mesh Beacon), GATT Proxy sessions (`0x2ADD` / `0x2ADE` + `0x2902` CCCD), and optional `0x2A` ADV-Bearer TX via `esphome/components/xiaomi_mesh_adv`.
-- **Standard SIG Mesh 1.0/2.0 + Xiaomi `0x038F` MIoT-Spec v2 Library**: Auto-learns MIoT vs SIG protocol per device with dual-protocol fallback, replay-safe independent controller address rotation (`0x7E88`), and a full MIoT-Spec v2 catalog (4,498 BLE Mesh models indexed, 337 bundled offline specs including all Linptech/Xiaomi/Zimi switches & presence sensors, plus on-demand `miot-spec.org` caching) exposing native `event` (button clicks), `select` (switch modes / power-on state), `switch` (indicator lights / night mode), `number` (timers / brightness / radar distance), `sensor`, and `binary_sensor` entities across HACS, MQTT, and Web UI.
+- **3 deployment options**: Native **HACS** integration (requires Home Assistant `2026.9.0+`; reuses HA's built-in Bluetooth / ESPHome proxies automatically — **do not** also add the same ESP32 to the direct `:6053` proxy pool because ESPHome `bluetooth_proxy` allows only one raw advertisement subscriber at a time), standalone **Docker** container with Web UI (`:18090`) & HA MQTT Auto-Discovery, or **HAOS Add-on**.
+- **Pure-Python ESPHome Native API (`:6053`)**: Supports both Plaintext and **Noise encryption (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`)**, `HelloResponse` keepalive negotiation, raw BLE advertisement streaming (`0xFE95`, `0x1828`, `0x2A` Mesh Message, `0x2B` Mesh Beacon) with `BluetoothScannerStateResponse` stale-subscription self-healing, GATT Proxy sessions (`0x2ADD` / `0x2ADE` + `0x2902` CCCD + no-CCCD tolerance + HCI `0x3E` disconnect-retry + Mesh Proxy Filter `Blacklist` + Inbound Unicast Segment Ack), and optional `0x2A` ADV-Bearer TX via `esphome/components/xiaomi_mesh_adv`.
+- **Standard SIG Mesh 1.0/2.0, Group Multicast (`0xC000–0xFEFF`) & Xiaomi `0x038F` MIoT-Spec v2 Library**: Auto-learns MIoT vs SIG protocol per device with dual-protocol fallback, unacknowledged `AppKey` Mesh group multicast (`esphome_xiaomi_mesh.send_group_command` service & `POST /api/mesh/group`), replay-safe independent controller address rotation (`0x7E88`), new MiBeacon v5 sensors (Linptech ES3 occupancy/distance `0x484E`, close-range `0x5413`, CO2 `0x4C1D`, door alerts/tamper `0x0007`, BLE lock `0x000B`), and a full MIoT-Spec v2 catalog (4,498 BLE Mesh models indexed, 337 bundled offline specs plus on-demand `miot-spec.org` caching) exposing native `cover` (curtain/window-opener), `light`, `switch` (with `outlet` device class), `event`, `select`, `number`, `sensor`, and `binary_sensor` entities across HACS, MQTT, and Web UI.
 
 ---
 

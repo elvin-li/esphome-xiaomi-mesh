@@ -26,6 +26,19 @@ from .core._entity_base import (
 from .mesh import MeshDevice, MiotSpecProperty
 
 
+def _is_group_device(dev: MeshDevice) -> bool:
+    return bool(getattr(dev, "is_group", False) or (0xC000 <= int(dev.pri_address or 0) <= 0xFEFF))
+
+
+def _is_outlet_device(dev: MeshDevice) -> bool:
+    if dev.category in ("plug", "outlet"):
+        return True
+    if dev.spec is not None and getattr(dev.spec, "is_outlet", False):
+        return True
+    model_low = (dev.model or "").strip().lower()
+    return ".plug." in model_low or ".outlet." in model_low
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: XiaomiMeshConfigEntry,
@@ -39,9 +52,13 @@ async def async_setup_entry(
         prune_unexposed_keys(coordinator, created, lambda k: k[0])
         new_entities: list[SwitchEntity] = []
         for dev in list(coordinator.mesh.devices_by_did.values()):
-            if not coordinator.is_device_exposed(dev) or dev.category not in ("switch", "plug"):
+            if not coordinator.is_device_exposed(dev) or dev.category not in ("switch", "plug", "outlet"):
                 continue
-            channels = dev.switch_siids()
+            channels = (
+                list(dev.spec.switch_siids)
+                if dev.category == "outlet" and dev.spec is not None and dev.spec.switch_siids
+                else dev.switch_siids()
+            )
             for idx, siid in enumerate(channels):
                 key = (dev.did, siid)
                 if key in created:
@@ -78,7 +95,9 @@ class XiaomiMeshSwitch(XiaomiMeshEntityMixin, RestoreEntity, SwitchEntity):
             self._attr_translation_placeholders = {"channel": str(elem_idx + 1)}
         else:
             self._attr_name = None
-        self._attr_device_class = SwitchDeviceClass.OUTLET if dev.category == "plug" else SwitchDeviceClass.SWITCH
+        self._attr_device_class = SwitchDeviceClass.OUTLET if _is_outlet_device(dev) else SwitchDeviceClass.SWITCH
+        if _is_group_device(dev):
+            self._attr_assumed_state = True
         self._attr_device_info = mesh_device_info(dev)
 
     @property
@@ -129,6 +148,8 @@ class XiaomiMeshSpecSwitch(XiaomiMeshEntityMixin, RestoreEntity, SwitchEntity):
         self._attr_entity_category = entity_category_from_spec(prop)
         if prop.icon:
             self._attr_icon = prop.icon
+        if _is_group_device(dev):
+            self._attr_assumed_state = True
         self._attr_device_info = mesh_device_info(dev)
 
     @property

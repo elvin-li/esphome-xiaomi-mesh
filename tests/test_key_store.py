@@ -155,6 +155,61 @@ class TestKeyStore(unittest.TestCase):
             ks.remove_mibeacon_device("A4:C1:38:AA:BB:CC")
             self.assertIsNone(ks.mibeacon_entry_for_mac("A4:C1:38:AA:BB:CC"))
 
+    def test_v080_group_addresses_and_unicast_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ks = KeyStore(Path(td) / "cfg.json")
+            ks.generate_offline_mesh()
+
+            # Upsert Mesh group address 0xC001 with no MAC; ele_num is forced to 1
+            rec = ks.upsert_mesh_device(
+                {
+                    "name": "Living Room Lights Group",
+                    "pri_address": "0xC001",
+                    "ele_num": 4,
+                    "category": "cct_light",
+                }
+            )
+            self.assertEqual(rec["pri_address"], 0xC001)
+            self.assertEqual(rec["ele_num"], 1)
+            self.assertEqual(rec["did"], "mesh_c001")
+
+            devs = ks.mesh_devices()
+            self.assertEqual(len(devs), 1)
+            self.assertTrue(devs[0].is_group)
+
+            red = ks.redacted_config()
+            self.assertTrue(red["mesh"]["devices"][0]["is_group"])
+
+            # Group addresses must not interfere with unicast allocation or controller rotation
+            self.assertEqual(ks.next_free_unicast_address(), 0x0010)
+            rotated = ks.rotate_controller_address(0x7E50)
+            self.assertEqual(rotated, 0x7E50)
+            self.assertIsNotNone(ks.find_address_conflict(0xC001, 1, allow_group=True))
+            self.assertIsNone(ks.find_address_conflict(0xC001, 1, exclude_did="mesh_c001", allow_group=True))
+            self.assertIsNotNone(ks.find_address_conflict(0xC002, 1, allow_group=False))
+
+            # Out-of-range non-unicast/non-group addresses rejected
+            with self.assertRaises(ValueError):
+                ks.upsert_mesh_device({"name": "Bad Addr", "pri_address": "0xBFFF"})
+            with self.assertRaises(ValueError):
+                ks.upsert_mesh_device({"name": "Bad Addr 2", "pri_address": "0xFF00"})
+
+            # Bundle import preserves valid groups and drops invalid addresses
+            parsed = parse_import_bundle(
+                {
+                    "mesh": {
+                        "devices": [
+                            {"name": "All Curtains", "pri_address": "0xC002", "ele_num": 3, "category": "curtain"},
+                            {"name": "Invalid", "pri_address": "0x8000", "category": "switch"},
+                        ]
+                    }
+                }
+            )
+            self.assertEqual(len(parsed["mesh"]["devices"]), 1)
+            self.assertEqual(parsed["mesh"]["devices"][0]["pri_address"], 0xC002)
+            self.assertEqual(parsed["mesh"]["devices"][0]["ele_num"], 1)
+            self.assertEqual(parsed["mesh"]["devices"][0]["category"], "curtain")
+
 
 if __name__ == "__main__":
     unittest.main()

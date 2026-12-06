@@ -7,10 +7,10 @@ from collections.abc import Mapping, Sequence
 from functools import partial
 from typing import Any
 
-import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
+import voluptuous as vol
 
 try:
     from homeassistant.helpers import selector as _ha_selector
@@ -40,6 +40,7 @@ from .core._bundle import (
     collect_used_unicast as _collect_used_unicast,
     fmt_unicast as _fmt_unicast,
     has_addr_conflict as _has_addr_conflict,
+    is_group_address as _is_group_address,
     merge_parsed_bundle as _merge_parsed_bundle,
     merge_proxy_lists as _merge_proxy_lists,
     next_free_addr as _next_free_addr,
@@ -47,6 +48,7 @@ from .core._bundle import (
     parse_bundle_dict as _parse_bundle_dict,
     parse_hex32 as _parse_hex32,
     parse_json_bundle as _parse_json_bundle,
+    parse_mesh_address as _parse_mesh_address,
     parse_proxy_host_port as _parse_proxy_host_port,
     parse_unicast as _parse_unicast,
     pick_rotated_controller_addr as _pick_rotated_controller_addr,
@@ -72,6 +74,7 @@ __all__ = [
     "_collect_used_unicast",
     "_fmt_unicast",
     "_has_addr_conflict",
+    "_is_group_address",
     "_merge_parsed_bundle",
     "_merge_proxy_lists",
     "_next_free_addr",
@@ -79,6 +82,7 @@ __all__ = [
     "_parse_bundle_dict",
     "_parse_hex32",
     "_parse_json_bundle",
+    "_parse_mesh_address",
     "_parse_proxy_host_port",
     "_parse_unicast",
     "_pick_rotated_controller_addr",
@@ -536,9 +540,11 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 if not name:
                     raise ValueError("missing name")
                 mac = _normalize_mac(mac_raw) if mac_raw else ""
-                pri = _parse_unicast(addr_str) if addr_str else 0
+                pri = _parse_unicast(addr_str, allow_group=True) if addr_str else 0
                 if pri == 0 and not mac:
                     raise ValueError("need mac or pri_address")
+                if _is_group_address(pri):
+                    ele_num = 1
 
                 existing_list = [d for d in cur.get(CONF_DEVICES, []) if isinstance(d, dict)]
                 existing = None
@@ -567,7 +573,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 if existing is not None and existing.get("did"):
                     exclude_dids.add(str(existing["did"]))
 
-                if pri > 0 and _has_addr_conflict(cur, pri, ele_num, exclude_dids=exclude_dids):
+                if pri > 0 and not _is_group_address(pri) and _has_addr_conflict(cur, pri, ele_num, exclude_dids=exclude_dids):
                     errors["base"] = "address_conflict"
                 else:
                     devices = [
@@ -882,7 +888,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 chosen = _parse_unicast(user_input.get(CONF_UNICAST_ADDRESS, f"0x{suggested:04X}"))
                 if any(
                     isinstance(d, dict)
-                    and int(d.get("pri_address") or 0) > 0
+                    and 1 <= int(d.get("pri_address") or 0) <= 0x7FFF
                     and int(d["pri_address"])
                     <= chosen
                     <= int(d["pri_address"]) + max(1, int(d.get("ele_num") or 1)) - 1

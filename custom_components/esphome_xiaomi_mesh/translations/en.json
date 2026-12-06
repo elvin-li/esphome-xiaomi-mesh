@@ -50,7 +50,7 @@
       },
       "add_mesh_device": {
         "title": "Add / Edit Mesh Device (MAC-First)",
-        "description": "Identify devices easily by Name + BLE MAC address (leave Primary Unicast Address blank if unknown, or pick an auto-discovered address below; press a physical switch or toggle it in Mi Home if none appear yet). For multi-gang switches, set Element Count to 2 or 3.\n\nAuto-discovered devices on your network: {discovered}\nSuggested free address (advanced): {suggested_addr}",
+        "description": "Identify devices easily by Name + BLE MAC address (leave Primary Unicast Address blank if unknown, or pick an auto-discovered address below; press a physical switch or toggle it in Mi Home if none appear yet). For multi-gang switches, set Element Count to 2 or 3. To create a Mesh group entity, enter a group address (0xC000–0xFEFF) with no MAC.\n\nAuto-discovered devices on your network: {discovered}\nSuggested free address (advanced): {suggested_addr}",
         "data": {
           "pick_discovered": "Quick-Pick Auto-Discovered Device (leave — for manual entry)",
           "device_name": "Device Name",
@@ -58,7 +58,7 @@
           "model": "MIoT Model (optional, e.g. linp.switch.q33 — unlocks indicator light, button events & settings)",
           "category": "Device Category",
           "ele_num": "Switch Channels / Element Count (e.g. 2 for 2-gang)",
-          "pri_address": "Advanced: Primary Unicast Address (optional, e.g. 0x0010)",
+          "pri_address": "Advanced: Primary Unicast or Group Address (optional, e.g. 0x0010 or group 0xC001)",
           "proto": "Advanced: Control Protocol (auto recommended)"
         }
       },
@@ -131,7 +131,7 @@
       }
     },
     "error": {
-      "invalid_device": "Invalid unicast address (must be 0x0001–0x7FFF), invalid MAC, or missing device name.",
+      "invalid_device": "Invalid Mesh address (must be unicast 0x0001–0x7FFF or group 0xC000–0xFEFF), invalid MAC, or missing device name.",
       "address_conflict": "Unicast address conflicts with the controller address or an existing device's element range.",
       "provision_failed": "PB-GATT provisioning failed. Ensure the device is in standard 0x1827 unprovisioned mode and in range of an ESPHome Bluetooth Proxy.",
       "xiaomi_unprov_not_sig": "This MAC is broadcasting Xiaomi proprietary 0xFE95 unprovisioned Mesh (e.g. brand-new Linptech/Xiaomi switch), not standard SIG 0x1827 PB-GATT. Pair it once with the Mi Home app, then import your home's NetKey/AppKey for 100% local control.",
@@ -188,19 +188,64 @@
       "catalog_loaded": "MIoT-Spec Catalog"
     }
   },
+  "services": {
+    "send_group_command": {
+      "name": "Send Mesh group command",
+      "description": "Send an unacknowledged encrypted BLE Mesh multicast command to a group address (0xC000–0xFEFF).",
+      "fields": {
+        "group_address": {
+          "name": "Group address",
+          "description": "SIG Mesh group address in hex or decimal (0xC000–0xFEFF)."
+        },
+        "on": {
+          "name": "Power",
+          "description": "Optional on/off state for switches, plugs, or lights."
+        },
+        "brightness_pct": {
+          "name": "Brightness",
+          "description": "Optional target brightness percentage (1–100%)."
+        },
+        "color_temp_k": {
+          "name": "Color temperature",
+          "description": "Optional target color temperature in Kelvin (2000–7000 K)."
+        },
+        "siid": {
+          "name": "Service ID (siid)",
+          "description": "MIoT-Spec service ID (default 2)."
+        },
+        "piid": {
+          "name": "Property ID (piid)",
+          "description": "MIoT-Spec property ID (default 1)."
+        },
+        "value": {
+          "name": "Value",
+          "description": "Property value to send when targeting a custom siid/piid."
+        },
+        "entry_id": {
+          "name": "Config entry",
+          "description": "Optional integration entry when multiple Mesh networks are configured."
+        }
+      }
+    }
+  },
   "entity": {
     "binary_sensor": {
       "gas": { "name": "Gas" },
       "light": { "name": "Light" },
+      "lock": { "name": "Lock" },
       "moisture": { "name": "Moisture" },
       "occupancy": { "name": "Occupancy" },
+      "occupancy_close_range": { "name": "Close-Range Occupancy" },
       "opening": { "name": "Opening" },
-      "smoke": { "name": "Smoke" }
+      "smoke": { "name": "Smoke" },
+      "tamper": { "name": "Tamper" }
     },
     "sensor": {
       "action": { "name": "Action" },
       "active_proxy": { "name": "Active GATT Proxy" },
       "battery": { "name": "Battery" },
+      "co2": { "name": "CO2" },
+      "distance": { "name": "Target Distance" },
       "event": { "name": "Event" },
       "humidity": { "name": "Humidity" },
       "illuminance": { "name": "Illuminance" },

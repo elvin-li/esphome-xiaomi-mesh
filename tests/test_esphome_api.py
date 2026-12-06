@@ -8,6 +8,9 @@ import struct
 import unittest
 
 from xiaomi_mesh.esphome_api import (
+    BLE_HCI_ERR_CONN_FAIL_TO_ESTABLISH,
+    BLE_REQ_DISCONNECT,
+    FEATURE_STATE_AND_MODE,
     MSG_BLE_CONN_FREE_RESP,
     MSG_BLE_CONN_FREE_SUB_REQ,
     MSG_BLE_DEVICE_CONN_RESP,
@@ -22,6 +25,7 @@ from xiaomi_mesh.esphome_api import (
     MSG_BLE_GATT_WRITE_REQ,
     MSG_BLE_GATT_WRITE_RESP,
     MSG_BLE_RAW_ADV_RESP,
+    MSG_BLE_SCANNER_STATE_RESP,
     MSG_BLE_SUB_ADV_REQ,
     MSG_DEVICE_INFO_REQ,
     MSG_DEVICE_INFO_RESP,
@@ -60,17 +64,29 @@ class FakeEspHomeServer:
         expose_prov_service: bool = False,
         expose_adv_tx_service: bool = True,
         on_gatt_write=None,
+        keepalive_interval: int = 0,
+        feature_flags: int = 0x3F,
+        emit_scanner_state_on_sub: bool = False,
+        omit_cccd: bool = False,
+        fail_connect_errors: list[int] | None = None,
     ) -> None:
         self.noise_psk = noise_psk
         self.name = name
         self.expose_prov_service = expose_prov_service
         self.expose_adv_tx_service = expose_adv_tx_service
         self.on_gatt_write = on_gatt_write
+        self.keepalive_interval = int(keepalive_interval)
+        self.feature_flags = int(feature_flags)
+        self.emit_scanner_state_on_sub = bool(emit_scanner_state_on_sub)
+        self.omit_cccd = bool(omit_cccd)
+        self._fail_connect_errors: list[int] = list(fail_connect_errors or [])
         self._server: asyncio.Server | None = None
         self.port: int = 0
         self.written_gatt: list[tuple[int, int, bytes]] = []
         self.written_descriptors: list[tuple[int, int, bytes]] = []
         self.executed_services: list[tuple[int, str]] = []
+        self.ble_disconnects: list[int] = []
+        self.ble_sub_adv_count: int = 0
         self._client_send = None
 
     async def start(self) -> int:
@@ -103,6 +119,16 @@ class FakeEspHomeServer:
             + pb_field_bytes(3, data)
         )
         await self._client_send(MSG_BLE_GATT_NOTIFY_DATA_RESP, pb)
+
+    async def push_scanner_state(self, state: int = 2, mode: int = 1, configured_mode: int = 1) -> None:
+        if self._client_send is None:
+            return
+        pb = (
+            pb_field_varint(1, state, force=True)
+            + pb_field_varint(2, mode, force=True)
+            + pb_field_varint(3, configured_mode, force=True)
+        )
+        await self._client_send(MSG_BLE_SCANNER_STATE_RESP, pb)
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         enc_cs = None
@@ -172,6 +198,8 @@ class FakeEspHomeServer:
 
                 if mtype == MSG_HELLO_REQ:
                     resp = pb_field_varint(1, 1) + pb_field_varint(2, 10) + pb_field_str(4, self.name)
+                    if self.keepalive_interval > 0:
+                        resp += pb_field_varint(5, self.keepalive_interval)
                     await send_pkt(MSG_HELLO_RESP, resp)
                 elif mtype == MSG_PING_REQ:
                     await send_pkt(MSG_PING_RESP, b"")
@@ -180,7 +208,7 @@ class FakeEspHomeServer:
                         pb_field_str(2, self.name)
                         + pb_field_str(3, "AA:BB:CC:DD:EE:01")
                         + pb_field_str(4, "2026.1.0")
-                        + pb_field_varint(15, 0x3F)
+                        + pb_field_varint(15, self.feature_flags)
                     )
                     await send_pkt(MSG_DEVICE_INFO_RESP, resp)
                 elif mtype == MSG_LIST_ENTITIES_REQ:
@@ -191,7 +219,9 @@ class FakeEspHomeServer:
                 elif mtype == MSG_BLE_CONN_FREE_SUB_REQ:
                     await send_pkt(MSG_BLE_CONN_FREE_RESP, pb_field_varint(1, 3) + pb_field_varint(2, 3))
                 elif mtype == MSG_BLE_SUB_ADV_REQ:
-                    pass
+                    self.ble_sub_adv_count += 1
+                    if self.emit_scanner_state_on_sub:
+                        await self.push_scanner_state(2, 1, 1)
                 elif mtype == MSG_BLE_DEVICE_REQ:
                     addr, rtype = 0, 0
                     for f, w, v in pb_iter_fields(payload):
@@ -199,14 +229,28 @@ class FakeEspHomeServer:
                             addr = int(v)  # type: ignore[arg-type]
                         elif f == 2 and w == 0:
                             rtype = int(v)  # type: ignore[arg-type]
-                    connected = rtype in (0, 4, 5)
-                    resp = pb_field_varint(1, addr) + pb_field_varint(2, 1 if connected else 0) + pb_field_varint(3, 69)
-                    await send_pkt(MSG_BLE_DEVICE_CONN_RESP, resp)
+                    if rtype == BLE_REQ_DISCONNECT:
+                        self.ble_disconnects.append(addr)
+                        resp = pb_field_varint(1, addr) + pb_field_varint(2, 0) + pb_field_varint(3, 23)
+                        await send_pkt(MSG_BLE_DEVICE_CONN_RESP, resp)
+                    elif rtype in (0, 4, 5) and self._fail_connect_errors:
+                        err_code = self._fail_connect_errors.pop(0)
+                        resp = (
+                            pb_field_varint(1, addr)
+                            + pb_field_varint(2, 0)
+                            + pb_field_varint(3, 23)
+                            + pb_field_varint(4, err_code)
+                        )
+                        await send_pkt(MSG_BLE_DEVICE_CONN_RESP, resp)
+                    else:
+                        connected = rtype in (0, 4, 5)
+                        resp = pb_field_varint(1, addr) + pb_field_varint(2, 1 if connected else 0) + pb_field_varint(3, 69)
+                        await send_pkt(MSG_BLE_DEVICE_CONN_RESP, resp)
                 elif mtype == MSG_BLE_GATT_SERVICES_REQ:
                     addr = next(int(v) for f, w, v in pb_iter_fields(payload) if f == 1 and w == 0)
                     cccd_14 = pb_field_varint(2, 15) + pb_field_varint(3, 0x2902)
                     ch_in = pb_field_varint(2, 11) + pb_field_varint(5, 0x2ADD)
-                    ch_out = pb_field_varint(2, 14) + pb_field_bytes(4, cccd_14) + pb_field_varint(5, 0x2ADE)
+                    ch_out = pb_field_varint(2, 14) + (b"" if self.omit_cccd else pb_field_bytes(4, cccd_14)) + pb_field_varint(5, 0x2ADE)
                     svc = (
                         pb_field_varint(2, 10)
                         + pb_field_bytes(3, ch_in)
@@ -362,6 +406,65 @@ class TestEspHomeApiLoopback(unittest.IsolatedAsyncioTestCase):
         try:
             with self.assertRaises(EspHomeApiError):
                 await client.connect(timeout=5.0)
+        finally:
+            await client.close()
+            await srv.stop()
+
+    async def test_keepalive_scanner_state_watchdog_and_hci_0x3e_error(self) -> None:
+        srv = FakeEspHomeServer(
+            name="esp-v08",
+            keepalive_interval=45,
+            feature_flags=0x3F | FEATURE_STATE_AND_MODE,
+            emit_scanner_state_on_sub=False,
+            fail_connect_errors=[BLE_HCI_ERR_CONN_FAIL_TO_ESTABLISH],
+        )
+        port = await srv.start()
+        scanner_events: list[tuple[str, int, int, int]] = []
+        client = EspHomeProxyClient(
+            "127.0.0.1",
+            port,
+            name="esp-v08",
+            on_scanner_state=lambda n, st, m, cm: scanner_events.append((n, st, m, cm)),
+        )
+        client._sub_retry_delays = (0.03, 0.05)
+        try:
+            await client.connect(timeout=5.0)
+            # 1. HelloResponse.keepalive_interval adaptive ping/pong calculation
+            self.assertEqual(client.server_keepalive_interval, 45)
+            self.assertEqual(client._effective_ping_timing(), (45.0, 67.5))
+            client.server_keepalive_interval = 5
+            self.assertEqual(client._effective_ping_timing(), (15.0, 22.5))
+            client.server_keepalive_interval = 300
+            self.assertEqual(client._effective_ping_timing(), (300.0, 300.0))
+            client.server_keepalive_interval = 0
+            self.assertEqual(client._effective_ping_timing(), (15.0, 8.0))
+            self.assertTrue(client.supports_scanner_state)
+
+            # 2. Missing msg 126 sets subscription_conflict & triggers resubscribe watchdog;
+            #    receiving msg 126 clears conflict and stops watchdog
+            await client.subscribe_bluetooth()
+            await asyncio.sleep(0.08)
+            self.assertTrue(client.subscription_conflict)
+            self.assertFalse(client.subscription_confirmed)
+            self.assertGreaterEqual(srv.ble_sub_adv_count, 2)
+
+            await srv.push_scanner_state(state=2, mode=1, configured_mode=1)
+            await asyncio.sleep(0.05)
+            self.assertTrue(client.subscription_confirmed)
+            self.assertFalse(client.subscription_conflict)
+            self.assertEqual(client.scanner_state, 2)
+            self.assertEqual(client.scanner_mode, 1)
+            self.assertEqual(client.scanner_configured_mode, 1)
+            self.assertEqual(scanner_events[-1], ("esp-v08", 2, 1, 1))
+            self.assertIsNone(client._sub_watchdog_task)
+
+            # 3. HCI 0x3E failure captures last_ble_error and EspHomeApiError.error_code
+            addr_int = mac_str_to_int("AA:BB:CC:00:00:3E")
+            with self.assertRaises(EspHomeApiError) as ctx:
+                await client.ble_connect(addr_int, timeout=5.0)
+            self.assertEqual(ctx.exception.error_code, BLE_HCI_ERR_CONN_FAIL_TO_ESTABLISH)
+            self.assertIn("0x3E", str(ctx.exception))
+            self.assertEqual(client.last_ble_error, BLE_HCI_ERR_CONN_FAIL_TO_ESTABLISH)
         finally:
             await client.close()
             await srv.stop()

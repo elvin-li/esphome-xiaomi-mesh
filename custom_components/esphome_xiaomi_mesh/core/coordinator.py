@@ -88,11 +88,13 @@ from ..mesh import (
     parse_mibeacon_objects,
     sar_encode,
 )
+from ..mesh._mesh_crypto import PROXY_FILTER_BLACKLIST, is_group_address
 from ..mesh._mibeacon import (
     MiBeaconCounterTracker,
     extract_mibeacon_frame_counter,
     parse_mesh_raw_ad,
 )
+from ..mesh._miot_spec import default_query_props
 from ._entity_base import strip_device_identifiers_from_config, update_config_entry_data
 
 XiaomiMeshConfigEntry: TypeAlias = ConfigEntry["XiaomiMeshCoordinator"]
@@ -445,8 +447,10 @@ class XiaomiMeshCoordinator:
                 "running": self.pool.running,
                 "connected_proxies": self.pool.connected_proxy_keys,
                 "gatt_connected": self.pool.has_active_gatt,
+                "subscription_conflicts": self.pool.subscription_conflicts,
                 "snapshot": self.pool.snapshot(),
             },
+            "subscription_conflicts": self.pool.subscription_conflicts,
             "mesh_stats": {
                 "rx_pdus": mesh.rx_pdus,
                 "rx_adv_pdus": mesh.rx_adv_pdus,
@@ -489,6 +493,7 @@ class XiaomiMeshCoordinator:
                     "mac": d.mac,
                     "model": d.model,
                     "pri_address": f"0x{d.pri_address:04X}" if d.pri_address else "unbound",
+                    "is_group": d.is_group,
                     "ele_num": d.ele_num,
                     "category": d.category,
                     "proto": d.proto,
@@ -1215,6 +1220,7 @@ class XiaomiMeshCoordinator:
                                 changed_dids.add(did_evt)
                     for changed_did in changed_dids:
                         self._notify_listeners(did=changed_did)
+                    self._schedule_pending_segment_acks()
 
         if should_watch:
             self._watch_raw_adv_mac(mac)
@@ -1346,6 +1352,7 @@ class XiaomiMeshCoordinator:
     @callback
     def _handle_pool_mesh_event(self, evt: dict) -> None:
         self._dispatch_waiters(evt)
+        self._schedule_pending_segment_acks()
         kind = str(evt.get("kind") or "")
         if kind == "mesh_beacon":
             self._schedule_runtime_save(force=True)
@@ -1487,12 +1494,20 @@ class XiaomiMeshCoordinator:
                                             )
 
                 mtu = int(getattr(client, "mtu_size", 23) or 23)
-                async with self._tx_lock:
-                    for chunk in self.mesh.build_proxy_set_filter_blacklist(mtu=mtu):
-                        await asyncio.wait_for(
-                            client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False),
-                            timeout=_GATT_WRITE_TIMEOUT_S,
-                        )
+                filter_pdu = self.mesh.build_proxy_set_filter_type_pdu(PROXY_FILTER_BLACKLIST)
+                if filter_pdu:
+                    async with self._tx_lock:
+                        try:
+                            await asyncio.wait_for(
+                                client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, filter_pdu, response=False),
+                                timeout=_GATT_WRITE_TIMEOUT_S,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            _LOGGER.debug(
+                                "Proxy Config Blacklist filter write ignored on %s: %s",
+                                mac,
+                                exc,
+                            )
 
                 self._client = client
                 self.active_proxy_mac = mac
@@ -1616,7 +1631,7 @@ class XiaomiMeshCoordinator:
                 if not self._running or not self._has_any_gatt():
                     break
                 dev = self.mesh.devices_by_did.get(did)
-                if dev is None or not self.is_device_exposed(dev) or dev.pri_address <= 0:
+                if dev is None or not self.is_device_exposed(dev) or dev.pri_address <= 0 or dev.is_group:
                     continue
                 await self.async_query_device_state(did)
                 await asyncio.sleep(0.15)
@@ -1639,6 +1654,43 @@ class XiaomiMeshCoordinator:
         self._event_waiters = rem
 
     @callback
+    def _schedule_pending_segment_acks(self) -> None:
+        if not self._running or not self._has_any_gatt():
+            return
+        acks = self.mesh.pop_pending_segment_acks()
+        if not acks:
+            return
+        self._spawn_bg_task(
+            self._async_send_segment_acks(acks),
+            name=f"esphome_xiaomi_mesh_seg_ack_{self.entry.entry_id}",
+        )
+
+    async def _async_send_segment_acks(self, ack_pdus: list[bytes]) -> None:
+        if not ack_pdus:
+            return
+        if self._has_ha_bleak_gatt():
+            async with self._tx_lock:
+                client = self._client
+                if client is not None and getattr(client, "is_connected", False):
+                    try:
+                        mtu = int(getattr(client, "mtu_size", 23) or 23)
+                        for ack_pdu in ack_pdus:
+                            for chunk in sar_encode(PROXY_MSG_NETWORK, ack_pdu, mtu=mtu):
+                                await asyncio.wait_for(
+                                    client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False),
+                                    timeout=_GATT_WRITE_TIMEOUT_S,
+                                )
+                        self._schedule_runtime_save()
+                        return
+                    except Exception as exc:  # noqa: BLE001
+                        _LOGGER.debug("Best-effort HA Bleak Segment Ack TX failed: %s", exc)
+                        return
+        if self.pool.running and self.pool.has_active_gatt:
+            with contextlib.suppress(Exception):
+                await self.pool.send_mesh_pdus_detailed(ack_pdus, prefer_adv_fallback=False)
+                self._schedule_runtime_save()
+
+    @callback
     def _process_gatt_chunk(self, sar: ProxySarAssembler, data: bytes) -> None:
         assembled = sar.feed(data)
         if assembled is None:
@@ -1655,6 +1707,7 @@ class XiaomiMeshCoordinator:
             ok, did = self._apply_resolved_event_did(evt, now)
             if ok and did:
                 changed_dids.add(did)
+        self._schedule_pending_segment_acks()
         for did in changed_dids:
             self._notify_listeners(did=did)
 
@@ -1820,8 +1873,13 @@ class XiaomiMeshCoordinator:
         dev = self.mesh.devices_by_did.get(did)
         if dev is None:
             return False, f"device {did} not registered"
-        pdus = self.mesh.build_set_property_pdus(did, siid, piid, value, ack=True, dual_fallback=True)
-        ok, detail = await self._send_any_mesh_pdus(pdus, prefer_mac=dev.mac, allow_on_demand=True)
+        is_grp = dev.is_group
+        pdus = self.mesh.build_set_property_pdus(
+            did, siid, piid, value, ack=not is_grp, dual_fallback=True
+        )
+        ok, detail = await self._send_any_mesh_pdus(
+            pdus, prefer_mac="" if is_grp else dev.mac, allow_on_demand=True
+        )
         if not ok:
             return False, detail
         dev.last_values[(siid, piid)] = value
@@ -1884,22 +1942,101 @@ class XiaomiMeshCoordinator:
         self._spawn_bg_task(_flush_coalesced(), name=f"esphome_xiaomi_mesh_tx_{did}_{siid}_{piid}")
         return await fut
 
+    async def async_send_miot_set(
+        self, did: str, siid: int, piid: int, value: object
+    ) -> tuple[bool, str]:
+        """Alias for `async_set_property_detailed` supporting both unicast and group Mesh devices."""
+        return await self.async_set_property_detailed(did, siid, piid, value)
+
+    async def async_send_group_command_detailed(
+        self,
+        group_addr: int,
+        *,
+        siid: int = 2,
+        piid: int = 1,
+        value: Any = True,
+        props: list[tuple[int, int, Any]] | None = None,
+        onoff: bool | None = None,
+        brightness_pct: int | None = None,
+        color_temp_k: int | None = None,
+    ) -> tuple[bool, str]:
+        """Send unacknowledged AppKey-encrypted Mesh group multicast PDUs (`0xC000..0xFEFF`)."""
+        if not self.mesh.keys_ready:
+            return False, "Mesh NetKey/AppKey not configured"
+        try:
+            addr = int(group_addr)
+        except (TypeError, ValueError):
+            return False, f"invalid Mesh group address: {group_addr!r}"
+        if not is_group_address(addr):
+            return False, f"invalid Mesh group address: 0x{addr:04X} (expected 0xC000..0xFEFF)"
+        pdus = self.mesh.build_group_command_pdus(
+            addr,
+            siid=siid,
+            piid=piid,
+            value=value,
+            props=props,
+            onoff=onoff,
+            brightness_pct=brightness_pct,
+            color_temp_k=color_temp_k,
+        )
+        if not pdus:
+            return False, f"unable to build Mesh group command for 0x{addr:04X}"
+        ok, detail = await self._send_any_mesh_pdus(pdus, allow_on_demand=True)
+        if ok:
+            for dev in list(self.mesh.devices_by_did.values()):
+                if dev.pri_address != addr:
+                    continue
+                if onoff is not None:
+                    dev.last_values[(2, 1)] = bool(onoff)
+                if brightness_pct is not None:
+                    dev.last_values[(2, 2)] = max(0, min(100, int(brightness_pct)))
+                if color_temp_k is not None:
+                    dev.last_values[(2, 3)] = max(800, min(20000, int(color_temp_k)))
+                if props is not None:
+                    for p_siid, p_piid, p_val in props:
+                        dev.last_values[(int(p_siid), int(p_piid))] = p_val
+                elif onoff is None and brightness_pct is None and color_temp_k is None:
+                    dev.last_values[(int(siid), int(piid))] = value
+                self._notify_listeners(did=dev.did)
+        return ok, detail
+
+    async def async_send_group_command(
+        self,
+        group_addr: int,
+        *,
+        siid: int = 2,
+        piid: int = 1,
+        value: Any = True,
+        props: list[tuple[int, int, Any]] | None = None,
+        onoff: bool | None = None,
+        brightness_pct: int | None = None,
+        color_temp_k: int | None = None,
+    ) -> bool:
+        """Send unacknowledged Mesh group multicast command (`0xC000..0xFEFF`); returns True on TX success."""
+        ok, _detail = await self.async_send_group_command_detailed(
+            group_addr,
+            siid=siid,
+            piid=piid,
+            value=value,
+            props=props,
+            onoff=onoff,
+            brightness_pct=brightness_pct,
+            color_temp_k=color_temp_k,
+        )
+        return ok
+
     async def async_query_device_state(self, did: str) -> bool:
         """Send `GET` queries for a device's primary properties, aborting early if GATT drops."""
         dev = self.mesh.devices_by_did.get(did)
-        if dev is None or not self.mesh.keys_ready or dev.pri_address <= 0:
+        if dev is None or not self.mesh.keys_ready or dev.pri_address <= 0 or dev.is_group:
             return False
-        if dev.category in ("light", "dimmer"):
-            props = [(2, 1), (2, 2)]
-        elif dev.category == "cct_light":
-            props = [(2, 1), (2, 2), (2, 3)]
-        elif dev.category == "sensor":
-            props = [(2, 1)]
-        else:
-            props = [(siid, 1) for siid in dev.switch_siids()]
-        if dev.spec is not None and dev.spec.queryable_extended_props:
+        props = default_query_props(dev.category, dev.ele_num, dev.spec)
+        if dev.category in ("switch", "plug"):
             seen_p = set(props)
-            props.extend(p for p in dev.spec.queryable_extended_props if p not in seen_p)
+            for siid in dev.switch_siids():
+                if (siid, 1) not in seen_p:
+                    props.append((siid, 1))
+                    seen_p.add((siid, 1))
         sent_any = False
         for siid, piid in props:
             if not self._running:

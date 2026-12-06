@@ -181,6 +181,134 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
                 server.server_close()
                 await app.stop()
 
+    async def test_v080_group_endpoint_curtain_and_conflict_ui(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app = BridgeApp(Path(td) / "cfg.json")
+            app.store.generate_offline_mesh()
+            app.store.upsert_proxy("198.51.100.77", 6053, name="esp-conflict")
+            app.reload_mesh_config()
+
+            sent_batches: list[list[bytes]] = []
+
+            async def _fake_send(pdus: list[bytes], **_kwargs):
+                sent_batches.append(list(pdus))
+                return True, "gatt_proxy", "mock-gatt"
+
+            app.pool.send_mesh_pdus_detailed = _fake_send  # type: ignore[method-assign]
+
+            loop = asyncio.get_running_loop()
+            server = create_web_server(app, loop, "127.0.0.1", 0)
+            port = server.server_address[1]
+            start_web_thread(server)
+            base = f"http://127.0.0.1:{port}"
+
+            def req(method: str, path: str, body: dict | None = None) -> tuple[int, str, dict]:
+                data = json.dumps(body).encode() if body is not None else None
+                headers = {"Origin": base}
+                if data is not None:
+                    headers["Content-Type"] = "application/json"
+                r = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+                try:
+                    with urllib.request.urlopen(r, timeout=5.0) as resp:
+                        return resp.status, resp.read().decode("utf-8"), {k.lower(): v for k, v in resp.headers.items()}
+                except urllib.error.HTTPError as err:
+                    try:
+                        return err.code, err.read().decode("utf-8"), {k.lower(): v for k, v in err.headers.items()}
+                    finally:
+                        err.close()
+
+            try:
+                # 1. Upsert group device (0xC001) & curtain device via /api/mesh/devices
+                code, gdev_txt, _ = await asyncio.to_thread(
+                    req,
+                    "POST",
+                    "/api/mesh/devices",
+                    {"name": "Living Group", "pri_address": "0xC001", "category": "cct_light", "ele_num": 3},
+                )
+                self.assertEqual(code, 200)
+                gdev = json.loads(gdev_txt)["device"]
+                self.assertTrue(gdev["is_group"])
+                self.assertEqual(gdev["ele_num"], 1)
+
+                code, _ctxt, _ = await asyncio.to_thread(
+                    req,
+                    "POST",
+                    "/api/mesh/devices",
+                    {"name": "Bedroom Curtain", "pri_address": "0x0022", "category": "curtain"},
+                )
+                self.assertEqual(code, 200)
+
+                # 2. POST /api/mesh/group rejects invalid unicast address & dispatches valid 0xC001 multicast
+                code, _bad, _ = await asyncio.to_thread(
+                    req, "POST", "/api/mesh/group", {"group_address": "0x0010", "on": True}
+                )
+                self.assertEqual(code, 400)
+
+                code, g_ok_txt, _ = await asyncio.to_thread(
+                    req,
+                    "POST",
+                    "/api/mesh/group",
+                    {"group_address": "0xC001", "on": True, "brightness_pct": 75, "color_temp_k": 4000},
+                )
+                self.assertEqual(code, 200)
+                g_ok = json.loads(g_ok_txt)
+                self.assertTrue(g_ok["sent"])
+                self.assertEqual(g_ok["proto"], "GROUP-UNACK")
+                self.assertEqual(g_ok["dst"], "0xC001")
+                self.assertGreaterEqual(g_ok["pdu_count"], 2)
+                self.assertEqual(len(sent_batches), 1)
+                # Optimistic update reflected on saved group device
+                self.assertIs(app.mesh.devices_by_did["mesh_c001"].last_values[(2, 1)], True)
+                self.assertEqual(app.mesh.devices_by_did["mesh_c001"].last_values[(2, 2)], 75)
+
+                # 3. /api/status surfaces curtain summary, is_group, and subscription_conflict badge/banner + ETag change
+                from types import SimpleNamespace
+                from xiaomi_mesh.esphome_pool import ProxyConfig
+
+                app.pool.set_proxies([ProxyConfig("198.51.100.77", 6053, name="esp-conflict")])
+                fake_cl = SimpleNamespace(
+                    connected=True,
+                    name="esp-conflict",
+                    connections_free=2,
+                    connections_limit=3,
+                    supports_adv_tx=False,
+                    adv_count=5,
+                    device_info=SimpleNamespace(esphome_version="2026.2.0"),
+                    rtt_ms=9.0,
+                    last_error="",
+                    subscription_confirmed=False,
+                    subscription_conflict=False,
+                    scanner_state=None,
+                    scanner_mode=None,
+                )
+                app.pool._clients["198.51.100.77:6053"] = fake_cl  # type: ignore[assignment]
+                code, st1_txt, hdr1 = await asyncio.to_thread(req, "GET", "/api/status")
+                self.assertEqual(code, 200)
+                st1 = json.loads(st1_txt)
+                curt_row = next(d for d in st1["mesh"]["devices"] if d["did"] == "mesh_0022")
+                self.assertIn("curtain", curt_row)
+                self.assertEqual(curt_row["curtain"]["siid"], 2)
+                self.assertFalse(st1["pool"]["proxies"][0]["subscription_conflict"])
+
+                fake_cl.subscription_conflict = True
+                code, st2_txt, hdr2 = await asyncio.to_thread(req, "GET", "/api/status")
+                self.assertEqual(code, 200)
+                self.assertNotEqual(hdr2.get("etag"), hdr1.get("etag"))
+                st2 = json.loads(st2_txt)
+                self.assertTrue(st2["pool"]["proxies"][0]["subscription_conflict"])
+                self.assertTrue(any(d.get("code") == "subscription_conflict" for d in st2["diagnostics"]))
+
+                # 4. Web UI markup includes curtain controls, group badge, and conflict toggletip
+                self.assertIn("curtain-pos-inp", web_ui_mod._INDEX_HTML)
+                self.assertIn("组控", web_ui_mod._INDEX_HTML)
+                self.assertIn("订阅冲突", web_ui_mod._INDEX_HTML)
+                self.assertIn('popover="hint"', web_ui_mod._INDEX_HTML)
+                self.assertIn("interestfor=", web_ui_mod._INDEX_HTML)
+            finally:
+                server.shutdown()
+                server.server_close()
+                await app.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

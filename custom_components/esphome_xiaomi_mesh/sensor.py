@@ -11,7 +11,13 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN, EntityCategory
+from homeassistant.const import (
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+    EntityCategory,
+    UnitOfLength,
+    UnitOfRatio,
+)
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
@@ -80,6 +86,30 @@ _MIBEACON_SENSOR_DESCRIPTIONS: tuple[SensorEntityDescription, ...] = (
     ),
 )
 
+_DYNAMIC_MIBEACON_SENSOR_DESCRIPTIONS: tuple[tuple[SensorEntityDescription, str], ...] = (
+    (
+        SensorEntityDescription(
+            key="co2",
+            translation_key="co2",
+            device_class=SensorDeviceClass.CO2,
+            native_unit_of_measurement=UnitOfRatio.PARTS_PER_MILLION,
+            state_class=SensorStateClass.MEASUREMENT,
+        ),
+        "co2",
+    ),
+    (
+        SensorEntityDescription(
+            key="occupancy_distance_m",
+            translation_key="distance",
+            device_class=SensorDeviceClass.DISTANCE,
+            native_unit_of_measurement=UnitOfLength.METERS,
+            state_class=SensorStateClass.MEASUREMENT,
+            suggested_display_precision=2,
+        ),
+        "distance",
+    ),
+)
+
 _DEFAULT_MESH_SENSOR_PROPS: tuple[tuple[int, int, str], ...] = (
     (2, 2, "Prop 2:2"),
     (2, 3, "Prop 2:3"),
@@ -103,6 +133,7 @@ async def async_setup_entry(
     created_mesh_events: set[str] = set()
     created_mesh_props: set[tuple[str, int, int]] = set()
     created_spec_sensors: set[tuple[str, int, int]] = set()
+    created_dyn_mibeacon: set[tuple[str, str]] = set()
 
     initial: list[SensorEntity] = [XiaomiMeshProxyStatusSensor(coordinator, entry.entry_id)]
     for mac, meta in coordinator.mibeacon_keys.items():
@@ -145,6 +176,31 @@ async def async_setup_entry(
         target.extend(
             collect_new_spec_entities(coordinator, "sensor", created_spec_sensors, XiaomiMeshSpecSensor)
         )
+        for key in list(created_dyn_mibeacon):
+            if key[0] not in coordinator.mibeacon_keys:
+                created_dyn_mibeacon.discard(key)
+        for mac, meta in list(coordinator.mibeacon_keys.items()):
+            mb_state = coordinator.mibeacon_states.get(mac)
+            if not mb_state:
+                continue
+            dev_name = str(meta.get("name") or f"MiBeacon {mac[-5:]}")
+            mac_flat = mac.replace(":", "").lower()
+            for desc, uid_suffix in _DYNAMIC_MIBEACON_SENSOR_DESCRIPTIONS:
+                if desc.key not in mb_state or mb_state[desc.key] is None:
+                    continue
+                dkey = (mac, desc.key)
+                if dkey in created_dyn_mibeacon:
+                    continue
+                created_dyn_mibeacon.add(dkey)
+                target.append(
+                    XiaomiMiBeaconSensor(
+                        coordinator,
+                        mac,
+                        dev_name,
+                        desc,
+                        unique_id=f"{DOMAIN}_mb_{mac_flat}_{uid_suffix}",
+                    )
+                )
         return target
 
     async_setup_mesh_platform(entry, async_add_entities, _collect_mesh_sensors, initial_entities=initial)
@@ -378,6 +434,7 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
             "unicast_address": f"0x{mesh.unicast_address:04X}",
             "active_proxy_source": self._coordinator.active_proxy_source or "none",
             "direct_proxies_online": self._coordinator.direct_proxies_online,
+            "subscription_conflicts": self._coordinator.pool.subscription_conflicts,
             "auto_discover": self._coordinator.auto_discover,
             "mesh_device_count": len(mesh.devices_by_did),
             "mibeacon_device_count": len(self._coordinator.mibeacon_keys),
@@ -395,6 +452,7 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
             mesh.unicast_address,
             self._coordinator.active_proxy_source,
             tuple(self._coordinator.direct_proxies_online),
+            tuple(self._coordinator.pool.subscription_conflicts),
             self._coordinator.auto_discover,
             len(mesh.devices_by_did),
             len(self._coordinator.mibeacon_keys),
@@ -425,6 +483,8 @@ class XiaomiMiBeaconSensor(XiaomiMiBeaconEntityMixin, RestoreEntity, SensorEntit
         mac: str,
         dev_name: str,
         description: SensorEntityDescription,
+        *,
+        unique_id: str | None = None,
     ) -> None:
         self._coordinator = coordinator
         self._mac = mac
@@ -432,7 +492,7 @@ class XiaomiMiBeaconSensor(XiaomiMiBeaconEntityMixin, RestoreEntity, SensorEntit
         self._restored: object = None
         if description.key == "action":
             self._attr_force_update = True
-        self._attr_unique_id = f"{DOMAIN}_{mac.replace(':', '').lower()}_{description.key}"
+        self._attr_unique_id = unique_id or f"{DOMAIN}_{mac.replace(':', '').lower()}_{description.key}"
         self._attr_device_info = mibeacon_device_info(mac, dev_name)
 
     def _raw_value(self) -> Any:

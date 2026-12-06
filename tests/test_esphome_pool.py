@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import unittest
 
 from tests.test_esphome_api import FakeEspHomeServer
+from xiaomi_mesh.esphome_api import BLE_HCI_ERR_CONN_FAIL_TO_ESTABLISH, FEATURE_STATE_AND_MODE
 from xiaomi_mesh.esphome_pool import (
     ActiveGattSession,
     BreakerState,
@@ -21,9 +22,14 @@ from xiaomi_mesh.esphome_pool import (
 )
 from xiaomi_mesh.mesh_crypto import (
     OP_GEN_ONOFF_STATUS,
+    OP_MIOT_STATUS,
+    PROXY_CFG_SET_FILTER_TYPE,
+    PROXY_FILTER_BLACKLIST,
+    PROXY_MSG_CONFIG,
     PROXY_MSG_NETWORK,
     MeshDevice,
     MeshEngine,
+    decrypt_network_pdu,
     sar_encode,
 )
 
@@ -219,6 +225,112 @@ class TestEspHomeProxyPool(unittest.IsolatedAsyncioTestCase):
             cl.connections_free = 0
         self.assertIsNone(pool.select_best_candidate(now=t))
         self.assertIn("connections_free=0", pool.last_gatt_error)
+
+    async def test_v080_hci_0x3e_retry_no_cccd_proxy_filter_seg_ack_and_conflict(self) -> None:
+        nk = "0102030405060708090a0b0c0d0e0f10"
+        ak = "100f0e0d0c0b0a090807060504030201"
+        gw = MeshEngine()
+        gw.configure(net_key_hex=nk, app_key_hex=ak, iv_index=5, unicast_address=0x0001)
+        gw.register_device(MeshDevice(did="curt1", name="Curtain", pri_address=0x0010, category="curtain"))
+
+        node = MeshEngine()
+        node.configure(net_key_hex=nk, app_key_hex=ak, iv_index=5, unicast_address=0x0010)
+
+        srv = FakeEspHomeServer(
+            name="esp-hardened",
+            feature_flags=0x3F | FEATURE_STATE_AND_MODE,
+            emit_scanner_state_on_sub=False,
+            omit_cccd=True,
+            fail_connect_errors=[BLE_HCI_ERR_CONN_FAIL_TO_ESTABLISH],
+        )
+        port = await srv.start()
+        mesh_events: list[dict] = []
+        pool = EspHomeProxyPool(gw, on_mesh_event=mesh_events.append)
+        pool.set_proxies([ProxyConfig("127.0.0.1", port, name="esp-hardened")])
+        try:
+            await pool.start()
+            await asyncio.sleep(0.2)
+
+            pkey = f"127.0.0.1:{port}"
+            cl = pool._clients[pkey]
+            cl.subscription_conflict = True
+            # subscription_conflict surfaces in both proxy_status() and snapshot()
+            pstat = pool.proxy_status()
+            self.assertEqual(len(pstat), 1)
+            self.assertTrue(pstat[0]["subscription_conflict"])
+            snap = pool.snapshot()
+            self.assertEqual(snap["subscription_conflicts"], [pkey])
+            self.assertTrue(snap["proxies"][0]["subscription_conflict"])
+            self.assertEqual(pool.subscription_conflicts, [pkey])
+
+            # Advertise 0x1828 Mesh Proxy -> connect hits HCI 0x3E, disconnects, retries once, succeeds with NO CCCD!
+            proxy_svc = b"\x00" + gw.network_id
+            raw_ad = bytes([1 + 2 + len(proxy_svc), 0x16]) + struct.pack("<H", 0x1828) + proxy_svc
+            await srv.push_raw_adv("AA:BB:CC:00:00:10", -50, raw_ad)
+            await asyncio.sleep(0.08)
+
+            cand = pool.select_best_candidate()
+            self.assertIsNotNone(cand)
+            assert cand is not None
+            ok = await pool.connect_gatt_candidate(cand, timeout=6.0)
+            self.assertTrue(ok)
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(srv.ble_disconnects), 1)
+            self.assertEqual(srv.written_descriptors, [])
+
+            # First GATT write to 0x2ADD (handle 11) must be 20-byte Proxy Filter Blacklist PDU (Proxy Nonce 0x03)
+            self.assertGreaterEqual(len(srv.written_gatt), 1)
+            _addr, handle, filter_chunk = srv.written_gatt[0]
+            self.assertEqual(handle, 11)
+            self.assertEqual(len(filter_chunk), 20)
+            self.assertEqual(filter_chunk[0], PROXY_MSG_CONFIG)
+            dec_flt = decrypt_network_pdu(
+                filter_chunk[1:],
+                nid=gw.nid,
+                enc_key=gw.enc_key,
+                priv_key=gw.priv_key,
+                iv_index=5,
+                is_proxy_config=True,
+            )
+            self.assertIsNotNone(dec_flt)
+            assert dec_flt is not None
+            self.assertTrue(dec_flt.ctl)
+            self.assertEqual(dec_flt.ttl, 0)
+            self.assertEqual(dec_flt.dst, 0x0000)
+            self.assertEqual(dec_flt.transport_pdu, bytes([PROXY_CFG_SET_FILTER_TYPE, PROXY_FILTER_BLACKLIST]))
+
+            # Inbound unicast segmented Mesh PDU triggers automatic async Segment Ack TX on 0x2ADD
+            writes_before = len(srv.written_gatt)
+            long_access = OP_MIOT_STATUS + bytes([2, 10]) + bytes(range(14))
+            seg_pdus = node.build_network_pdus_for_access(0x0001, long_access)
+            self.assertGreaterEqual(len(seg_pdus), 2)
+            for spdu in seg_pdus:
+                for chunk in sar_encode(PROXY_MSG_NETWORK, spdu, mtu=69):
+                    await srv.push_gatt_notify("AA:BB:CC:00:00:10", 14, chunk)
+            await asyncio.sleep(0.12)
+
+            self.assertGreater(len(srv.written_gatt), writes_before)
+            ack_chunk = srv.written_gatt[-1][2]
+            self.assertEqual(ack_chunk[0] & 0x3F, PROXY_MSG_NETWORK)
+            dec_ack = decrypt_network_pdu(
+                ack_chunk[1:],
+                nid=gw.nid,
+                enc_key=gw.enc_key,
+                priv_key=gw.priv_key,
+                iv_index=5,
+                is_proxy_config=False,
+            )
+            self.assertIsNotNone(dec_ack)
+            assert dec_ack is not None
+            self.assertTrue(dec_ack.ctl)
+            self.assertEqual(dec_ack.src, 0x0001)
+            self.assertEqual(dec_ack.dst, 0x0010)
+            self.assertEqual(dec_ack.transport_pdu[0], 0x00)
+            block_ack = struct.unpack_from(">I", dec_ack.transport_pdu, 3)[0]
+            self.assertEqual(block_ack, (1 << len(seg_pdus)) - 1)
+        finally:
+            await pool.stop()
+            await srv.stop()
 
 
 if __name__ == "__main__":

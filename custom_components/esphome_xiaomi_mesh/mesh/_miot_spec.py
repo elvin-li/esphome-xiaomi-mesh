@@ -56,6 +56,21 @@ _INT_BOUNDS: dict[str, tuple[int, int]] = {
     "int32": (-2147483648, 2147483647),
 }
 
+_CURTAIN_SERVICE_TYPES = frozenset({"curtain", "window-opener", "motor-controller"})
+_CURTAIN_PRIMARY_PROPS = frozenset({"motor-control", "target-position", "current-position", "status"})
+_SENSOR_DEVICE_TYPES = frozenset(
+    {
+        "occupancy-sensor",
+        "motion-sensor",
+        "magnet-sensor",
+        "illumination-sensor",
+        "temperature-humidity-sensor",
+        "smoke-sensor",
+        "gas-sensor",
+        "water-leak-sensor",
+    }
+)
+
 _SKIP_SERVICE_TYPES = frozenset(
     {
         "device-information",
@@ -479,7 +494,7 @@ def _user_agent() -> str:
                 return f"esphome-xiaomi-mesh/{ver}"
         except (OSError, ValueError):
             pass
-    return "esphome-xiaomi-mesh/0.7.0"
+    return "esphome-xiaomi-mesh/0.8.0"
 
 
 def clean_float(
@@ -1032,6 +1047,98 @@ class MiotEventGroup:
     device_class: str = ""
 
 
+def _resolve_motor_control_values(
+    value_list: tuple[tuple[int, str], ...],
+) -> tuple[int, int, int]:
+    """Resolve `(open_val, close_val, stop_val)` from a curtain `motor-control` value list."""
+    open_val: int | None = None
+    close_val: int | None = None
+    stop_val: int | None = None
+    for val, raw_lbl in value_list:
+        lbl = raw_lbl.strip().lower()
+        if not lbl or "/" in lbl or "开关" in lbl or "toggle" in lbl:
+            continue
+        is_stop = any(k in lbl for k in ("pause", "stop", "暂停", "停止")) or lbl == "停"
+        is_open = any(k in lbl for k in ("open", "打开", "开窗", "开启", "展开")) or lbl == "开"
+        is_close = any(k in lbl for k in ("close", "关闭", "关窗", "合上", "合拢")) or lbl == "关"
+        if int(is_stop) + int(is_open) + int(is_close) != 1:
+            continue
+        if is_stop and stop_val is None:
+            stop_val = val
+        elif is_open and open_val is None:
+            open_val = val
+        elif is_close and close_val is None:
+            close_val = val
+    return (
+        1 if open_val is None else open_val,
+        2 if close_val is None else close_val,
+        0 if stop_val is None else stop_val,
+    )
+
+
+def _resolve_curtain_status_values(
+    value_list: tuple[tuple[int, str], ...],
+) -> tuple[int, int, int]:
+    """Resolve `(opening_val, closing_val, stopped_val)` from a curtain `status` value list."""
+    opening_val: int | None = None
+    closing_val: int | None = None
+    stopped_val: int | None = None
+    for val, raw_lbl in value_list:
+        lbl = raw_lbl.strip().lower()
+        if not lbl:
+            continue
+        is_opening = any(k in lbl for k in ("opening", "打开中", "开启中", "开窗中", "正在打开", "rising"))
+        is_closing = any(k in lbl for k in ("closing", "关闭中", "关窗中", "正在关闭", "falling"))
+        is_stopped = any(k in lbl for k in ("stop", "pause", "idle", "暂停", "停止", "静止", "空闲"))
+        if int(is_opening) + int(is_closing) + int(is_stopped) != 1:
+            continue
+        if is_opening and opening_val is None:
+            opening_val = val
+        elif is_closing and closing_val is None:
+            closing_val = val
+        elif is_stopped and stopped_val is None:
+            stopped_val = val
+    return (
+        1 if opening_val is None else opening_val,
+        2 if closing_val is None else closing_val,
+        0 if stopped_val is None else stopped_val,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class MiotCurtainSpec:
+    """Normalized MIoT-Spec curtain / window-opener / motor-controller mapping."""
+
+    siid: int = 2
+    motor_control_piid: int | None = 1
+    target_position_piid: int | None = 2
+    current_position_piid: int | None = 3
+    status_piid: int | None = None
+    open_val: int = 1
+    close_val: int = 2
+    stop_val: int = 0
+    opening_val: int = 1
+    closing_val: int = 2
+    stopped_val: int = 0
+    device_class: str = "curtain"
+
+    def to_ui_dict(self) -> dict[str, Any]:
+        return {
+            "siid": self.siid,
+            "motor_control_piid": self.motor_control_piid,
+            "target_position_piid": self.target_position_piid,
+            "current_position_piid": self.current_position_piid,
+            "status_piid": self.status_piid,
+            "open_val": self.open_val,
+            "close_val": self.close_val,
+            "stop_val": self.stop_val,
+            "opening_val": self.opening_val,
+            "closing_val": self.closing_val,
+            "stopped_val": self.stopped_val,
+            "device_class": self.device_class,
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class MiotDeviceSpec:
     """Compiled MIoT-Spec definition for a single Xiaomi/Linptech BLE Mesh device."""
@@ -1044,6 +1151,100 @@ class MiotDeviceSpec:
     events: dict[tuple[int, int], MiotSpecEvent]
     event_groups: tuple[MiotEventGroup, ...]
     queryable_extended_props: tuple[tuple[int, int], ...]
+
+    @property
+    def device_type(self) -> str:
+        """Short MIoT-Spec device type parsed from `urn` (e.g. `switch`, `outlet`, `curtain`)."""
+        return _short_urn_type(self.urn) if self.urn else ""
+
+    @property
+    def is_outlet(self) -> bool:
+        """Return True when the device URN or lowest primary service is an `outlet`."""
+        if self.device_type == "outlet":
+            return True
+        svc_siids = [
+            siid
+            for (siid, _piid), prop in self.properties.items()
+            if prop.service_type and prop.service_type not in _SKIP_SERVICE_TYPES
+        ]
+        if not svc_siids:
+            return False
+        min_siid = min(svc_siids)
+        return any(
+            prop.service_type == "outlet"
+            for (siid, _piid), prop in self.properties.items()
+            if siid == min_siid
+        )
+
+    def curtain_spec(self) -> MiotCurtainSpec | None:
+        """Return normalized `MiotCurtainSpec` for the primary curtain/window-opener/motor service."""
+        by_siid: dict[int, list[MiotSpecProperty]] = {}
+        for prop in self.properties.values():
+            if prop.service_type in _CURTAIN_SERVICE_TYPES:
+                by_siid.setdefault(prop.siid, []).append(prop)
+        if not by_siid:
+            return None
+        with_primary = [
+            siid
+            for siid, plist in by_siid.items()
+            if any(p.prop_type in _CURTAIN_PRIMARY_PROPS for p in plist)
+        ]
+        target_siid = min(with_primary) if with_primary else min(by_siid)
+        svc_props = sorted(by_siid[target_siid], key=lambda p: p.piid)
+        svc_type = svc_props[0].service_type
+
+        motor_prop: MiotSpecProperty | None = None
+        target_prop: MiotSpecProperty | None = None
+        current_prop: MiotSpecProperty | None = None
+        status_prop: MiotSpecProperty | None = None
+        for p in svc_props:
+            if p.prop_type == "motor-control" and motor_prop is None:
+                motor_prop = p
+            elif p.prop_type == "target-position" and target_prop is None:
+                target_prop = p
+            elif p.prop_type == "current-position" and current_prop is None:
+                current_prop = p
+            elif p.prop_type == "status" and status_prop is None:
+                status_prop = p
+
+        open_val, close_val, stop_val = (
+            _resolve_motor_control_values(motor_prop.value_list)
+            if motor_prop is not None
+            else (1, 2, 0)
+        )
+        opening_val, closing_val, stopped_val = (
+            _resolve_curtain_status_values(status_prop.value_list)
+            if status_prop is not None
+            else (1, 2, 0)
+        )
+        dev_class = (
+            "window"
+            if (svc_type == "window-opener" or self.device_type == "window-opener")
+            else "curtain"
+        )
+        return MiotCurtainSpec(
+            siid=target_siid,
+            motor_control_piid=motor_prop.piid if motor_prop is not None else None,
+            target_position_piid=target_prop.piid if target_prop is not None else None,
+            current_position_piid=current_prop.piid if current_prop is not None else None,
+            status_piid=status_prop.piid if status_prop is not None else None,
+            open_val=open_val,
+            close_val=close_val,
+            stop_val=stop_val,
+            opening_val=opening_val,
+            closing_val=closing_val,
+            stopped_val=stopped_val,
+            device_class=dev_class,
+        )
+
+    def infer_category(self) -> str:
+        """Infer high-level BLE Mesh category (`switch`/`plug`/`light`/`cct_light`/`sensor`/`curtain`)."""
+        return infer_category(model=self.model, urn=self.urn, spec=self)
+
+    @property
+    def category(self) -> str:
+        """High-level BLE Mesh category inferred from this spec."""
+        return self.infer_category()
 
     def get_property(self, siid: int, piid: int) -> MiotSpecProperty | None:
         return self.properties.get((siid, piid))
@@ -1091,7 +1292,61 @@ class MiotDeviceSpec:
         ct_prop = self.get_property(2, 3)
         if ct_prop is not None and ct_prop.service_type == "light":
             out["color_temp_range"] = list(self.light_color_temp_range())
+        cspec = self.curtain_spec()
+        if cspec is not None and (self.device_type in _CURTAIN_SERVICE_TYPES or not self.switch_siids):
+            out["curtain"] = cspec.to_ui_dict()
         return out
+
+
+def infer_category(
+    model: str = "",
+    urn: str = "",
+    spec: MiotDeviceSpec | None = None,
+) -> str:
+    """Infer high-level BLE Mesh category from MIoT model, URN, or compiled `MiotDeviceSpec`."""
+    eff_urn = urn or (spec.urn if spec is not None else "")
+    eff_model = model or (spec.model if spec is not None else "")
+    dt = _short_urn_type(eff_urn) if eff_urn else ""
+    ml = eff_model.strip().lower()
+
+    if dt in _CURTAIN_SERVICE_TYPES or "curtain" in ml or "wopener" in ml or ".motor." in ml:
+        return "curtain"
+    if dt == "outlet" or ".plug." in ml or ".outlet." in ml or "socket" in ml:
+        return "plug"
+    if (
+        dt in _SENSOR_DEVICE_TYPES
+        or "sensor" in dt
+        or "sensor" in ml
+        or "occupy" in ml
+        or "magnet" in ml
+        or "motion" in ml
+    ):
+        return "sensor"
+    if dt == "light" or any(tok in ml for tok in (".light.", ".lamp.", ".bulb.", ".ceiling.", ".downlight.")):
+        if spec is not None:
+            ct_p = spec.get_property(2, 3)
+            if ct_p is not None and ct_p.service_type == "light" and ct_p.prop_type == "color-temperature":
+                return "cct_light"
+            bri_p = spec.get_property(2, 2)
+            if bri_p is not None and bri_p.service_type == "light" and bri_p.prop_type == "brightness":
+                return "light"
+        if any(tok in ml for tok in ("mono", "dimmer", "spot")):
+            return "light"
+        return "cct_light"
+    if spec is not None:
+        if spec.is_outlet:
+            return "plug"
+        if not spec.switch_siids:
+            if spec.curtain_spec() is not None:
+                return "curtain"
+            light_props = [p for p in spec.properties.values() if p.service_type == "light"]
+            if light_props:
+                if any(p.prop_type == "color-temperature" for p in light_props):
+                    return "cct_light"
+                return "light"
+            if any(p.service_type in ("occupancy-sensor", "motion-sensor") for p in spec.properties.values()):
+                return "sensor"
+    return "switch"
 
 
 def default_query_props(
@@ -1107,6 +1362,20 @@ def default_query_props(
         props = [(2, 1), (2, 2), (2, 3)]
     elif cat == "sensor":
         props = [(2, 1)]
+    elif cat == "curtain":
+        cspec = spec.curtain_spec() if spec is not None else None
+        if cspec is not None:
+            props = []
+            if cspec.current_position_piid is not None:
+                props.append((cspec.siid, cspec.current_position_piid))
+            if cspec.target_position_piid is not None:
+                props.append((cspec.siid, cspec.target_position_piid))
+            if cspec.status_piid is not None:
+                props.append((cspec.siid, cspec.status_piid))
+            if not props:
+                props = [(cspec.siid, 3), (cspec.siid, 2)]
+        else:
+            props = [(2, 3), (2, 2)]
     else:
         if spec is not None and spec.switch_siids:
             props = [(siid, 1) for siid in spec.switch_siids]
@@ -1131,8 +1400,9 @@ def _classify_property(
     notifiable: bool,
     value_list: tuple[tuple[int, str], ...],
     value_range: tuple[float, float, float] | None,
+    is_primary_curtain_svc: bool = False,
 ) -> str:
-    # Primary entities handled directly by core switch/light/binary_sensor platforms
+    # Primary entities handled directly by core switch/light/cover/binary_sensor platforms
     if stype in ("switch", "outlet") and ptype == "on" and piid == 1:
         return "primary"
     if stype == "light" and (
@@ -1142,6 +1412,8 @@ def _classify_property(
     ):
         return "primary"
     if stype in ("occupancy-sensor", "motion-sensor") and piid == 1 and "status" in ptype:
+        return "primary"
+    if is_primary_curtain_svc and stype in _CURTAIN_SERVICE_TYPES and ptype in _CURTAIN_PRIMARY_PROPS:
         return "primary"
 
     if stype in _SKIP_SERVICE_TYPES or ptype in _SKIP_PROP_TYPES or ptype.startswith("remoteadr"):
@@ -1185,9 +1457,22 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
 
     raw_svcs = compact.get("s") or []
     type_counts: dict[str, int] = {}
+    curtain_siids: list[int] = []
+    has_non_curtain_primary = False
     for s in raw_svcs:
-        st = str(s.get("t") or "")
+        st = str(s.get("t") or "").strip().lower()
         type_counts[st] = type_counts.get(st, 0) + 1
+        siid_cand = int(s.get("i") or 0)
+        if st in _CURTAIN_SERVICE_TYPES and siid_cand > 0:
+            curtain_siids.append(siid_cand)
+        elif st in ("switch", "outlet", "light"):
+            has_non_curtain_primary = True
+    dev_type = _short_urn_type(urn) if urn else ""
+    primary_curtain_siid: int | None = (
+        min(curtain_siids)
+        if curtain_siids and (dev_type in _CURTAIN_SERVICE_TYPES or not has_non_curtain_primary)
+        else None
+    )
 
     switch_siids: list[int] = []
     props_map: dict[tuple[int, int], MiotSpecProperty] = {}
@@ -1246,6 +1531,7 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
                 notifiable=notifiable,
                 value_list=vl,
                 value_range=vr,
+                is_primary_curtain_svc=(primary_curtain_siid is not None and siid == primary_curtain_siid),
             )
 
             mapped_unit, dc = _map_unit_and_class(p.get("u"), ptype, kind, bool(vl))

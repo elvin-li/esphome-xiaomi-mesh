@@ -68,6 +68,7 @@ MSG_EXECUTE_SERVICE_REQ = 42
 MSG_BLE_SUB_ADV_REQ = 66
 MSG_BLE_DEVICE_REQ = 68
 MSG_BLE_DEVICE_CONN_RESP = 69
+MSG_BLE_CONN_STATE_RESP = MSG_BLE_DEVICE_CONN_RESP
 MSG_BLE_GATT_SERVICES_REQ = 70
 MSG_BLE_GATT_SERVICES_RESP = 71
 MSG_BLE_GATT_SERVICES_DONE = 72
@@ -81,15 +82,21 @@ MSG_BLE_GATT_ERROR_RESP = 82
 MSG_BLE_GATT_WRITE_RESP = 83
 MSG_BLE_GATT_NOTIFY_RESP = 84
 MSG_BLE_RAW_ADV_RESP = 93
+MSG_BLE_SCANNER_STATE_RESP = 126
 
 # BluetoothDeviceRequestType enum
 BLE_REQ_DISCONNECT = 1
 BLE_REQ_CONNECT_V3_WITH_CACHE = 4
 BLE_REQ_CONNECT_V3_WITHOUT_CACHE = 5
 
+# Common BLE HCI connection error codes
+BLE_HCI_ERR_CONN_FAIL_TO_ESTABLISH = 0x3E  # 62
+
 # BluetoothProxyFeature flags (esphome/components/bluetooth_proxy/bluetooth_proxy.h)
 BLE_PROXY_FEATURE_ACTIVE_CONNECTIONS = 1 << 1  # 0x02
 BLE_PROXY_FEATURE_REMOTE_CACHING = 1 << 2  # 0x04
+FEATURE_STATE_AND_MODE = 1 << 6  # 0x40
+BLE_PROXY_FEATURE_STATE_AND_MODE = FEATURE_STATE_AND_MODE
 
 # SubscribeBluetoothLEAdvertisementsRequest flags
 BLE_ADV_FLAG_RAW = 1
@@ -101,6 +108,8 @@ NOISE_CLIENT_HELLO = b"\x01\x00\x00"
 _PING_INTERVAL_S = 15.0
 _PING_TIMEOUT_S = 8.0
 _RTT_EWMA_ALPHA = 0.3
+_SUBSCRIPTION_RETRY_DELAYS = (10.0, 30.0, 60.0)
+_SUBSCRIPTION_WARN_INTERVAL = 10
 
 _SINGLE_BYTE_VARINTS = tuple(bytes([i]) for i in range(128))
 _ST_U32_LE = struct.Struct("<I")
@@ -604,6 +613,10 @@ def _parse_raw_adv_msg(raw: bytes | memoryview) -> tuple[bool, ParsedBleAdv | No
 class EspHomeApiError(Exception):
     """Raised on ESPHome API connection, handshake, or GATT errors."""
 
+    def __init__(self, message: str, *, error_code: int = 0) -> None:
+        super().__init__(message)
+        self.error_code = int(error_code)
+
 
 class EspHomeProxyClient:
     """Async client for one ESPHome node (`:6053`) with Bluetooth Proxy support."""
@@ -619,6 +632,7 @@ class EspHomeProxyClient:
         on_raw_adv: Callable[[str, ParsedBleAdv], None] | None = None,
         on_gatt_notify: Callable[[str, int, int, bytes], None] | None = None,
         on_disconnect: Callable[[str, str], None] | None = None,
+        on_scanner_state: Callable[[str, int, int, int], None] | None = None,
     ) -> None:
         self.host = host.strip()
         self.port = int(port)
@@ -628,6 +642,7 @@ class EspHomeProxyClient:
         self._on_raw_adv = on_raw_adv
         self._on_gatt_notify = on_gatt_notify
         self._on_disconnect = on_disconnect
+        self._on_scanner_state = on_scanner_state
 
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
@@ -635,6 +650,8 @@ class EspHomeProxyClient:
         self._dec_cs: NoiseCipherState | None = None
         self._rx_task: asyncio.Task | None = None
         self._ping_task: asyncio.Task | None = None
+        self._sub_watchdog_task: asyncio.Task | None = None
+        self._sub_retry_delays: tuple[float, ...] = _SUBSCRIPTION_RETRY_DELAYS
         self._bg_tasks: set[asyncio.Task] = set()
         self._write_lock = asyncio.Lock()
         self._connected = False
@@ -646,6 +663,13 @@ class EspHomeProxyClient:
         self.connections_free: int = 0
         self.connections_limit: int = 0
         self.connections_reported: bool = False
+        self.server_keepalive_interval: int = 0
+        self.scanner_state: int | None = None
+        self.scanner_mode: int | None = None
+        self.scanner_configured_mode: int | None = None
+        self.subscription_confirmed: bool = False
+        self.subscription_conflict: bool = False
+        self.last_ble_error: int = 0
         self.rtt_ms: float | None = None
         self.adv_count: int = 0
         self.last_error: str = ""
@@ -671,6 +695,11 @@ class EspHomeProxyClient:
     def supports_remote_caching(self) -> bool:
         """True if the node advertises v3 remote GATT service caching capability."""
         return bool(self.device_info.bluetooth_proxy_feature_flags & BLE_PROXY_FEATURE_REMOTE_CACHING)
+
+    @property
+    def supports_scanner_state(self) -> bool:
+        """True if the node advertises Bluetooth scanner state and mode reporting (`FEATURE_STATE_AND_MODE`)."""
+        return bool(self.device_info.bluetooth_proxy_feature_flags & FEATURE_STATE_AND_MODE)
 
     @property
     def supports_adv_tx(self) -> bool:
@@ -729,6 +758,13 @@ class EspHomeProxyClient:
         self.connections_free = 0
         self.connections_limit = 0
         self.connections_reported = False
+        self.server_keepalive_interval = 0
+        self.scanner_state = None
+        self.scanner_mode = None
+        self.scanner_configured_mode = None
+        self.subscription_confirmed = False
+        self.subscription_conflict = False
+        self.last_ble_error = 0
         try:
             self._reader, self._writer = await asyncio.wait_for(
                 asyncio.open_connection(self.host, self.port),
@@ -744,7 +780,7 @@ class EspHomeProxyClient:
             self._connected = True
             self._rx_task = asyncio.create_task(self._rx_loop(), name=f"esphome-rx-{self.name}")
 
-            # 1. HelloRequest -> HelloResponse (also seeds initial EWMA RTT)
+            # 1. HelloRequest -> HelloResponse (also seeds initial EWMA RTT and keepalive interval)
             hello_pb = (
                 pb_field_str(1, self.client_info)
                 + pb_field_varint(2, 1)
@@ -761,6 +797,8 @@ class EspHomeProxyClient:
                     api_min = int(val)  # type: ignore[arg-type]
                 elif fnum == 4 and wtype == 2:
                     server_name = bytes(val).decode("utf-8", errors="replace") or server_name  # type: ignore[arg-type]
+                elif fnum == 5 and wtype == 0:
+                    self.server_keepalive_interval = int(val)  # type: ignore[arg-type]
 
             # ESPHome API < 1.10 requires ConnectRequest (ID 3) -> ConnectResponse (ID 4)
             if (api_maj, api_min) < (1, 10):
@@ -954,8 +992,86 @@ class EspHomeProxyClient:
             if self._pending_list_services is fut:
                 self._pending_list_services = None
 
+    def _cancel_subscription_watchdog(self) -> None:
+        task = self._sub_watchdog_task
+        self._sub_watchdog_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _arm_subscription_watchdog(self) -> None:
+        self._cancel_subscription_watchdog()
+        if not self.supports_scanner_state or not self._connected or self._closing or self.subscription_confirmed:
+            return
+        task = asyncio.create_task(
+            self._subscription_watchdog_loop(),
+            name=f"esphome-adv-watchdog-{self.name}",
+        )
+        self._sub_watchdog_task = task
+
+        def _done(t: asyncio.Task) -> None:
+            if self._sub_watchdog_task is t:
+                self._sub_watchdog_task = None
+            if not t.cancelled():
+                with contextlib.suppress(BaseException):
+                    t.exception()
+
+        task.add_done_callback(_done)
+
+    async def _subscription_watchdog_loop(self) -> None:
+        """Resubscribe BLE advertisements until `BluetoothScannerStateResponse` confirms the slot."""
+        attempt = 0
+        delays = self._sub_retry_delays or _SUBSCRIPTION_RETRY_DELAYS
+        try:
+            while self._connected and not self._closing and not self.subscription_confirmed:
+                delay = delays[min(attempt, len(delays) - 1)]
+                await asyncio.sleep(delay)
+                if not self._connected or self._closing or self.subscription_confirmed:
+                    return
+                self.subscription_conflict = True
+                if attempt == 0 or (attempt % _SUBSCRIPTION_WARN_INTERVAL == 0):
+                    _LOGGER.warning(
+                        "%s: no BluetoothScannerStateResponse %.0fs after subscribing; "
+                        "another client or stale session (such as HA's ESPHome integration) "
+                        "may hold the single BLE advertisement subscriber slot; resubscribing",
+                        self.name,
+                        delay,
+                    )
+                else:
+                    _LOGGER.debug(
+                        "%s: awaiting BluetoothScannerStateResponse (attempt %d); resubscribing",
+                        self.name,
+                        attempt + 1,
+                    )
+                try:
+                    await self._write_and_drain(
+                        [(MSG_BLE_SUB_ADV_REQ, pb_field_varint(1, BLE_ADV_FLAG_RAW))],
+                        timeout=5.0,
+                    )
+                except EspHomeApiError as exc:
+                    _LOGGER.debug("%s: advertisement resubscribe stopped: %s", self.name, exc)
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("%s: advertisement resubscribe failed (%s); retrying", self.name, exc)
+                attempt += 1
+        except asyncio.CancelledError:
+            return
+
+    async def subscribe_ble_adv(self) -> None:
+        """Subscribe to raw BLE advertisements (`flags=1`) and arm stale-slot watchdog when supported."""
+        self._cancel_subscription_watchdog()
+        self.subscription_confirmed = False
+        self.subscription_conflict = False
+        await self._write_and_drain(
+            [(MSG_BLE_SUB_ADV_REQ, pb_field_varint(1, BLE_ADV_FLAG_RAW))],
+            timeout=10.0,
+        )
+        self._arm_subscription_watchdog()
+
     async def subscribe_bluetooth(self) -> None:
         """Subscribe to raw BLE advertisements (`flags=1`) and connection slot counts."""
+        self._cancel_subscription_watchdog()
+        self.subscription_confirmed = False
+        self.subscription_conflict = False
         await self._write_and_drain(
             [
                 (MSG_BLE_CONN_FREE_SUB_REQ, b""),
@@ -963,6 +1079,7 @@ class EspHomeProxyClient:
             ],
             timeout=10.0,
         )
+        self._arm_subscription_watchdog()
 
     async def ble_connect(
         self,
@@ -976,6 +1093,7 @@ class EspHomeProxyClient:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[tuple[bool, int, int]] = loop.create_future()
         self._pending_conn[address] = fut
+        self.last_ble_error = 0
         req_type = BLE_REQ_CONNECT_V3_WITH_CACHE if use_cache else BLE_REQ_CONNECT_V3_WITHOUT_CACHE
         payload = (
             pb_field_varint(1, address)
@@ -989,7 +1107,12 @@ class EspHomeProxyClient:
             request_sent = True
             connected, mtu, err = await asyncio.wait_for(fut, timeout=timeout)
             if not connected or err != 0:
-                raise EspHomeApiError(f"BLE connect failed (connected={connected}, err={err})")
+                self.last_ble_error = err
+                raise EspHomeApiError(
+                    f"BLE connect failed (connected={connected}, err={err}, hci=0x{err & 0xFF:02X})",
+                    error_code=err,
+                )
+            self.last_ble_error = 0
             return mtu or 23
         except TimeoutError:
             if request_sent and self._connected:
@@ -1103,14 +1226,23 @@ class EspHomeProxyClient:
         await self._write_and_drain([(MSG_EXECUTE_SERVICE_REQ, req_pb)], timeout=5.0)
         return True
 
+    def _effective_ping_timing(self) -> tuple[float, float]:
+        """Return `(ping_interval_s, pong_timeout_s)` honoring `HelloResponse.keepalive_interval`."""
+        if self.server_keepalive_interval > 0:
+            ping_interval = max(15.0, float(self.server_keepalive_interval))
+            pong_timeout = max(8.0, min(1.5 * ping_interval, 300.0))
+            return ping_interval, pong_timeout
+        return _PING_INTERVAL_S, _PING_TIMEOUT_S
+
     async def _ping_loop(self) -> None:
         try:
             while self._connected and not self._closing:
-                await asyncio.sleep(_PING_INTERVAL_S)
+                ping_interval, pong_timeout = self._effective_ping_timing()
+                await asyncio.sleep(ping_interval)
                 if not self._connected or self._closing:
                     break
                 t0 = time.monotonic()
-                await self._request_one(MSG_PING_REQ, b"", MSG_PING_RESP, timeout=_PING_TIMEOUT_S)
+                await self._request_one(MSG_PING_REQ, b"", MSG_PING_RESP, timeout=pong_timeout)
                 self._record_rtt((time.monotonic() - t0) * 1000.0)
         except asyncio.CancelledError:
             return
@@ -1136,7 +1268,8 @@ class EspHomeProxyClient:
             self._connected = False
             self._fail_pending(EspHomeApiError(f"disconnected: {reason}"))
             self._fire_disconnect(reason)
-            # Clean up ping task and writer promptly on unexpected socket exit
+            # Clean up ping task, subscription watchdog, and writer promptly on unexpected socket exit
+            self._cancel_subscription_watchdog()
             ping = self._ping_task
             if ping is not None and not ping.done():
                 ping.cancel()
@@ -1192,6 +1325,28 @@ class EspHomeProxyClient:
                             cb(self.name, adv)
             return
 
+        if msg_type == MSG_BLE_SCANNER_STATE_RESP:
+            state, mode, cfg_mode = 0, 0, 0
+            for fnum, wtype, val in _pb_iter_views(payload):
+                if fnum == 1 and wtype == 0:
+                    state = int(val)  # type: ignore[arg-type]
+                elif fnum == 2 and wtype == 0:
+                    mode = int(val)  # type: ignore[arg-type]
+                elif fnum == 3 and wtype == 0:
+                    cfg_mode = int(val)  # type: ignore[arg-type]
+            self.scanner_state = state
+            self.scanner_mode = mode
+            self.scanner_configured_mode = cfg_mode
+            self.subscription_confirmed = True
+            self.subscription_conflict = False
+            self._cancel_subscription_watchdog()
+            if self._on_scanner_state is not None:
+                try:
+                    self._on_scanner_state(self.name, state, mode, cfg_mode)
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+
         if msg_type == MSG_BLE_CONN_FREE_RESP:
             for fnum, wtype, val in _pb_iter_views(payload):
                 if fnum == 1 and wtype == 0:
@@ -1214,9 +1369,13 @@ class EspHomeProxyClient:
                     err = int(val) & 0xFFFFFFFF  # type: ignore[arg-type]
                     if err >= 0x80000000:
                         err -= 0x100000000
+            self.last_ble_error = err
             fut = self._pending_conn.pop(addr, None)
             if not conn:
-                self._fail_pending_addr(addr, EspHomeApiError(f"BLE peripheral disconnected (err={err})"))
+                self._fail_pending_addr(
+                    addr,
+                    EspHomeApiError(f"BLE peripheral disconnected (err={err})", error_code=err),
+                )
             if fut is not None and not fut.done():
                 fut.set_result((conn, mtu, err))
             elif not conn and self._on_gatt_notify is not None:
@@ -1295,7 +1454,7 @@ class EspHomeProxyClient:
                     err = int(val) & 0xFFFFFFFF  # type: ignore[arg-type]
                     if err >= 0x80000000:
                         err -= 0x100000000
-            exc = EspHomeApiError(f"GATT error {err} on handle {handle}")
+            exc = EspHomeApiError(f"GATT error {err} on handle {handle}", error_code=err)
             for mapping in (self._pending_write, self._pending_notify):
                 fut = mapping.pop((addr, handle), None)
                 if fut is not None and not fut.done():
@@ -1333,13 +1492,14 @@ class EspHomeProxyClient:
         self._fail_pending(EspHomeApiError("connection closed"))
         me = asyncio.current_task()
         to_await: list[asyncio.Task] = []
-        for task in (self._ping_task, self._rx_task, *list(self._bg_tasks)):
+        for task in (self._ping_task, self._rx_task, self._sub_watchdog_task, *list(self._bg_tasks)):
             if task is not None and task is not me:
                 if not task.done():
                     task.cancel()
                 to_await.append(task)
         self._ping_task = None
         self._rx_task = None
+        self._sub_watchdog_task = None
         self._bg_tasks.clear()
         if self._writer is not None:
             writer = self._writer

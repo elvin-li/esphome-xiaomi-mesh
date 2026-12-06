@@ -28,7 +28,12 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 try:
-    from .esphome_api import EspHomeApiError, EspHomeProxyClient, finish_cleanup
+    from .esphome_api import (
+        BLE_HCI_ERR_CONN_FAIL_TO_ESTABLISH,
+        EspHomeApiError,
+        EspHomeProxyClient,
+        finish_cleanup,
+    )
     from .mesh_crypto import (
         GATT_PROV_DATA_IN_UUID,
         GATT_PROV_DATA_OUT_UUID,
@@ -36,6 +41,7 @@ try:
         GATT_PROXY_DATA_IN_UUID,
         GATT_PROXY_DATA_OUT_UUID,
         GATT_PROXY_SERVICE_UUID,
+        PROXY_FILTER_BLACKLIST,
         PROXY_MSG_NETWORK,
         PROXY_MSG_PROV,
         MeshEngine,
@@ -58,6 +64,7 @@ except ImportError:
         GATT_PROXY_DATA_IN_UUID,
         GATT_PROXY_DATA_OUT_UUID,
         GATT_PROXY_SERVICE_UUID,
+        PROXY_FILTER_BLACKLIST,
         PROXY_MSG_NETWORK,
         PROXY_MSG_PROV,
         MeshEngine,
@@ -72,7 +79,12 @@ except ImportError:
         make_prov_sar_assembler,
     )
     from ..mesh._mibeacon import ParsedBleAdv, mac_str_to_int, parse_mibeacon
-    from ._esphome_api import EspHomeApiError, EspHomeProxyClient, finish_cleanup
+    from ._esphome_api import (
+        BLE_HCI_ERR_CONN_FAIL_TO_ESTABLISH,
+        EspHomeApiError,
+        EspHomeProxyClient,
+        finish_cleanup,
+    )
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -81,6 +93,31 @@ _MAX_BACKOFF_ENTRIES = 256
 _MAX_GATT_HANDLE_CACHE = 64
 _RSSI_EWMA_ALPHA = 0.35
 _MAX_CONCURRENT_ADV_PROXIES = 2
+_STALE_GATT_RETRY_DELAY_S = 0.35
+_STALE_BLE_CONNECT_ERR_CODES = frozenset(
+    {
+        BLE_HCI_ERR_CONN_FAIL_TO_ESTABLISH,  # 0x3E (62): Connection Failed to be Established
+        0x0B,  # 11: ACL Connection Already Exists
+        0x0D,  # 13: Connection Rejected due to Limited Resources
+        0x0E,  # 14: Connection Rejected due to Security Reasons
+        0x0F,  # 15: Connection Rejected due to Unacceptable BD_ADDR
+        0x16,  # 22: Connection Terminated by Local Host
+        0x22,  # 34: LMP Response Timeout
+        0x2A,  # 42: Different Transaction Collision
+    }
+)
+
+
+def _is_stale_gatt_connect_error(exc: Exception, client: EspHomeProxyClient) -> bool:
+    """Return True when a BLE connect failure indicates HCI 0x3E or a stale/refused session."""
+    code = int(getattr(exc, "error_code", 0) or getattr(client, "last_ble_error", 0) or 0)
+    if code in _STALE_BLE_CONNECT_ERR_CODES or (code & 0xFF) == BLE_HCI_ERR_CONN_FAIL_TO_ESTABLISH:
+        return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in ("0x3e", "err=62", "already connected", "already exists", "connection refused", "refused")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -529,6 +566,10 @@ class EspHomeProxyPool:
     # ------------------------------------------------------------------
 
     @property
+    def engine(self) -> MeshEngine:
+        return self.mesh
+
+    @property
     def running(self) -> bool:
         return self._running
 
@@ -547,6 +588,11 @@ class EspHomeProxyPool:
     @property
     def connected_proxy_keys(self) -> list[str]:
         return [k for k, cl in self._clients.items() if cl.connected]
+
+    @property
+    def subscription_conflicts(self) -> list[str]:
+        """Return proxy keys currently reporting a BLE advertisement single-subscriber conflict."""
+        return [k for k, cl in self._clients.items() if bool(getattr(cl, "subscription_conflict", False))]
 
     @property
     def candidate_count(self) -> int:
@@ -923,6 +969,7 @@ class EspHomeProxyPool:
                             evt["adv_mac"] = adv.mac
                             evt["adv_rssi"] = adv.rssi
                     self._emit_mesh_event(evt, proxy_key)
+            self._schedule_pending_segment_acks()
 
         # 3. 0x1828 GATT Proxy Service Data (or Service UUID) -> record nearby proxies & match our NetworkID
         if adv.mesh_proxy_data or (0x1828 in adv.service_uuids_16):
@@ -1049,9 +1096,32 @@ class EspHomeProxyPool:
             return
         mtype, payload = assembled
         events = self.mesh.ingest_proxy_pdu(mtype, payload)
+        self._schedule_pending_segment_acks()
         for evt in events:
             self.mesh_gatt_rx_total += 1
             self._emit_mesh_event(evt, proxy_key)
+
+    def _schedule_pending_segment_acks(self) -> None:
+        if not self.has_active_gatt:
+            return
+        acks = self.mesh.pop_pending_segment_acks()
+        if not acks:
+            return
+        self._spawn_bg(self._send_segment_acks(acks), name="mesh-seg-ack")
+
+    async def _send_segment_acks(self, ack_pdus: list[bytes]) -> None:
+        async with self._tx_lock:
+            sess = self._session
+            if sess is None:
+                return
+            client = self._clients.get(sess.proxy_key)
+            if client is None or not client.connected:
+                return
+            try:
+                await self._write_gatt_pdus_locked(sess, client, ack_pdus)
+                self.mesh_tx_total += len(ack_pdus)
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("Best-effort Segment Ack TX failed on %s: %s", sess.ble_mac, exc)
 
     def _emit_mesh_event(self, evt: dict, proxy_key: str) -> None:
         evt["proxy"] = proxy_key
@@ -1323,10 +1393,20 @@ class EspHomeProxyPool:
                     q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=32)
                     self._prov_hook = (chosen_key, addr_int, h_out, q, make_prov_sar_assembler())
                     await client.ble_start_notify(addr_int, h_out, enable=True, timeout=6.0)
-                    # ESPHome v3 REMOTE_CACHING proxies require an explicit CCCD 0x2902 write
+                    # ESPHome v3 REMOTE_CACHING proxies require an explicit CCCD 0x2902 write;
+                    # tolerate missing CCCD or rejected writes after ble_start_notify succeeds.
                     if cccd_out and getattr(client, "supports_remote_caching", True):
-                        with contextlib.suppress(Exception):
+                        try:
                             await client.ble_write_descriptor(addr_int, cccd_out, b"\x01\x00", timeout=4.0)
+                        except Exception as exc:  # noqa: BLE001
+                            _LOGGER.debug(
+                                "Ignoring PB-GATT CCCD 0x2902 write error on %s handle %d: %s",
+                                mac,
+                                cccd_out,
+                                exc,
+                            )
+                    elif not cccd_out:
+                        _LOGGER.debug("PB-GATT 0x2ADC on %s has no CCCD 0x2902 descriptor; continuing", mac)
                     eff_mtu = max(23, int(mtu or 23))
 
                     async def _write_pdu(pdu: bytes) -> None:
@@ -1419,18 +1499,35 @@ class EspHomeProxyPool:
             )
             await client.ble_start_notify(addr_int, h_out, enable=True, timeout=_budget(5.0))
             # ESPHome v3 REMOTE_CACHING proxies require client-side CCCD 0x2902 write;
-            # non-caching proxies write CCCD inside ble_start_notify so we skip the extra RTT.
+            # tolerate missing CCCD or descriptor write failures once ble_start_notify succeeds.
             if cccd_out and getattr(client, "supports_remote_caching", True):
-                with contextlib.suppress(Exception):
+                try:
                     await client.ble_write_descriptor(addr_int, cccd_out, b"\x01\x00", timeout=_budget(4.0))
-
-            # Send Proxy Config Blacklist filter BEFORE publishing session so TX never races
-            async with self._tx_lock:
-                for chunk in self.mesh.build_proxy_set_filter_blacklist(mtu=sess.mtu):
-                    await asyncio.wait_for(
-                        client.ble_write_gatt(addr_int, h_in, chunk, response=False),
-                        timeout=_budget(4.0),
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug(
+                        "Ignoring CCCD 0x2902 write error on %s handle %d: %s",
+                        cand.ble_mac,
+                        cccd_out,
+                        exc,
                     )
+            elif not cccd_out:
+                _LOGGER.debug("GATT Proxy 0x2ADE on %s has no CCCD 0x2902 descriptor; continuing", cand.ble_mac)
+
+            # Initialize Mesh Proxy Filter to Blacklist (accept all) on 0x2ADD (best-effort, non-fatal)
+            filter_pdu = self.mesh.build_proxy_set_filter_type_pdu(PROXY_FILTER_BLACKLIST)
+            if filter_pdu:
+                async with self._tx_lock:
+                    try:
+                        await asyncio.wait_for(
+                            client.ble_write_gatt(addr_int, h_in, filter_pdu, response=False),
+                            timeout=_budget(4.0),
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        _LOGGER.debug(
+                            "Proxy Config Blacklist filter write ignored on %s: %s",
+                            cand.ble_mac,
+                            exc,
+                        )
             return sess
         except asyncio.CancelledError:
             if ble_connected:
@@ -1466,37 +1563,57 @@ class EspHomeProxyPool:
             cached = self._gatt_handle_cache.get(cand.ble_mac)
             can_use_cache = bool(cached is not None and getattr(client, "supports_remote_caching", False))
             try:
-                sess: ActiveGattSession | None = None
-                if can_use_cache:
-                    try:
-                        sess = await self._setup_gatt_session(
-                            client,
-                            cand,
-                            addr_int,
-                            use_cache=True,
-                            cached_handles=cached,
-                            deadline=deadline,
-                        )
-                    except EspHomeApiError:
-                        # Cached handles may be stale after firmware update; fall back to full discovery
-                        self._gatt_handle_cache.pop(cand.ble_mac, None)
-                        sess = await self._setup_gatt_session(
-                            client,
-                            cand,
-                            addr_int,
-                            use_cache=False,
-                            cached_handles=None,
-                            deadline=deadline,
-                        )
-                else:
-                    sess = await self._setup_gatt_session(
+                async def _attempt_setup(use_cache_flag: bool) -> ActiveGattSession | None:
+                    return await self._setup_gatt_session(
                         client,
                         cand,
                         addr_int,
-                        use_cache=False,
-                        cached_handles=None,
+                        use_cache=use_cache_flag,
+                        cached_handles=cached if use_cache_flag else None,
                         deadline=deadline,
                     )
+
+                async def _disconnect_and_wait() -> None:
+                    with contextlib.suppress(Exception):
+                        await client.ble_disconnect(addr_int)
+                    await asyncio.sleep(_STALE_GATT_RETRY_DELAY_S)
+
+                sess: ActiveGattSession | None = None
+                if can_use_cache:
+                    try:
+                        sess = await _attempt_setup(True)
+                    except EspHomeApiError as exc:
+                        self._gatt_handle_cache.pop(cand.ble_mac, None)
+                        if (
+                            _is_stale_gatt_connect_error(exc, client)
+                            and (deadline - time.monotonic()) > (_STALE_GATT_RETRY_DELAY_S + 0.25)
+                        ):
+                            _LOGGER.debug(
+                                "Stale GATT connect error on %s -> %s (%s); disconnecting and retrying once",
+                                cand.proxy_key,
+                                cand.ble_mac,
+                                exc,
+                            )
+                            await _disconnect_and_wait()
+                        sess = await _attempt_setup(False)
+                else:
+                    try:
+                        sess = await _attempt_setup(False)
+                    except EspHomeApiError as exc:
+                        if (
+                            _is_stale_gatt_connect_error(exc, client)
+                            and (deadline - time.monotonic()) > (_STALE_GATT_RETRY_DELAY_S + 0.25)
+                        ):
+                            _LOGGER.debug(
+                                "Stale GATT connect error on %s -> %s (%s); disconnecting and retrying once",
+                                cand.proxy_key,
+                                cand.ble_mac,
+                                exc,
+                            )
+                            await _disconnect_and_wait()
+                            sess = await _attempt_setup(False)
+                        else:
+                            raise
 
                 if sess is None:
                     self._record_cand_failure(cand.proxy_key, cand.ble_mac)
@@ -1675,10 +1792,9 @@ class EspHomeProxyPool:
         out.sort(key=lambda x: int(x.get("rssi", -127)), reverse=True)
         return out
 
-    def snapshot(self) -> dict:
-        """Public diagnostics snapshot (never contains Noise PSKs or Mesh keys)."""
-        now = time.monotonic()
-        proxies_out = []
+    def proxy_status(self) -> list[dict]:
+        """Return per-proxy status summaries including `subscription_conflict`."""
+        proxies_out: list[dict] = []
         for key, cfg in self._configs.items():
             client = self._clients.get(key)
             br = self._breakers.get(key)
@@ -1698,9 +1814,19 @@ class EspHomeProxyPool:
                     "esphome_version": client.device_info.esphome_version if client else "",
                     "rtt_ms": round(rtt, 1) if isinstance(rtt, (int, float)) else None,
                     "breaker": br.state.value if br is not None else "closed",
+                    "subscription_confirmed": bool(getattr(client, "subscription_confirmed", False)) if client else False,
+                    "subscription_conflict": bool(getattr(client, "subscription_conflict", False)) if client else False,
+                    "scanner_state": getattr(client, "scanner_state", None) if client else None,
+                    "scanner_mode": getattr(client, "scanner_mode", None) if client else None,
                     "last_error": client.last_error if client else "",
                 }
             )
+        return proxies_out
+
+    def snapshot(self) -> dict:
+        """Public diagnostics snapshot (never contains Noise PSKs or Mesh keys)."""
+        now = time.monotonic()
+        proxies_out = self.proxy_status()
         sess = self._session
         nearby_proxies = self._fresh_nearby(self._nearby_proxies, now)
         own_nid = self.mesh.network_id.hex() if self.mesh.keys_ready else ""
@@ -1713,6 +1839,7 @@ class EspHomeProxyPool:
         )
         return {
             "proxies": proxies_out,
+            "subscription_conflicts": [str(p["key"]) for p in proxies_out if p.get("subscription_conflict")],
             "gatt_session": (
                 {
                     "proxy": sess.proxy_key,

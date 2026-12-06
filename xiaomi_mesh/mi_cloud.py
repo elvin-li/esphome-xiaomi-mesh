@@ -271,7 +271,14 @@ def _infer_mesh_category(model: str, urn: str) -> str:
     ul = urn.lower()
     if "sensor" in ml or "occupy" in ml or "magnet" in ml or "motion" in ml or ":sensor" in ul:
         return "sensor"
-    if "curtain" in ml or ":curtain" in ul:
+    if (
+        "curtain" in ml
+        or "wopener" in ml
+        or ".motor." in ml
+        or ":curtain" in ul
+        or ":window-opener" in ul
+        or ":motor-controller" in ul
+    ):
         return "curtain"
     if "plug" in ml or "socket" in ml or "outlet" in ml or ":outlet" in ul:
         return "plug"

@@ -27,6 +27,10 @@ from .core._entity_base import XiaomiMeshEntityMixin, async_setup_mesh_platform
 from .mesh import MeshDevice
 
 
+def _is_group_device(dev: MeshDevice) -> bool:
+    return bool(getattr(dev, "is_group", False) or (0xC000 <= int(dev.pri_address or 0) <= 0xFEFF))
+
+
 def _to_ha_brightness(raw: float, lo: int, hi: int) -> int:
     if hi <= lo:
         return 255 if raw > 0 else 0
@@ -113,6 +117,8 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
         else:
             self._attr_supported_color_modes = {ColorMode.BRIGHTNESS}
             self._attr_color_mode = ColorMode.BRIGHTNESS
+        if _is_group_device(dev):
+            self._attr_assumed_state = True
         self._attr_device_info = mesh_device_info(dev)
 
     def _raw_to_kelvin(self, raw_val: float) -> int | None:

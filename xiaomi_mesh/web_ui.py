@@ -27,6 +27,7 @@ from urllib.parse import urlparse
 
 from . import __version__
 from .key_store import normalize_mac, parse_address
+from .mesh_crypto import is_group_address
 
 if TYPE_CHECKING:
     from .app import BridgeApp
@@ -122,6 +123,19 @@ button:disabled{opacity:.55;cursor:not-allowed}
 .msg.err{color:var(--err)}
 .ctrl-box,.ctrl-primary{display:flex;flex-direction:column;gap:6px}
 .ctrl-row{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+.curtain-pos-inp{width:68px;min-height:28px;padding:2px 6px;font-size:12px}
+.tip-btn{min-width:24px;min-height:24px;padding:0 6px;border-radius:999px;font-size:11px;line-height:1}
+.tip-pop{
+  background:var(--card);color:var(--fg);border:1px solid var(--warn);border-radius:8px;
+  padding:8px 10px;max-width:280px;font-size:12px;line-height:1.45;white-space:normal;
+  box-shadow:0 10px 28px rgba(0,0,0,.55);
+}
+@supports (position-area:block-start){
+  .tip-pop[popover]{inset:auto;margin:0;margin-block-end:6px;position-area:block-start;position-try-fallbacks:flip-block}
+}
+@supports not selector(:popover-open){
+  [popover]:not(.\:popover-open){display:none}
+}
 .spec-details{margin-top:4px;border:1px solid var(--border);border-radius:6px;padding:4px 8px;background:var(--card-2)}
 .spec-details summary{cursor:pointer;font-size:12px;color:var(--acc)}
 .spec-grid{display:flex;flex-direction:column;gap:6px;margin-top:6px}
@@ -213,11 +227,11 @@ dialog h1{margin:0;font-size:16px}
       </div>
     </details>
     <details>
-      <summary>高级说明：为什么底层还有「单播地址 (pri_address)」？（一般无需手填）</summary>
+      <summary>高级说明：底层单播地址 (<code>0x0001–0x7FFF</code>) 与 Mesh 组控地址 (<code>0xC000–0xFEFF</code>)</summary>
       <div class="guide-body">
         <ul>
-          <li>蓝牙 SIG Mesh 协议底层用 16 位单播地址（<code>0x0001</code>～<code>0x7FFF</code>）寻址，但本工具已支持<strong>按 MAC 地址区分设备 + 按键自动学习绑定</strong>，小白完全可以把单播地址留空。</li>
-          <li>仅在手动导入或使用 nRF Mesh 外部配网时，才需要展开「高级选项」填入如 <code>0x0010</code> 或 <code>16</code>（多键开关填第 1 路地址，系统自动避让冲突）。</li>
+          <li>蓝牙 SIG Mesh 单播设备使用 16 位单播地址（<code>0x0001</code>～<code>0x7FFF</code>），本工具已支持<strong>按 MAC 地址区分设备 + 按键自动学习绑定</strong>，日常添加开关/灯可将地址留空。</li>
+          <li>如需添加 <strong>Mesh 组控多播地址</strong>（<code>0xC000</code>～<code>0xFEFF</code>，如 <code>0xC001</code>，一次同时控制多盏灯或窗帘且无 ACK 风暴），展开「高级选项」直接填写组控地址即可（无需填 MAC）。</li>
         </ul>
       </div>
     </details>
@@ -370,9 +384,9 @@ dialog h1{margin:0;font-size:16px}
           <input id="dName" name="name" required placeholder="如 客厅领普双键开关 / 卧室吸顶灯">
         </div>
         <div class="field">
-          <label for="dMac">设备 BLE MAC 地址（推荐，便于区分）</label>
+          <label for="dMac">设备 BLE MAC 地址（单播设备推荐；组控可留空）</label>
           <input id="dMac" name="mac" aria-describedby="dMacHelp" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="AA:BB:CC:DD:EE:FF（可从上方扫描点选）">
-          <span id="dMacHelp" class="hint">只填名称和 MAC 即可保存，按一下开关后自动绑定底层 Mesh 地址，不用手动查单播地址。</span>
+          <span id="dMacHelp" class="hint">单播设备只填名称和 MAC 即可保存，按一下开关后自动绑定底层地址；若添加 Mesh 组控（0xC000–0xFEFF），可留空 MAC 并在高级选项填入组播地址。</span>
         </div>
         <div class="field">
           <label for="dCat">设备类型</label>
@@ -392,15 +406,15 @@ dialog h1{margin:0;font-size:16px}
         </div>
         <div class="field">
           <details id="advAddrDetails" style="border:1px solid var(--border);border-radius:8px;padding:8px 10px;background:var(--card-2)">
-            <summary style="cursor:pointer;font-size:12px;color:var(--muted)">高级选项：底层单播地址 &amp; 控制协议（可留空自动识别）</summary>
+            <summary style="cursor:pointer;font-size:12px;color:var(--muted)">高级选项：底层单播 / 组控地址 &amp; 控制协议（单播可留空自动识别）</summary>
             <div class="field" style="margin-top:8px">
               <label for="dAddr">
-                单播地址 (pri_address)
-                <button type="button" class="sm" id="btnFillNextAddr" style="margin-inline-start:6px">填入建议地址</button>
+                单播 / 组控地址 (pri_address)
+                <button type="button" class="sm" id="btnFillNextAddr" style="margin-inline-start:6px">填入建议单播</button>
                 <span class="pill info" id="nextAddrPill" style="margin-inline-start:4px">建议: 0x0010</span>
               </label>
-              <input id="dAddr" name="pri_address" aria-describedby="dAddrHelp" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="留空自动识别，或填 0x0010 / 16">
-              <span id="dAddrHelp" class="hint">范围 0x0001～0x7FFF（不可与控制端地址冲突）。只填 MAC 时请留空，按键后系统自动绑定。</span>
+              <input id="dAddr" name="pri_address" aria-describedby="dAddrHelp" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="留空自动识别，或填单播 0x0010 / 组控 0xC001">
+              <span id="dAddrHelp" class="hint">单播范围 0x0001～0x7FFF（不可与控制端冲突）；组控多播范围 0xC000～0xFEFF（如 0xC001，同时控多设备且无需 MAC）。只填 MAC 时请留空，按键后自动绑定。</span>
             </div>
             <div class="field" style="margin-bottom:0">
               <label for="dProto">控制协议</label>
@@ -713,12 +727,37 @@ function fmtHexAddr(n){
   return '0x' + Number(n || 0).toString(16).toUpperCase().padStart(4, '0');
 }
 
-function parseAddrClient(raw){
+function isGroupAddr(n){
+  const v = Number(n);
+  return Number.isInteger(v) && v >= 0xc000 && v <= 0xfeff;
+}
+
+function parseAddrClient(raw, allowGroup=false){
   const s = String(raw || '').trim().toLowerCase();
   if(!s) return null;
   const n = s.startsWith('0x') ? (/^0x[0-9a-f]+$/.test(s) ? parseInt(s, 16) : NaN) : (/^\d+$/.test(s) ? parseInt(s, 10) : NaN);
-  if(!Number.isInteger(n) || n < 1 || n > 0x7fff) return null;
-  return n;
+  if(!Number.isInteger(n)) return null;
+  if(n >= 1 && n <= 0x7fff) return n;
+  if(allowGroup && isGroupAddr(n)) return n;
+  return null;
+}
+
+function curtainSpec(d){
+  const c = (d && d.spec && d.spec.curtain) || (d && d.curtain) || {};
+  const intOr = (v, def) => (v === null ? null : (Number.isInteger(Number(v)) && v !== undefined && v !== '' ? Number(v) : def));
+  return {
+    siid: Number.isInteger(Number(c.siid)) && c.siid ? Number(c.siid) : 2,
+    motorPiid: intOr(c.motor_control_piid, 1),
+    targetPiid: intOr(c.target_position_piid, 2),
+    currentPiid: intOr(c.current_position_piid, 3),
+    statusPiid: c.status_piid === null || c.status_piid === undefined ? null : Number(c.status_piid),
+    openVal: Number.isInteger(Number(c.open_val)) && c.open_val !== undefined ? Number(c.open_val) : 1,
+    closeVal: Number.isInteger(Number(c.close_val)) && c.close_val !== undefined ? Number(c.close_val) : 2,
+    stopVal: Number.isInteger(Number(c.stop_val)) && c.stop_val !== undefined ? Number(c.stop_val) : 0,
+    openingVal: Number.isInteger(Number(c.opening_val)) && c.opening_val !== undefined ? Number(c.opening_val) : 1,
+    closingVal: Number.isInteger(Number(c.closing_val)) && c.closing_val !== undefined ? Number(c.closing_val) : 2,
+    stoppedVal: Number.isInteger(Number(c.stopped_val)) && c.stopped_val !== undefined ? Number(c.stopped_val) : 0,
+  };
 }
 
 function fmtAddrSpan(pri, ele){
@@ -758,7 +797,24 @@ function fmtValues(d){
     return `<div class="btn-group">${pills.join('')}</div>`;
   }
   const parts = [];
-  if(d.category.includes('light') || d.category === 'dimmer'){
+  if(d.category === 'curtain'){
+    const c = curtainSpec(d);
+    const curKey = c.currentPiid !== null ? `${c.siid}:${c.currentPiid}` : '';
+    const tgtKey = c.targetPiid !== null ? `${c.siid}:${c.targetPiid}` : '';
+    const posRaw = (curKey && curKey in vals) ? vals[curKey] : ((tgtKey && tgtKey in vals) ? vals[tgtKey] : null);
+    if(posRaw !== null && posRaw !== undefined){
+      parts.push(`位置 ${posRaw}%`);
+    }
+    if(c.statusPiid !== null){
+      const stKey = `${c.siid}:${c.statusPiid}`;
+      if(stKey in vals){
+        const sv = Number(vals[stKey]);
+        if(sv === c.openingVal) parts.push('打开中');
+        else if(sv === c.closingVal) parts.push('关闭中');
+        else if(sv === c.stoppedVal) parts.push('已停止');
+      }
+    }
+  }else if(d.category.includes('light') || d.category === 'dimmer'){
     const { briMax } = lightRanges(d);
     if('2:1' in vals) parts.push(vals['2:1'] ? '开' : '关');
     if('2:2' in vals){
@@ -789,6 +845,38 @@ function renderPrimaryControls(d){
   }
   const did = esc(d.did);
   const rows = [];
+  if(d.category === 'curtain'){
+    const c = curtainSpec(d);
+    const vals = d.values || {};
+    const curKey = c.currentPiid !== null ? `${c.siid}:${c.currentPiid}` : '';
+    const tgtKey = c.targetPiid !== null ? `${c.siid}:${c.targetPiid}` : '';
+    const posRaw = (curKey && curKey in vals) ? Number(vals[curKey]) : ((tgtKey && tgtKey in vals) ? Number(vals[tgtKey]) : 50);
+    const posClamped = Number.isFinite(posRaw) ? Math.max(0, Math.min(100, Math.round(posRaw))) : 50;
+    const dName = esc(d.name || d.did);
+    if(c.motorPiid !== null){
+      rows.push(`<div class="ctrl-row">
+        <button type="button" class="sm ok" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.motorPiid}" data-val="${c.openVal}" aria-label="打开 ${dName}">打开</button>
+        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.motorPiid}" data-val="${c.stopVal}" aria-label="暂停 ${dName}">暂停</button>
+        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.motorPiid}" data-val="${c.closeVal}" aria-label="关闭 ${dName}">关闭</button>
+      </div>`);
+    }else if(c.targetPiid !== null){
+      rows.push(`<div class="ctrl-row">
+        <button type="button" class="sm ok" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.targetPiid}" data-val="100" aria-label="打开 ${dName}">打开</button>
+        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.targetPiid}" data-val="0" aria-label="关闭 ${dName}">关闭</button>
+      </div>`);
+    }
+    if(c.targetPiid !== null){
+      rows.push(`<div class="ctrl-row">
+        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.targetPiid}" data-val="0" aria-label="${dName} 位置 0%">0%</button>
+        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.targetPiid}" data-val="50" aria-label="${dName} 位置 50%">50%</button>
+        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.targetPiid}" data-val="100" aria-label="${dName} 位置 100%">100%</button>
+        <input type="number" class="curtain-pos-inp" min="0" max="100" step="1" inputmode="numeric" value="${posClamped}" aria-label="${dName} 目标位置百分比" data-num-for="${did}_${c.siid}_${c.targetPiid}">
+        <span class="muted">%</span>
+        <button type="button" class="sm" data-act="ctrl-num" data-did="${did}" data-siid="${c.siid}" data-piid="${c.targetPiid}" aria-label="设置 ${dName} 目标位置">设</button>
+      </div>`);
+    }
+    return rows.join('');
+  }
   if(d.category.includes('light') || d.category === 'dimmer'){
     const { briMin, briMax, ctMin, ctMax } = lightRanges(d);
     const rawBri = Number((d.values && d.values['2:2']) ?? Math.round(briMax * 0.5));
@@ -973,21 +1061,25 @@ function patchMeshDevices(devices){
 
     const did = esc(d.did);
     const pending = !d.pri_address;
+    const isGroup = !!(d.is_group || isGroupAddr(d.pri_address));
     const badges = [];
+    if(isGroup) badges.push('<span class="pill info">组控</span>');
     if(!d.saved) badges.push('<span class="pill warn">自动发现·未保存</span>');
     if(pending) badges.push('<span class="pill warn">待按键绑定</span>');
     const effProto = (d.proto && d.proto !== 'auto') ? d.proto : (d.learned_proto || '');
-    if(effProto === 'miot') badges.push('<span class="pill info">MIoT 0x038F</span>');
-    else if(effProto === 'sig') badges.push('<span class="pill info">SIG</span>');
+    if(!isGroup && effProto === 'miot') badges.push('<span class="pill info">MIoT 0x038F</span>');
+    else if(!isGroup && effProto === 'sig') badges.push('<span class="pill info">SIG</span>');
     if(d.has_dev_key) badges.push('<span class="pill info">DevKey</span>');
     const macLine = d.mac ? `<div class="mono muted">${esc(d.mac)}</div>` : '';
     const addrCol = pending
       ? '<span class="pill warn">尚未绑定（请按一下开关）</span>'
-      : `<div class="mono">${esc(d.mac || fmtAddrSpan(d.pri_address, d.ele_num))}</div>${d.mac ? `<div class="muted mono">内部 ${esc(fmtAddrSpan(d.pri_address, d.ele_num))}</div>` : ''}`;
+      : (isGroup
+        ? `<div class="mono">${esc(fmtHexAddr(d.pri_address))}</div><div class="muted">Mesh 组播</div>`
+        : `<div class="mono">${esc(d.mac || fmtAddrSpan(d.pri_address, d.ele_num))}</div>${d.mac ? `<div class="muted mono">内部 ${esc(fmtAddrSpan(d.pri_address, d.ele_num))}</div>` : ''}`);
 
     patchCellHtml(tr.cells[0], `<div>${esc(d.name)}</div>${macLine}<div class="btn-group" style="margin-top:3px">${badges.join('')}</div>`);
     patchCellHtml(tr.cells[1], addrCol);
-    patchCellHtml(tr.cells[2], `${esc(d.category)} (${d.ele_num}路)`);
+    patchCellHtml(tr.cells[2], isGroup ? `${esc(d.category)} (组控)` : `${esc(d.category)} (${d.ele_num}路)`);
     patchCellHtml(tr.cells[3], fmtValues(d));
 
     const ctrlCell = tr.cells[4];
@@ -1010,7 +1102,8 @@ function patchMeshDevices(devices){
         ctrlCell._ctrlBox = box;
       }
       const primHtml = renderPrimaryControls(d);
-      if(box._prim._h !== primHtml){
+      const primFocused = box._prim.contains(document.activeElement) && document.activeElement.tagName === 'INPUT';
+      if(!primFocused && box._prim._h !== primHtml){
         box._prim.innerHTML = primHtml;
         box._prim._h = primHtml;
       }
@@ -1019,9 +1112,9 @@ function patchMeshDevices(devices){
 
     patchCellHtml(tr.cells[5], `<div class="btn-group">
       ${!d.saved ? `<button type="button" class="sm primary" data-act="save-disc" data-did="${did}">保存</button>` : ''}
-      ${!pending ? `<button type="button" class="sm" data-act="query-dev" data-did="${did}">查状态</button>` : ''}
+      ${!pending && !isGroup ? `<button type="button" class="sm" data-act="query-dev" data-did="${did}">查状态</button>` : ''}
       <button type="button" class="sm" data-act="edit-dev" data-did="${did}">编辑</button>
-      ${d.has_dev_key && !pending ? `<button type="button" class="sm" data-act="cfg-dev" data-did="${did}">下发AppKey</button>` : ''}
+      ${d.has_dev_key && !pending && !isGroup ? `<button type="button" class="sm" data-act="cfg-dev" data-did="${did}">下发AppKey</button>` : ''}
       <button type="button" class="sm danger" data-act="del-dev" data-did="${did}">删</button>
     </div>`);
   });
@@ -1154,13 +1247,22 @@ async function refresh(){
     ).join(''));
 
     // Proxies table
-    setHtmlIfChanged('proxyList', (s.pool.proxies || []).map(p => `
+    const conflictTip = 'ESPHome 蓝牙代理仅允许单个原始广播订阅者；另一个客户端（如 HA 内置 ESPHome 集成）可能正在占用订阅槽位。';
+    setHtmlIfChanged('proxyList', (s.pool.proxies || []).map((p, idx) => {
+      const tipId = `proxyConflictTip_${idx}`;
+      const conflictBadge = p.subscription_conflict
+        ? ` <span class="pill warn" title="${esc(conflictTip)}">订阅冲突</span>`
+          + `<button type="button" class="sm tip-btn" interestfor="${tipId}" popovertarget="${tipId}" popovertargetaction="show" aria-expanded="false" aria-label="查看 ${esc(p.name)} 订阅冲突说明">?</button>`
+          + `<div id="${tipId}" popover="hint" role="tooltip" class="tip-pop">${esc(conflictTip)}</div>`
+        : '';
+      return `
       <tr>
         <td>${esc(p.name)}${p.supports_adv_tx ? ' <span class="pill ok">0x2A TX</span>' : ''}</td>
         <td class="mono">${esc(p.host)}:${p.port}</td>
-        <td><span class="pill ${p.connected ? 'ok' : 'warn'}">${p.connected ? `在线 · 广播 ${p.adv_count} · 槽 ${p.connections_free}/${p.connections_limit}` : esc(p.last_error || '连接中')}</span></td>
+        <td><div class="btn-group"><span class="pill ${p.connected ? 'ok' : 'warn'}">${p.connected ? `在线 · 广播 ${p.adv_count} · 槽 ${p.connections_free}/${p.connections_limit}` : esc(p.last_error || '连接中')}</span>${conflictBadge}</div></td>
         <td><button type="button" class="sm danger" data-act="del-proxy" data-host="${esc(p.host)}" data-port="${p.port}">删</button></td>
-      </tr>`).join('') || '<tr><td colspan="4" class="muted">尚未添加 ESPHome 代理</td></tr>');
+      </tr>`;
+    }).join('') || '<tr><td colspan="4" class="muted">尚未添加 ESPHome 代理</td></tr>');
 
     // Mesh key summary
     const m = s.mesh;
@@ -1287,13 +1389,39 @@ for(const dlg of document.querySelectorAll('dialog')){
   dlg.addEventListener('close', () => { dlg.returnValue = ''; });
 }
 
-// Validation helpers for unicast address (validate on blur/submit, clear on input)
+// Toggletip popover="hint" fallback & aria-expanded synchronization
+{
+  const probe = document.createElement('div');
+  if('popover' in probe){
+    probe.popover = 'hint';
+    if(probe.popover !== 'hint'){
+      document.addEventListener('beforetoggle', e => {
+        const tgt = e.target;
+        if(e.newState === 'open' && tgt && tgt.getAttribute && tgt.getAttribute('popover') === 'hint' && tgt.id){
+          if(document.querySelector(`[popovertarget="${CSS.escape(tgt.id)}"]`)){
+            tgt.popover = 'auto';
+          }
+        }
+      }, true);
+    }
+    document.addEventListener('toggle', e => {
+      const tgt = e.target;
+      if(!tgt || !tgt.id || !tgt.hasAttribute || !tgt.hasAttribute('popover')) return;
+      const expanded = e.newState === 'open' ? 'true' : 'false';
+      for(const btn of document.querySelectorAll(`[popovertarget="${CSS.escape(tgt.id)}"]`)){
+        btn.setAttribute('aria-expanded', expanded);
+      }
+    }, true);
+  }
+}
+
+// Validation helpers for unicast / Mesh group address (validate on blur/submit, clear on input)
 const dAddrEl = $('dAddr');
 function validateAddrField(el){
   const v = el.value.trim();
   if(!v){ el.setCustomValidity(''); el.removeAttribute('aria-invalid'); return false; }
-  if(parseAddrClient(v) === null){
-    el.setCustomValidity('请输入 0x0001～0x7FFF 之间的十六进制（如 0x0010）或十进制（如 16）');
+  if(parseAddrClient(v, true) === null){
+    el.setCustomValidity('请输入单播地址 0x0001～0x7FFF 或组控地址 0xC000～0xFEFF（如 0x0010、0xC001）');
     el.setAttribute('aria-invalid', 'true');
     return false;
   }
@@ -1605,12 +1733,12 @@ $('meshDevForm').addEventListener('submit', async e => {
   const addrRaw = dAddrEl.value.trim();
   if(!name){ setMsg('devMsg', '请填写设备名称', true); $('dName').focus(); return; }
   if(!mac && !addrRaw){
-    setMsg('devMsg', '请填写设备 MAC 地址（或展开高级选项填写单播地址），也可直接用「按键识别添加」', true);
+    setMsg('devMsg', '请填写设备 MAC 地址（或展开高级选项填写单播 / 组控地址），也可直接用「按键识别添加」', true);
     $('dMac').focus();
     return;
   }
   if(addrRaw && !validateAddrField(dAddrEl)){
-    setMsg('devMsg', dAddrEl.validationMessage || '单播地址格式错误（需为 0x0001～0x7FFF）', true);
+    setMsg('devMsg', dAddrEl.validationMessage || '地址格式错误（单播 0x0001～0x7FFF 或组控 0xC000～0xFEFF）', true);
     $('advAddrDetails').open = true;
     dAddrEl.focus();
     return;
@@ -1884,6 +2012,7 @@ document.addEventListener('click', async e => {
       $('dEditDid').value = d.did;
       $('dName').value = d.name || '';
       $('dAddr').value = d.pri_address ? fmtHexAddr(d.pri_address) : '';
+      if(isGroupAddr(d.pri_address)) $('advAddrDetails').open = true;
       $('dCat').value = d.category || 'switch';
       $('dEle').value = String(d.ele_num || 1);
       $('dMac').value = d.mac || '';
@@ -2333,6 +2462,7 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                         app.reload_mesh_config(force_mqtt=True)
                         safe_rec = {k: v for k, v in rec.items() if k != "dev_key"}
                         safe_rec["has_dev_key"] = bool(rec.get("dev_key"))
+                        safe_rec["is_group"] = is_group_address(int(rec.get("pri_address") or 0))
                         return safe_rec
 
                     self._send_json(200, {"ok": True, "device": _call_in_loop(loop, _upsert_dev)})
@@ -2343,6 +2473,58 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     piid = int(body.get("piid", 1))
                     val = body.get("value")
                     res = _run_coro_sync(loop, app.send_mesh_property_detailed(did, siid, piid, val))
+                    self._send_json(200, {"ok": True, **res})
+                    return
+                if path == "/api/mesh/group":
+                    raw_gaddr = body.get("group_address")
+                    if raw_gaddr is None:
+                        raw_gaddr = body.get("group_addr")
+                    if raw_gaddr is None:
+                        raw_gaddr = body.get("address")
+                    if raw_gaddr is None or (isinstance(raw_gaddr, str) and not raw_gaddr.strip()):
+                        raise ValueError("group_address is required (0xC000..0xFEFF)")
+                    group_addr = parse_address(raw_gaddr)
+                    siid = int(body.get("siid", 2))
+                    piid = int(body.get("piid", 1))
+                    val = body.get("value", True)
+                    raw_props = body.get("props")
+                    props: list[tuple[int, int, object]] | None = None
+                    if isinstance(raw_props, list):
+                        props = [
+                            (int(item[0]), int(item[1]), item[2])
+                            for item in raw_props
+                            if isinstance(item, (list, tuple)) and len(item) >= 3
+                        ]
+                    onoff_raw = body.get("onoff") if "onoff" in body else body.get("on")
+                    onoff: bool | None = None
+                    if onoff_raw is not None:
+                        if isinstance(onoff_raw, bool):
+                            onoff = onoff_raw
+                        elif isinstance(onoff_raw, str):
+                            s_on = onoff_raw.strip().lower()
+                            if s_on in ("true", "1", "on", "yes"):
+                                onoff = True
+                            elif s_on in ("false", "0", "off", "no"):
+                                onoff = False
+                            else:
+                                raise ValueError(f"invalid boolean value for on/onoff: {onoff_raw!r}")
+                        else:
+                            onoff = bool(onoff_raw)
+                    bri_pct = int(body["brightness_pct"]) if body.get("brightness_pct") is not None else None
+                    ct_k = int(body["color_temp_k"]) if body.get("color_temp_k") is not None else None
+                    res = _run_coro_sync(
+                        loop,
+                        app.async_send_group_command(
+                            group_addr,
+                            siid=siid,
+                            piid=piid,
+                            value=val,
+                            props=props,
+                            onoff=onoff,
+                            brightness_pct=bri_pct,
+                            color_temp_k=ct_k,
+                        ),
+                    )
                     self._send_json(200, {"ok": True, **res})
                     return
                 if path == "/api/mesh/learn/start":

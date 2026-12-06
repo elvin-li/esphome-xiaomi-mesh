@@ -7,12 +7,20 @@ import unittest
 from pathlib import Path
 
 from xiaomi_mesh.mesh_crypto import (
+    OP_CTL_SET_UNACK,
+    OP_CTL_TEMP_SET_UNACK,
     OP_GEN_ONOFF_SET,
+    OP_GEN_ONOFF_SET_UNACK,
     OP_GEN_ONOFF_STATUS,
+    OP_LIGHTNESS_SET_UNACK,
     OP_LIGHTNESS_STATUS,
     OP_MIOT_EVENT,
     OP_MIOT_SET,
+    OP_MIOT_SET_UNACK,
     OP_MIOT_STATUS,
+    PROXY_CFG_SET_FILTER_TYPE,
+    PROXY_FILTER_BLACKLIST,
+    PROXY_MSG_CONFIG,
     PROXY_MSG_NETWORK,
     MeshDevice,
     MeshEngine,
@@ -22,6 +30,7 @@ from xiaomi_mesh.mesh_crypto import (
     decrypt_access_payload,
     decrypt_network_pdu,
     derive_beacon_key,
+    is_group_address,
     k1,
     k2,
     k3,
@@ -30,6 +39,7 @@ from xiaomi_mesh.mesh_crypto import (
     s1,
     sar_encode,
 )
+from xiaomi_mesh.miot_spec import build_device_spec
 
 
 class TestSigMeshVectors(unittest.TestCase):
@@ -327,6 +337,188 @@ class TestMeshEngineRoundtrip(unittest.TestCase):
         self.assertEqual(es1.last_values[(2, 3)], 237.0)
         self.assertAlmostEqual(float(es1.last_values[(2, 4)]), 1.85, places=2)  # type: ignore[arg-type]
         self.assertEqual(es1.last_event, "2:1(01)")
+
+    def test_v080_proxy_filter_segment_ack_group_multicast_and_curtain_encoding(self) -> None:
+        # 1. Proxy Set Filter Type PDU: 20 bytes, SAR Type 0x02, Proxy Nonce 0x03, CTL=1, TTL=0, DST=0x0000
+        flt_pdu = self.gw.build_proxy_set_filter_type_pdu(PROXY_FILTER_BLACKLIST)
+        self.assertEqual(len(flt_pdu), 20)
+        self.assertEqual(flt_pdu[0], PROXY_MSG_CONFIG)
+        self.assertIsNone(
+            decrypt_network_pdu(
+                flt_pdu[1:],
+                nid=self.gw.nid,
+                enc_key=self.gw.enc_key,
+                priv_key=self.gw.priv_key,
+                iv_index=0x12345678,
+                is_proxy_config=False,
+            )
+        )
+        dec_flt = decrypt_network_pdu(
+            flt_pdu[1:],
+            nid=self.gw.nid,
+            enc_key=self.gw.enc_key,
+            priv_key=self.gw.priv_key,
+            iv_index=0x12345678,
+            is_proxy_config=True,
+        )
+        assert dec_flt is not None
+        self.assertTrue(dec_flt.ctl)
+        self.assertEqual(dec_flt.ttl, 0)
+        self.assertEqual(dec_flt.dst, 0x0000)
+        self.assertEqual(dec_flt.transport_pdu, bytes([PROXY_CFG_SET_FILTER_TYPE, PROXY_FILTER_BLACKLIST]))
+
+        # 2. Segment Ack PDU + auto-queue on reassembled unicast segmented PDU (not on group dst)
+        ack_raw = self.gw.build_segment_ack_pdu(0x0022, 0x123, 0x07)
+        dec_ack = decrypt_network_pdu(
+            ack_raw,
+            nid=self.gw.nid,
+            enc_key=self.gw.enc_key,
+            priv_key=self.gw.priv_key,
+            iv_index=0x12345678,
+        )
+        assert dec_ack is not None
+        self.assertTrue(dec_ack.ctl)
+        self.assertEqual(dec_ack.dst, 0x0022)
+        self.assertEqual(dec_ack.transport_pdu, b"\x00" + struct.pack(">HI", 0x123 << 2, 0x07))
+
+        node = MeshEngine()
+        node.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0022)
+        long_access = OP_MIOT_STATUS + bytes([2, 9]) + bytes(range(16))
+        self.gw.pop_pending_segment_acks()
+        seg_pdus = node.build_network_pdus_for_access(0x0001, long_access)
+        self.assertGreaterEqual(len(seg_pdus), 2)
+        for sp in seg_pdus:
+            self.gw.ingest_adv_mesh_pdu(sp)
+        queued = self.gw.pop_pending_segment_acks()
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(self.gw.pop_pending_segment_acks(), [])
+        dec_q = decrypt_network_pdu(
+            queued[0],
+            nid=self.gw.nid,
+            enc_key=self.gw.enc_key,
+            priv_key=self.gw.priv_key,
+            iv_index=0x12345678,
+        )
+        assert dec_q is not None
+        self.assertEqual(dec_q.dst, 0x0022)
+        self.assertEqual(struct.unpack_from(">I", dec_q.transport_pdu, 3)[0], (1 << len(seg_pdus)) - 1)
+
+        # Segmented multicast to group address MUST NOT queue a Segment Ack
+        grp_segs = node.build_network_pdus_for_access(0xC001, long_access)
+        for sp in grp_segs:
+            self.gw.ingest_adv_mesh_pdu(sp)
+        self.assertEqual(self.gw.pop_pending_segment_acks(), [])
+
+        # 3. is_group_address boundaries & build_group_command_pdus (forced AppKey + unack opcodes)
+        for addr, expected in (
+            (0x0000, False),
+            (0x0001, False),
+            (0x7FFF, False),
+            (0xBFFF, False),
+            (0xC000, True),
+            (0xC001, True),
+            (0xFEFF, True),
+            (0xFF00, False),
+            (0xFFFF, False),
+        ):
+            self.assertEqual(is_group_address(addr), expected)
+
+        self.assertEqual(self.gw.build_group_command_pdus(0x0010, onoff=True), [])
+
+        def _decrypt_app_access(pdu: bytes) -> tuple[int, int, bytes]:
+            d = decrypt_network_pdu(
+                pdu,
+                nid=self.gw.nid,
+                enc_key=self.gw.enc_key,
+                priv_key=self.gw.priv_key,
+                iv_index=0x12345678,
+            )
+            assert d is not None
+            akf = (d.transport_pdu[0] >> 6) & 1
+            aid = d.transport_pdu[0] & 0x3F
+            self.assertEqual(akf, 1)
+            self.assertEqual(aid, self.gw.aid)
+            acc = decrypt_access_payload(
+                app_key=self.gw.app_key,
+                iv_index=0x12345678,
+                seq=d.seq,
+                src=d.src,
+                dst=d.dst,
+                enc_access=d.transport_pdu[1:],
+            )
+            assert acc is not None
+            return d.dst, akf, acc
+
+        p_on = self.gw.build_group_command_pdus(0xC001, onoff=True)
+        dst, _akf, acc = _decrypt_app_access(p_on[0])
+        self.assertEqual(dst, 0xC001)
+        self.assertTrue(acc.startswith(OP_GEN_ONOFF_SET_UNACK + b"\x01"))
+
+        p_bri = self.gw.build_group_command_pdus(0xC001, brightness_pct=50)
+        self.assertTrue(_decrypt_app_access(p_bri[0])[2].startswith(OP_LIGHTNESS_SET_UNACK))
+
+        p_ct = self.gw.build_group_command_pdus(0xC001, color_temp_k=4000)
+        self.assertTrue(_decrypt_app_access(p_ct[0])[2].startswith(OP_CTL_TEMP_SET_UNACK))
+
+        p_ctl = self.gw.build_group_command_pdus(0xC001, brightness_pct=80, color_temp_k=4500)
+        self.assertTrue(_decrypt_app_access(p_ctl[0])[2].startswith(OP_CTL_SET_UNACK))
+
+        p_miot = self.gw.build_group_command_pdus(0xC001, siid=2, piid=2, value=50)
+        self.assertTrue(_decrypt_app_access(p_miot[0])[2].startswith(OP_MIOT_SET_UNACK + bytes([2, 2, 50])))
+
+        # Group MeshDevice: build_set_property_pdus forces unack, build_get_property_pdus returns []
+        grp_dev = MeshDevice(did="grp_c001", name="Living Group", pri_address=0xC001, category="light")
+        self.assertTrue(grp_dev.is_group)
+        self.gw.register_device(grp_dev)
+        self.assertEqual(self.gw.build_get_property_pdus("grp_c001", 2, 1), [])
+        grp_set = self.gw.build_set_property_pdus("grp_c001", 2, 1, True, ack=True, dual_fallback=True)
+        self.assertEqual(len(grp_set), 2)
+        ops = [_decrypt_app_access(p)[2] for p in grp_set]
+        self.assertTrue(any(a.startswith(OP_GEN_ONOFF_SET_UNACK) for a in ops))
+        self.assertTrue(any(a.startswith(OP_MIOT_SET_UNACK) for a in ops))
+
+        # 4. Curtain motor-control (siid=2, piid=1) close=2 MUST encode as uint8(2), never bool(2)->1
+        curt_spec = build_device_spec(
+            {
+                "s": [
+                    {
+                        "i": 2,
+                        "t": "curtain",
+                        "p": [
+                            {"i": 1, "t": "motor-control", "f": "uint8", "a": "w", "vl": [[0, "Pause"], [1, "Open"], [2, "Close"]]},
+                            {"i": 2, "t": "target-position", "f": "uint8", "a": "rwn", "vr": [0, 100, 1]},
+                            {"i": 3, "t": "current-position", "f": "uint8", "a": "rn", "vr": [0, 100, 1]},
+                        ],
+                    }
+                ]
+            },
+            urn="urn:miot-spec-v2:device:curtain:0000A00C:demo-c1:1",
+            model="demo.curtain.c1",
+        )
+        curt = MeshDevice(
+            did="curt_miot",
+            name="Curtain",
+            pri_address=0x0070,
+            category="curtain",
+            proto="miot",
+            spec=curt_spec,
+        )
+        self.gw.register_device(curt)
+        close_pdus = self.gw.build_set_property_pdus("curt_miot", 2, 1, 2, ack=True, dual_fallback=True)
+        self.assertEqual(len(close_pdus), 1)
+        _dst, _akf, close_acc = _decrypt_app_access(close_pdus[0])
+        self.assertTrue(close_acc.startswith(OP_MIOT_SET + bytes([2, 1, 2])))
+
+        # Even without spec, learned_proto='miot' curtain encodes close=2 as uint8(2), never bool
+        curt_nospec = MeshDevice(did="curt_ns", name="Raw Curtain", pri_address=0x0071, category="curtain", proto="auto")
+        self.gw.register_device(curt_nospec)
+        cnode = MeshEngine()
+        cnode.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0071)
+        st_pdu = cnode.build_network_pdus_for_access(0x0001, OP_MIOT_STATUS + bytes([2, 1, 1]))[0]
+        self.gw.resolve_decoded_event(self.gw.ingest_adv_mesh_pdu(st_pdu)[0], now=700.0)
+        self.assertEqual(curt_nospec.learned_rules[(2, 1)].fmt, "uint8")
+        close_ns = self.gw.build_set_property_pdus("curt_ns", 2, 1, 2)
+        self.assertTrue(_decrypt_app_access(close_ns[0])[2].startswith(OP_MIOT_SET + bytes([2, 1, 2])))
 
 
 if __name__ == "__main__":

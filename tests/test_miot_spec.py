@@ -26,10 +26,13 @@ from xiaomi_mesh.mesh_crypto import (
 )
 from xiaomi_mesh.miot_spec import (
     _CLASS_UNITS,
+    MiotCurtainSpec,
     MiotSpecRegistry,
     build_device_spec,
     clean_float,
     compact_raw_spec,
+    default_query_props,
+    infer_category,
 )
 from xiaomi_mesh.web_ui import create_web_server, start_web_thread
 
@@ -379,6 +382,101 @@ class TestMiotSpecCatalogAndEngine(unittest.TestCase):
         self.assertEqual(clean_float(24.700001), 24.7)
         self.assertEqual(clean_float(1.23456, precision=0, device_class="energy"), 1.23)
 
+    def test_v080_curtain_spec_outlet_and_query_props(self) -> None:
+        reg = MiotSpecRegistry()
+        reg.preload_catalog()
+        # 1. Verify bundled catalog curtain & window-opener specs normalize cleanly & exclude primary props
+        curtain_models = [
+            m for m in reg._models_to_urn if ".curtain." in m or "wopener" in m or ".motor." in m
+        ]
+        self.assertGreater(len(curtain_models), 0)
+        checked = 0
+        for m in curtain_models:
+            sp = reg.get_cached_spec(model=m)
+            if sp is None:
+                continue
+            cs = sp.curtain_spec()
+            if cs is None:
+                continue
+            checked += 1
+            self.assertIsInstance(cs, MiotCurtainSpec)
+            self.assertEqual(sp.infer_category(), "curtain")
+            ext_keys = {(p.siid, p.piid) for p in sp.extended_properties}
+            for piid in (cs.motor_control_piid, cs.target_position_piid, cs.current_position_piid, cs.status_piid):
+                if piid is not None:
+                    self.assertNotIn((cs.siid, piid), ext_keys)
+        self.assertGreaterEqual(checked, 4)
+
+        c2 = reg.get_cached_spec(model="linp.curtain.c2")
+        assert c2 is not None and c2.curtain_spec() is not None
+        self.assertEqual(c2.curtain_spec().device_class, "curtain")  # type: ignore[union-attr]
+        wd1 = reg.get_cached_spec(model="linp.wopener.wd1lb")
+        assert wd1 is not None and wd1.curtain_spec() is not None
+        self.assertEqual(wd1.curtain_spec().device_class, "window")  # type: ignore[union-attr]
+        self.assertEqual(wd1.curtain_spec().target_position_piid, 3)  # type: ignore[union-attr]
+        self.assertEqual(wd1.curtain_spec().current_position_piid, 2)  # type: ignore[union-attr]
+
+        # 2. Custom curtain & window-opener value_list resolution (skipping combo toggle labels)
+        win_spec = build_device_spec(
+            {
+                "s": [
+                    {
+                        "i": 2,
+                        "t": "window-opener",
+                        "p": [
+                            {
+                                "i": 1,
+                                "t": "motor-control",
+                                "f": "uint8",
+                                "a": "w",
+                                "vl": [[0, "开窗/关窗/停"], [1, "Pause"], [2, "Open"], [3, "Close"]],
+                            },
+                            {"i": 2, "t": "target-position", "f": "uint8", "a": "rwn", "vr": [0, 100, 1]},
+                            {"i": 3, "t": "current-position", "f": "uint8", "a": "rn", "vr": [0, 100, 1]},
+                            {
+                                "i": 4,
+                                "t": "status",
+                                "f": "uint8",
+                                "a": "rn",
+                                "vl": [[0, "Idle"], [1, "Opening"], [2, "Closing"]],
+                            },
+                            {"i": 5, "t": "motor-reverse", "f": "bool", "a": "rwn"},
+                        ],
+                    }
+                ]
+            },
+            urn="urn:miot-spec-v2:device:window-opener:0000A0A1:demo-w1:1",
+            model="demo.wopener.w1",
+        )
+        cs = win_spec.curtain_spec()
+        assert cs is not None
+        self.assertEqual(cs.device_class, "window")
+        self.assertEqual((cs.open_val, cs.close_val, cs.stop_val), (2, 3, 1))
+        self.assertEqual((cs.opening_val, cs.closing_val, cs.stopped_val), (1, 2, 0))
+        self.assertEqual(win_spec.infer_category(), "curtain")
+        self.assertEqual(infer_category(model="demo.wopener.w1", urn=win_spec.urn, spec=win_spec), "curtain")
+        self.assertEqual(default_query_props("curtain", spec=win_spec)[:3], [(2, 3), (2, 2), (2, 4)])
+        self.assertEqual(default_query_props("curtain"), [(2, 3), (2, 2)])
+        ext_pairs = {(p.siid, p.piid) for p in win_spec.extended_properties}
+        self.assertEqual(ext_pairs, {(2, 5)})
+        self.assertEqual(win_spec.to_ui_summary({})["curtain"]["device_class"], "window")
+
+        # 3. Outlet detection via URN or lowest primary service
+        outlet_spec = build_device_spec(
+            {"s": [{"i": 2, "t": "outlet", "p": [{"i": 1, "t": "on", "f": "bool", "a": "rwn"}]}]},
+            urn="urn:miot-spec-v2:device:outlet:0000A002:demo-p1:1",
+            model="demo.plug.p1",
+        )
+        self.assertTrue(outlet_spec.is_outlet)
+        self.assertEqual(outlet_spec.infer_category(), "plug")
+        switch_spec = build_device_spec(
+            {"s": [{"i": 2, "t": "switch", "p": [{"i": 1, "t": "on", "f": "bool", "a": "rwn"}]}]},
+            urn="urn:miot-spec-v2:device:switch:0000A003:demo-s1:1",
+            model="demo.switch.s1",
+        )
+        self.assertFalse(switch_spec.is_outlet)
+        self.assertEqual(switch_spec.infer_category(), "switch")
+
 
 class TestMiotSpecHacsEndToEnd(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
@@ -448,7 +546,7 @@ class TestMiotSpecHacsEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await cc.async_setup_entry(hass, entry))
         self.assertEqual(
             hass.forwarded,
-            ["light", "switch", "sensor", "binary_sensor", "select", "number", "event"],
+            ["light", "switch", "cover", "sensor", "binary_sensor", "select", "number", "event"],
         )
         coord = entry.runtime_data
         # Bundled MIoT catalog must be preloaded via HA executor thread, never blocking __init__

@@ -1,12 +1,16 @@
 """Native Home Assistant integration for Xiaomi BLE Mesh 1.0/2.0 & MiBeacon via ESPHome proxies."""
 from __future__ import annotations
 
+from typing import Any
+
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
-from homeassistant.core import Event, HomeAssistant
+from homeassistant.core import Event, HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.storage import Store
+import voluptuous as vol
 
-from .const import DOMAIN, PLATFORMS
+from .const import DOMAIN, PLATFORMS, SERVICE_SEND_GROUP_COMMAND
 from .core import (
     RUNTIME_STORE_VERSION,
     XiaomiMeshConfigEntry,
@@ -15,6 +19,144 @@ from .core import (
     strip_device_identifiers_from_config,
     update_config_entry_data,
 )
+
+
+def _vol_invalid(msg: str) -> Exception:
+    exc_cls = getattr(vol, "Invalid", ValueError)
+    return exc_cls(msg)
+
+
+def _parse_group_address(raw: object) -> int:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        val = raw
+    elif isinstance(raw, str):
+        s = raw.strip().lower()
+        if not s:
+            raise _vol_invalid("group_address is required")
+        try:
+            if s.startswith("0x") or any(ch in s for ch in "abcdef"):
+                val = int(s, 16)
+            else:
+                val = int(s, 10)
+        except ValueError as exc:
+            raise _vol_invalid(f"Invalid group_address: {raw!r}") from exc
+    else:
+        raise _vol_invalid(f"Invalid group_address: {raw!r}")
+    if not (0xC000 <= val <= 0xFEFF):
+        raise _vol_invalid(f"group_address 0x{val:04X} out of valid Mesh group range 0xC000..0xFEFF")
+    return val
+
+
+def _parse_int_range(raw: object, *, name: str, lo: int, hi: int) -> int:
+    if isinstance(raw, bool):
+        raise _vol_invalid(f"{name} must be an integer between {lo} and {hi}")
+    try:
+        val = int(raw)  # type: ignore[arg-type]
+    except (ValueError, TypeError) as exc:
+        raise _vol_invalid(f"{name} must be an integer between {lo} and {hi}") from exc
+    if not (lo <= val <= hi):
+        raise _vol_invalid(f"{name} must be between {lo} and {hi}")
+    return val
+
+
+def _parse_siid(raw: object) -> int:
+    return _parse_int_range(raw, name="siid", lo=1, hi=255)
+
+
+def _parse_piid(raw: object) -> int:
+    return _parse_int_range(raw, name="piid", lo=1, hi=255)
+
+
+def _parse_brightness_pct(raw: object) -> int:
+    return _parse_int_range(raw, name="brightness_pct", lo=1, hi=100)
+
+
+def _parse_color_temp_k(raw: object) -> int:
+    return _parse_int_range(raw, name="color_temp_k", lo=2000, hi=7000)
+
+
+def _parse_optional_bool(raw: object) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return raw != 0
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s in ("true", "1", "on", "yes"):
+            return True
+        if s in ("false", "0", "off", "no"):
+            return False
+    raise _vol_invalid(f"Invalid boolean value: {raw!r}")
+
+
+_SEND_GROUP_COMMAND_SCHEMA = vol.Schema(
+    {
+        vol.Required("group_address"): _parse_group_address,
+        vol.Optional("siid", default=2): _parse_siid,
+        vol.Optional("piid", default=1): _parse_piid,
+        vol.Optional("value"): object,
+        vol.Optional("on"): _parse_optional_bool,
+        vol.Optional("brightness_pct"): _parse_brightness_pct,
+        vol.Optional("color_temp_k"): _parse_color_temp_k,
+        vol.Optional("entry_id"): str,
+    }
+)
+
+
+def _resolve_coordinator(hass: HomeAssistant, entry_id: str | None) -> XiaomiMeshCoordinator:
+    loaded = hass.config_entries.async_loaded_entries(DOMAIN)
+    if entry_id:
+        for loaded_entry in loaded:
+            if loaded_entry.entry_id == entry_id and getattr(loaded_entry, "runtime_data", None) is not None:
+                return loaded_entry.runtime_data
+        raise HomeAssistantError(f"ESPHome Xiaomi BLE Mesh entry {entry_id!r} is not loaded")
+    for loaded_entry in loaded:
+        if getattr(loaded_entry, "runtime_data", None) is not None:
+            return loaded_entry.runtime_data
+    raise HomeAssistantError("No active ESPHome Xiaomi BLE Mesh integration entry is loaded")
+
+
+def _async_register_services(hass: HomeAssistant) -> None:
+    if hass.services.has_service(DOMAIN, SERVICE_SEND_GROUP_COMMAND):
+        return
+
+    async def _async_handle_send_group_command(call: ServiceCall) -> None:
+        data = call.data
+        group_addr = _parse_group_address(data.get("group_address"))
+        siid = _parse_siid(data.get("siid", 2))
+        piid = _parse_piid(data.get("piid", 1))
+        raw_on = data.get("on")
+        onoff = _parse_optional_bool(raw_on) if raw_on is not None else None
+        raw_bri = data.get("brightness_pct")
+        brightness_pct = _parse_brightness_pct(raw_bri) if raw_bri is not None else None
+        raw_ct = data.get("color_temp_k")
+        color_temp_k = _parse_color_temp_k(raw_ct) if raw_ct is not None else None
+        entry_id_raw = str(data.get("entry_id") or "").strip() or None
+        value: Any = (
+            data["value"]
+            if ("value" in data and data["value"] is not None)
+            else (onoff if onoff is not None else True)
+        )
+
+        coordinator = _resolve_coordinator(hass, entry_id_raw)
+        ok = await coordinator.async_send_group_command(
+            group_addr,
+            siid=siid,
+            piid=piid,
+            value=value,
+            onoff=onoff,
+            brightness_pct=brightness_pct,
+            color_temp_k=color_temp_k,
+        )
+        if not ok:
+            raise HomeAssistantError(f"Failed to send Mesh group command to 0x{group_addr:04X}")
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SEND_GROUP_COMMAND,
+        _async_handle_send_group_command,
+        schema=_SEND_GROUP_COMMAND_SCHEMA,
+    )
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: XiaomiMeshConfigEntry) -> bool:
@@ -32,6 +174,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: XiaomiMeshConfigEntry) -
     except Exception:
         await coordinator.async_stop()
         raise
+    _async_register_services(hass)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
 
@@ -50,6 +193,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: XiaomiMeshConfigEntry) 
         coordinator = entry.runtime_data
         if coordinator is not None:
             await coordinator.async_stop()
+        remaining = [
+            loaded_entry
+            for loaded_entry in hass.config_entries.async_loaded_entries(DOMAIN)
+            if loaded_entry.entry_id != entry.entry_id
+        ]
+        if not remaining and hass.services.has_service(DOMAIN, SERVICE_SEND_GROUP_COMMAND):
+            hass.services.async_remove(DOMAIN, SERVICE_SEND_GROUP_COMMAND)
     return unload_ok
 
 

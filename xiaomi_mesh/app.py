@@ -14,9 +14,9 @@ from pathlib import Path
 from . import __version__
 from .ble_bleak import LocalBleakBackend
 from .esphome_pool import ActiveGattSession, EspHomeProxyPool, ProxyConfig, discover_esphome_mdns
-from .ha_mqtt import HaMqttBridge, _light_ranges
+from .ha_mqtt import HaMqttBridge, _curtain_spec_for_dev, _light_ranges
 from .key_store import KeyStore, normalize_mac, parse_address
-from .mesh_crypto import MeshDevice, MeshEngine
+from .mesh_crypto import MeshDevice, MeshEngine, is_group_address
 from .mesh_provisioner import ProvisioningError, configure_provisioned_node
 from .mi_cloud import MiCloudQrManager
 from .mibeacon import (
@@ -616,8 +616,99 @@ class BridgeApp:
             return
         asyncio.run_coroutine_threadsafe(self.send_mesh_property(did, siid, piid, value), self._loop)
 
+    async def async_send_group_command(
+        self,
+        group_addr: int | str,
+        *,
+        siid: int = 2,
+        piid: int = 1,
+        value: object = True,
+        props: list[tuple[int, int, object]] | None = None,
+        onoff: bool | None = None,
+        brightness_pct: int | None = None,
+        color_temp_k: int | None = None,
+    ) -> dict:
+        """Send an unacknowledged `AppKey` Mesh group multicast command (`0xC000..0xFEFF`)."""
+        addr = parse_address(group_addr)
+        if not is_group_address(addr):
+            raise ValueError(f"group_addr must be in 0xC000..0xFEFF, got 0x{addr:04X}")
+        if not self.mesh.keys_ready:
+            return {
+                "sent": False,
+                "bearer": "none",
+                "detail": "Mesh 密钥尚未就绪，请先配置 NetKey / AppKey",
+                "dst": f"0x{addr:04X}",
+                "group_address": addr,
+                "pdu_count": 0,
+            }
+        pdus = self.mesh.build_group_command_pdus(
+            addr,
+            siid=siid,
+            piid=piid,
+            value=value,
+            props=props,
+            onoff=onoff,
+            brightness_pct=brightness_pct,
+            color_temp_k=color_temp_k,
+        )
+        if not pdus:
+            return {
+                "sent": False,
+                "bearer": "none",
+                "detail": f"无法编码组控指令 (0x{addr:04X})",
+                "dst": f"0x{addr:04X}",
+                "group_address": addr,
+                "pdu_count": 0,
+            }
+
+        sent, bearer, detail = await self.pool.send_mesh_pdus_detailed(pdus)
+        if not sent and self.local_ble is not None:
+            if await self.local_ble.send_mesh_pdus(pdus):
+                sent, bearer, detail = True, "local_ble", "Local Bleak GATT Proxy"
+
+        last_seq = max(1, (self.mesh.seq - 1) & 0xFFFFFF)
+        if sent:
+            self._maybe_persist_mesh_state()
+            updates: list[tuple[int, int, object]] = []
+            if props:
+                updates.extend((int(s), int(p), v) for s, p, v in props)
+            if onoff is not None:
+                updates.append((2, 1, bool(onoff)))
+            if brightness_pct is not None:
+                updates.append((2, 2, int(brightness_pct)))
+            if color_temp_k is not None:
+                updates.append((2, 3, int(color_temp_k)))
+            if not updates:
+                updates.append((int(siid), int(piid), value))
+            for dev in list(self.mesh.devices_by_did.values()):
+                if dev.pri_address != addr:
+                    continue
+                for u_siid, u_piid, u_val in updates:
+                    dev.last_values[(u_siid, u_piid)] = u_val
+                    if dev.saved:
+                        self.mqtt.publish_mesh_state(dev, u_siid, u_piid, u_val)
+            self._log_event(
+                "tx",
+                f"group 0x{addr:04X} [GROUP-UNACK] via {bearer} "
+                f"(src=0x{self.mesh.unicast_address:04X} seq={last_seq}, {len(pdus)} PDU)",
+            )
+        else:
+            self._log_event("tx_err", f"组控下发失败 0x{addr:04X}: {detail}")
+
+        return {
+            "sent": bool(sent),
+            "bearer": bearer,
+            "detail": detail,
+            "proto": "GROUP-UNACK",
+            "src": f"0x{self.mesh.unicast_address:04X}",
+            "dst": f"0x{addr:04X}",
+            "group_address": addr,
+            "seq": last_seq,
+            "pdu_count": len(pdus),
+        }
+
     async def send_mesh_property_detailed(self, did: str, siid: int, piid: int, value: object) -> dict:
-        """Send a Mesh SET command (auto-learning SIG/MIoT + dual-protocol fallback) with full TX diagnostics."""
+        """Send a Mesh SET command (auto-learning SIG/MIoT + dual-protocol fallback or group multicast)."""
         if not self.mesh.keys_ready:
             return {"sent": False, "bearer": "none", "detail": "Mesh 密钥尚未就绪，请先配置 NetKey / AppKey"}
         dev = self.mesh.devices_by_did.get(did)
@@ -629,7 +720,45 @@ class BridgeApp:
                 "bearer": "none",
                 "detail": "该设备尚未绑定底层单播地址，请先按一下实体开关或点「按键绑定」",
             }
-        pdus = self.mesh.build_set_property_pdus(did, siid, piid, value, ack=True, dual_fallback=True)
+        if dev.is_group:
+            onoff_arg: bool | None = None
+            bri_arg: int | None = None
+            ct_arg: int | None = None
+            if dev.proto != "miot":
+                if dev.category in ("light", "dimmer", "cct_light") and siid == 2:
+                    if piid == 1:
+                        onoff_arg = bool(value)
+                    elif piid == 2:
+                        _bri_lo, bri_hi, _ct_lo, _ct_hi = _light_ranges(dev)
+                        with contextlib.suppress(ValueError, TypeError):
+                            bri_arg = max(0, min(100, int(round(float(value) * 100.0 / max(1, bri_hi)))))  # type: ignore[arg-type]
+                    elif piid == 3:
+                        with contextlib.suppress(ValueError, TypeError):
+                            ct_arg = int(round(float(value)))  # type: ignore[arg-type]
+                elif dev.category in ("switch", "plug") and siid == 2 and piid == 1:
+                    onoff_arg = bool(value)
+            has_sig_grp = onoff_arg is not None or bri_arg is not None or ct_arg is not None
+            grp_props = [(siid, piid, value)] if (has_sig_grp and dev.proto == "auto") else None
+            pdus = self.mesh.build_group_command_pdus(
+                dev.pri_address,
+                siid=siid,
+                piid=piid,
+                value=value,
+                props=grp_props,
+                onoff=onoff_arg,
+                brightness_pct=bri_arg,
+                color_temp_k=ct_arg,
+            )
+            proto_label = "GROUP-UNACK"
+        else:
+            pdus = self.mesh.build_set_property_pdus(did, siid, piid, value, ack=True, dual_fallback=True)
+            if dev.proto in ("sig", "miot"):
+                proto_label = dev.proto.upper()
+            elif dev.learned_proto:
+                proto_label = f"auto→{dev.learned_proto.upper()}"
+            else:
+                proto_label = "SIG+MIoT 双协议"
+
         if not pdus:
             return {"sent": False, "bearer": "none", "detail": f"无法编码控制指令 ({siid}:{piid}={value})"}
 
@@ -637,13 +766,6 @@ class BridgeApp:
         if not sent and self.local_ble is not None:
             if await self.local_ble.send_mesh_pdus(pdus):
                 sent, bearer, detail = True, "local_ble", "Local Bleak GATT Proxy"
-
-        if dev.proto in ("sig", "miot"):
-            proto_label = dev.proto.upper()
-        elif dev.learned_proto:
-            proto_label = f"auto→{dev.learned_proto.upper()}"
-        else:
-            proto_label = "SIG+MIoT 双协议"
 
         last_seq = max(1, (self.mesh.seq - 1) & 0xFFFFFF)
         if sent:
@@ -674,9 +796,9 @@ class BridgeApp:
         return bool(res["sent"])
 
     async def query_device_state(self, did: str) -> bool:
-        """Send SIG Mesh / MIoT `GET` requests for a registered device's primary and queryable properties."""
+        """Send SIG Mesh / MIoT `GET` requests for a registered unicast device's queryable properties."""
         dev = self.mesh.devices_by_did.get(did)
-        if dev is None or not self.mesh.keys_ready:
+        if dev is None or not self.mesh.keys_ready or dev.pri_address <= 0 or dev.is_group:
             return False
         props_to_get = _query_props_for_device(dev)
 
@@ -727,12 +849,14 @@ class BridgeApp:
             addr = self.store.next_free_unicast_address(extra_used=set(self.mesh.addr_to_dev.keys()))
         else:
             addr = parse_address(pri_address)
-        conflict = self.store.find_address_conflict(addr, 1)
+        if not (1 <= addr <= 0x7FFF):
+            raise ProvisioningError(f"PB-GATT 配网仅支持单播地址 0x0001..0x7FFF，收到 0x{addr:04X}")
+        conflict = self.store.find_address_conflict(addr, 1, allow_group=False)
         if conflict:
             raise ProvisioningError(conflict)
 
         def _resolve_addr(requested: int, num_elements: int) -> int:
-            err = self.store.find_address_conflict(requested, num_elements)
+            err = self.store.find_address_conflict(requested, num_elements, allow_group=False)
             if not err:
                 return requested
             if not auto_addr:
@@ -742,7 +866,7 @@ class BridgeApp:
                 ele_num=num_elements,
                 extra_used=set(self.mesh.addr_to_dev.keys()),
             )
-            err2 = self.store.find_address_conflict(chosen, num_elements)
+            err2 = self.store.find_address_conflict(chosen, num_elements, allow_group=False)
             if err2:
                 raise ProvisioningError(err2)
             return chosen
@@ -873,6 +997,22 @@ class BridgeApp:
                     "message": "所有 ESPHome 蓝牙代理当前均未连上，请检查 IP、6053 端口与 Noise 加密密钥是否正确。",
                 }
             )
+        conflict_proxies = [
+            str(p.get("name") or p.get("host") or "")
+            for p in proxies
+            if isinstance(p, dict) and p.get("subscription_conflict")
+        ]
+        if conflict_proxies:
+            items.append(
+                {
+                    "level": "warn",
+                    "code": "subscription_conflict",
+                    "message": (
+                        f"蓝牙广播订阅冲突（{', '.join(conflict_proxies[:3])}）：ESPHome 蓝牙代理同一时间仅允许一个客户端订阅原始广播。"
+                        "若该 ESP32 已接入 Home Assistant 内置 ESPHome 集成，请勿同时添加到本工具的直连代理池（HACS 集成会自动复用 HA 蓝牙栈）。"
+                    ),
+                }
+            )
         if not self.mesh.keys_ready:
             items.append(
                 {
@@ -986,6 +1126,7 @@ class BridgeApp:
                 c.connections_free if c else 0,
                 c.last_error if c else "",
                 c.adv_count if c else 0,
+                bool(getattr(c, "subscription_conflict", False)) if c else False,
             )
             for key, c in ((k, pool._clients.get(k)) for k in pool._configs)
         )
@@ -1044,6 +1185,30 @@ class BridgeApp:
 
     def status_snapshot(self) -> dict:
         pool_snap = self.pool.snapshot()
+        status_by_key: dict[str, dict] = {}
+        proxy_status_fn = getattr(self.pool, "proxy_status", None)
+        if callable(proxy_status_fn):
+            raw_ps = proxy_status_fn()
+            if isinstance(raw_ps, list):
+                for item in raw_ps:
+                    if isinstance(item, dict) and item.get("key"):
+                        status_by_key[str(item["key"])] = item
+            elif isinstance(raw_ps, dict):
+                for k, item in raw_ps.items():
+                    if isinstance(item, dict):
+                        status_by_key[str(k)] = item
+        for p in pool_snap.get("proxies") or []:
+            if not isinstance(p, dict):
+                continue
+            pkey = str(p.get("key") or "")
+            ps_item = status_by_key.get(pkey)
+            client = self.pool._clients.get(pkey)
+            if "subscription_conflict" not in p:
+                if ps_item is not None and "subscription_conflict" in ps_item:
+                    p["subscription_conflict"] = bool(ps_item["subscription_conflict"])
+                else:
+                    p["subscription_conflict"] = bool(getattr(client, "subscription_conflict", False))
+
         redacted = self.store.redacted_config()
         saved_mb = self.store.mibeacon_keys_by_mac()
         mb_list = []
@@ -1067,10 +1232,18 @@ class BridgeApp:
             key=lambda x: (not x.saved, x.pri_address == 0, x.pri_address),
         ):
             d_dict = dev.to_dict()
+            d_dict.setdefault("is_group", dev.is_group)
             if dev.spec is not None and dev.category in ("light", "dimmer", "cct_light") and isinstance(d_dict.get("spec"), dict):
                 bri_lo, bri_hi, ct_lo, ct_hi = _light_ranges(dev)
                 d_dict["spec"].setdefault("brightness_range", [bri_lo, bri_hi])
                 d_dict["spec"].setdefault("color_temp_range", [ct_lo, ct_hi])
+            if dev.category == "curtain":
+                curtain_summary = _curtain_spec_for_dev(dev)
+                if isinstance(d_dict.get("spec"), dict):
+                    d_dict["spec"].setdefault("curtain", curtain_summary)
+                else:
+                    d_dict["spec"] = {"curtain": curtain_summary}
+                d_dict.setdefault("curtain", curtain_summary)
             mesh_devs_out.append(d_dict)
 
         next_addr = self.store.next_free_unicast_address(extra_used=set(self.mesh.addr_to_dev.keys()))

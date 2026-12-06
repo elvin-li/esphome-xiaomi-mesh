@@ -198,6 +198,63 @@ class TestMiBeaconAndRawAdv(unittest.TestCase):
         self.assertEqual(decode_mibeacon_eid(0x4A0E, b"\x00")[0][:2], ("action", "long"))
         self.assertEqual(decode_mibeacon_eid(0x4A0C, b"\x02")[0][:2], ("action", "single_2"))
 
+    def test_v080_mibeacon_eids_and_unknown_guards(self) -> None:
+        # 1. 0x484E Linptech ES3 occupancy + distance bitmask (0.75m per zone)
+        r_empty = {k: v for k, v, _, _ in decode_mibeacon_eid(0x484E, b"\x00")}
+        self.assertEqual(r_empty, {"occupancy": "OFF", "occupancy_zones_mask": 0})
+        r_z1 = {k: v for k, v, _, _ in decode_mibeacon_eid(0x484E, b"\x01")}
+        self.assertEqual(r_z1, {"occupancy": "ON", "occupancy_zones_mask": 1, "occupancy_distance_m": 0.75})
+        r_z3 = {k: v for k, v, _, _ in decode_mibeacon_eid(0x484E, b"\x04")}
+        self.assertEqual(r_z3["occupancy_distance_m"], 2.25)
+        r_multi = {k: v for k, v, _, _ in decode_mibeacon_eid(0x484E, b"\x0A")}  # bits 1 & 3 -> zone 2 = 1.5m
+        self.assertEqual(r_multi["occupancy_distance_m"], 1.5)
+
+        # 2. 0x5413 close-range occupancy
+        self.assertEqual(decode_mibeacon_eid(0x5413, b"\x01")[0][:2], ("occupancy_close_range", "ON"))
+        self.assertEqual(decode_mibeacon_eid(0x5413, b"\x00")[0][:2], ("occupancy_close_range", "OFF"))
+
+        # 3. 0x4C1D CO2 ppm + range guard (200..10000)
+        self.assertEqual(decode_mibeacon_eid(0x4C1D, struct.pack("<H", 850))[0][:2], ("co2", 850))
+        self.assertEqual(decode_mibeacon_eid(0x4C1D, struct.pack("<H", 199)), [])
+        self.assertEqual(decode_mibeacon_eid(0x4C1D, struct.pack("<H", 10001)), [])
+
+        # 4. 0x0007 door alerts & tamper
+        self.assertEqual({k: v for k, v, _, _ in decode_mibeacon_eid(0x0007, b"\x00")}, {"opening": "ON", "door_stuck": "OFF", "knock": "OFF"})
+        self.assertEqual({k: v for k, v, _, _ in decode_mibeacon_eid(0x0007, b"\x01")}, {"opening": "OFF", "door_stuck": "OFF"})
+        self.assertEqual({k: v for k, v, _, _ in decode_mibeacon_eid(0x0007, b"\x02")}, {"opening": "ON", "door_left_open": "ON"})
+        self.assertEqual({k: v for k, v, _, _ in decode_mibeacon_eid(0x0007, b"\x03")}, {"knock": "ON"})
+        self.assertEqual({k: v for k, v, _, _ in decode_mibeacon_eid(0x0007, b"\x04")}, {"tamper": "ON"})
+        self.assertEqual({k: v for k, v, _, _ in decode_mibeacon_eid(0x0007, b"\x05")}, {"door_stuck": "ON"})
+        self.assertEqual(decode_mibeacon_eid(0x0007, b"\x09"), [])
+
+        # 5. 0x000B lock / locked (9-byte payload)
+        unlock_raw = bytes([0x20]) + struct.pack("<II", 42, 1700000000)  # method=2, action=0 (unlock)
+        r_unlock = {k: (v, meta) for k, v, _, meta in decode_mibeacon_eid(0x000B, unlock_raw)}
+        self.assertEqual(r_unlock["lock_action"][0], 0)
+        self.assertEqual(r_unlock["lock_method"][0], 2)
+        self.assertEqual(r_unlock["lock_key_id"][0], 42)
+        self.assertEqual(r_unlock["locked"][0], "OFF")
+        self.assertEqual(r_unlock["locked"][1]["payload_on"], "OFF")
+        self.assertEqual(r_unlock["locked"][1]["payload_off"], "ON")
+
+        lock_raw = bytes([0x11]) + struct.pack("<II", 7, 1700000001)  # method=1, action=1 (lock)
+        r_lock = {k: v for k, v, _, _ in decode_mibeacon_eid(0x000B, lock_raw)}
+        self.assertEqual(r_lock["locked"], "ON")
+        self.assertEqual(decode_mibeacon_eid(0x000B, b"\x00" * 8), [])
+
+        # 6. 0x1019 door state & unknown value >2 ignored
+        self.assertEqual({k: v for k, v, _, _ in decode_mibeacon_eid(0x1019, b"\x00")}, {"opening": "ON"})
+        self.assertEqual({k: v for k, v, _, _ in decode_mibeacon_eid(0x1019, b"\x01")}, {"opening": "OFF", "door_left_open": "OFF"})
+        self.assertEqual({k: v for k, v, _, _ in decode_mibeacon_eid(0x1019, b"\x02")}, {"opening": "ON", "door_left_open": "ON"})
+        self.assertEqual(decode_mibeacon_eid(0x1019, b"\x03"), [])
+        self.assertEqual(decode_mibeacon_eid(0x1019, b"\xFF"), [])
+
+        # 7. 0x1001 button actions & unknown action / out-of-range index ignored
+        self.assertEqual(decode_mibeacon_eid(0x1001, bytes([0, 0, 0]))[0][:2], ("action", "single"))
+        self.assertEqual(decode_mibeacon_eid(0x1001, bytes([2, 0, 4]))[0][:2], ("action", "button_2_rotate"))
+        self.assertEqual(decode_mibeacon_eid(0x1001, bytes([1, 0, 99])), [])
+        self.assertEqual(decode_mibeacon_eid(0x1001, bytes([17, 0, 0])), [])
+
 
 if __name__ == "__main__":
     unittest.main()
