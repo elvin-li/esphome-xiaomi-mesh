@@ -39,12 +39,14 @@ SID = "xiaomiio"
 STS_CALLBACK = "https://sts.api.io.mi.com/sts"
 _ACCOUNT_BASE = "https://account.xiaomi.com"
 _JSON_PREFIX = "&&&START&&&"
-_UA_ALPHABET = string.ascii_uppercase
+_UA_LOWER = string.ascii_lowercase
+_UA_UPPER = string.ascii_uppercase
 _RC4_DROP = 1024
 _RC4_DROP_BYTES = bytes(_RC4_DROP)
 _MAX_QR_BYTES = 256 * 1024
 _MAX_RESP_BYTES = 2 * 1024 * 1024
 _MAX_DEVICES_DETAIL = 64
+_SET_COOKIE_TOKEN_RE = re.compile(r"(?:^|[,;\s])(serviceToken|yetAnotherServiceToken)=([^;,\s]+)")
 
 _MAC_SEP_RE = re.compile(r"[:\-\.\s]")
 _HEX12_RE = re.compile(r"[0-9A-F]{12}")
@@ -333,8 +335,41 @@ class MiCloudQrSession:
     login_url: str
     lp: str
     deadline: float
+    cookie_jar: http.cookiejar.CookieJar = field(default_factory=http.cookiejar.CookieJar, repr=False)
+    ready_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    stop_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    bg_active: bool = False
+    status: str = "pending"
     done_result: dict[str, Any] | None = field(default=None, repr=False)
     last_error: str = ""
+
+
+def _extract_set_cookie_token(headers: Any) -> str:
+    """Extract `serviceToken` or `yetAnotherServiceToken` directly from `Set-Cookie` headers."""
+    if headers is None:
+        return ""
+    raw_cookies = headers.get_all("Set-Cookie") if hasattr(headers, "get_all") else []
+    for hdr in raw_cookies or ():
+        m = _SET_COOKIE_TOKEN_RE.search(str(hdr))
+        if m:
+            val = m.group(2).strip().strip('"')
+            if val:
+                return val
+    return ""
+
+
+class _TokenCaptureRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Capture `Set-Cookie` service tokens on every 3xx redirect hop."""
+
+    def __init__(self, captured: list[str]) -> None:
+        super().__init__()
+        self._captured = captured
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        tok = _extract_set_cookie_token(headers)
+        if tok:
+            self._captured.append(tok)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _extract_ctl_key(ctl: dict[str, Any], obj_key: str, flat_keys: tuple[str, ...], list_key: str) -> str:
@@ -367,12 +402,17 @@ class MiCloudQrManager:
 
     def _gc_locked(self, now: float) -> None:
         for fid in [k for k, v in self._flows.items() if now >= v.deadline]:
-            self._flows.pop(fid, None)
+            old = self._flows.pop(fid, None)
+            if old is not None:
+                old.stop_event.set()
         while len(self._flows) > self._max_flows:
-            self._flows.popitem(last=False)
+            _k, old = self._flows.popitem(last=False)
+            old.stop_event.set()
 
     def clear(self) -> None:
         with self._lock:
+            for sess in self._flows.values():
+                sess.stop_event.set()
             self._flows.clear()
 
     def get_session(self, flow_id: str) -> MiCloudQrSession | None:
@@ -381,9 +421,23 @@ class MiCloudQrManager:
             self._gc_locked(now)
             return self._flows.get(flow_id)
 
-    def _http_get_bytes(self, url: str, user_agent: str, timeout: float = 10.0, max_bytes: int = _MAX_RESP_BYTES) -> bytes:
+    def _http_get_bytes(
+        self,
+        url: str,
+        user_agent: str,
+        timeout: float = 10.0,
+        max_bytes: int = _MAX_RESP_BYTES,
+        *,
+        cookie_jar: http.cookiejar.CookieJar | None = None,
+    ) -> bytes:
         req = urllib.request.Request(url, headers={"User-Agent": user_agent})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        opener = (
+            urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookie_jar))
+            if cookie_jar is not None
+            else None
+        )
+        ctx = opener.open(req, timeout=timeout) if opener is not None else urllib.request.urlopen(req, timeout=timeout)
+        with ctx as resp:
             if resp.status != 200:
                 raise MiCloudError(f"HTTP {resp.status}", status=int(resp.status))
             return resp.read(max_bytes + 1)[:max_bytes]
@@ -394,11 +448,14 @@ class MiCloudQrManager:
         *,
         account_base: str | None = None,
         api_base: str | None = None,
+        auto_poll: bool = True,
     ) -> MiCloudQrSession:
-        """Request a fresh Mi Home QR login session (blocking network call)."""
+        """Request a fresh Mi Home QR login session and immediately start background LP polling."""
         endpoints = CloudRegionEndpoints.for_region(region, account_base=account_base, api_base=api_base)
-        client_id = "".join(_UA_ALPHABET[b % 26] for b in secrets.token_bytes(6))
-        ua = f"Android-7.1.1-1.0.0-ONEPLUS A3010-136-{client_id} APP/xiaomi.smarthome APPV/62830"
+        rand_text = "".join(_UA_LOWER[b % 26] for b in secrets.token_bytes(12))
+        agent_id = "".join(_UA_UPPER[b % 5] for b in secrets.token_bytes(13))
+        ua = f"{rand_text}-{agent_id} APP/com.xiaomi.mihome APPV/10.5.201"
+        cj = http.cookiejar.CookieJar()
 
         query = urllib.parse.urlencode(
             {
@@ -414,7 +471,7 @@ class MiCloudQrManager:
         )
         url = f"{endpoints.account_base}/longPolling/loginUrl?{query}"
         try:
-            raw = self._http_get_bytes(url, ua, timeout=12.0)
+            raw = self._http_get_bytes(url, ua, timeout=12.0, cookie_jar=cj)
             body = _strip_start_prefix(raw.decode("utf-8"))
         except MiCloudError:
             raise
@@ -422,13 +479,17 @@ class MiCloudQrManager:
             raise MiCloudError(f"无法获取米家登录二维码: {exc}") from exc
 
         if body.get("code", 0) != 0 or not body.get("lp") or not body.get("loginUrl"):
-            raise MiCloudError("小米账号服务未返回有效的登录二维码", code=body.get("code"))
+            desc = str(body.get("desc") or body.get("description") or "").strip()
+            raise MiCloudError(
+                f"小米账号服务未返回有效的登录二维码 (code={body.get('code')}{f': {desc}' if desc else ''})",
+                code=body.get("code"),
+            )
 
         qr_url = str(body.get("qr") or "")
         qr_data_uri = ""
         if qr_url.startswith("http"):
             try:
-                img_bytes = self._http_get_bytes(qr_url, ua, timeout=8.0, max_bytes=_MAX_QR_BYTES)
+                img_bytes = self._http_get_bytes(qr_url, ua, timeout=8.0, max_bytes=_MAX_QR_BYTES, cookie_jar=cj)
                 if img_bytes:
                     qr_data_uri = "data:image/png;base64," + base64.b64encode(img_bytes).decode("ascii")
             except Exception:  # noqa: BLE001
@@ -444,25 +505,58 @@ class MiCloudQrManager:
             login_url=str(body["loginUrl"]),
             lp=str(body["lp"]),
             deadline=time.monotonic() + self._ttl_s,
+            cookie_jar=cj,
+            bg_active=bool(auto_poll),
         )
         with self._lock:
             self._gc_locked(time.monotonic())
             self._flows[sess.flow_id] = sess
+        if auto_poll:
+            threading.Thread(
+                target=self._bg_poll_loop,
+                args=(sess,),
+                name=f"mi-qr-{sess.flow_id[:6]}",
+                daemon=True,
+            ).start()
         return sess
 
-    def _finish_sts(self, location: str, ua: str, timeout: float = 10.0) -> str:
-        cj = http.cookiejar.CookieJar()
-        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
-        req = urllib.request.Request(location, headers={"User-Agent": ua})
+    def _finish_sts(
+        self,
+        location: str,
+        ua: str,
+        timeout: float = 12.0,
+        *,
+        cookie_jar: http.cookiejar.CookieJar | None = None,
+    ) -> str:
+        cj = cookie_jar if cookie_jar is not None else http.cookiejar.CookieJar()
+        captured: list[str] = []
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(cj),
+            _TokenCaptureRedirectHandler(captured),
+        )
+        req = urllib.request.Request(
+            location,
+            headers={
+                "User-Agent": ua,
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
         try:
             with opener.open(req, timeout=timeout) as resp:
+                tok = _extract_set_cookie_token(resp.headers)
+                if tok:
+                    captured.append(tok)
                 resp.read(4096)
         except urllib.error.HTTPError as exc:
-            # 3xx/4xx after Set-Cookie can still populate CookieJar
+            tok = _extract_set_cookie_token(exc.headers)
+            if tok:
+                captured.append(tok)
             _ = exc.read(1024)
         for cookie in cj:
             if cookie.name in ("serviceToken", "yetAnotherServiceToken") and cookie.value:
                 return str(cookie.value)
+        if captured:
+            return captured[-1]
         raise MiCloudError("STS 登录回调未返回 serviceToken（请重新扫码确认）")
 
     def _api_post(
@@ -543,26 +637,88 @@ class MiCloudQrManager:
         net_key = ""
         app_key = ""
         iv_index = 0
+        ctl_err = ""
         try:
             ctl = _call("/v2/blemesh/ctl_info", {})
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             ctl = None
+            ctl_err = str(exc)[:120]
         if isinstance(ctl, dict):
             net_key = _extract_ctl_key(ctl, "primary_netkey", ("net_key", "netkey"), "net_keys")
             app_key = _extract_ctl_key(ctl, "ctl_appkey", ("app_key", "appkey"), "app_keys")
             iv_index = _parse_iv_index(ctl.get("iv_index"))
 
-        # 2. Fetch account devices + multi-gang virtual children (<did>.s<siid>)
-        dev_res = _call(
-            "/home/device_list",
-            {
-                "getVirtualModel": True,
-                "getHuamiDevices": 1,
-                "get_split_device": True,
-                "support_smart_home": True,
-            },
-        )
-        raw_rows = [r for r in (dev_res.get("list") if isinstance(dev_res, dict) else []) or [] if isinstance(r, dict)]
+        # 2. Fetch account devices + multi-home / shared-home devices + virtual multi-gang children
+        raw_rows: list[dict[str, Any]] = []
+        seen_raw_dids: set[str] = set()
+
+        def _append_rows(items: Any) -> None:
+            if not isinstance(items, list):
+                return
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                did_s = str(item.get("did") or "").strip()
+                if did_s and did_s in seen_raw_dids:
+                    continue
+                if did_s:
+                    seen_raw_dids.add(did_s)
+                raw_rows.append(item)
+
+        dev_list_err: Exception | None = None
+        try:
+            dev_res = _call(
+                "/home/device_list",
+                {
+                    "getVirtualModel": True,
+                    "getHuamiDevices": 1,
+                    "get_split_device": True,
+                    "support_smart_home": True,
+                },
+            )
+            _append_rows(dev_res.get("list") if isinstance(dev_res, dict) else None)
+        except Exception as exc:  # noqa: BLE001
+            dev_list_err = exc
+
+        try:
+            homes_res = _call(
+                "/v2/homeroom/gethome",
+                {
+                    "fg": True,
+                    "fetch_share": True,
+                    "fetch_share_dev": True,
+                    "limit": 300,
+                    "app_ver": 7,
+                },
+            )
+            home_list = homes_res.get("homelist") if isinstance(homes_res, dict) else None
+            if isinstance(home_list, list):
+                for hm in home_list[:12]:
+                    if not isinstance(hm, dict):
+                        continue
+                    hid = hm.get("id")
+                    owner = hm.get("uid")
+                    if not hid or not owner:
+                        continue
+                    try:
+                        hdevs = _call(
+                            "/v2/home/home_device_list",
+                            {
+                                "home_owner": int(owner),
+                                "home_id": int(hid),
+                                "limit": 200,
+                                "get_split_device": True,
+                                "support_smart_home": True,
+                            },
+                        )
+                        _append_rows(hdevs.get("list") if isinstance(hdevs, dict) else None)
+                    except Exception:  # noqa: BLE001
+                        continue
+        except Exception:  # noqa: BLE001
+            pass
+
+        if not raw_rows and dev_list_err is not None and not (net_key and app_key):
+            raise MiCloudError(f"拉取米家设备列表失败: {dev_list_err}") from dev_list_err
         split_nums: dict[str, set[int]] = {}
         real_rows: list[dict[str, Any]] = []
         for r in raw_rows:
@@ -663,9 +819,10 @@ class MiCloudQrManager:
                         bkey = ""
                 mibeacon_devices.append(_make_mibeacon_entry(mac, name, bkey, model))
 
-        if not (net_key and app_key) and not mibeacon_devices:
+        if not (net_key and app_key) and not mibeacon_devices and not mesh_devices:
+            detail = f"（ctl_info: {ctl_err}）" if ctl_err else ""
             raise MiCloudError(
-                f"当前账号（{endpoints.region} 区）下未找到蓝牙 Mesh 密钥（NetKey/AppKey）或 MiBeacon 设备；"
+                f"当前账号（{endpoints.region} 区）下未找到蓝牙 Mesh 密钥（NetKey/AppKey）或蓝牙设备{detail}；"
                 "请确认开关已在米家 App 用手机蓝牙配网完成且区域选择正确"
             )
 
@@ -681,17 +838,153 @@ class MiCloudQrManager:
             bundle["mesh"]["net_key"] = net_key
             bundle["mesh"]["app_key"] = app_key
 
-        summary = {
+        summary: dict[str, Any] = {
             "region": endpoints.region,
             "has_mesh_keys": bool(net_key and app_key),
             "iv_index": iv_index,
             "mesh_devices": len(mesh_devices),
             "mibeacon_devices": len(mibeacon_devices),
         }
+        if not (net_key and app_key) and mesh_devices:
+            summary["warning"] = (
+                f"已提取 {len(mesh_devices)} 台 Mesh 设备，但云端未返回 NetKey/AppKey"
+                + (f"（{ctl_err}）" if ctl_err else "")
+                + "；请在设备配置中导入家庭 NetKey/AppKey"
+            )
         return bundle, summary
 
+    def _complete_from_lp_body(self, sess: MiCloudQrSession, body: dict[str, Any]) -> dict[str, Any] | None:
+        """Inspect one decoded LP JSON response; return terminal dict or `None` if still pending."""
+        notif = str(body.get("notificationUrl") or "").strip()
+        if notif:
+            return {
+                "state": "error",
+                "error": f"小米账号触发安全验证，请先在浏览器打开链接完成验证或登录 account.xiaomi.com 解除风控后重试：{notif}",
+            }
+
+        code = body.get("code", 0)
+        if code not in (0, None):
+            desc = str(body.get("desc") or body.get("description") or "").strip()
+            low_desc = desc.lower()
+            if code in (70016, 87001, 10002) or "timeout" in low_desc or "expired" in low_desc:
+                return {
+                    "state": "expired",
+                    "error": f"二维码已过期或被取消 (code={code}{f': {desc}' if desc else ''})，请刷新二维码重试",
+                }
+            return {
+                "state": "error",
+                "error": f"小米账号扫码登录失败 (code={code}{f': {desc}' if desc else ''})",
+            }
+
+        location = str(body.get("location") or "").strip()
+        ssecurity = str(body.get("ssecurity") or "").strip()
+        user_id = str(body.get("userId") or body.get("cUserId") or "").strip()
+        if not location or not ssecurity:
+            return None
+
+        sess.status = "confirmed"
+        service_token = ""
+        try:
+            service_token = self._finish_sts(location, sess.user_agent, timeout=12.0, cookie_jar=sess.cookie_jar)
+            bundle, summary = self._extract_bundle(
+                endpoints=sess.endpoints,
+                user_agent=sess.user_agent,
+                user_id=user_id,
+                ssecurity=ssecurity,
+                service_token=service_token,
+            )
+            return {"state": "done", "bundle": bundle, "summary": summary}
+        except MiCloudError as exc:
+            sess.last_error = str(exc)
+            return {"state": "error", "error": str(exc)}
+        except Exception as exc:  # noqa: BLE001
+            sess.last_error = str(exc)
+            return {"state": "error", "error": f"拉取米家蓝牙 Mesh 配置失败: {exc}"}
+        finally:
+            ssecurity = ""
+            service_token = ""
+            sess.cookie_jar.clear()
+
+    def _finish_session(self, sess: MiCloudQrSession, result: dict[str, Any]) -> None:
+        sess.status = str(result.get("state") or "error")
+        if result.get("error"):
+            sess.last_error = str(result["error"])
+        sess.done_result = result
+        sess.ready_event.set()
+
+    def _bg_poll_loop(self, sess: MiCloudQrSession) -> None:
+        """Continuously hold `sess.lp` open in the background until confirmed, expired, or stopped."""
+        consecutive_errs = 0
+        try:
+            while not sess.stop_event.is_set():
+                left = sess.deadline - time.monotonic()
+                if left <= 0:
+                    self._finish_session(sess, {"state": "expired", "error": "二维码已过期，请点击重新生成二维码"})
+                    return
+                try:
+                    raw = self._http_get_bytes(
+                        sess.lp,
+                        sess.user_agent,
+                        timeout=max(2.0, min(10.0, left)),
+                        cookie_jar=sess.cookie_jar,
+                    )
+                    body = _strip_start_prefix(raw.decode("utf-8"))
+                    consecutive_errs = 0
+                except urllib.error.HTTPError as exc:
+                    if exc.code in (404, 410):
+                        self._finish_session(
+                            sess,
+                            {"state": "expired", "error": f"登录二维码票据已失效 (HTTP {exc.code})，请刷新二维码重试"},
+                        )
+                        return
+                    if exc.code in (400, 401, 403):
+                        self._finish_session(
+                            sess,
+                            {"state": "error", "error": f"小米扫码轮询被拒绝 (HTTP {exc.code})，请检查网络或代理设置后重试"},
+                        )
+                        return
+                    consecutive_errs += 1
+                    sess.last_error = f"HTTP {exc.code}"
+                    if consecutive_errs >= 5:
+                        self._finish_session(
+                            sess,
+                            {"state": "error", "error": f"小米扫码轮询持续异常 (HTTP {exc.code})，请稍后重试"},
+                        )
+                        return
+                    if sess.stop_event.wait(1.0):
+                        return
+                    continue
+                except Exception as exc:  # noqa: BLE001
+                    if _is_timeout_exc(exc):
+                        consecutive_errs = 0
+                        continue
+                    consecutive_errs += 1
+                    sess.last_error = str(exc)[:160]
+                    if consecutive_errs >= 5:
+                        self._finish_session(
+                            sess,
+                            {"state": "error", "error": f"无法连接小米扫码轮询服务: {sess.last_error}"},
+                        )
+                        return
+                    if sess.stop_event.wait(1.0):
+                        return
+                    continue
+
+                if sess.stop_event.is_set():
+                    return
+                terminal = self._complete_from_lp_body(sess, body)
+                if terminal is not None:
+                    self._finish_session(sess, terminal)
+                    return
+                # Server returned an intermediate 200 without location; brief pause before next LP hop
+                if sess.stop_event.wait(0.8):
+                    return
+        finally:
+            sess.bg_active = False
+            sess.ready_event.set()
+
     def poll_and_extract(self, flow_id: str, *, poll_timeout: float = 8.0) -> dict[str, Any]:
-        """Single long-poll step; returns `pending` / `done` / `expired` / `error`."""
+        """Wait for or step the QR login flow; returns `pending` / `done` / `expired` / `error`."""
         now = time.monotonic()
         with self._lock:
             self._gc_locked(now)
@@ -699,22 +992,56 @@ class MiCloudQrManager:
         if sess is None:
             return {"state": "expired", "error": "二维码已过期，请点击重新生成二维码"}
         if sess.done_result is not None:
-            return sess.done_result
+            res = sess.done_result
+            with self._lock:
+                self._flows.pop(flow_id, None)
+            return res
 
         left = sess.deadline - time.monotonic()
         if left <= 0:
+            sess.stop_event.set()
             with self._lock:
                 self._flows.pop(flow_id, None)
             return {"state": "expired", "error": "二维码已过期，请点击重新生成二维码"}
 
+        if sess.bg_active or sess.ready_event.is_set():
+            wait_s = max(0.05, min(float(poll_timeout), left))
+            sess.ready_event.wait(timeout=wait_s)
+            if sess.done_result is None and sess.status == "confirmed":
+                # Phone already confirmed; allow STS + device extraction to finish cleanly
+                sess.ready_event.wait(timeout=max(0.5, min(15.0, max(0.0, sess.deadline - time.monotonic()))))
+            if sess.done_result is not None:
+                res = sess.done_result
+                with self._lock:
+                    self._flows.pop(flow_id, None)
+                return res
+            out: dict[str, Any] = {"state": "pending"}
+            if sess.last_error:
+                out["warning"] = sess.last_error
+            return out
+
+        # Synchronous single-poll fallback when `auto_poll=False`
         try:
             raw = self._http_get_bytes(
                 sess.lp,
                 sess.user_agent,
                 timeout=max(1.5, min(float(poll_timeout), left)),
+                cookie_jar=sess.cookie_jar,
             )
             body = _strip_start_prefix(raw.decode("utf-8"))
-        except Exception as exc:
+        except urllib.error.HTTPError as exc:
+            if exc.code in (404, 410):
+                res = {"state": "expired", "error": f"登录二维码票据已失效 (HTTP {exc.code})，请刷新二维码重试"}
+                with self._lock:
+                    self._flows.pop(flow_id, None)
+                return res
+            if exc.code in (400, 401, 403):
+                res = {"state": "error", "error": f"小米扫码轮询被拒绝 (HTTP {exc.code})，请检查网络后重试"}
+                with self._lock:
+                    self._flows.pop(flow_id, None)
+                return res
+            return {"state": "pending", "warning": f"HTTP {exc.code}"}
+        except Exception as exc:  # noqa: BLE001
             if _is_timeout_exc(exc):
                 return {"state": "pending"}
             if time.monotonic() >= sess.deadline:
@@ -723,34 +1050,10 @@ class MiCloudQrManager:
                 return {"state": "expired", "error": "二维码已过期，请重新生成"}
             return {"state": "pending", "warning": str(exc)[:120]}
 
-        location = str(body.get("location") or "").strip()
-        ssecurity = str(body.get("ssecurity") or "").strip()
-        user_id = str(body.get("userId") or body.get("cUserId") or "").strip()
-        if not location or not ssecurity:
+        terminal = self._complete_from_lp_body(sess, body)
+        if terminal is None:
             return {"state": "pending"}
-
-        service_token = ""
-        try:
-            service_token = self._finish_sts(location, sess.user_agent, timeout=10.0)
-            bundle, summary = self._extract_bundle(
-                endpoints=sess.endpoints,
-                user_agent=sess.user_agent,
-                user_id=user_id,
-                ssecurity=ssecurity,
-                service_token=service_token,
-            )
-            result = {"state": "done", "bundle": bundle, "summary": summary}
-            sess.done_result = result
-            return result
-        except MiCloudError as exc:
-            sess.last_error = str(exc)
-            return {"state": "error", "error": str(exc)}
-        except Exception as exc:  # noqa: BLE001
-            sess.last_error = str(exc)
-            return {"state": "error", "error": f"拉取米家蓝牙 Mesh 配置失败: {exc}"}
-        finally:
-            # Wipe transient cloud session material from RAM immediately
-            ssecurity = ""
-            service_token = ""
-            with self._lock:
-                self._flows.pop(flow_id, None)
+        self._finish_session(sess, terminal)
+        with self._lock:
+            self._flows.pop(flow_id, None)
+        return terminal

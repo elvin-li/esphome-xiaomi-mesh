@@ -63,16 +63,37 @@ def _make_fake_mi_cloud_server(state: dict[str, Any]) -> tuple[ThreadingHTTPServ
                 return
             if self.path.startswith("/lp/"):
                 state["lp_calls"] = state.get("lp_calls", 0) + 1
-                if state["lp_calls"] < state.get("confirm_on_call", 2):
-                    raw = b"&&&START&&&{\"code\":0}"
-                else:
-                    body = {
-                        "code": 0,
-                        "userId": 100012345,
-                        "ssecurity": ssecurity_b64,
-                        "location": f"{base_url}/sts?ticket=ok",
-                    }
-                    raw = ("&&&START&&&" + json.dumps(body)).encode("utf-8")
+                if state.get("mode") == "notification":
+                    raw = (
+                        "&&&START&&&"
+                        + json.dumps({"code": 0, "notificationUrl": f"{base_url}/verify-2fa"})
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                ev = state.get("confirm_event")
+                if ev is not None:
+                    # Simulate real Xiaomi long-poll holding connection until confirmed or server timeout
+                    if not ev.wait(timeout=0.35):
+                        raw = b'&&&START&&&{"code":0}'
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
+                elif state["lp_calls"] < state.get("confirm_on_call", 2):
+                    raw = b'&&&START&&&{"code":0}'
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                body = {
+                    "code": 0,
+                    "userId": 100012345,
+                    "ssecurity": ssecurity_b64,
+                    "location": f"{base_url}/sts?ticket=ok",
+                }
+                raw = ("&&&START&&&" + json.dumps(body)).encode("utf-8")
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(raw)
@@ -142,6 +163,32 @@ def _make_fake_mi_cloud_server(state: dict[str, Any]) -> tuple[ThreadingHTTPServ
                                 "pid": 0,
                             },
                         ]
+                    },
+                }
+            elif api_path == "/v2/homeroom/gethome":
+                resp_obj = {
+                    "code": 0,
+                    "result": {
+                        "homelist": [{"id": "778899", "uid": 100012345}] if state.get("extra_home_device") else []
+                    },
+                }
+            elif api_path == "/v2/home/home_device_list":
+                resp_obj = {
+                    "code": 0,
+                    "result": {
+                        "list": [
+                            {
+                                "did": "900099",
+                                "name": "共享家庭开关",
+                                "model": "linp.switch.q33",
+                                "mac": "aa:bb:cc:44:55:66",
+                                "pid": 16,
+                                "pdid": 4567,
+                                "spec_type": "urn:miot-spec-v2:device:switch:0000A003:linp-q33:2:0000C810",
+                            }
+                        ]
+                        if state.get("extra_home_device")
+                        else []
                     },
                 }
             elif api_path == "/v2/blemesh/query_dev":
@@ -237,7 +284,7 @@ class TestMiCloudQrExtractor(unittest.IsolatedAsyncioTestCase):
                         app.cloud_qr,
                         "start_session",
                         side_effect=lambda region="cn", **_kw: orig_for_region(
-                            region, account_base=base, api_base=f"{base}/app"
+                            region, account_base=base, api_base=f"{base}/app", auto_poll=False
                         ),
                     ):
                         r_start = await asyncio.to_thread(_post, "/api/cloud/qr/start", {"region": "cn"})
@@ -267,21 +314,23 @@ class TestMiCloudQrExtractor(unittest.IsolatedAsyncioTestCase):
                     web_srv.server_close()
                     await app.stop()
 
-            # 2. HACS ConfigFlow (qr_cloud_sync -> async_step_cloud_qr) & OptionsFlow (async_step_cloud_qr_sync)
+            # 2. HACS ConfigFlow (background LP polling + HTTPS QR URL + multi-home + error detail surfacing)
             saved_mods, _backend = _install_ha_stubs()
             try:
                 cf_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.config_flow")
                 const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
                 ha_ce = sys.modules["homeassistant.config_entries"]
+                confirm_ev = threading.Event()
                 state["lp_calls"] = 0
-                state["confirm_on_call"] = 2
+                state["confirm_event"] = confirm_ev
+                state["extra_home_device"] = True
 
                 orig_start = cf_mod._QR_MANAGER.start_session
                 with patch.object(
                     cf_mod._QR_MANAGER,
                     "start_session",
                     side_effect=lambda region="cn", **_kw: orig_start(
-                        region, account_base=base, api_base=f"{base}/app"
+                        region, account_base=base, api_base=f"{base}/app", auto_poll=True
                     ),
                 ):
                     flow = cf_mod.EspHomeXiaomiMeshConfigFlow()
@@ -291,23 +340,35 @@ class TestMiCloudQrExtractor(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(step_qr["type"], "form")
                     self.assertEqual(step_qr["step_id"], "cloud_qr")
-                    self.assertIn("data:image/png;base64,", step_qr["description_placeholders"]["qr_markdown"])
+                    # HACS Markdown uses the direct QR image URL (never data: URI which HA strips)
+                    self.assertIn(f"{base}/qr.png", step_qr["description_placeholders"]["qr_markdown"])
+                    self.assertNotIn("data:image/png;base64,", step_qr["description_placeholders"]["qr_markdown"])
 
-                    # Poll #1 -> pending error keeping QR screen open
-                    step_wait = await flow.async_step_cloud_qr({})
-                    self.assertEqual(step_wait["type"], "form")
-                    self.assertEqual(step_wait["errors"]["base"], "qr_pending")
-
-                    # Poll #2 -> done -> entry created!
+                    # Background LP thread catches phone confirmation BEFORE user even clicks Submit!
+                    confirm_ev.set()
                     created = await flow.async_step_cloud_qr({})
                     self.assertEqual(created["type"], "create_entry")
                     self.assertEqual(created["data"][const.CONF_NET_KEY], "00112233445566778899aabbccddeeff")
                     self.assertEqual(created["data"][const.CONF_IV_INDEX], 5)
-                    self.assertEqual(created["data"][const.CONF_DEVICES][0]["ele_num"], 3)
+                    # Both /home/device_list (900001) and /v2/home/home_device_list (900099) are merged!
+                    dids = {d["did"] for d in created["data"][const.CONF_DEVICES]}
+                    self.assertEqual(dids, {"900001", "900099"})
                     self.assertEqual(created["data"][const.CONF_MIBEACON_DEVICES][0]["mac"], "11:22:33:44:55:66")
                     self.assertEqual(created["data"][const.CONF_PROXIES][0]["host"], "192.168.1.50")
 
+                    # Verify notificationUrl security check surfaces exact detail in HACS instead of looping pending
+                    state["confirm_event"] = None
+                    state["mode"] = "notification"
+                    flow_err = cf_mod.EspHomeXiaomiMeshConfigFlow()
+                    flow_err.hass = flow.hass
+                    await flow_err.async_step_user({"qr_cloud_sync": True, "cloud_region": "cn"})
+                    err_step = await flow_err.async_step_cloud_qr({})
+                    self.assertEqual(err_step["errors"]["base"], "cloud_sync_failed")
+                    self.assertIn("/verify-2fa", err_step["description_placeholders"]["qr_markdown"])
+
                     # OptionsFlow cloud_qr_sync also works end-to-end
+                    state["mode"] = ""
+                    state["extra_home_device"] = False
                     state["lp_calls"] = 0
                     state["confirm_on_call"] = 1
                     entry = ha_ce.ConfigEntry("e_qr", created["data"])
@@ -317,7 +378,8 @@ class TestMiCloudQrExtractor(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(opt_qr["step_id"], "cloud_qr_sync")
                     opt_done = await opt.async_step_cloud_qr_sync({"cloud_region": "cn"})
                     self.assertEqual(opt_done["type"], "create_entry")
-                    self.assertEqual(len(opt_done["data"][const.CONF_DEVICES]), 1)
+                    self.assertEqual(len(opt_done["data"][const.CONF_DEVICES]), 2)
+                cf_mod._QR_MANAGER.clear()
             finally:
                 _restore_modules(saved_mods)
         finally:

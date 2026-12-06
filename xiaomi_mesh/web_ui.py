@@ -137,7 +137,7 @@ dialog h1{margin:0;font-size:16px}
 </head>
 <body>
 <header>
-  <h1>ESPHome Xiaomi Mesh Bridge <span class="pill" id="ver">v0.6.0</span></h1>
+  <h1>ESPHome Xiaomi Mesh Bridge <span class="pill" id="ver">v0.6.1</span></h1>
   <div class="btn-group">
     <span class="pill" id="gattBadge">GATT Proxy: --</span>
     <span class="pill" id="mqttBadge">MQTT: --</span>
@@ -627,7 +627,7 @@ dialog h1{margin:0;font-size:16px}
       <img id="qrImg" alt="米家扫码登录二维码" width="200" height="200" style="display:none;max-width:200px;max-height:200px">
       <span id="qrPlaceholder" class="muted" style="color:#444">加载中...</span>
     </div>
-    <a id="qrLink" href="#" target="_blank" rel="noopener noreferrer" class="hint" hidden>若二维码未加载，点此打开小米确认链接</a>
+    <a id="qrLink" href="#" target="_blank" rel="noopener noreferrer" class="btn secondary" hidden style="text-decoration:none">在浏览器直接打开小米登录确认链接（不挑扫码工具）</a>
   </div>
   <div class="dialog-actions">
     <button type="button" id="btnCloseCloudQr" autofocus>关闭</button>
@@ -840,7 +840,7 @@ async function refresh(){
     state.devicesByDid = {};
     for(const d of (s.mesh.devices || [])) state.devicesByDid[d.did] = d;
 
-    setTextIfChanged('ver', 'v' + (s.version || '0.6.0'));
+    setTextIfChanged('ver', 'v' + (s.version || '0.6.1'));
     setTextIfChanged('nextAddrPill', `建议空闲地址: ${state.nextAddrHex} (${s.mesh.next_free_address || 16})`);
 
     const gb = $('gattBadge');
@@ -1260,8 +1260,8 @@ async function startCloudQrFlow(){
       lnk.hidden = false;
     }
     banner.className = 'banner warn';
-    banner.textContent = `请使用手机「米家 App → 扫一扫」扫描上方二维码（${region} 区）并点击确认...`;
-    qrPollTimer = setInterval(pollCloudQrOnce, 2000);
+    banner.textContent = `请用小米手机「设置→小米账号→扫一扫」/ 手机相机扫码，或直接点下方链接在浏览器登录确认（${region} 区）...`;
+    qrPollTimer = setInterval(pollCloudQrOnce, 1500);
   }catch(err){
     banner.className = 'banner err';
     banner.textContent = '获取二维码失败: ' + err.message;
@@ -1278,12 +1278,13 @@ async function pollCloudQrOnce(){
     if(r.state === 'done'){
       stopQrPoll();
       const s = r.summary || {};
-      const msg = `提取成功（${s.region || 'cn'} 区）：Mesh 设备 ${s.mesh_devices || 0} 台、MiBeacon ${s.mibeacon_devices || 0} 台${s.has_mesh_keys ? '，已导入 NetKey/AppKey' : ''}！`;
-      banner.className = 'banner ok';
+      const warn = s.warning ? `（提示：${s.warning}）` : '';
+      const msg = `提取成功（${s.region || 'cn'} 区）：Mesh 设备 ${s.mesh_devices || 0} 台、MiBeacon ${s.mibeacon_devices || 0} 台${s.has_mesh_keys ? '，已导入 NetKey/AppKey' : ''}${warn}`;
+      banner.className = s.warning ? 'banner warn' : 'banner ok';
       banner.textContent = msg;
       setMsg('meshMsg', msg);
       refresh();
-      setTimeout(() => { if(cloudQrDialog.open) cloudQrDialog.close(); }, 1500);
+      if(!s.warning){ setTimeout(() => { if(cloudQrDialog.open) cloudQrDialog.close(); }, 1500); }
     }else if(r.state === 'expired' || r.state === 'error'){
       stopQrPoll();
       banner.className = 'banner err';

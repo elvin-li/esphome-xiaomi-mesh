@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import secrets
 from typing import Any
@@ -29,6 +30,7 @@ from .const import (
     DOMAIN,
 )
 
+_LOGGER = logging.getLogger(__name__)
 _MAC_SEP_RE = re.compile(r"[:\-\.\s]")
 _HEX12_RE = re.compile(r"[0-9A-F]{12}")
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
@@ -45,26 +47,31 @@ async def _run_blocking(hass: Any, fn: Any, *args: Any, **kwargs: Any) -> Any:
     return await asyncio.to_thread(fn, *args, **kwargs)
 
 
-async def _try_start_qr_session(hass: Any, region: str) -> MiCloudQrSession | None:
+async def _try_start_qr_session(hass: Any, region: str) -> tuple[MiCloudQrSession | None, str]:
     try:
-        return await _run_blocking(hass, _QR_MANAGER.start_session, region)
-    except Exception:  # noqa: BLE001
-        return None
+        return await _run_blocking(hass, _QR_MANAGER.start_session, region), ""
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.warning("Failed to start Mi Cloud QR session (%s): %s", region, exc)
+        return None, str(exc)
 
 
-def _qr_description_placeholders(sess: MiCloudQrSession) -> dict[str, str]:
-    img_src = sess.qr_data_uri or sess.qr_image_url
+def _qr_description_placeholders(sess: MiCloudQrSession | None, *, region: str, detail: str = "") -> dict[str, str]:
     parts: list[str] = []
-    if img_src:
-        parts.append(f"![米家扫码登录]({img_src})")
-    links: list[str] = []
-    if sess.qr_image_url:
-        links.append(f"[若图片未显示点此查看二维码]({sess.qr_image_url})")
-    if sess.login_url:
-        links.append(f"[在浏览器/App 打开确认链接]({sess.login_url})")
-    if links:
-        parts.append(" · ".join(links))
-    return {"qr_markdown": "\n\n".join(parts), "region": sess.region}
+    if sess is not None:
+        # Prefer HTTPS QR URL because Home Assistant's Markdown sanitizer strips `data:` image URIs
+        img_src = sess.qr_image_url or sess.qr_data_uri
+        if img_src:
+            parts.append(f"![米家扫码登录]({img_src})")
+        links: list[str] = []
+        if sess.login_url:
+            links.append(f"**[点此在手机/电脑浏览器直接打开确认链接（不挑扫码工具）]({sess.login_url})**")
+        if sess.qr_image_url:
+            links.append(f"[单独打开二维码图片]({sess.qr_image_url})")
+        if links:
+            parts.append(" · ".join(links))
+    if detail:
+        parts.append(f"> {detail}")
+    return {"qr_markdown": "\n\n".join(parts), "region": sess.region if sess is not None else region}
 
 
 def _merge_parsed_bundle(updated: dict[str, Any], parsed: dict[str, Any]) -> dict[str, Any]:
@@ -508,7 +515,8 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         CONF_AUTO_DISCOVER: auto_discover,
                     },
                 )
-            except MiCloudError:
+            except MiCloudError as exc:
+                _LOGGER.warning("Mi Cloud QR start failed (%s): %s", self._qr_region, exc)
                 errors["base"] = "cloud_sync_failed"
             except Exception:  # noqa: BLE001
                 errors["base"] = "invalid_keys"
@@ -531,18 +539,20 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_cloud_qr(self, user_input: dict[str, Any] | None = None):
         errors: dict[str, str] = {}
+        detail = ""
         sess = _QR_MANAGER.get_session(self._qr_flow_id) if self._qr_flow_id else None
 
         if user_input is not None:
             if user_input.get("rescan") or sess is None:
                 was_expired = not user_input.get("rescan") and sess is None
-                sess = await _try_start_qr_session(self.hass, self._qr_region)
+                sess, start_err = await _try_start_qr_session(self.hass, self._qr_region)
                 if sess is not None:
                     self._qr_flow_id = sess.flow_id
                     if was_expired:
                         errors["base"] = "qr_expired"
                 else:
                     errors["base"] = "cloud_sync_failed"
+                    detail = start_err
             else:
                 res = await _run_blocking(self.hass, _QR_MANAGER.poll_and_extract, self._qr_flow_id, poll_timeout=8.0)
                 state = str(res.get("state") or "")
@@ -570,15 +580,23 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     )
                 if state == "pending":
                     errors["base"] = "qr_pending"
+                    detail = str(res.get("warning") or "")
                 else:
+                    err_msg = str(res.get("error") or "")
+                    if err_msg:
+                        _LOGGER.warning("Mi Cloud QR sync %s (%s): %s", state, self._qr_region, err_msg)
+                        detail = err_msg
                     errors["base"] = "qr_expired" if state == "expired" else "cloud_sync_failed"
-                    sess = await _try_start_qr_session(self.hass, self._qr_region)
+                    sess, start_err = await _try_start_qr_session(self.hass, self._qr_region)
                     if sess is not None:
                         self._qr_flow_id = sess.flow_id
-                    elif state == "expired":
-                        errors["base"] = "cloud_sync_failed"
+                    else:
+                        if state == "expired":
+                            errors["base"] = "cloud_sync_failed"
+                        if not detail:
+                            detail = start_err
 
-        placeholders = _qr_description_placeholders(sess) if sess is not None else {"qr_markdown": "", "region": self._qr_region}
+        placeholders = _qr_description_placeholders(sess, region=self._qr_region, detail=detail)
         schema = vol.Schema({vol.Optional("rescan", default=False): bool})
         return self.async_show_form(
             step_id="cloud_qr",
@@ -638,17 +656,19 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_cloud_qr_sync(self, user_input: dict[str, Any] | None = None):
         errors: dict[str, str] = {}
+        detail = ""
         cur = self._current()
         coord = self._coordinator()
         sess = _QR_MANAGER.get_session(self._qr_flow_id) if self._qr_flow_id else None
 
         if user_input is None:
             if sess is None:
-                sess = await _try_start_qr_session(self.hass, self._qr_region)
+                sess, start_err = await _try_start_qr_session(self.hass, self._qr_region)
                 if sess is not None:
                     self._qr_flow_id = sess.flow_id
                 else:
                     errors["base"] = "cloud_sync_failed"
+                    detail = start_err
         else:
             req_region = str(user_input.get("cloud_region") or self._qr_region).strip().lower()
             if req_region not in CLOUD_REGIONS:
@@ -656,13 +676,14 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
             if user_input.get("rescan") or req_region != self._qr_region or sess is None:
                 was_expired = not user_input.get("rescan") and req_region == self._qr_region and sess is None
                 self._qr_region = req_region
-                sess = await _try_start_qr_session(self.hass, self._qr_region)
+                sess, start_err = await _try_start_qr_session(self.hass, self._qr_region)
                 if sess is not None:
                     self._qr_flow_id = sess.flow_id
                     if was_expired:
                         errors["base"] = "qr_expired"
                 else:
                     errors["base"] = "cloud_sync_failed"
+                    detail = start_err
             else:
                 res = await _run_blocking(self.hass, _QR_MANAGER.poll_and_extract, self._qr_flow_id, poll_timeout=8.0)
                 state = str(res.get("state") or "")
@@ -676,15 +697,23 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                     return self.async_create_entry(title="", data=updated)
                 if state == "pending":
                     errors["base"] = "qr_pending"
+                    detail = str(res.get("warning") or "")
                 else:
+                    err_msg = str(res.get("error") or "")
+                    if err_msg:
+                        _LOGGER.warning("Mi Cloud QR options sync %s (%s): %s", state, self._qr_region, err_msg)
+                        detail = err_msg
                     errors["base"] = "qr_expired" if state == "expired" else "cloud_sync_failed"
-                    sess = await _try_start_qr_session(self.hass, self._qr_region)
+                    sess, start_err = await _try_start_qr_session(self.hass, self._qr_region)
                     if sess is not None:
                         self._qr_flow_id = sess.flow_id
-                    elif state == "expired":
-                        errors["base"] = "cloud_sync_failed"
+                    else:
+                        if state == "expired":
+                            errors["base"] = "cloud_sync_failed"
+                        if not detail:
+                            detail = start_err
 
-        placeholders = _qr_description_placeholders(sess) if sess is not None else {"qr_markdown": "", "region": self._qr_region}
+        placeholders = _qr_description_placeholders(sess, region=self._qr_region, detail=detail)
         schema = vol.Schema(
             {
                 vol.Optional("cloud_region", default=self._qr_region): vol.In(list(CLOUD_REGIONS)),

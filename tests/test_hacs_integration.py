@@ -574,13 +574,13 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
                 f"{src_name} and {dst_name} drifted out of sync",
             )
         manifest = json.loads((cc_dir / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "0.6.0")
+        self.assertEqual(manifest["version"], "0.6.1")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.6.0"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.6.0"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.6.0"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
-        self.assertIn("v0.6.0", (xm_dir / "web_ui.py").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.6.1"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.6.1"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.6.1"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn("v0.6.1", (xm_dir / "web_ui.py").read_text(encoding="utf-8"))
 
         def _key_tree(obj: Any) -> Any:
             if isinstance(obj, dict):

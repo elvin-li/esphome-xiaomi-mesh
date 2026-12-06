@@ -18,8 +18,8 @@
         }
       },
       "cloud_qr": {
-        "title": "Scan with Mi Home App ({region})",
-        "description": "Scan this QR code in the Mi Home app and tap Confirm on your phone, then click Submit below to extract your family Mesh NetKey/AppKey, device MACs, channel counts, and MiBeacon bindkeys (one-time RAM extraction; no password or token is saved).\n\n{qr_markdown}",
+        "title": "Xiaomi Account QR Login ({region})",
+        "description": "Confirm login using either method:\n1. Scan the QR code with Xiaomi Settings > Xiaomi Account scanner or your phone camera/browser and tap Confirm;\n2. Or click the direct confirmation link below in any phone/desktop browser and approve login.\n\nAfter confirming, click Submit to extract your family Mesh NetKey/AppKey, device MACs, models, channel counts, and MiBeacon bindkeys (one-time RAM extraction; no password or token is saved).\n\n{qr_markdown}",
         "data": {
           "rescan": "QR not scanning? Check to refresh QR code"
         }
@@ -27,9 +27,9 @@
     },
     "error": {
       "invalid_keys": "Invalid NetKey/AppKey, unicast address, or malformed JSON bundle.",
-      "qr_pending": "Phone confirmation not detected yet — confirm login in Mi Home app, then click Submit.",
+      "qr_pending": "Login confirmation not detected yet — approve on your phone or via the browser confirmation link, then click Submit.",
       "qr_expired": "QR code expired; a fresh QR code has been generated.",
-      "cloud_sync_failed": "Mi Home cloud extraction failed. Verify account region and ensure at least one BLE Mesh/MiBeacon device is paired in Mi Home."
+      "cloud_sync_failed": "Mi Home cloud extraction failed (see detail above). Verify account region, network connectivity, and paired devices."
     }
   },
   "options": {
@@ -122,8 +122,8 @@
         }
       },
       "cloud_qr_sync": {
-        "title": "Sync Keys & Devices via Mi Home QR ({region})",
-        "description": "Scan in the Mi Home app to pull updated family NetKey/AppKey, BLE MACs, element counts, and MiBeacon bindkeys while preserving already-bound unicast addresses.\n\n{qr_markdown}",
+        "title": "Sync Keys & Devices via Xiaomi QR ({region})",
+        "description": "Scan with Xiaomi Account scanner / phone browser, or open the direct confirmation link below, then click Submit to pull updated family NetKey/AppKey, BLE MACs, models, element counts, and MiBeacon bindkeys while preserving already-bound unicast addresses.\n\n{qr_markdown}",
         "data": {
           "cloud_region": "Mi Home Account Region",
           "rescan": "Switch Region / Refresh QR Code"
@@ -138,9 +138,9 @@
       "invalid_mibeacon": "Invalid MAC address or BeaconKey (must be 24 or 32 hex chars).",
       "invalid_keys": "Invalid NetKey/AppKey, unicast address, or malformed JSON bundle.",
       "invalid_proxy": "Invalid ESPHome proxy host or port.",
-      "qr_pending": "Phone confirmation not detected yet — confirm login in Mi Home app, then click Submit.",
+      "qr_pending": "Login confirmation not detected yet — approve on your phone or via the browser confirmation link, then click Submit.",
       "qr_expired": "QR code expired; a fresh QR code has been generated.",
-      "cloud_sync_failed": "Mi Home cloud extraction failed. Verify account region and ensure at least one BLE device is paired in Mi Home."
+      "cloud_sync_failed": "Mi Home cloud extraction failed (see detail above). Verify account region, network connectivity, and paired devices."
     },
     "abort": {
       "no_devices": "No Mesh devices are currently saved.",
