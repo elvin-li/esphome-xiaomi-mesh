@@ -1,12 +1,10 @@
 # ESPHome Bluetooth Proxy + Optional 0x2A ADV-Bearer TX Component
 #
-# Use this if your Xiaomi/Linptech switches do NOT expose 0x1828 GATT Proxy
+# Use this configuration when Xiaomi/Linptech switches do NOT expose 0x1828 GATT Proxy
 # (e.g. single-fire switches or Mesh 2.0 switches without a GATT Proxy node)
-# and you need an ESP32 to directly broadcast raw SIG BLE Mesh
-# `AD Type 0x2A` (Mesh Message) Network PDUs!
+# and an ESP32 broadcasts raw SIG BLE Mesh `AD Type 0x2A` (Mesh Message) PDUs directly.
 #
-# It remains 100% compatible with standard Home Assistant `bluetooth_proxy`
-# and BTHome at the same time!
+# Remains 100% compatible with standard Home Assistant `bluetooth_proxy` and BTHome.
 
 substitutions:
   name: xiaomi-mesh-adv-proxy
@@ -30,8 +28,9 @@ logger:
 api:
   encryption:
     key: !secret api_encryption_key
-  services:
-    - service: send_mesh_pdu
+  # ESPHome 2025/2026 uses `actions:` (older ESPHome releases use `services:` with `- service:`)
+  actions:
+    - action: send_mesh_pdu
       variables:
         pdu_hex: string
       then:
@@ -49,9 +48,10 @@ external_components:
 
 esp32_ble_tracker:
   scan_parameters:
+    # 50% BLE scan duty cycle balances Mesh/MiBeacon capture with stable Wi-Fi on single-radio ESP32
     active: true
     interval: 320ms
-    window: 300ms
+    window: 160ms
 
 bluetooth_proxy:
   active: true

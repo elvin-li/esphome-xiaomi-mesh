@@ -3,19 +3,18 @@ from __future__ import annotations
 
 from homeassistant.components.select import SelectEntity
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import DOMAIN
-from .core import (
-    XiaomiMeshConfigEntry,
-    XiaomiMeshCoordinator,
-    config_entity_category,
-    iter_spec_properties,
-    mesh_device_info,
-    prune_unexposed_keys,
+from .core import XiaomiMeshConfigEntry, XiaomiMeshCoordinator, mesh_device_info
+from .core._entity_base import (
+    XiaomiMeshEntityMixin,
+    async_setup_mesh_platform,
+    collect_new_spec_entities,
+    entity_category_from_spec,
 )
 from .mesh import MeshDevice, MiotSpecProperty
 
@@ -27,29 +26,15 @@ async def async_setup_entry(
 ) -> None:
     coordinator = entry.runtime_data
     created: set[tuple[str, int, int]] = set()
-
-    @callback
-    def _discover_selects() -> None:
-        prune_unexposed_keys(coordinator, created, lambda k: k[0])
-        new_entities: list[XiaomiMeshSpecSelect] = []
-        for dev, prop in iter_spec_properties(coordinator, "select"):
-            key = (dev.did, prop.siid, prop.piid)
-            if key in created:
-                continue
-            created.add(key)
-            new_entities.append(XiaomiMeshSpecSelect(coordinator, dev, prop))
-        if new_entities:
-            async_add_entities(new_entities)
-
-    _discover_selects()
-    entry.async_on_unload(coordinator.async_add_listener(_discover_selects))
+    async_setup_mesh_platform(
+        entry,
+        async_add_entities,
+        lambda: collect_new_spec_entities(coordinator, "select", created, XiaomiMeshSpecSelect),
+    )
 
 
-class XiaomiMeshSpecSelect(RestoreEntity, SelectEntity):
+class XiaomiMeshSpecSelect(XiaomiMeshEntityMixin, RestoreEntity, SelectEntity):
     """Writable MIoT-Spec enum property exposed as a Home Assistant `select` entity."""
-
-    _attr_has_entity_name = True
-    _attr_should_poll = False
 
     def __init__(
         self,
@@ -64,20 +49,22 @@ class XiaomiMeshSpecSelect(RestoreEntity, SelectEntity):
         self._attr_unique_id = f"{DOMAIN}_{dev.did}_spec_sel_{prop.siid}_{prop.piid}"
         self._attr_name = prop.name
         self._attr_options = prop.option_labels()
-        self._attr_entity_category = config_entity_category(prop.is_config)
+        self._attr_entity_category = entity_category_from_spec(prop)
+        if prop.icon:
+            self._attr_icon = prop.icon
         self._attr_device_info = mesh_device_info(dev)
 
     @property
-    def available(self) -> bool:
-        return self._coordinator.mesh.devices_by_did.get(self._did) is not None
-
-    @property
     def current_option(self) -> str | None:
-        dev = self._coordinator.mesh.devices_by_did.get(self._did)
+        dev = self._dev
         key = (self._prop.siid, self._prop.piid)
         if dev is not None and key in dev.last_values:
+            self._restored = None
             return self._prop.label_for_value(dev.last_values[key])
         return self._restored
+
+    def _state_snapshot(self) -> tuple[bool, str | None]:
+        return (self.available, self.current_option)
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -85,7 +72,7 @@ class XiaomiMeshSpecSelect(RestoreEntity, SelectEntity):
         if last is not None and last.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
             if last.state in self._attr_options:
                 self._restored = last.state
-        self.async_on_remove(self._coordinator.async_add_listener(self.async_write_ha_state))
+        self._subscribe_mesh_updates()
 
     async def async_select_option(self, option: str) -> None:
         raw_val = self._prop.value_for_label(option)

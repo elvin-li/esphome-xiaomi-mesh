@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
 import os
 import signal
@@ -28,7 +29,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-web", action="store_true", help="Disable built-in Web UI")
     p.add_argument(
         "--log-level",
-        default=os.environ.get("EXM_LOG_LEVEL", "info"),
+        default=(os.environ.get("EXM_LOG_LEVEL") or "info").lower(),
         choices=["debug", "info", "warning", "error"],
         help="Logging level (default: $EXM_LOG_LEVEL or info)",
     )
@@ -47,10 +48,8 @@ async def _run(args: argparse.Namespace) -> None:
     stop_evt = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
+        with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop_evt.set)
-        except NotImplementedError:
-            pass
 
     await app.start(enable_web=not args.no_web)
     try:

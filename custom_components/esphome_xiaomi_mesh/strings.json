@@ -50,9 +50,9 @@
       },
       "add_mesh_device": {
         "title": "Add / Edit Mesh Device (MAC-First)",
-        "description": "Identify devices easily by Name + BLE MAC address (leave Primary Unicast Address blank if unknown, or pick an auto-discovered address below). For multi-gang switches, set Element Count to 2 or 3.\n\nAuto-discovered devices on your network: {discovered}\nSuggested free address (advanced): {suggested_addr}",
+        "description": "Identify devices easily by Name + BLE MAC address (leave Primary Unicast Address blank if unknown, or pick an auto-discovered address below; press a physical switch or toggle it in Mi Home if none appear yet). For multi-gang switches, set Element Count to 2 or 3.\n\nAuto-discovered devices on your network: {discovered}\nSuggested free address (advanced): {suggested_addr}",
         "data": {
-          "pick_discovered": "Quick-Pick Auto-Discovered Device (optional)",
+          "pick_discovered": "Quick-Pick Auto-Discovered Device (leave — for manual entry)",
           "device_name": "Device Name",
           "mac": "Device BLE MAC Address (recommended, e.g. AA:BB:CC:DD:EE:FF)",
           "model": "MIoT Model (optional, e.g. linp.switch.q33 — unlocks indicator light, button events & settings)",
@@ -80,12 +80,12 @@
       },
       "manage_proxies": {
         "title": "ESPHome Bluetooth Proxies & Auto-Discovery",
-        "description": "Use Home Assistant's Bluetooth integration or connect directly to ESPHome Bluetooth Proxies over `:6053` (mDNS supported). Enable Auto-Discover to expose switches, lights, and sensors automatically without manual adding.\n\nConfigured direct proxies: {configured_proxies}\nmDNS discovered proxies: {mdns_proxies}",
+        "description": "Use Home Assistant's Bluetooth integration or connect directly to ESPHome Bluetooth Proxies over `:6053` (mDNS supported; leave manual list empty to auto-reuse HA Bluetooth proxies). Enable Auto-Discover to expose switches, lights, and sensors automatically without manual adding.\n\nConfigured direct proxies: {configured_proxies}\nmDNS discovered proxies: {mdns_proxies}",
         "data": {
           "auto_discover": "Auto-Discover Mesh Devices & Create Entities",
           "esphome_proxy": "Add / Update Direct ESPHome Proxy (host or host:6053)",
           "noise_psk": "ESPHome API Noise Encryption PSK (optional)",
-          "remove_proxy": "Remove Direct ESPHome Proxy (optional)"
+          "remove_proxy": "Remove Direct ESPHome Proxy (leave — to keep all)"
         }
       },
       "add_mibeacon": {
@@ -145,6 +145,47 @@
     "abort": {
       "no_devices": "No Mesh devices are currently saved.",
       "no_mibeacon": "No MiBeacon sensors are currently saved."
+    }
+  },
+  "selector": {
+    "category": {
+      "options": {
+        "switch": "Switch",
+        "plug": "Smart Plug",
+        "light": "Light",
+        "dimmer": "Dimmer",
+        "cct_light": "CCT Light",
+        "sensor": "Sensor",
+        "curtain": "Curtain"
+      }
+    },
+    "proto": {
+      "options": {
+        "auto": "Auto (MIoT + SIG fallback)",
+        "miot": "Xiaomi MIoT (0x038F)",
+        "sig": "Standard SIG Mesh"
+      }
+    },
+    "cloud_region": {
+      "options": {
+        "cn": "China Mainland (cn)",
+        "de": "Europe (de)",
+        "us": "United States (us)",
+        "ru": "Russia (ru)",
+        "sg": "Singapore (sg)",
+        "in": "India (in)",
+        "tw": "Taiwan (tw)"
+      }
+    }
+  },
+  "system_health": {
+    "info": {
+      "version": "Integration Version",
+      "proxies_online": "Direct Proxies Online",
+      "gatt_link": "Mesh GATT Proxy Link",
+      "mesh_devices": "Mesh Devices",
+      "mibeacon_devices": "MiBeacon Sensors",
+      "catalog_loaded": "MIoT-Spec Catalog"
     }
   },
   "entity": {

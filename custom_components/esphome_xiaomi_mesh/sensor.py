@@ -1,6 +1,10 @@
-"""Sensor entities for Xiaomi MiBeacon (0xFE95), BLE Mesh sensors & proxy diagnostics."""
+"""Sensor entities for Xiaomi MiBeacon (0xFE95), BLE Mesh sensors & proxy status."""
 from __future__ import annotations
 
+import math
+from typing import Any
+
+from homeassistant.components import sensor as ha_sensor
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
@@ -17,13 +21,22 @@ from .core import (
     XiaomiMeshConfigEntry,
     XiaomiMeshCoordinator,
     hub_device_info,
-    iter_spec_properties,
     mesh_device_info,
     mibeacon_device_info,
     parse_restored_number,
     prune_unexposed_keys,
 )
+from .core._entity_base import (
+    XiaomiMeshEntityMixin,
+    XiaomiMiBeaconEntityMixin,
+    async_setup_mesh_platform,
+    collect_new_spec_entities,
+    entity_category_from_spec,
+)
 from .mesh import MeshDevice, MiotSpecProperty
+from .mesh._miot_spec import clean_float
+
+_MAX_STATE_LEN = 255
 
 _MIBEACON_SENSOR_DESCRIPTIONS: tuple[SensorEntityDescription, ...] = (
     SensorEntityDescription(
@@ -75,6 +88,12 @@ _DEFAULT_MESH_SENSOR_PROPS: tuple[tuple[int, int, str], ...] = (
 )
 
 
+def _truncate_state(val: Any) -> Any:
+    if isinstance(val, str) and len(val) > _MAX_STATE_LEN:
+        return val[: _MAX_STATE_LEN - 3] + "..."
+    return val
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: XiaomiMeshConfigEntry,
@@ -84,9 +103,16 @@ async def async_setup_entry(
     created_mesh_events: set[str] = set()
     created_mesh_props: set[tuple[str, int, int]] = set()
     created_spec_sensors: set[tuple[str, int, int]] = set()
-    entities: list[SensorEntity] = [XiaomiMeshProxyStatusSensor(coordinator, entry.entry_id)]
 
-    def _collect_mesh_sensors(target: list[SensorEntity]) -> None:
+    initial: list[SensorEntity] = [XiaomiMeshProxyStatusSensor(coordinator, entry.entry_id)]
+    for mac, meta in coordinator.mibeacon_keys.items():
+        name = str(meta.get("name") or f"MiBeacon {mac[-5:]}")
+        initial.extend(XiaomiMiBeaconSensor(coordinator, mac, name, desc) for desc in _MIBEACON_SENSOR_DESCRIPTIONS)
+
+    def _collect_mesh_sensors() -> list[SensorEntity]:
+        prune_unexposed_keys(coordinator, created_mesh_events, lambda did: did)
+        prune_unexposed_keys(coordinator, created_mesh_props, lambda k: k[0])
+        target: list[SensorEntity] = []
         for dev in list(coordinator.mesh.devices_by_did.values()):
             if not coordinator.is_device_exposed(dev):
                 continue
@@ -116,39 +142,17 @@ async def async_setup_entry(
                 created_mesh_props.add((dev.did, siid, piid))
                 target.append(XiaomiMeshPropertySensor(coordinator, dev, siid, piid, f"Prop {siid}:{piid}"))
 
-        for dev, prop in iter_spec_properties(coordinator, "sensor"):
-            skey = (dev.did, prop.siid, prop.piid)
-            if skey in created_spec_sensors:
-                continue
-            created_spec_sensors.add(skey)
-            target.append(XiaomiMeshSpecSensor(coordinator, dev, prop))
+        target.extend(
+            collect_new_spec_entities(coordinator, "sensor", created_spec_sensors, XiaomiMeshSpecSensor)
+        )
+        return target
 
-    _collect_mesh_sensors(entities)
-
-    for mac, meta in coordinator.mibeacon_keys.items():
-        name = str(meta.get("name") or f"MiBeacon {mac[-5:]}")
-        entities.extend(XiaomiMiBeaconSensor(coordinator, mac, name, desc) for desc in _MIBEACON_SENSOR_DESCRIPTIONS)
-
-    async_add_entities(entities)
-
-    @callback
-    def _discover_dynamic_mesh_props() -> None:
-        prune_unexposed_keys(coordinator, created_mesh_events, lambda did: did)
-        prune_unexposed_keys(coordinator, created_mesh_props, lambda k: k[0])
-        prune_unexposed_keys(coordinator, created_spec_sensors, lambda k: k[0])
-        new_entities: list[SensorEntity] = []
-        _collect_mesh_sensors(new_entities)
-        if new_entities:
-            async_add_entities(new_entities)
-
-    entry.async_on_unload(coordinator.async_add_listener(_discover_dynamic_mesh_props))
+    async_setup_mesh_platform(entry, async_add_entities, _collect_mesh_sensors, initial_entities=initial)
 
 
-class XiaomiMeshEventSensor(SensorEntity):
-    """Exposes BLE Mesh MIoT events (`0xC8`/`0xCB`) and all raw `siid:piid` readings for Mesh sensors."""
+class XiaomiMeshEventSensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
+    """Exposes BLE Mesh MIoT events (`0xC8`/`0xCB`) and recent `siid:piid` readings."""
 
-    _attr_has_entity_name = True
-    _attr_should_poll = False
     _attr_force_update = True
     _attr_translation_key = "event"
     _attr_icon = "mdi:radar"
@@ -156,36 +160,47 @@ class XiaomiMeshEventSensor(SensorEntity):
     def __init__(self, coordinator: XiaomiMeshCoordinator, dev: MeshDevice) -> None:
         self._coordinator = coordinator
         self._did = dev.did
+        self._restored: str | None = None
         self._attr_unique_id = f"{DOMAIN}_{dev.did}_event"
         self._attr_device_info = mesh_device_info(dev, default_model="BLE Mesh Sensor")
 
+    def _raw_event(self) -> str | None:
+        dev = self._dev
+        if dev is not None and dev.last_event:
+            self._restored = None
+            return dev.last_event
+        return self._restored
+
     @property
     def native_value(self) -> str | None:
-        dev = self._coordinator.mesh.devices_by_did.get(self._did)
-        if dev is None or not dev.last_event:
-            return None
-        return dev.last_event
+        raw = self._raw_event()
+        return _truncate_state(raw) if raw is not None else None
 
     @property
     def extra_state_attributes(self) -> dict[str, object]:
-        dev = self._coordinator.mesh.devices_by_did.get(self._did)
+        dev = self._dev
         if dev is None:
             return {}
-        return {
+        attrs: dict[str, object] = {
             "values": {f"{s}:{p}": v for (s, p), v in dev.last_values.items()},
             "address": f"0x{dev.pri_address:04X}",
             "mac": dev.mac,
         }
+        raw = self._raw_event()
+        if isinstance(raw, str) and len(raw) > _MAX_STATE_LEN:
+            attrs["full_value"] = raw
+        return attrs
 
     async def async_added_to_hass(self) -> None:
-        self.async_on_remove(self._coordinator.async_add_listener(self.async_write_ha_state))
+        await super().async_added_to_hass()
+        last = await self.async_get_last_state()
+        if last is not None and last.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
+            self._restored = str(last.attributes.get("full_value") or last.state)
+        self._subscribe_mesh_updates()
 
 
-class XiaomiMeshPropertySensor(RestoreEntity, SensorEntity):
-    """Numeric/raw MIoT `siid:piid` property sensor for BLE Mesh sensors (illuminance, distance, battery, etc.)."""
-
-    _attr_has_entity_name = True
-    _attr_should_poll = False
+class XiaomiMeshPropertySensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
+    """Numeric/raw MIoT `siid:piid` property sensor for BLE Mesh sensors without a bundled spec."""
 
     def __init__(self, coordinator: XiaomiMeshCoordinator, dev: MeshDevice, siid: int, piid: int, label: str) -> None:
         self._coordinator = coordinator
@@ -197,26 +212,40 @@ class XiaomiMeshPropertySensor(RestoreEntity, SensorEntity):
         self._attr_name = label
         self._attr_device_info = mesh_device_info(dev, default_model="BLE Mesh Sensor")
 
-    @property
-    def native_value(self):
-        dev = self._coordinator.mesh.devices_by_did.get(self._did)
+    def _raw_value(self) -> Any:
+        dev = self._dev
         if dev is not None and (self._siid, self._piid) in dev.last_values:
+            self._restored = None
             return dev.last_values[(self._siid, self._piid)]
         return self._restored
+
+    @property
+    def native_value(self) -> Any:
+        val = self._raw_value()
+        if isinstance(val, float) and not math.isfinite(val):
+            return None
+        return _truncate_state(clean_float(val))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        val = self._raw_value()
+        if isinstance(val, str) and len(val) > _MAX_STATE_LEN:
+            return {"full_value": val}
+        return None
+
+    def _state_snapshot(self) -> tuple[bool, Any]:
+        return (self.available, self.native_value)
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         last = await self.async_get_last_state()
         if last is not None and last.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
-            self._restored = parse_restored_number(last.state)
-        self.async_on_remove(self._coordinator.async_add_listener(self.async_write_ha_state))
+            self._restored = parse_restored_number(str(last.attributes.get("full_value") or last.state))
+        self._subscribe_mesh_updates()
 
 
-class XiaomiMeshSpecSensor(RestoreEntity, SensorEntity):
-    """Read-only MIoT-Spec telemetry/enum sensor with automatic unit and device class."""
-
-    _attr_has_entity_name = True
-    _attr_should_poll = False
+class XiaomiMeshSpecSensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
+    """Read-only MIoT-Spec telemetry/enum sensor with HA-validated unit, device & state classes."""
 
     def __init__(
         self,
@@ -227,42 +256,102 @@ class XiaomiMeshSpecSensor(RestoreEntity, SensorEntity):
         self._coordinator = coordinator
         self._did = dev.did
         self._prop = prop
+        self._is_enum = bool(prop.value_list)
         self._restored: object = None
         self._attr_unique_id = f"{DOMAIN}_{dev.did}_spec_s_{prop.siid}_{prop.piid}"
         self._attr_name = prop.name
-        if prop.unit and not prop.value_list:
-            self._attr_native_unit_of_measurement = prop.unit
-        if prop.device_class and not prop.value_list:
-            dc = getattr(SensorDeviceClass, prop.device_class.upper(), None)
-            if dc is not None:
-                self._attr_device_class = dc
-        if not prop.value_list and prop.fmt in ("uint8", "int8", "uint16", "int16", "uint32", "int32", "float"):
-            self._attr_state_class = SensorStateClass.MEASUREMENT
+        self._attr_entity_category = entity_category_from_spec(prop)
+        if prop.icon:
+            self._attr_icon = prop.icon
+
+        if self._is_enum:
+            enum_dc = getattr(SensorDeviceClass, "ENUM", None)
+            if enum_dc is not None:
+                self._attr_device_class = enum_dc
+            self._attr_options = prop.option_labels()
+            self._attr_native_unit_of_measurement = None
+            self._attr_state_class = None
+        else:
+            unit = prop.unit or None
+            dc = getattr(SensorDeviceClass, prop.device_class.upper(), None) if prop.device_class else None
+            dc_units = getattr(ha_sensor, "DEVICE_CLASS_UNITS", None)
+            if dc is not None and dc_units and dc in dc_units:
+                allowed = {str(x) if x is not None else None for x in dc_units[dc]}
+                if unit not in allowed:
+                    dc = None
+            self._attr_device_class = dc
+            self._attr_native_unit_of_measurement = unit
+            if prop.suggested_display_precision is not None:
+                self._attr_suggested_display_precision = prop.suggested_display_precision
+            if prop.state_class and prop.device_class not in ("date", "timestamp", "enum"):
+                sc = getattr(SensorStateClass, prop.state_class.upper(), None)
+                if sc is not None:
+                    self._attr_state_class = sc
+
         self._attr_device_info = mesh_device_info(
             dev, default_model="BLE Mesh Sensor" if dev.category == "sensor" else None
         )
 
-    @property
-    def native_value(self):
-        dev = self._coordinator.mesh.devices_by_did.get(self._did)
+    def _raw_live(self) -> tuple[bool, Any]:
+        dev = self._dev
         key = (self._prop.siid, self._prop.piid)
         if dev is not None and key in dev.last_values:
-            raw = dev.last_values[key]
-            if self._prop.value_list:
-                return self._prop.label_for_value(raw) or str(raw)
-            return raw
-        return self._restored
+            self._restored = None
+            return True, dev.last_values[key]
+        return False, None
+
+    @property
+    def native_value(self) -> Any:
+        has_live, raw = self._raw_live()
+        if not has_live:
+            return self._restored
+        if self._is_enum:
+            # Return None for unmapped raw ints so HA Core ENUM validation never raises ValueError
+            return self._prop.label_for_value(raw)
+        if isinstance(raw, float) and not math.isfinite(raw):
+            return None
+        cleaned = clean_float(
+            raw,
+            precision=self._prop.suggested_display_precision,
+            device_class=self._prop.device_class,
+        )
+        return _truncate_state(cleaned)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        has_live, raw = self._raw_live()
+        val = raw if has_live else self._restored
+        if isinstance(val, str) and len(val) > _MAX_STATE_LEN:
+            return {"full_value": val}
+        return None
+
+    def _state_snapshot(self) -> tuple[bool, Any]:
+        return (self.available, self.native_value)
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         last = await self.async_get_last_state()
         if last is not None and last.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
-            self._restored = last.state if self._prop.value_list else parse_restored_number(last.state)
-        self.async_on_remove(self._coordinator.async_add_listener(self.async_write_ha_state))
+            if self._is_enum:
+                opts = getattr(self, "_attr_options", None) or self._prop.option_labels()
+                if last.state in opts:
+                    self._restored = last.state
+            else:
+                parsed = parse_restored_number(str(last.attributes.get("full_value") or last.state))
+                if getattr(self, "_attr_state_class", None) is not None:
+                    if isinstance(parsed, (int, float)) and not isinstance(parsed, bool) and math.isfinite(float(parsed)):
+                        self._restored = clean_float(
+                            parsed,
+                            precision=self._prop.suggested_display_precision,
+                            device_class=self._prop.device_class,
+                        )
+                else:
+                    self._restored = parsed
+        self._subscribe_mesh_updates()
 
 
 class XiaomiMeshProxyStatusSensor(SensorEntity):
-    """Shows currently connected Xiaomi Mesh GATT Proxy node MAC & full network diagnostics."""
+    """Shows currently connected Xiaomi Mesh GATT Proxy node MAC & compact link summary."""
 
     _attr_has_entity_name = True
     _attr_should_poll = False
@@ -272,6 +361,7 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
 
     def __init__(self, coordinator: XiaomiMeshCoordinator, entry_id: str) -> None:
         self._coordinator = coordinator
+        self._last_snapshot: Any = None
         self._attr_unique_id = f"{DOMAIN}_{entry_id}_active_proxy"
         self._attr_device_info = hub_device_info(entry_id)
 
@@ -282,36 +372,52 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, object]:
         mesh = self._coordinator.mesh
+        last_err = self._coordinator.last_gatt_error or self._coordinator.pool.last_gatt_error
         return {
             "keys_ready": mesh.keys_ready,
-            "network_id": mesh.network_id.hex() if mesh.keys_ready else "",
             "unicast_address": f"0x{mesh.unicast_address:04X}",
-            "iv_index": mesh.iv_index,
-            "seq": mesh.seq,
             "active_proxy_source": self._coordinator.active_proxy_source or "none",
             "direct_proxies_online": self._coordinator.direct_proxies_online,
             "auto_discover": self._coordinator.auto_discover,
-            "next_free_address": f"0x{self._coordinator.suggest_next_unicast_address():04X}",
-            "discovered_addresses": [
-                f"0x{d.pri_address:04X} ({d.category})"
-                for d in self._coordinator.discovered_unsaved_devices
-            ],
-            "mismatched_network_ids": sorted(self._coordinator.all_mismatched_network_ids),
-            "nearby_unprov_sig_macs": sorted(self._coordinator.all_nearby_unprov_sig.keys()),
-            "nearby_unprov_xiaomi_macs": sorted(self._coordinator.all_nearby_unprov_xiaomi.keys()),
-            "nearby_mibeacon_macs": sorted(self._coordinator.all_nearby_mibeacon.keys()),
-            "last_gatt_error": self._coordinator.last_gatt_error or self._coordinator.pool.last_gatt_error,
+            "mesh_device_count": len(mesh.devices_by_did),
+            "mibeacon_device_count": len(self._coordinator.mibeacon_keys),
+            "discovered_count": len(self._coordinator.discovered_unsaved_devices),
+            "nearby_unprov_xiaomi_macs": sorted(self._coordinator.all_nearby_unprov_xiaomi.keys())[:8],
+            "last_gatt_error": last_err,
         }
 
+    def _snapshot(self) -> tuple[object, ...]:
+        mesh = self._coordinator.mesh
+        last_err = self._coordinator.last_gatt_error or self._coordinator.pool.last_gatt_error
+        return (
+            self.native_value,
+            mesh.keys_ready,
+            mesh.unicast_address,
+            self._coordinator.active_proxy_source,
+            tuple(self._coordinator.direct_proxies_online),
+            self._coordinator.auto_discover,
+            len(mesh.devices_by_did),
+            len(self._coordinator.mibeacon_keys),
+            len(self._coordinator.discovered_unsaved_devices),
+            len(self._coordinator.all_nearby_unprov_xiaomi),
+            last_err,
+        )
+
+    @callback
+    def _on_update(self) -> None:
+        snap = self._snapshot()
+        if snap == self._last_snapshot:
+            return
+        self._last_snapshot = snap
+        self.async_write_ha_state()
+
     async def async_added_to_hass(self) -> None:
-        self.async_on_remove(self._coordinator.async_add_listener(self.async_write_ha_state))
+        self._last_snapshot = self._snapshot()
+        self.async_on_remove(self._coordinator.async_add_listener(self._on_update))
 
 
-class XiaomiMiBeaconSensor(RestoreEntity, SensorEntity):
+class XiaomiMiBeaconSensor(XiaomiMiBeaconEntityMixin, RestoreEntity, SensorEntity):
     """Passive MiBeacon 0xFE95 sensor entity fed via ESPHome proxies."""
-
-    _attr_has_entity_name = True
-    _attr_should_poll = False
 
     def __init__(
         self,
@@ -329,17 +435,37 @@ class XiaomiMiBeaconSensor(RestoreEntity, SensorEntity):
         self._attr_unique_id = f"{DOMAIN}_{mac.replace(':', '').lower()}_{description.key}"
         self._attr_device_info = mibeacon_device_info(mac, dev_name)
 
-    @property
-    def native_value(self):
+    def _raw_value(self) -> Any:
         val = self._coordinator.mibeacon_states.get(self._mac, {}).get(self.entity_description.key)
         if val is not None:
+            self._restored = None
             return val
         return self._restored
+
+    @property
+    def native_value(self) -> Any:
+        val = self._raw_value()
+        if isinstance(val, float) and not math.isfinite(val):
+            return None
+        return _truncate_state(clean_float(val))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        val = self._raw_value()
+        if isinstance(val, str) and len(val) > _MAX_STATE_LEN:
+            return {"full_value": val}
+        return None
+
+    def _state_snapshot(self) -> Any:
+        if self.entity_description.key == "action":
+            # Always emit action updates so repeated button presses are never suppressed
+            return super()._state_snapshot()
+        return (self.available, self.native_value)
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         if self.entity_description.key != "action":
             last = await self.async_get_last_state()
             if last is not None and last.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
-                self._restored = parse_restored_number(last.state)
-        self.async_on_remove(self._coordinator.async_add_listener(self.async_write_ha_state))
+                self._restored = parse_restored_number(str(last.attributes.get("full_value") or last.state))
+        self._subscribe_mibeacon_updates()

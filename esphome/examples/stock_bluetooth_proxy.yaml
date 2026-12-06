@@ -1,10 +1,10 @@
 # Standard ESPHome Bluetooth Proxy for Xiaomi BLE Mesh 1.0/2.0 & MiBeacon
 #
-# Zero custom C++ required! Works out of the box alongside Home Assistant,
+# Zero custom C++ required. Works out of the box alongside Home Assistant,
 # BTHome, and any existing BLE devices.
 #
-# Recommended for 95%+ homes (any home with at least one mains-powered
-# Xiaomi Mesh light / switch / smart plug acting as a 0x1828 GATT Proxy).
+# Recommended for homes with at least one mains-powered Xiaomi Mesh light,
+# switch, or smart plug acting as a 0x1828 GATT Proxy.
 
 substitutions:
   name: xiaomi-mesh-proxy
@@ -17,7 +17,7 @@ esphome:
 esp32:
   board: esp32dev  # Change to esp32-s3-devkitc-1 / esp32-c3-devkitm-1 as needed
   framework:
-    type: esp-idf  # ESP-IDF uses far less RAM and supports more concurrent BLE connections
+    type: esp-idf  # ESP-IDF uses less RAM and supports more concurrent BLE connections
 
 wifi:
   ssid: !secret wifi_ssid
@@ -35,12 +35,12 @@ ota:
 
 esp32_ble_tracker:
   scan_parameters:
-    # Active scan ensures scan-response data is captured for both MiBeacon and Mesh;
-    # keep window <= 600ms when sharing radio with Wi-Fi (ESPHome 2026+ recommendation)
+    # Active scan captures scan-response data for MiBeacon and Mesh;
+    # 50% duty cycle (160ms / 320ms) keeps Wi-Fi responsive on single-radio ESP32
     active: true
     interval: 320ms
-    window: 300ms
+    window: 160ms
 
 bluetooth_proxy:
-  # Required for GATT Proxy (0x1828 / 0x2ADD / 0x2ADE) bidirectional Mesh control!
+  # Required for GATT Proxy (0x1828 / 0x2ADD / 0x2ADE) bidirectional Mesh control
   active: true

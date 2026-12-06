@@ -1,13 +1,14 @@
-"""Shared entity, DeviceInfo, state-restore, and ConfigEntry helpers for HACS platforms."""
+"""Shared entity base mixins, platform discovery, DeviceInfo, state-restore, and ConfigEntry helpers."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from ..const import CONF_DEVICES, CONF_MIBEACON_DEVICES, DOMAIN
 from ..mesh import MeshDevice, MiotSpecProperty
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
     from .coordinator import XiaomiMeshCoordinator
 
 _K = TypeVar("_K")
+_UNSET = object()
 
 
 def hub_device_info(entry_id: str) -> DeviceInfo:
@@ -112,6 +114,16 @@ def config_entity_category(is_config: bool) -> EntityCategory | None:
     return EntityCategory.CONFIG if is_config else None
 
 
+def entity_category_from_spec(prop: MiotSpecProperty) -> EntityCategory | None:
+    """Map a `MiotSpecProperty`'s category metadata to Home Assistant `EntityCategory`."""
+    cat = getattr(prop, "entity_category", "")
+    if cat == "config":
+        return EntityCategory.CONFIG
+    if cat == "diagnostic":
+        return EntityCategory.DIAGNOSTIC
+    return EntityCategory.CONFIG if prop.is_config else None
+
+
 def iter_spec_properties(
     coordinator: XiaomiMeshCoordinator,
     entity_kind: str,
@@ -123,3 +135,142 @@ def iter_spec_properties(
         for prop in dev.spec.extended_properties:
             if prop.entity_kind == entity_kind:
                 yield dev, prop
+
+
+def register_coordinator_listener(
+    coordinator: XiaomiMeshCoordinator,
+    cb: Callable[[], None],
+    *,
+    did: str | None = None,
+    mac: str | None = None,
+) -> Callable[[], None]:
+    """Subscribe to coordinator updates with optional `did`/`mac` filtering when supported."""
+    if did is not None or mac is not None:
+        for attr in ("async_add_listener", "add_listener"):
+            fn = getattr(coordinator, attr, None)
+            if fn is None:
+                continue
+            try:
+                return fn(cb, did=did, mac=mac)
+            except TypeError:
+                continue
+    return coordinator.async_add_listener(cb)
+
+
+def async_setup_mesh_platform(
+    entry: ConfigEntry[Any],
+    async_add_entities: AddEntitiesCallback,
+    collect_new: Callable[[], Sequence[Any]],
+    *,
+    initial_entities: Sequence[Any] = (),
+) -> None:
+    """Register initial and dynamically discovered platform entities with cleanup on unload."""
+    coordinator = entry.runtime_data
+    first = list(initial_entities)
+    first.extend(collect_new())
+    if first:
+        async_add_entities(first)
+
+    @callback
+    def _on_discover() -> None:
+        added = collect_new()
+        if added:
+            async_add_entities(added)
+
+    entry.async_on_unload(coordinator.async_add_listener(_on_discover))
+
+
+def collect_new_spec_entities(
+    coordinator: XiaomiMeshCoordinator,
+    entity_kind: str,
+    created: set[tuple[str, int, int]],
+    factory: Callable[[XiaomiMeshCoordinator, MeshDevice, MiotSpecProperty], Any],
+) -> list[Any]:
+    """Prune unexposed keys and instantiate newly discovered MIoT-Spec entities of `entity_kind`."""
+    prune_unexposed_keys(coordinator, created, lambda k: k[0])
+    new_entities: list[Any] = []
+    for dev, prop in iter_spec_properties(coordinator, entity_kind):
+        key = (dev.did, prop.siid, prop.piid)
+        if key in created:
+            continue
+        created.add(key)
+        new_entities.append(factory(coordinator, dev, prop))
+    return new_entities
+
+
+class XiaomiMeshEntityMixin:
+    """Shared device lookup, availability, targeted listener, and snapshot-diff update logic."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+
+    _coordinator: XiaomiMeshCoordinator
+    _did: str
+    _last_snapshot: Any = _UNSET
+
+    @property
+    def _dev(self) -> MeshDevice | None:
+        return self._coordinator.mesh.devices_by_did.get(self._did)
+
+    @property
+    def available(self) -> bool:
+        dev = self._dev
+        return dev is not None and self._coordinator.is_device_exposed(dev)
+
+    def _state_snapshot(self) -> Any:
+        """Return an immutable snapshot token to skip redundant `async_write_ha_state` calls."""
+        return _UNSET
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        snap = self._state_snapshot()
+        if snap is not _UNSET and snap == self._last_snapshot:
+            return
+        self._last_snapshot = snap
+        self.async_write_ha_state()  # type: ignore[attr-defined]
+
+    def _subscribe_mesh_updates(self) -> None:
+        self._last_snapshot = self._state_snapshot()
+        self.async_on_remove(  # type: ignore[attr-defined]
+            register_coordinator_listener(
+                self._coordinator,
+                self._handle_coordinator_update,
+                did=self._did,
+            )
+        )
+
+
+class XiaomiMiBeaconEntityMixin:
+    """Shared availability, targeted MAC listener, and snapshot-diff logic for MiBeacon entities."""
+
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+
+    _coordinator: XiaomiMeshCoordinator
+    _mac: str
+    _last_snapshot: Any = _UNSET
+
+    @property
+    def available(self) -> bool:
+        return self._mac in self._coordinator.mibeacon_keys
+
+    def _state_snapshot(self) -> Any:
+        return _UNSET
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        snap = self._state_snapshot()
+        if snap is not _UNSET and snap == self._last_snapshot:
+            return
+        self._last_snapshot = snap
+        self.async_write_ha_state()  # type: ignore[attr-defined]
+
+    def _subscribe_mibeacon_updates(self) -> None:
+        self._last_snapshot = self._state_snapshot()
+        self.async_on_remove(  # type: ignore[attr-defined]
+            register_coordinator_listener(
+                self._coordinator,
+                self._handle_coordinator_update,
+                mac=self._mac,
+            )
+        )

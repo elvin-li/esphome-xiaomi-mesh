@@ -21,7 +21,7 @@
   3. **可选 `0x2A` ADV-Bearer 主动发包组件 (`esphome/components/xiaomi_mesh_adv`)**：针对「附近无广播 `0x1828` GATT Proxy 的常电节点（如部分单火/Mesh 2.0 开关）」场景，只需在 ESPHome YAML 引入该外部组件即可直接发射标准 `0x2A` Mesh 控制广播。
   4. **MIoT (`0x038F`) + SIG (`0x8202`) 自动学习与双协议控制 + 防重放独立控制地址**：收到 `0xC5 0x8F 0x03` 自动切换为小米 MIoT 控制，未学习前默认双协议下发；支持一键切换高位控制端地址（如 `0x7E88`），彻底解决从在用小米网关导出密钥后与原网关 `0x0001` 的 SEQ 防重放冲突。
 - **完整米家 MIoT-Spec v2 物模型库（离线内置 + 全量按需动态同步）**：
-  - 内置压缩索引覆盖米家 **4,498 款** 已发布 BLE Mesh 型号（`:0000C8xx`）及 **337 套** 完整离线物模型（100% 覆盖领普 `linp.*` 全系开关/屏显/人在传感器、小米/紫米/平头熊/乐式/易来/伴宇等热门开关灯具与人在传感器，总包体积仅约 76 KB），无需外网即可离线匹配；其余全量 **16,518 款** 米家型号首次使用时自动从 `miot-spec.org` 按需拉取并持久化缓存到本地，断网后继续生效。
+  - 内置压缩索引覆盖米家 **4,498 款** 已发布 BLE Mesh 型号（`:0000C8xx`）及 **337 套** 完整离线物模型（100% 覆盖领普 `linp.*` 全系开关/屏显/人在传感器、小米/紫米/平头熊/乐式/易来/伴宇等热门开关灯具与人在传感器，总包体积仅约 58 KB），无需外网即可离线匹配；其余全量 **16,518 款** 米家型号首次使用时自动从 `miot-spec.org` 按需拉取并持久化缓存到本地，断网后继续生效。
   - **自动生成完整扩展实体（HACS 原生集成 / HA MQTT / Web UI 三端同步）**：
     - `event`：无线开关 / 转无线模式按键事件（`click` 单击 / `double_click` 双击 / `long_press` 长按等，同时触发 `esphome_xiaomi_mesh_event` 总线事件）；
     - `switch`（配置类）：面板指示灯、夜间模式、继电器锁定、防闪烁/兼容模式、断电记忆等布尔设置；
@@ -126,7 +126,7 @@ esp32_ble_tracker:
   scan_parameters:
     active: true
     interval: 320ms
-    window: 300ms
+    window: 160ms
 
 bluetooth_proxy:
   active: true
@@ -147,8 +147,8 @@ xiaomi_mesh_adv:
   tx_duration_ms: 120
 
 api:
-  services:
-    - service: send_mesh_pdu
+  actions:
+    - action: send_mesh_pdu
       variables:
         pdu_hex: string
       then:
@@ -235,7 +235,7 @@ api:
    - **人在 / 人体移动**：`occupancy`（`binary_sensor`，支持 `0x000F`、`0x100F`、`0x4A01`、`0x4A08` 含浮点光照、`0x4E16`/`0x4E17` 有人/无人事件）与 `no_motion_seconds`（`0x1017`、`0x4818` 无人时长，时长为 `0` 时自动置为有人、`>0` 置为无人）。
    - **光照**：`illuminance`（lx，`0x1007`、`0x4807`、`0x000F`、`0x100F`、`0x4A08`）与光照强弱二值 `light`（`0x1018`）。
    - **温湿度 & 电量**：`temperature`（`0x1004`、`0x100D`、`0x4C01`）、`humidity`（`0x1006`、`0x100D`、`0x4C02`）、`battery`（`0x100A`、`0x4803`、`0x4C03`）。
-   - **安防 & 按键**：门窗 `opening`（`0x1019`）、水浸 `moisture`（`0x1014`、`0x4A12`）、烟雾 `smoke`（`0x1015`）、燃气 `gas`（`0x1016`）、按键事件 `action`（`0x1001`、`0x4E01`–`0x4E0E`）。
+   - **安防 & 按键**：门窗 `opening`（`0x1019`）、水浸 `moisture`（`0x1014`、`0x4A12`）、烟雾 `smoke`（`0x1015`）、燃气 `gas`（`0x1016`）、按键事件 `action`（`0x1001`、`0x4E01`–`0x4E0E`、`0x4A0C`–`0x4A0E`）。
 4. **新型号调试**：如果某款新款传感器已填好 `BeaconKey` 并解密成功，但使用了未收录的私有对象 ID，Web UI 的 **「实时解密事件流」** 会直接打印 `raw eid=0xXXXX data=...`，将该行日志反馈到 Issue 即可快速补充适配。
 
 ---

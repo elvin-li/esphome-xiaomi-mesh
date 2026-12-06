@@ -7,15 +7,16 @@ and sensors automatically expose:
   - Indicator / panel backlight controls (`indicator-light` on & brightness)
   - Switch & device settings (`mode`, `default-power-on-state`, `night-mode`,
     `relay-lock`, `anti-flicker`, `sensitivity`, `no-one-determine-time`, etc.)
-  - Accurate MIoT wire formats (`bool`, `uint8`, `uint16`, `uint32`, `float`)
-    and units (`%`, `lx`, `°C`, `s`, `min`, `m`, `W`, `V`)
+  - Accurate MIoT wire formats (`bool`, `uint8`, `uint16`, `uint32`, `float`),
+    units (`%`, `lx`, `°C`, `s`, `min`, `m`, `W`, `V`, `mV`, `mA`, `kWh`, `ms`, `d`),
+    device classes, state classes, display precision, and entity categories.
 
 Resolution hierarchy (zero third-party dependencies):
   1. Bundled compressed offline BLE Mesh catalog (`miot_mesh_catalog.json.gz`):
      all released `:0000C8xx` model->URN mappings + pre-normalized offline specs
      for popular Linptech/Xiaomi/Zimi/PTX/Lemesh/Yeelight/occupancy-sensor models.
   2. Local persistent cache (disk JSON or Home Assistant `Store`) for specs
-     fetched previously so runtime stays 100% offline after initial resolution.
+     cached locally so runtime stays 100% offline after initial resolution.
   3. On-demand HTTPS fetch from `https://miot-spec.org/miot-spec-v2/` (injectable
      base URL for offline loopback tests) covering all released MIoT-Spec models.
 """
@@ -24,6 +25,7 @@ from __future__ import annotations
 import gzip
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -31,16 +33,28 @@ import threading
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
 _DEFAULT_BASE_URL = "https://miot-spec.org/miot-spec-v2"
-_USER_AGENT = "esphome-xiaomi-mesh/0.6"
+_DEVICE_URN_PREFIX = "urn:miot-spec-v2:device:"
 _MAX_SPEC_BYTES = 512 * 1024
 _MAX_INSTANCES_BYTES = 8 * 1024 * 1024
 _MAX_EXTENDED_PROPS = 24
 _MAX_NUMERIC_SPAN = 100_000
+
+_INT_FORMATS = frozenset({"uint8", "int8", "uint16", "int16", "uint32", "int32"})
+_NUMERIC_FORMATS = _INT_FORMATS | frozenset({"float"})
+_INT_BOUNDS: dict[str, tuple[int, int]] = {
+    "uint8": (0, 0xFF),
+    "int8": (-128, 127),
+    "uint16": (0, 0xFFFF),
+    "int16": (-32768, 32767),
+    "uint32": (0, 0xFFFFFFFF),
+    "int32": (-2147483648, 2147483647),
+}
 
 _SKIP_SERVICE_TYPES = frozenset(
     {
@@ -54,6 +68,9 @@ _SKIP_SERVICE_TYPES = frozenset(
         "identify",
         "time-sync",
         "function-list",
+        "femote-pairing",
+        "remote-control-management",
+        "wireless-remote",
     }
 )
 
@@ -61,6 +78,8 @@ _SKIP_PROP_TYPES = frozenset(
     {
         "fault",
         "reset-device",
+        "factory-reset",
+        "parameter-reset",
         "study-clear",
         "study-status",
         "seq-number",
@@ -89,6 +108,11 @@ _SKIP_PROP_TYPES = frozenset(
         "radar-module-version",
         "device-version",
         "version",
+        "del-remote",
+        "sw-icon",
+        "user-text",
+        "remote-control-list",
+        "debug-mode",
     }
 )
 
@@ -96,62 +120,248 @@ _CONFIG_SERVICE_TYPES = frozenset(
     {
         "indicator-light",
         "vendor",
+        "vandor",
         "config",
         "gateway",
         "yeelight-scene",
         "scenes",
         "power-change",
         "toggle",
+        "switch-ext",
+        "backlight",
+        "back-light",
+        "backlight-mode-ii",
+        "lock-parameter",
+        "setting",
+        "screen-set",
+        "occupancy-config",
+        "switch-mode",
+        "radar-range",
+        "mianchu-config",
+        "default",
     }
 )
 
 _CONFIG_PROP_TYPES = frozenset(
     {
         "mode",
+        "setmode",
         "default-power-on-state",
+        "default-state",
         "power-on-state",
+        "power-off-memory",
         "anti-flicker",
         "flex-switch",
+        "flexible-mode",
+        "flex-mode",
         "night-mode",
+        "night-mode-backlight",
+        "night-mode-awaketime",
+        "night-mode-color-tem",
         "relay-lock",
         "smart-lock",
+        "child-lock",
+        "lock-state",
         "backlight",
+        "backlight-mode",
         "brightness",
         "sensitivity",
         "no-one-determine-time",
         "shielding-distance",
         "approach-distance",
+        "detection-distance",
         "someone-judge-time",
         "delay-off",
+        "off-delay",
+        "delay-time",
+        "countdown-time",
+        "turn-off-delay",
+        "hasonetime",
+        "no-one-time",
+        "light-on-gradient-time",
+        "light-off-gradient-time",
+        "gradient-duration",
         "compatible",
         "status-save",
         "led-time",
         "wireless-mode",
         "screen-awake-time",
+        "radar-function-onoff",
+        "approach-event-onoff",
+        "human-trigger-lv",
+        "distance-display-en",
+        "external-switch",
+        "anti-mistouch",
     }
 )
 
+_CONFIG_PROP_PREFIXES = (
+    "night-mode",
+    "indicator",
+    "backlight",
+    "delay-",
+    "off-delay",
+    "default-",
+    "lock-",
+    "flexible-",
+    "flex-",
+)
+_CONFIG_PROP_SUFFIXES = (
+    "-mode",
+    "-delay",
+    "-time",
+    "-lock",
+    "-sensitivity",
+    "-distance",
+)
+
+_DIAGNOSTIC_PROP_TYPES = frozenset(
+    {
+        "battery",
+        "battery-level",
+        "charging-state",
+        "voltage",
+        "vol",
+        "wiring-method",
+        "device-type",
+        "radar-ver",
+        "radar-version",
+        "rssi",
+        "signal-strength",
+        "firmware",
+        "firmware-version",
+        "fault",
+        "error",
+        "mesh-reachable",
+        "type-recognition",
+        "power-consumption-accumulation-way",
+    }
+)
+
+_DIAGNOSTIC_KEYWORDS = (
+    "rssi",
+    "signal",
+    "firmware",
+    "radar-ver",
+    "wiring",
+    "fault",
+    "voltage",
+    "device-type",
+)
+
+_TOTAL_INCREASING_PROPS = frozenset(
+    {
+        "power-consumption",
+        "electric-quantity",
+        "filter-used-time",
+        "total-energy",
+        "energy-consumption",
+    }
+)
+
+# Case-sensitive SI prefix mappings evaluated before lowercase fallback
+_UNIT_CASE_MAP: dict[str, tuple[str, str | None]] = {
+    "mW": ("mW", "power"),
+    "W": ("W", "power"),
+    "kW": ("kW", "power"),
+    "MW": ("MW", "power"),
+    "mWh": ("mWh", "energy"),
+    "Wh": ("Wh", "energy"),
+    "kWh": ("kWh", "energy"),
+    "MWh": ("MWh", "energy"),
+    "mV": ("mV", "voltage"),
+    "V": ("V", "voltage"),
+    "kV": ("kV", "voltage"),
+    "μV": ("μV", "voltage"),
+    "uV": ("μV", "voltage"),
+    "mA": ("mA", "current"),
+    "A": ("A", "current"),
+    "μA": ("μA", "current"),
+    "uA": ("μA", "current"),
+    "dBm": ("dBm", "signal_strength"),
+    "dB": ("dB", "signal_strength"),
+    "Pa": ("Pa", "pressure"),
+    "hPa": ("hPa", "atmospheric_pressure"),
+    "kPa": ("kPa", "pressure"),
+    "Hz": ("Hz", "frequency"),
+    "kHz": ("kHz", "frequency"),
+}
+
 _UNIT_MAP: dict[str, tuple[str, str | None]] = {
     "percentage": ("%", None),
+    "%": ("%", None),
     "celsius": ("°C", "temperature"),
+    "°c": ("°C", "temperature"),
+    "fahrenheit": ("°F", "temperature"),
+    "°f": ("°F", "temperature"),
     "kelvin": ("K", None),
     "lux": ("lx", "illuminance"),
+    "lx": ("lx", "illuminance"),
     "seconds": ("s", "duration"),
+    "second": ("s", "duration"),
+    "s": ("s", "duration"),
     "minutes": ("min", "duration"),
+    "minute": ("min", "duration"),
+    "min": ("min", "duration"),
     "hours": ("h", "duration"),
+    "hour": ("h", "duration"),
+    "h": ("h", "duration"),
+    "days": ("d", "duration"),
+    "day": ("d", "duration"),
+    "d": ("d", "duration"),
+    "ms": ("ms", "duration"),
+    "milliseconds": ("ms", "duration"),
+    "millisecond": ("ms", "duration"),
+    "μs": ("μs", "duration"),
+    "us": ("μs", "duration"),
+    "microseconds": ("μs", "duration"),
     "metre": ("m", "distance"),
     "meter": ("m", "distance"),
+    "m": ("m", "distance"),
     "cm": ("cm", "distance"),
+    "centimetre": ("cm", "distance"),
+    "centimeter": ("cm", "distance"),
+    "mm": ("mm", "distance"),
+    "millimetre": ("mm", "distance"),
+    "millimeter": ("mm", "distance"),
+    "km": ("km", "distance"),
     "watt": ("W", "power"),
+    "kilowatt": ("kW", "power"),
+    "milliwatt": ("mW", "power"),
+    "w": ("W", "power"),
+    "kw": ("kW", "power"),
     "volt": ("V", "voltage"),
+    "millivolt": ("mV", "voltage"),
+    "mv": ("mV", "voltage"),
+    "v": ("V", "voltage"),
+    "ampere": ("A", "current"),
+    "amp": ("A", "current"),
+    "milliampere": ("mA", "current"),
+    "ma": ("mA", "current"),
+    "a": ("A", "current"),
     "kwh": ("kWh", "energy"),
+    "wh": ("Wh", "energy"),
+    "mwh": ("mWh", "energy"),
     "arcdegrees": ("°", None),
+    "degree": ("°", None),
+    "degrees": ("°", None),
+    "°": ("°", None),
+    "ppm": ("ppm", None),
+    "ppb": ("ppb", None),
+    "mg/m3": ("mg/m³", None),
+    "mg/m³": ("mg/m³", None),
+    "ug/m3": ("μg/m³", None),
+    "ug/m³": ("μg/m³", None),
+    "μg/m3": ("μg/m³", None),
+    "μg/m³": ("μg/m³", None),
+    "rgb": ("", None),
 }
 
 _PROP_DEVICE_CLASS: dict[str, str] = {
     "battery-level": "battery",
     "battery": "battery",
     "temperature": "temperature",
+    "target-temperature": "temperature",
     "relative-humidity": "humidity",
     "humidity": "humidity",
     "illumination": "illuminance",
@@ -159,12 +369,141 @@ _PROP_DEVICE_CLASS: dict[str, str] = {
     "body-distance": "distance",
     "electric-power": "power",
     "power-consumption": "energy",
+    "electric-quantity": "energy",
     "voltage": "voltage",
+    "vol": "voltage",
+    "electric-current": "current",
+    "rssi": "signal_strength",
+    "signal-strength": "signal_strength",
+    "co2-density": "carbon_dioxide",
+    "co2": "carbon_dioxide",
+    "pm25-density": "pm25",
+    "pm10-density": "pm10",
+    "tvoc-density": "volatile_organic_compounds",
+}
+
+_DEFAULT_CLASS_UNIT: dict[str, str] = {
+    "energy": "kWh",
+    "power": "W",
+    "voltage": "V",
+    "current": "A",
+    "illuminance": "lx",
+    "distance": "m",
+    "temperature": "°C",
+    "humidity": "%",
+    "battery": "%",
+    "duration": "s",
+    "signal_strength": "dBm",
+    "carbon_dioxide": "ppm",
+    "pm25": "μg/m³",
+    "pm10": "μg/m³",
+    "volatile_organic_compounds": "μg/m³",
+    "volatile_organic_compounds_parts": "ppb",
+}
+
+# Allowed unit sets aligned with Home Assistant 2026.9+ DEVICE_CLASS_UNITS
+_CLASS_UNITS: dict[str, frozenset[str]] = {
+    "temperature": frozenset({"°C", "°F", "K"}),
+    "humidity": frozenset({"%"}),
+    "battery": frozenset({"%"}),
+    "illuminance": frozenset({"lx"}),
+    "duration": frozenset({"d", "h", "min", "ms", "s", "μs"}),
+    "distance": frozenset({"cm", "ft", "in", "km", "m", "mi", "mm", "nmi", "yd"}),
+    "power": frozenset({"GW", "MW", "TW", "W", "kW", "mW"}),
+    "voltage": frozenset({"MV", "V", "kV", "mV", "μV"}),
+    "energy": frozenset(
+        {"GJ", "GWh", "Gcal", "J", "MJ", "MWh", "Mcal", "TWh", "Wh", "cal", "kJ", "kWh", "kcal", "mWh", "thm"}
+    ),
+    "current": frozenset({"A", "mA", "μA"}),
+    "signal_strength": frozenset({"dB", "dBm"}),
+    "pressure": frozenset({"Pa", "atm", "bar", "cbar", "hPa", "inHg", "inH₂O", "kPa", "mPa", "mbar", "mmHg", "psi"}),
+    "atmospheric_pressure": frozenset(
+        {"Pa", "atm", "bar", "cbar", "hPa", "inHg", "inH₂O", "kPa", "mPa", "mbar", "mmHg", "psi"}
+    ),
+    "frequency": frozenset({"Hz", "kHz", "MHz", "GHz"}),
+    "carbon_dioxide": frozenset({"ppm"}),
+    "pm25": frozenset({"μg/m³"}),
+    "pm10": frozenset({"μg/m³"}),
+    "volatile_organic_compounds": frozenset({"μg/m³", "mg/m³"}),
+    "volatile_organic_compounds_parts": frozenset({"ppb", "ppm"}),
+}
+
+_PRIMARY_TELEMETRY_CLASSES = frozenset(
+    {"temperature", "humidity", "illuminance", "distance", "power", "energy", "carbon_dioxide", "pm25", "pm10"}
+)
+_PRIMARY_BINARY_CLASSES = frozenset(
+    {"occupancy", "motion", "door", "window", "opening", "moisture", "smoke", "gas", "safety"}
+)
+
+_ICON_BY_PROP: dict[str, str] = {
+    "night-mode": "mdi:weather-night",
+    "relay-lock": "mdi:lock",
+    "smart-lock": "mdi:lock",
+    "child-lock": "mdi:lock",
+    "anti-flicker": "mdi:lightbulb-auto",
+    "wiring-method": "mdi:electric-switch",
+    "sensitivity": "mdi:tune",
+    "backlight": "mdi:television-ambient-light",
+    "default-power-on-state": "mdi:power-settings",
+    "power-on-state": "mdi:power-settings",
+    "default-state": "mdi:power-settings",
+    "device-type": "mdi:chip",
+    "mode": "mdi:cog",
+    "setmode": "mdi:cog",
+    "flex-switch": "mdi:toggle-switch-variant",
+    "flexible-mode": "mdi:toggle-switch-variant",
 }
 
 _RESERVED_RE = re.compile(r"^(reserved|none|null|unused|保留|预留)$", re.IGNORECASE)
+_PLACEHOLDER_DESC_RE = re.compile(r"^(n/?a|none|null|-+)$", re.IGNORECASE)
 _SLUG_RE = re.compile(r"[^a-z0-9_]+")
 _NON_ALNUM_RE = re.compile(r"[\s\-_]+")
+_ASCII_SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)+$")
+
+
+@lru_cache(maxsize=1)
+def _user_agent() -> str:
+    """Resolve package version dynamically for HTTP requests (zero import-time disk I/O)."""
+    try:
+        from xiaomi_mesh import __version__ as pkg_ver
+
+        if pkg_ver:
+            return f"esphome-xiaomi-mesh/{pkg_ver}"
+    except ImportError:
+        pass
+    manifest = Path(__file__).resolve().parent.parent / "manifest.json"
+    if manifest.is_file():
+        try:
+            ver = json.loads(manifest.read_text(encoding="utf-8")).get("version")
+            if ver:
+                return f"esphome-xiaomi-mesh/{ver}"
+        except (OSError, ValueError):
+            pass
+    return "esphome-xiaomi-mesh/0.7.0"
+
+
+def clean_float(
+    val: Any,
+    *,
+    precision: int | None = None,
+    device_class: str | None = None,
+) -> Any:
+    """Snap IEEE-754 float32 noise (e.g. `24.700001 -> 24.7`), skipping cumulative energy counters."""
+    if isinstance(val, float) and not isinstance(val, bool) and math.isfinite(val):
+        if isinstance(precision, int) and not isinstance(precision, bool) and precision >= 0:
+            if device_class == "energy":
+                return round(val, max(precision, 2))
+            return int(round(val)) if precision == 0 else round(val, precision)
+        if device_class != "energy" and abs(val) >= 0.01 and abs(val - round(val, 3)) < 2e-5:
+            return round(val, 3)
+    return val
+
+
+def _norm_desc(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s or _PLACEHOLDER_DESC_RE.fullmatch(s):
+        return ""
+    return s
 
 
 def _short_urn_type(raw: str) -> str:
@@ -181,22 +520,21 @@ def _humanize_slug(slug: str) -> str:
 def _normalize_event_slug(raw: str) -> str:
     s = raw.strip().lower().replace("-", "_").replace(" ", "_")
     s = _SLUG_RE.sub("_", s).strip("_")
-    return s or "event"
+    if s in ("", "na", "n_a"):
+        return "event"
+    return s
 
 
 def _friendly_service_label(stype: str, sdesc: str, siid: int, multi_same_type: bool) -> str:
-    desc = sdesc.strip()
+    desc = _norm_desc(sdesc)
     if desc:
         cleaned = re.sub(r"\s+Service$", "", desc, flags=re.IGNORECASE).strip()
-        if cleaned and cleaned.lower() not in ("vendor", "config", "gateway"):
+        if cleaned and cleaned.lower() not in ("vendor", "vandor", "config", "gateway"):
             return cleaned
     base = _humanize_slug(stype)
     if multi_same_type:
         return f"{base} {siid}"
     return base
-
-
-_ASCII_SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)+$")
 
 
 def _friendly_prop_name(
@@ -210,12 +548,12 @@ def _friendly_prop_name(
     svc_label = _friendly_service_label(stype, sdesc, siid, multi_same_type)
     if stype == "indicator-light" and ptype == "on":
         return "Indicator Light"
-    raw_pd = pdesc.strip()
+    raw_pd = _norm_desc(pdesc)
     if raw_pd and _ASCII_SLUG_RE.fullmatch(raw_pd):
         prop_label = _humanize_slug(raw_pd)
     else:
         prop_label = raw_pd if raw_pd else _humanize_slug(ptype)
-    if stype in ("vendor", "config", "gateway"):
+    if stype in ("vendor", "vandor", "config", "gateway"):
         return prop_label
     if prop_label.lower() in ("switch status", "on") and ptype == "on":
         return svc_label
@@ -224,16 +562,42 @@ def _friendly_prop_name(
     return f"{svc_label} {prop_label}"
 
 
+def _disambiguate_value_list(items: tuple[tuple[int, str], ...] | list[tuple[int, str]]) -> tuple[tuple[int, str], ...]:
+    if not items:
+        return ()
+    seen: set[str] = set()
+    has_dup = False
+    for _val, lbl in items:
+        if lbl in seen:
+            has_dup = True
+            break
+        seen.add(lbl)
+    if not has_dup:
+        return tuple(items)
+    used: set[str] = set()
+    out: list[tuple[int, str]] = []
+    for val, lbl in items:
+        cand = lbl if lbl not in used else f"{lbl} ({val})"
+        if cand in used:
+            idx = 2
+            while f"{cand} #{idx}" in used:
+                idx += 1
+            cand = f"{cand} #{idx}"
+        used.add(cand)
+        out.append((val, cand))
+    return tuple(out)
+
+
 def _clean_value_list(raw_vl: Any) -> tuple[tuple[int, str], ...]:
     if not isinstance(raw_vl, list) or not raw_vl:
         return ()
     parsed: list[tuple[int, str]] = []
     for item in raw_vl:
         if isinstance(item, (list, tuple)) and len(item) >= 2:
-            val, lbl = int(item[0]), str(item[1]).strip()
+            val, lbl = int(item[0]), _norm_desc(item[1])
         elif isinstance(item, dict) and "value" in item:
             val = int(item["value"])
-            lbl = str(item.get("comment") or item.get("description") or val).strip()
+            lbl = _norm_desc(item.get("comment") or item.get("description") or "")
         else:
             continue
         parsed.append((val, lbl or str(val)))
@@ -241,15 +605,187 @@ def _clean_value_list(raw_vl: Any) -> tuple[tuple[int, str], ...]:
         return ()
     non_reserved = [(v, lbl) for v, lbl in parsed if not _RESERVED_RE.fullmatch(lbl)]
     chosen = non_reserved if len(non_reserved) >= 2 else parsed
-    # Disambiguate duplicate labels cleanly
-    seen: dict[str, int] = {}
-    out: list[tuple[int, str]] = []
-    for val, lbl in chosen:
-        if lbl in seen:
-            lbl = f"{lbl} ({val})"
-        seen[lbl] = val
-        out.append((val, lbl))
-    return tuple(out)
+    return _disambiguate_value_list(chosen)
+
+
+def _map_unit_and_class(
+    raw_unit: Any,
+    ptype: str,
+    kind: str,
+    has_value_list: bool,
+) -> tuple[str, str | None]:
+    """Normalize MIoT unit, resolve HA `device_class`, and validate compatibility."""
+    if has_value_list:
+        return ("", "enum" if kind == "sensor" else None)
+
+    u_str = str(raw_unit or "").strip().replace("\u00b5", "\u03bc")
+    if u_str.lower() in ("", "none", "na", "n/a"):
+        mapped_unit, unit_dc = "", None
+    elif u_str in _UNIT_CASE_MAP:
+        mapped_unit, unit_dc = _UNIT_CASE_MAP[u_str]
+    else:
+        mapped_unit, unit_dc = _UNIT_MAP.get(u_str.lower(), ("", None))
+
+    dc: str | None = _PROP_DEVICE_CLASS.get(ptype, unit_dc)
+    if dc == "volatile_organic_compounds" and mapped_unit in ("ppb", "ppm"):
+        dc = "volatile_organic_compounds_parts"
+
+    if kind not in ("sensor", "number", "primary"):
+        return (mapped_unit, None)
+
+    if dc is not None and dc in _CLASS_UNITS:
+        if not mapped_unit and dc in _DEFAULT_CLASS_UNIT:
+            mapped_unit = _DEFAULT_CLASS_UNIT[dc]
+        if mapped_unit not in _CLASS_UNITS[dc]:
+            dc = None
+    return (mapped_unit, dc)
+
+
+def _step_precision(step: float, ptype: str) -> int | None:
+    if ptype in ("co2-density", "co2") and step >= 1:
+        return None
+    if not math.isfinite(step) or step <= 0:
+        return None
+    if step >= 1 and float(step).is_integer():
+        return 0
+    s = f"{step:.6f}".rstrip("0")
+    if "." in s:
+        return min(len(s.split(".")[1]), 4)
+    return 0
+
+
+def _infer_binary_device_class(stype: str, ptype: str) -> str:
+    combined = f"{stype}:{ptype}"
+    if any(k in ptype for k in ("occupy", "occupancy", "someone", "presence", "human")):
+        return "occupancy"
+    if any(k in ptype for k in ("motion", "move", "pir", "approach")):
+        return "motion"
+    if "door" in combined:
+        return "door"
+    if "window" in combined:
+        return "window"
+    if any(k in ptype for k in ("contact", "opening", "magnet")):
+        return "opening"
+    if any(k in ptype for k in ("moisture", "water", "leak", "flood", "rain")):
+        return "moisture"
+    if "smoke" in combined:
+        return "smoke"
+    if "gas" in combined:
+        return "gas"
+    if "battery" in ptype:
+        return "battery"
+    if any(k in ptype for k in ("fault", "error", "problem", "abnormal")):
+        return "problem"
+    if any(k in ptype for k in ("tamper", "pry")):
+        return "tamper"
+    if any(k in ptype for k in ("plug", "outlet")):
+        return "plug"
+    if "lock" in ptype:
+        return "lock"
+    if any(k in ptype for k in ("vibration", "tilt", "shake")):
+        return "vibration"
+    if any(k in ptype for k in ("safety", "alarm")):
+        return "safety"
+    if any(k in combined for k in ("backlight", "back-light", "light", "illumination")):
+        return "light"
+    if "power" in ptype:
+        return "power"
+    return ""
+
+
+def _infer_event_device_class(stype: str, etype: str) -> str:
+    if "doorbell" in stype or "doorbell" in etype or "ring" in etype:
+        return "doorbell"
+    if stype in ("occupancy-sensor", "motion-sensor", "occupancy-service", "radar-sensing") or any(
+        k in etype
+        for k in (
+            "motion",
+            "occupy",
+            "someone",
+            "hasone",
+            "noone",
+            "approach",
+            "away",
+            "ir-reaction",
+            "ir-noninduction",
+        )
+    ):
+        return "motion"
+    if (
+        stype in ("switch-sensor", "switch-sensor-for-ble", "switch", "gateway")
+        or (stype == "indicator-light" and any(k in etype for k in ("click", "press", "button", "switch")))
+        or any(k in etype for k in ("click", "double-click", "long-press", "key-pressed", "rotate", "button"))
+    ):
+        return "button"
+    return ""
+
+
+def _infer_entity_category(
+    *,
+    stype: str,
+    ptype: str,
+    kind: str,
+    writable: bool,
+    dc: str | None,
+    binary_dc: str,
+) -> str:
+    if not kind or kind == "primary":
+        return ""
+    is_diag_prop = (
+        ptype in _DIAGNOSTIC_PROP_TYPES
+        or dc in ("battery", "voltage", "signal_strength")
+        or any(tok in ptype for tok in _DIAGNOSTIC_KEYWORDS)
+    )
+    if is_diag_prop:
+        return "diagnostic"
+    is_cfg_match = (
+        stype in _CONFIG_SERVICE_TYPES
+        or ptype in _CONFIG_PROP_TYPES
+        or ptype.startswith(_CONFIG_PROP_PREFIXES)
+        or ptype.endswith(_CONFIG_PROP_SUFFIXES)
+    )
+    if is_cfg_match:
+        if writable and kind in ("switch", "select", "number"):
+            return "config"
+        if kind in ("sensor", "binary_sensor"):
+            if dc in _PRIMARY_TELEMETRY_CLASSES or binary_dc in _PRIMARY_BINARY_CLASSES:
+                return ""
+            return "diagnostic"
+    return ""
+
+
+def _infer_icon(stype: str, ptype: str, dc: str | None, binary_dc: str) -> str:
+    if dc or binary_dc:
+        return ""
+    if stype == "indicator-light":
+        return "mdi:led-on"
+    return _ICON_BY_PROP.get(ptype, "")
+
+
+def _infer_number_mode(vr: tuple[float, float, float] | None) -> str:
+    if vr is None:
+        return "box"
+    lo, hi, step = vr
+    span = abs(hi - lo)
+    steps = span / step if step > 0 else span
+    return "box" if (steps > 100 or span > 1000) else "slider"
+
+
+def _expand_catalog_urn(raw: str, dt_table: list[str], model: str = "") -> str:
+    s = str(raw or "").strip()
+    if not s or s.startswith("urn:") or not dt_table:
+        return s
+    di_str, sep, rest = s.partition(":")
+    if not sep or not di_str.isdigit():
+        return s
+    di = int(di_str)
+    if not (0 <= di < len(dt_table)):
+        return s
+    parts = rest.split(":")
+    if parts and parts[0] == "~" and model:
+        mp = model.split(".")
+        parts[0] = f"{mp[0]}-{mp[-1]}" if len(mp) >= 2 else model
+    return f"{_DEVICE_URN_PREFIX}{dt_table[di]}:" + ":".join(parts)
 
 
 def compact_raw_spec(raw: dict[str, Any]) -> dict[str, Any]:
@@ -281,7 +817,7 @@ def compact_raw_spec(raw: dict[str, Any]) -> dict[str, Any]:
             }
             if item["i"] <= 0:
                 continue
-            desc = str(p.get("description") or "").strip()
+            desc = _norm_desc(p.get("description"))
             if desc and desc.lower() != ptype.replace("-", " ").lower():
                 item["d"] = desc
             unit = str(p.get("unit") or "").strip()
@@ -290,7 +826,7 @@ def compact_raw_spec(raw: dict[str, Any]) -> dict[str, Any]:
             vl = p.get("value-list")
             if isinstance(vl, list) and vl:
                 item["vl"] = [
-                    [int(v["value"]), str(v.get("comment") or v.get("description") or v["value"]).strip()]
+                    [int(v["value"]), _norm_desc(v.get("comment") or v.get("description")) or str(v["value"])]
                     for v in vl
                     if isinstance(v, dict) and "value" in v
                 ]
@@ -308,15 +844,27 @@ def compact_raw_spec(raw: dict[str, Any]) -> dict[str, Any]:
                 continue
             etype = _short_urn_type(str(e.get("type") or ""))
             ev_item: dict[str, Any] = {"i": eiid, "t": etype}
-            desc = str(e.get("description") or "").strip()
+            desc = _norm_desc(e.get("description"))
             if desc and desc.lower() != etype.replace("-", " ").lower():
                 ev_item["d"] = desc
+            raw_args = e.get("arguments")
+            if isinstance(raw_args, list) and raw_args:
+                arg_ids: list[int] = []
+                for arg in raw_args:
+                    try:
+                        aid = int(arg["piid"] if isinstance(arg, dict) else arg)
+                        if aid > 0:
+                            arg_ids.append(aid)
+                    except (ValueError, TypeError, KeyError):
+                        continue
+                if arg_ids:
+                    ev_item["arg"] = arg_ids
             evts_out.append(ev_item)
 
         if not props_out and not evts_out:
             continue
         s_obj: dict[str, Any] = {"i": siid, "t": stype}
-        sdesc = str(svc.get("description") or "").strip()
+        sdesc = _norm_desc(svc.get("description"))
         if sdesc and sdesc.lower() != stype.replace("-", " ").lower():
             s_obj["d"] = sdesc
         if props_out:
@@ -348,38 +896,85 @@ class MiotSpecProperty:
     entity_kind: str = ""  # primary | switch | select | number | binary_sensor | sensor | ""
     name: str = ""
     is_config: bool = False
+    state_class: str = ""  # measurement | total_increasing | ""
+    entity_category: str = ""  # config | diagnostic | ""
+    icon: str = ""
+    suggested_display_precision: int | None = None
+    number_mode: str = ""  # box | slider | ""
+    binary_device_class: str = ""
 
     def option_labels(self) -> list[str]:
-        return [lbl for _, lbl in self.value_list]
+        return [lbl for _, lbl in _disambiguate_value_list(self.value_list)]
 
-    def label_for_value(self, val: object) -> str | None:
+    def label_for_value(self, val: Any) -> str | None:
         if val is None or not self.value_list:
             return None
-        try:
-            iv = int(val)  # type: ignore[arg-type]
-        except (ValueError, TypeError):
-            s = str(val)
-            for _v, lbl in self.value_list:
-                if lbl == s:
+        pairs = _disambiguate_value_list(self.value_list)
+        if isinstance(val, bool):
+            iv = int(val)
+            for v, lbl in pairs:
+                if v == iv:
                     return lbl
             return None
-        for v, lbl in self.value_list:
-            if v == iv:
+        try:
+            fv = float(val)
+            if math.isfinite(fv) and fv.is_integer():
+                iv = int(fv)
+                for v, lbl in pairs:
+                    if v == iv:
+                        return lbl
+        except (ValueError, TypeError):
+            pass
+        s = str(val)
+        for _v, lbl in pairs:
+            if lbl == s:
                 return lbl
         return None
 
-    def value_for_label(self, label: str) -> int | None:
-        for v, lbl in self.value_list:
+    def value_for_label(self, label: str) -> Any | None:
+        if not self.value_list:
+            return None
+        pairs = _disambiguate_value_list(self.value_list)
+        for v, lbl in pairs:
             if lbl == label:
                 return v
         try:
             iv = int(label)
-            for v, _lbl in self.value_list:
+            for v, _lbl in pairs:
                 if v == iv:
                     return v
-        except ValueError:
+        except (ValueError, TypeError):
             pass
         return None
+
+    def clamp_value(self, val: Any) -> Any:
+        """Validate finiteness, swap inverted bounds, clamp, snap to step, and cast integer types."""
+        fv = float(val)
+        if not math.isfinite(fv):
+            raise ValueError(f"non-finite value {val!r} for {self.name or self.prop_type}")
+        step = 1.0
+        lo_int_step = True
+        if self.value_range is not None:
+            lo, hi, raw_step = self.value_range
+            if math.isfinite(lo) and math.isfinite(hi):
+                if lo > hi:
+                    lo, hi = hi, lo
+                fv = max(lo, min(hi, fv))
+                if math.isfinite(raw_step) and raw_step > 0:
+                    step = raw_step
+                    snapped = lo + round((fv - lo) / step) * step
+                    fv = max(lo, min(hi, snapped))
+                    lo_int_step = float(lo).is_integer() and float(step).is_integer()
+        if self.fmt in _INT_FORMATS:
+            iv = int(round(fv))
+            b_lo, b_hi = _INT_BOUNDS[self.fmt]
+            return max(b_lo, min(b_hi, iv))
+        if self.fmt == "float":
+            prec = _step_precision(step, self.prop_type) if self.value_range is not None else None
+            return float(round(fv, prec)) if (prec is not None and prec > 0) else float(fv)
+        if lo_int_step:
+            return int(round(fv))
+        return float(fv)
 
     def to_ui_dict(self, current_value: object = None) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -393,8 +988,13 @@ class MiotSpecProperty:
             "unit": self.unit,
             "value": current_value,
         }
+        if self.entity_category:
+            out["category"] = self.entity_category
+        if self.number_mode:
+            out["mode"] = self.number_mode
         if self.value_list:
-            out["options"] = [{"value": v, "label": lbl} for v, lbl in self.value_list]
+            pairs = _disambiguate_value_list(self.value_list)
+            out["options"] = [{"value": v, "label": lbl} for v, lbl in pairs]
             if current_value is not None:
                 out["value_label"] = self.label_for_value(current_value)
         if self.value_range is not None:
@@ -416,6 +1016,8 @@ class MiotSpecEvent:
     event_desc: str
     slug: str
     name: str
+    arguments: tuple[int, ...] = ()
+    event_device_class: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -427,6 +1029,7 @@ class MiotEventGroup:
     name: str
     events: tuple[MiotSpecEvent, ...]
     event_types: tuple[str, ...]
+    device_class: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -448,8 +1051,32 @@ class MiotDeviceSpec:
     def get_event(self, siid: int, eiid: int) -> MiotSpecEvent | None:
         return self.events.get((siid, eiid))
 
+    def light_brightness_range(self) -> tuple[int, int]:
+        prop = self.get_property(2, 2)
+        if prop is not None and prop.value_range is not None:
+            lo, hi, _ = prop.value_range
+            if math.isfinite(lo) and math.isfinite(hi):
+                if lo > hi:
+                    lo, hi = hi, lo
+                ilo, ihi = int(round(lo)), int(round(hi))
+                if ihi > ilo and ihi >= 1:
+                    return (ilo, ihi)
+        return (1, 100)
+
+    def light_color_temp_range(self) -> tuple[int, int]:
+        prop = self.get_property(2, 3)
+        if prop is not None and prop.value_range is not None:
+            lo, hi, _ = prop.value_range
+            if math.isfinite(lo) and math.isfinite(hi):
+                if lo > hi:
+                    lo, hi = hi, lo
+                ilo, ihi = int(round(lo)), int(round(hi))
+                if ihi > ilo:
+                    return (ilo, ihi)
+        return (2700, 6500)
+
     def to_ui_summary(self, values: dict[tuple[int, int], object]) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "urn": self.urn,
             "model": self.model,
             "props": [p.to_ui_dict(values.get((p.siid, p.piid))) for p in self.extended_properties],
@@ -458,6 +1085,38 @@ class MiotDeviceSpec:
                 for g in self.event_groups
             ],
         }
+        bri_prop = self.get_property(2, 2)
+        if bri_prop is not None and bri_prop.service_type == "light":
+            out["brightness_range"] = list(self.light_brightness_range())
+        ct_prop = self.get_property(2, 3)
+        if ct_prop is not None and ct_prop.service_type == "light":
+            out["color_temp_range"] = list(self.light_color_temp_range())
+        return out
+
+
+def default_query_props(
+    category: str,
+    channels: int = 1,
+    spec: MiotDeviceSpec | None = None,
+) -> list[tuple[int, int]]:
+    """Return ordered `(siid, piid)` properties to query for a device category and optional spec."""
+    cat = str(category or "").strip().lower()
+    if cat in ("light", "dimmer"):
+        props: list[tuple[int, int]] = [(2, 1), (2, 2)]
+    elif cat == "cct_light":
+        props = [(2, 1), (2, 2), (2, 3)]
+    elif cat == "sensor":
+        props = [(2, 1)]
+    else:
+        if spec is not None and spec.switch_siids:
+            props = [(siid, 1) for siid in spec.switch_siids]
+        else:
+            count = max(1, min(16, int(channels or 1)))
+            props = [(2 + i, 1) for i in range(count)]
+    if spec is not None and spec.queryable_extended_props:
+        seen = set(props)
+        props.extend(p for p in spec.queryable_extended_props if p not in seen)
+    return props
 
 
 def _classify_property(
@@ -473,7 +1132,7 @@ def _classify_property(
     value_list: tuple[tuple[int, str], ...],
     value_range: tuple[float, float, float] | None,
 ) -> str:
-    # Primary entities already handled by core switch/light/binary_sensor platforms
+    # Primary entities handled directly by core switch/light/binary_sensor platforms
     if stype in ("switch", "outlet") and ptype == "on" and piid == 1:
         return "primary"
     if stype == "light" and (
@@ -485,7 +1144,7 @@ def _classify_property(
     if stype in ("occupancy-sensor", "motion-sensor") and piid == 1 and "status" in ptype:
         return "primary"
 
-    if stype in _SKIP_SERVICE_TYPES or ptype in _SKIP_PROP_TYPES:
+    if stype in _SKIP_SERVICE_TYPES or ptype in _SKIP_PROP_TYPES or ptype.startswith("remoteadr"):
         return ""
     if not (readable or writable or notifiable):
         return ""
@@ -493,15 +1152,14 @@ def _classify_property(
         return ""
 
     if writable:
+        # Filter write-only command/action properties (no read/notify state feedback)
+        if not (readable or notifiable):
+            return ""
         if fmt == "bool":
             return "switch"
         if len(value_list) >= 2:
             return "select"
-        if (
-            (readable or notifiable)
-            and value_range is not None
-            and fmt in ("uint8", "int8", "uint16", "int16", "uint32", "int32", "float")
-        ):
+        if value_range is not None and fmt in _NUMERIC_FORMATS:
             lo, hi, _step = value_range
             if hi > lo and (hi - lo) <= _MAX_NUMERIC_SPAN:
                 return "number"
@@ -513,7 +1171,7 @@ def _classify_property(
             return "binary_sensor"
         if len(value_list) >= 2:
             return "sensor"
-        if fmt in ("uint8", "int8", "uint16", "int16", "uint32", "int32", "float"):
+        if fmt in _NUMERIC_FORMATS:
             if value_range is not None and (value_range[1] - value_range[0]) > 1_000_000:
                 return ""
             return "sensor"
@@ -541,7 +1199,7 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
     for s in raw_svcs:
         siid = int(s.get("i") or 0)
         stype = str(s.get("t") or "").strip().lower()
-        sdesc = str(s.get("d") or "").strip()
+        sdesc = _norm_desc(s.get("d"))
         if siid <= 0 or not stype:
             continue
         multi = type_counts.get(stype, 0) > 1
@@ -550,7 +1208,7 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
         for p in s.get("p") or []:
             piid = int(p.get("i") or 0)
             ptype = str(p.get("t") or "").strip().lower()
-            pdesc = str(p.get("d") or "").strip()
+            pdesc = _norm_desc(p.get("d"))
             fmt = str(p.get("f") or "").strip().lower()
             acc = str(p.get("a") or "").lower()
             if piid <= 0 or not ptype:
@@ -565,14 +1223,14 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
                 try:
                     lo = float(vr_raw[0])
                     hi = float(vr_raw[1])
-                    step = float(vr_raw[2]) if len(vr_raw) >= 3 and float(vr_raw[2]) > 0 else 1.0
-                    vr = (lo, hi, step)
+                    raw_step = float(vr_raw[2]) if len(vr_raw) >= 3 else 1.0
+                    if math.isfinite(lo) and math.isfinite(hi):
+                        if lo > hi:
+                            lo, hi = hi, lo
+                        step = raw_step if (math.isfinite(raw_step) and raw_step > 0) else 1.0
+                        vr = (lo, hi, step)
                 except (ValueError, TypeError):
                     vr = None
-
-            raw_unit = str(p.get("u") or "").strip().lower()
-            mapped_unit, unit_dc = _UNIT_MAP.get(raw_unit, ("", None))
-            dc = _PROP_DEVICE_CLASS.get(ptype, unit_dc)
 
             if stype in ("switch", "outlet") and ptype == "on" and piid == 1 and writable:
                 switch_siids.append(siid)
@@ -589,12 +1247,33 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
                 value_list=vl,
                 value_range=vr,
             )
-            name = _friendly_prop_name(stype, sdesc, ptype, pdesc, siid, multi)
-            is_cfg = (
-                writable
-                and kind in ("switch", "select", "number")
-                and (stype in _CONFIG_SERVICE_TYPES or ptype in _CONFIG_PROP_TYPES)
+
+            mapped_unit, dc = _map_unit_and_class(p.get("u"), ptype, kind, bool(vl))
+            binary_dc = _infer_binary_device_class(stype, ptype) if kind == "binary_sensor" else ""
+
+            state_class = ""
+            if kind == "sensor" and not vl and fmt in _NUMERIC_FORMATS and dc not in ("enum", "date", "timestamp"):
+                if dc == "energy" or ptype in _TOTAL_INCREASING_PROPS:
+                    state_class = "total_increasing"
+                else:
+                    state_class = "measurement"
+
+            precision: int | None = None
+            if kind in ("sensor", "number") and not vl and vr is not None:
+                precision = _step_precision(vr[2], ptype)
+
+            number_mode = _infer_number_mode(vr) if kind == "number" else ""
+            entity_cat = _infer_entity_category(
+                stype=stype,
+                ptype=ptype,
+                kind=kind,
+                writable=writable,
+                dc=dc,
+                binary_dc=binary_dc,
             )
+            icon = _infer_icon(stype, ptype, dc, binary_dc)
+            name = _friendly_prop_name(stype, sdesc, ptype, pdesc, siid, multi)
+
             prop = MiotSpecProperty(
                 siid=siid,
                 piid=piid,
@@ -612,7 +1291,13 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
                 value_range=vr,
                 entity_kind=kind,
                 name=name,
-                is_config=is_cfg,
+                is_config=(entity_cat == "config"),
+                state_class=state_class,
+                entity_category=entity_cat,
+                icon=icon,
+                suggested_display_precision=precision,
+                number_mode=number_mode,
+                binary_device_class=binary_dc,
             )
             props_map[(siid, piid)] = prop
             if kind and kind != "primary" and len(ext_props) < _MAX_EXTENDED_PROPS:
@@ -628,11 +1313,12 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
             svc_evts: list[MiotSpecEvent] = []
             seen_slugs: set[str] = set()
             slugs_ordered: list[str] = []
+            group_dc = ""
             for e in s.get("e") or []:
                 eiid = int(e.get("i") or 0)
                 etype = str(e.get("t") or "").strip().lower()
-                edesc = str(e.get("d") or "").strip()
-                if eiid <= 0 or not etype:
+                edesc = _norm_desc(e.get("d"))
+                if eiid <= 0 or not etype or _PLACEHOLDER_DESC_RE.fullmatch(etype):
                     continue
                 if etype in ("key-enter-learn-mode", "exit-learn-mode", "bound-keys-changed", "learn-success", "study-status"):
                     continue
@@ -641,6 +1327,21 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
                     slug = f"{slug}_{eiid}"
                 seen_slugs.add(slug)
                 slugs_ordered.append(slug)
+
+                raw_args = e.get("arg") or e.get("arguments") or ()
+                arg_piids: list[int] = []
+                if isinstance(raw_args, (list, tuple)):
+                    for arg in raw_args:
+                        try:
+                            aid = int(arg["piid"] if isinstance(arg, dict) else arg)
+                            if aid > 0:
+                                arg_piids.append(aid)
+                        except (ValueError, TypeError, KeyError):
+                            continue
+                ev_dc = _infer_event_device_class(stype, etype)
+                if ev_dc and not group_dc:
+                    group_dc = ev_dc
+
                 ev_obj = MiotSpecEvent(
                     siid=siid,
                     eiid=eiid,
@@ -650,6 +1351,8 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
                     event_desc=edesc,
                     slug=slug,
                     name=f"{svc_label}: {edesc or etype}",
+                    arguments=tuple(arg_piids),
+                    event_device_class=ev_dc,
                 )
                 events_map[(siid, eiid)] = ev_obj
                 svc_evts.append(ev_obj)
@@ -662,6 +1365,7 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
                         name=grp_name,
                         events=tuple(svc_evts),
                         event_types=tuple(slugs_ordered),
+                        device_class=group_dc,
                     )
                 )
 
@@ -704,15 +1408,22 @@ class MiotSpecRegistry:
                     raw = gzip.decompress(cand.read_bytes())
                     data = json.loads(raw.decode("utf-8"))
                     if isinstance(data, dict):
+                        dt_raw = data.get("dt")
+                        dt_table = [str(x) for x in dt_raw] if isinstance(dt_raw, list) else []
                         models = data.get("models")
                         if isinstance(models, dict):
-                            self._models_to_urn.update({str(k).lower(): str(v) for k, v in models.items()})
+                            for k, v in models.items():
+                                mk = str(k).lower()
+                                self._models_to_urn[mk] = _expand_catalog_urn(str(v), dt_table, mk)
                         tpls = data.get("templates")
                         if isinstance(tpls, list):
                             self._bundled_templates = tpls
                         ut = data.get("urn_tpl")
                         if isinstance(ut, dict):
-                            self._bundled_urn_tpl = {str(k): int(v) for k, v in ut.items()}
+                            self._bundled_urn_tpl = {
+                                _expand_catalog_urn(str(k), dt_table): int(v)
+                                for k, v in ut.items()
+                            }
                 except Exception as exc:  # noqa: BLE001
                     _LOGGER.debug("Failed loading bundled MIoT catalog %s: %s", cand.name, exc)
                 break
@@ -836,7 +1547,7 @@ class MiotSpecRegistry:
             return spec
 
     def _http_get_json(self, url: str, *, timeout: float = 10.0, max_bytes: int = _MAX_SPEC_BYTES) -> dict[str, Any]:
-        req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+        req = urllib.request.Request(url, headers={"User-Agent": _user_agent()})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"HTTP {resp.status}")
@@ -922,11 +1633,3 @@ class MiotSpecRegistry:
             self._compiled[(eff_urn, m_low)] = spec
             self._dirty = True
         return spec
-
-
-_DEFAULT_REGISTRY = MiotSpecRegistry()
-
-
-def default_spec_registry() -> MiotSpecRegistry:
-    """Return the process-wide shared `MiotSpecRegistry` instance."""
-    return _DEFAULT_REGISTRY

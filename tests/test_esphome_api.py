@@ -125,7 +125,7 @@ class FakeEspHomeServer:
                 hs = NoiseNNpsk0Handshake(self.noise_psk, initiator=False)
                 try:
                     hs.read_message_1(hs1[1:])
-                except Exception:
+                except Exception:  # noqa: BLE001
                     err = b"\x01Handshake MAC failure"
                     writer.write(bytes((0x01, 0, len(err))) + err)
                     await writer.drain()

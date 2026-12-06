@@ -231,13 +231,39 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         async def async_save(self, data: Any) -> None:
             store_backend[self.key] = data
 
-        def async_delay_save(self, data_func: Any, delay: float = 0.0) -> None:  # noqa: ARG002
+        def async_delay_save(self, data_func: Any, delay: float = 0.0) -> None:
+            del delay
             store_backend[self.key] = data_func()
 
         async def async_remove(self) -> None:
             store_backend.pop(self.key, None)
 
     ha_storage.Store = Store  # type: ignore[attr-defined]
+
+    ha_selector = _reg("homeassistant.helpers.selector", types.ModuleType("homeassistant.helpers.selector"))
+
+    class _StubSelector:
+        def __init__(self, config: Any = None) -> None:
+            self.config = config
+
+        def __call__(self, val: Any) -> Any:
+            return val
+
+    ha_selector.TextSelector = _StubSelector  # type: ignore[attr-defined]
+    ha_selector.TextSelectorConfig = lambda **kw: SimpleNamespace(**kw)  # type: ignore[attr-defined]
+    ha_selector.TextSelectorType = SimpleNamespace(PASSWORD="password", TEXT="text")  # type: ignore[attr-defined]
+    ha_selector.SelectSelector = _StubSelector  # type: ignore[attr-defined]
+    ha_selector.SelectSelectorConfig = lambda **kw: SimpleNamespace(**kw)  # type: ignore[attr-defined]
+    ha_selector.SelectSelectorMode = SimpleNamespace(DROPDOWN="dropdown", LIST="list")  # type: ignore[attr-defined]
+    ha_selector.SelectOptionDict = lambda **kw: dict(kw)  # type: ignore[attr-defined]
+    ha_helpers.selector = ha_selector  # type: ignore[attr-defined]
+
+    ha_loader = _reg("homeassistant.loader", types.ModuleType("homeassistant.loader"))
+
+    async def _async_get_integration(_hass: Any, _domain: str) -> Any:
+        return SimpleNamespace(version="0.7.0")
+
+    ha_loader.async_get_integration = _async_get_integration  # type: ignore[attr-defined]
 
     # homeassistant.components.*
     ha_comp = _reg("homeassistant.components", types.ModuleType("homeassistant.components"))
@@ -294,8 +320,13 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         POWER="power",
         VOLTAGE="voltage",
         ENERGY="energy",
+        CURRENT="current",
+        ENUM="enum",
     )  # type: ignore[attr-defined]
-    ha_sn.SensorStateClass = SimpleNamespace(MEASUREMENT="measurement")  # type: ignore[attr-defined]
+    ha_sn.SensorStateClass = SimpleNamespace(
+        MEASUREMENT="measurement",
+        TOTAL_INCREASING="total_increasing",
+    )  # type: ignore[attr-defined]
     @dataclass(frozen=True)
     class SensorEntityDescription:
         key: str
@@ -331,6 +362,39 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
 
     ha_num = _reg("homeassistant.components.number", types.ModuleType("homeassistant.components.number"))
     ha_num.NumberEntity = _BaseEntity  # type: ignore[attr-defined]
+    ha_num.NumberDeviceClass = SimpleNamespace(
+        DURATION="duration",
+        DISTANCE="distance",
+        TEMPERATURE="temperature",
+        ILLUMINANCE="illuminance",
+        POWER="power",
+        VOLTAGE="voltage",
+        CURRENT="current",
+        ENERGY="energy",
+        BATTERY="battery",
+        HUMIDITY="humidity",
+    )  # type: ignore[attr-defined]
+    ha_num.NumberMode = SimpleNamespace(AUTO="auto", BOX="box", SLIDER="slider")  # type: ignore[attr-defined]
+
+    ha_diag = _reg("homeassistant.components.diagnostics", types.ModuleType("homeassistant.components.diagnostics"))
+    ha_diag.REDACTED = "**REDACTED**"  # type: ignore[attr-defined]
+
+    def _stub_redact(data: Any, to_redact: Any) -> Any:
+        if isinstance(data, dict):
+            return {
+                k: ("**REDACTED**" if (k in to_redact and v not in (None, "", [], {})) else _stub_redact(v, to_redact))
+                for k, v in data.items()
+            }
+        if isinstance(data, list):
+            return [_stub_redact(x, to_redact) for x in data]
+        return data
+
+    ha_diag.async_redact_data = _stub_redact  # type: ignore[attr-defined]
+    ha_comp.diagnostics = ha_diag  # type: ignore[attr-defined]
+
+    ha_sh = _reg("homeassistant.components.system_health", types.ModuleType("homeassistant.components.system_health"))
+    ha_sh.SystemHealthRegistration = object  # type: ignore[attr-defined]
+    ha_comp.system_health = ha_sh  # type: ignore[attr-defined]
 
     ha_ev = _reg("homeassistant.components.event", types.ModuleType("homeassistant.components.event"))
 
@@ -406,6 +470,7 @@ class _FakeHass:
             async_reload=self._reload,
             async_update_entry=self._update_entry,
             async_get_known_entry=self._get_known_entry,
+            async_entries=lambda _domain=None: list(self._entries.values()),
         )
         self.forwarded: list[str] = []
         self.reloaded: list[str] = []
@@ -470,6 +535,8 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
             "custom_components.esphome_xiaomi_mesh.esphome",
             "custom_components.esphome_xiaomi_mesh.cloud",
             "custom_components.esphome_xiaomi_mesh.config_flow",
+            "custom_components.esphome_xiaomi_mesh.diagnostics",
+            "custom_components.esphome_xiaomi_mesh.system_health",
             "custom_components.esphome_xiaomi_mesh.switch",
             "custom_components.esphome_xiaomi_mesh.light",
             "custom_components.esphome_xiaomi_mesh.sensor",
@@ -649,13 +716,15 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "0.6.3")
+        self.assertEqual(manifest["version"], "0.7.0")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.6.3"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.6.3"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.6.3"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
-        self.assertIn("v0.6.3", (xm_dir / "web_ui.py").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.7.0"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.7.0"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.7.0"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        web_ui_mod = importlib.import_module("xiaomi_mesh.web_ui")
+        self.assertIn(f"v{manifest['version']}", web_ui_mod._INDEX_HTML)
+        self.assertIn(f"const APP_VER = '{manifest['version']}';", web_ui_mod._INDEX_HTML)
 
         def _key_tree(obj: Any) -> Any:
             if isinstance(obj, dict):
@@ -1019,6 +1088,183 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
 
         await cc.async_unload_entry(hass, entry_reloaded)
         await cc.async_remove_entry(hass, entry_reloaded)
+
+    async def test_diagnostics_redaction_and_system_health(self) -> None:
+        cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
+        const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+        diag_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.diagnostics")
+        sh_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.system_health")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+
+        net_key = "00112233445566778899aabbccddeeff"
+        app_key = "ffeeddccbbaa99887766554433221100"
+        dev_key = "aabbccddeeff00112233445566778899"
+        beacon_key = "11223344556677889900aabbccddeeff"
+        noise_psk = "dGVzdF9ub2lzZV9wc2tfMzJfYnl0ZXNfZmFrZV9rZXk="
+        inline_secret = "abcdef0123456789abcdef0123456789"
+        mesh_mac = "AA:BB:CC:11:22:33"
+        mb_mac = "11:22:33:44:55:66"
+
+        hass = _FakeHass(asyncio.get_running_loop())
+        entry = ha_ce.ConfigEntry(
+            "entry_diag",
+            {
+                const.CONF_NET_KEY: net_key,
+                const.CONF_APP_KEY: app_key,
+                const.CONF_IV_INDEX: 0,
+                const.CONF_UNICAST_ADDRESS: 0x7E88,
+                const.CONF_PROXIES: [
+                    {"host": "198.51.100.55", "port": 6053, "noise_psk": noise_psk, "name": "esp-proxy", "enabled": True}
+                ],
+                const.CONF_DEVICES: [
+                    {
+                        "did": "sw_diag",
+                        "name": "Diag Switch",
+                        "mac": mesh_mac,
+                        "pri_address": 0x0010,
+                        "ele_num": 1,
+                        "category": "switch",
+                        "dev_key": dev_key,
+                    }
+                ],
+                const.CONF_MIBEACON_DEVICES: [
+                    {"mac": mb_mac, "did": "ble_112233445566", "name": "Temp", "beaconkey": beacon_key}
+                ],
+            },
+        )
+        entry.version = 1
+        entry.title = "ESPHome Xiaomi BLE Mesh"
+        # Prevent real TCP socket connect during test setup
+        coord_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.core.coordinator")
+        coord = coord_mod.XiaomiMeshCoordinator(hass, entry)
+        coord.spec_registry.preload_catalog()
+        def _mock_client(name: str, free: int) -> Any:
+            return SimpleNamespace(
+                connected=True,
+                name=name,
+                connections_free=free,
+                connections_limit=3,
+                supports_adv_tx=False,
+                adv_count=42,
+                device_info=SimpleNamespace(esphome_version="2026.2.0"),
+                rtt_ms=11.5,
+                last_error="",
+            )
+
+        coord.pool._clients = {
+            "198.51.100.55:6053": _mock_client("esp-proxy", 2),
+            "192.0.2.44:6053": _mock_client("esp-proxy-2", 1),
+        }
+        coord.active_proxy_mac = mesh_mac
+        coord.active_proxy_source = "esphome_pool"
+        coord.last_gatt_error = f"err on 198.51.100.55 ({mesh_mac}) token={inline_secret}"
+        entry.runtime_data = coord
+        hass.register_entry(entry)
+
+        # Verify spec_cache_size counts actual cached specs (0 before fetch, 1 after) without clearing dirty
+        snap0 = coord.get_diagnostics_snapshot()
+        self.assertEqual(snap0["mesh_stats"]["spec_cache_size"], 0)
+        self.assertTrue(snap0["mesh_stats"]["catalog_loaded"])
+
+        # 1. ConfigEntry diagnostics layered redaction
+        d_entry = await diag_mod.async_get_config_entry_diagnostics(hass, entry)
+        dumped = json.dumps(d_entry)
+        for secret in (net_key, app_key, dev_key, beacon_key, noise_psk, inline_secret, mesh_mac, mb_mac, "198.51.100.55", "192.0.2.44"):
+            self.assertNotIn(secret, dumped, f"secret/PII leaked in diagnostics: {secret}")
+        self.assertIn("198.51.100.x", dumped)
+        self.assertIn("192.0.2.x", dumped)
+
+        # 2. Device diagnostics for Mesh, MiBeacon, and Hub devices
+        dev_mesh = SimpleNamespace(id="dm", name="Diag Switch", manufacturer="Xiaomi", model="switch", identifiers={(const.DOMAIN, "sw_diag")})
+        dm_out = await diag_mod.async_get_device_diagnostics(hass, entry, dev_mesh)
+        self.assertNotIn(mesh_mac, json.dumps(dm_out))
+        self.assertEqual(dm_out["mesh_device"]["did"], "sw_diag")
+
+        dev_mb = SimpleNamespace(id="dmb", name="Temp", manufacturer="Xiaomi", model="MiBeacon", identifiers={(const.DOMAIN, "ble_112233445566")})
+        dmb_out = await diag_mod.async_get_device_diagnostics(hass, entry, dev_mb)
+        self.assertNotIn(mb_mac, json.dumps(dmb_out))
+        self.assertTrue(dmb_out["mibeacon_device"]["has_beaconkey"])
+
+        # 3. System Health registration & summary (verifies proxies_online counts list[str] cleanly)
+        registered: list[Any] = []
+        sh_mod.async_register(hass, SimpleNamespace(async_register_info=registered.append))
+        self.assertEqual(registered, [sh_mod.system_health_info])
+        sh = await sh_mod.system_health_info(hass)
+        self.assertEqual(sh["version"], "0.7.0")
+        self.assertEqual(sh["proxies_online"], 2)
+        self.assertEqual(sh["gatt_link"], "esphome_pool")
+        self.assertEqual(sh["mesh_devices"], 1)
+        self.assertEqual(sh["mibeacon_devices"], 1)
+        self.assertIn("4498 models / 337 specs", sh["catalog_loaded"])
+        del cc
+
+    async def test_coordinator_targeted_listeners_and_write_coalescing(self) -> None:
+        const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+        coord_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.core.coordinator")
+        entity_base = importlib.import_module("custom_components.esphome_xiaomi_mesh.core._entity_base")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+
+        hass = _FakeHass(asyncio.get_running_loop())
+        entry = ha_ce.ConfigEntry(
+            "entry_fanout",
+            {
+                const.CONF_NET_KEY: "00112233445566778899aabbccddeeff",
+                const.CONF_APP_KEY: "ffeeddccbbaa99887766554433221100",
+                const.CONF_UNICAST_ADDRESS: 0x7E88,
+                const.CONF_DEVICES: [
+                    {"did": "dev_a", "name": "Lamp A", "pri_address": 0x0010, "category": "light"},
+                    {"did": "dev_b", "name": "Lamp B", "pri_address": 0x0020, "category": "light"},
+                ],
+            },
+        )
+        coord = coord_mod.XiaomiMeshCoordinator(hass, entry)
+
+        # 1. Targeted did / mac listener fan-out via register_coordinator_listener
+        hits = {"global": 0, "dev_a": 0, "dev_b": 0, "mac_1": 0}
+        u_g = coord.add_listener(lambda: hits.__setitem__("global", hits["global"] + 1))
+        u_a = entity_base.register_coordinator_listener(coord, lambda: hits.__setitem__("dev_a", hits["dev_a"] + 1), did="dev_a")
+        u_b = entity_base.register_coordinator_listener(coord, lambda: hits.__setitem__("dev_b", hits["dev_b"] + 1), did="dev_b")
+        u_m = entity_base.register_coordinator_listener(coord, lambda: hits.__setitem__("mac_1", hits["mac_1"] + 1), mac="aa:bb:cc:dd:ee:01")
+
+        coord._notify_listeners(did="dev_a")
+        self.assertEqual(hits, {"global": 1, "dev_a": 1, "dev_b": 0, "mac_1": 0})
+        coord._notify_listeners(mac="AA:BB:CC:DD:EE:01")
+        self.assertEqual(hits, {"global": 2, "dev_a": 1, "dev_b": 0, "mac_1": 1})
+        coord._notify_listeners()
+        self.assertEqual(hits, {"global": 3, "dev_a": 2, "dev_b": 1, "mac_1": 2})
+
+        u_g()
+        u_a()
+        u_b()
+        u_m()
+        self.assertEqual(coord._did_listeners, {})
+        self.assertEqual(coord._mac_listeners, {})
+
+        # 2. Per-device write coalescing collapses rapid queued writes to latest value
+        sent_vals: list[object] = []
+        first_gate = asyncio.Event()
+        first_started = asyncio.Event()
+
+        async def _fake_exec(did: str, siid: int, piid: int, value: object) -> tuple[bool, str]:
+            sent_vals.append(value)
+            if len(sent_vals) == 1:
+                first_started.set()
+                await first_gate.wait()
+            coord.mesh.devices_by_did[did].last_values[(siid, piid)] = value
+            return True, "mock_tx"
+
+        coord._exec_set_property_detailed = _fake_exec  # type: ignore[method-assign]
+        t1 = asyncio.create_task(coord.async_set_property_detailed("dev_a", 2, 2, 10))
+        await first_started.wait()
+        # Fire 3 rapid updates while t1 holds the per-device write lock -> coalesced into a single TX (90)
+        t2 = asyncio.create_task(coord.async_set_property_detailed("dev_a", 2, 2, 30))
+        t3 = asyncio.create_task(coord.async_set_property_detailed("dev_a", 2, 2, 60))
+        t4 = asyncio.create_task(coord.async_set_property_detailed("dev_a", 2, 2, 90))
+        await asyncio.sleep(0)
+        first_gate.set()
+        results = await asyncio.gather(t1, t2, t3, t4)
+        self.assertTrue(all(ok for ok, _ in results))
+        self.assertEqual(sent_vals, [10, 90])
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@
       },
       "cloud_qr": {
         "title": "小米账号扫码提取 Mesh 密钥与设备（{region} 区）",
-        "description": "支持两种方式完成确认（二选一）：\n1. 使用 **小米手机「设置 → 小米账号 → 扫一扫」** 或 **手机相机 / 浏览器扫码**（部分版米家 App 扫一扫不支持账号登录码）扫描下方二维码并点击「确认登录」；\n2. 或**直接点击下方「浏览器确认链接」**登录小米账号并点确认（iPhone / 安卓 / 电脑均适用）。\n\n确认后点击本页「提交」即可自动拉取家庭 Mesh NetKey/AppKey、开关 MAC/型号/路数及 MiBeacon Bindkey（仅一次性内存提取，不保存账号密码）。\n\n{qr_markdown}",
+        "description": "支持两种方式完成确认（二选一）：\n1. 使用 **小米手机「设置 → 小米账号 → 扫一扫」** 或 **手机相机 / 浏览器扫码**（部分版米家 App 扫一扫不支持账号登录码）扫描下方二维码并点击「确认登录」；\n2. 或**直接点击下方确认链接**在手机/电脑浏览器登录小米账号并点确认。\n\n确认后点击本页「提交」即可自动拉取家庭 Mesh NetKey/AppKey、开关 MAC/型号/路数及 MiBeacon Bindkey（仅一次性内存提取，不保存账号密码）。\n\n{qr_markdown}",
         "data": {
           "rescan": "二维码无法识别？勾选后点提交刷新二维码"
         }
@@ -27,7 +27,7 @@
     },
     "error": {
       "invalid_keys": "NetKey/AppKey、单播地址格式错误或导入 JSON 无法解析。",
-      "qr_pending": "尚未检测到手机/浏览器确认登录；请先点击确认登录（或点击上方「浏览器确认链接」确认）后再点提交。",
+      "qr_pending": "尚未检测到手机/浏览器确认登录；请先点击确认登录（或点击上方确认链接）后再点提交。",
       "qr_expired": "二维码已过期，已为你重新生成新二维码，请重新扫码或点链接确认。",
       "cloud_sync_failed": "米家扫码提取失败（详见上方提示信息）。请检查账号区域、网络连通性或确认该账号下已绑定设备。"
     }
@@ -50,9 +50,9 @@
       },
       "add_mesh_device": {
         "title": "添加 / 编辑 Mesh 设备（推荐用 MAC 区分）",
-        "description": "推荐直接填写设备名称 + BLE MAC 地址（便于区分每个开关）；底层单播地址可留空（或直接使用下方已自动发现的地址）。双键/三键领普开关按路数填 2 或 3。\n\n已自动发现的同网设备：{discovered}\n建议空闲地址（高级）：{suggested_addr}",
+        "description": "推荐直接填写设备名称 + BLE MAC 地址（便于区分每个开关）；底层单播地址可留空（或直接使用下方已自动发现的地址；若暂无可按一下实体开关或在米家操作一次触发自动发现）。双键/三键领普开关按路数填 2 或 3。\n\n已自动发现的同网设备：{discovered}\n建议空闲地址（高级）：{suggested_addr}",
         "data": {
-          "pick_discovered": "快捷选择已自动发现的设备（可选）",
+          "pick_discovered": "快捷选择已自动发现的设备（选 — 则手动填写）",
           "device_name": "设备名称",
           "mac": "设备 BLE MAC 地址（推荐，如 AA:BB:CC:DD:EE:FF）",
           "model": "米家型号 Model（可选，如 linp.switch.q33，填写后自动解锁指示灯、无线按键事件与扩展设置）",
@@ -80,12 +80,12 @@
       },
       "manage_proxies": {
         "title": "ESPHome 蓝牙代理与自动发现设置",
-        "description": "除自动复用 Home Assistant 蓝牙集成外，也可直接添加 ESPHome 蓝牙代理 IP（:6053，支持局域网 mDNS 自动发现）。开启自动发现后，同网 Mesh 开关/灯/传感器无需手动添加即可自动生成实体。\n\n已配置直连代理：{configured_proxies}\nmDNS 扫描到的局域网代理：{mdns_proxies}",
+        "description": "除自动复用 Home Assistant 蓝牙集成外，也可直接添加 ESPHome 蓝牙代理 IP（:6053，支持局域网 mDNS 自动发现；不填直连代理将自动复用 HA 蓝牙代理）。开启自动发现后，同网 Mesh 开关/灯/传感器无需手动添加即可自动生成实体。\n\n已配置直连代理：{configured_proxies}\nmDNS 扫描到的局域网代理：{mdns_proxies}",
         "data": {
           "auto_discover": "开启 Mesh 设备自动发现并生成实体",
           "esphome_proxy": "新增 / 更新直连 ESPHome 代理（IP 或 IP:6053）",
           "noise_psk": "ESPHome API 加密密钥 Noise PSK（可选）",
-          "remove_proxy": "删除已保存的直连代理（可选）"
+          "remove_proxy": "删除已保存的直连代理（选 — 则不删除）"
         }
       },
       "add_mibeacon": {
@@ -123,7 +123,7 @@
       },
       "cloud_qr_sync": {
         "title": "小米账号扫码一键同步（{region} 区）",
-        "description": "可用小米手机「设置 → 小米账号 → 扫一扫」/ 手机浏览器扫码，或直接点下方「浏览器确认链接」登录确认，确认后点「提交」即可拉取最新的家庭 NetKey/AppKey、设备 MAC/型号/路数与 MiBeacon Bindkey（自动保留已学习的底层地址）。\n\n{qr_markdown}",
+        "description": "可用小米手机「设置 → 小米账号 → 扫一扫」/ 手机浏览器扫码，或直接点下方确认链接登录确认，确认后点「提交」即可拉取最新的家庭 NetKey/AppKey、设备 MAC/型号/路数与 MiBeacon Bindkey（自动保留已学习的底层地址）。\n\n{qr_markdown}",
         "data": {
           "cloud_region": "米家账号区域",
           "rescan": "切换区域 / 刷新二维码（不立即拉取）"
@@ -138,13 +138,54 @@
       "invalid_mibeacon": "MAC 地址或 BeaconKey 格式错误（密钥需为 24 或 32 位十六进制）。",
       "invalid_keys": "NetKey/AppKey、单播地址格式错误或导入 JSON 无法解析。",
       "invalid_proxy": "ESPHome 代理地址或端口格式无效。",
-      "qr_pending": "尚未检测到手机/浏览器确认登录；请先点击确认登录（或点击上方「浏览器确认链接」确认）后再点提交。",
+      "qr_pending": "尚未检测到手机/浏览器确认登录；请先点击确认登录（或点击上方确认链接）后再点提交。",
       "qr_expired": "二维码已过期，已自动刷新新二维码，请重新扫码或点链接确认。",
       "cloud_sync_failed": "米家扫码同步失败（详见上方提示信息）。请检查账号区域设置、网络连通性或确认该账号下已绑有蓝牙设备。"
     },
     "abort": {
       "no_devices": "当前没有已保存的 Mesh 设备。",
       "no_mibeacon": "当前没有已保存的 MiBeacon 传感器。"
+    }
+  },
+  "selector": {
+    "category": {
+      "options": {
+        "switch": "开关",
+        "plug": "智能插座",
+        "light": "灯具",
+        "dimmer": "调光灯",
+        "cct_light": "色温灯",
+        "sensor": "传感器",
+        "curtain": "窗帘"
+      }
+    },
+    "proto": {
+      "options": {
+        "auto": "自动识别（MIoT + SIG 双协议）",
+        "miot": "小米 MIoT（0x038F）",
+        "sig": "标准 SIG Mesh"
+      }
+    },
+    "cloud_region": {
+      "options": {
+        "cn": "中国大陆（cn）",
+        "de": "欧洲（de）",
+        "us": "美国（us）",
+        "ru": "俄罗斯（ru）",
+        "sg": "新加坡（sg）",
+        "in": "印度（in）",
+        "tw": "中国台湾（tw）"
+      }
+    }
+  },
+  "system_health": {
+    "info": {
+      "version": "集成版本",
+      "proxies_online": "在线直连代理数",
+      "gatt_link": "Mesh GATT 代理链路",
+      "mesh_devices": "Mesh 设备数",
+      "mibeacon_devices": "MiBeacon 传感器数",
+      "catalog_loaded": "MIoT-Spec 离线库"
     }
   },
   "entity": {

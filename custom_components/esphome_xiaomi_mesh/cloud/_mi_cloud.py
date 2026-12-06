@@ -17,12 +17,16 @@ Security invariants:
 from __future__ import annotations
 
 import base64
+import concurrent.futures
+import contextlib
 import hashlib
+import http.client
 import http.cookiejar
 import json
 import os
 import re
 import secrets
+import ssl
 import string
 import threading
 import time
@@ -108,7 +112,7 @@ def _norm_mac(mac: Any) -> str:
     clean = _MAC_SEP_RE.sub("", raw).upper()
     if not _HEX12_RE.fullmatch(clean):
         return ""
-    return ":".join(clean[i : i + 2] for i in range(0, 12, 2))
+    return bytes.fromhex(clean).hex(":").upper()
 
 
 def _parse_hex_key(raw: Any, pat: re.Pattern[str]) -> str:
@@ -230,23 +234,22 @@ def encrypt_params(
     return enc, sn
 
 
+def _strip_json_prefix(text: str) -> str:
+    s = text.strip()
+    return s[len(_JSON_PREFIX) :] if s.startswith(_JSON_PREFIX) else s
+
+
 def decrypt_response(signed_nonce: str, raw_b64: bytes) -> Any:
     """Decrypt base64 RC4 response payload from `api.io.mi.com/app`."""
     raw = raw_b64.strip()
     if raw.startswith(b"{"):
         return json.loads(raw.decode("utf-8"))
     plain = _rc4_stream(signed_nonce).crypt(base64.b64decode(raw))
-    text = plain.decode("utf-8")
-    if text.startswith(_JSON_PREFIX):
-        text = text[len(_JSON_PREFIX) :]
-    return json.loads(text)
+    return json.loads(_strip_json_prefix(plain.decode("utf-8")))
 
 
 def _strip_start_prefix(text: str) -> dict[str, Any]:
-    s = text.strip()
-    if s.startswith(_JSON_PREFIX):
-        s = s[len(_JSON_PREFIX) :]
-    data = json.loads(s)
+    data = json.loads(_strip_json_prefix(text))
     if not isinstance(data, dict):
         raise MiCloudError("小米账号服务返回了非预期 JSON 格式")
     return data
@@ -391,6 +394,86 @@ def _make_mibeacon_entry(mac: str, name: str, bkey: str, model: str) -> dict[str
     }
 
 
+class _KeepAliveHostPool:
+    """Thread-local HTTP/HTTPS keep-alive connection pool scoped to one bundle extraction."""
+
+    __slots__ = ("_api_base", "_scheme", "_host", "_port", "_base_path", "_use_urllib", "_ssl_ctx", "_local", "_lock", "_conns")
+
+    def __init__(self, api_base: str) -> None:
+        self._api_base = api_base.rstrip("/")
+        parsed = urllib.parse.urlsplit(self._api_base)
+        self._scheme = (parsed.scheme or "https").lower()
+        self._host = parsed.hostname or ""
+        self._port = parsed.port or (443 if self._scheme == "https" else 80)
+        self._base_path = parsed.path.rstrip("/")
+        proxies = urllib.request.getproxies()
+        is_local = self._host in ("127.0.0.1", "localhost", "::1")
+        self._use_urllib = (not self._host) or (not is_local and self._scheme in proxies)
+        self._ssl_ctx = ssl.create_default_context() if (self._scheme == "https" and not self._use_urllib) else None
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._conns: list[http.client.HTTPConnection] = []
+
+    def _get_conn(self, timeout: float) -> http.client.HTTPConnection:
+        conn: http.client.HTTPConnection | None = getattr(self._local, "conn", None)
+        if conn is not None:
+            conn.timeout = timeout
+            return conn
+        if self._scheme == "https":
+            conn = http.client.HTTPSConnection(self._host, self._port, timeout=timeout, context=self._ssl_ctx)
+        else:
+            conn = http.client.HTTPConnection(self._host, self._port, timeout=timeout)
+        self._local.conn = conn
+        with self._lock:
+            self._conns.append(conn)
+        return conn
+
+    def _reset_conn(self) -> None:
+        conn: http.client.HTTPConnection | None = getattr(self._local, "conn", None)
+        self._local.conn = None
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    def post(self, path: str, body: bytes, headers: dict[str, str], *, timeout: float = 12.0) -> bytes:
+        if self._use_urllib:
+            req = urllib.request.Request(self._api_base + path, data=body, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status != 200:
+                    raise MiCloudError(f"{path}: HTTP {resp.status}", status=int(resp.status))
+                return resp.read(_MAX_RESP_BYTES)
+
+        full_path = f"{self._base_path}{path}"
+        req_headers = {**headers, "Connection": "keep-alive"}
+        for attempt in range(2):
+            conn = self._get_conn(timeout)
+            try:
+                conn.request("POST", full_path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                status = int(resp.status)
+                raw = resp.read(_MAX_RESP_BYTES)
+                if resp.will_close:
+                    self._reset_conn()
+                if status != 200:
+                    raise MiCloudError(f"{path}: HTTP {status}", status=status)
+                return raw
+            except MiCloudError:
+                raise
+            except (http.client.HTTPException, OSError):
+                self._reset_conn()
+                if attempt == 1:
+                    raise
+        raise MiCloudError(f"{path}: 连接失败")
+
+    def close_all(self) -> None:
+        with self._lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        for conn in conns:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
 class MiCloudQrManager:
     """Thread-safe manager for zero-gateway Mi Home QR key extraction flows."""
 
@@ -475,7 +558,7 @@ class MiCloudQrManager:
             body = _strip_start_prefix(raw.decode("utf-8"))
         except MiCloudError:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise MiCloudError(f"无法获取米家登录二维码: {exc}") from exc
 
         if body.get("code", 0) != 0 or not body.get("lp") or not body.get("loginUrl"):
@@ -559,7 +642,7 @@ class MiCloudQrManager:
             return captured[-1]
         raise MiCloudError("STS 登录回调未返回 serviceToken（请重新扫码确认）")
 
-    def _api_post(
+    def _api_post_with_conn(
         self,
         *,
         endpoints: CloudRegionEndpoints,
@@ -570,6 +653,7 @@ class MiCloudQrManager:
         path: str,
         payload: dict[str, Any],
         timeout: float = 12.0,
+        conn_holder: _KeepAliveHostPool | None = None,
     ) -> Any:
         nonce = make_nonce()
         wire_params, sn = encrypt_params(
@@ -600,18 +684,47 @@ class MiCloudQrManager:
             "Content-Type": "application/x-www-form-urlencoded",
             "Cookie": cookie_hdr,
         }
-        req = urllib.request.Request(endpoints.api_base + path, data=form_bytes, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if resp.status != 200:
-                raise MiCloudError(f"{path}: HTTP {resp.status}", status=int(resp.status))
-            raw = resp.read(_MAX_RESP_BYTES)
+        if conn_holder is not None:
+            raw = conn_holder.post(path, form_bytes, headers, timeout=timeout)
+        else:
+            req = urllib.request.Request(endpoints.api_base + path, data=form_bytes, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status != 200:
+                    raise MiCloudError(f"{path}: HTTP {resp.status}", status=int(resp.status))
+                raw = resp.read(_MAX_RESP_BYTES)
         body = decrypt_response(sn, raw)
         if not isinstance(body, dict):
             raise MiCloudError(f"{path}: 非预期返回类型")
         code = body.get("code", 0)
         if code not in (0, None):
-            raise MiCloudError(f"{path}: 云端错误 {code} {body.get('message', '')}".strip(), code=int(code) if isinstance(code, int) else None)
+            raise MiCloudError(
+                f"{path}: 云端错误 {code} {body.get('message', '')}".strip(),
+                code=int(code) if isinstance(code, int) else None,
+            )
         return body.get("result")
+
+    def _api_post(
+        self,
+        *,
+        endpoints: CloudRegionEndpoints,
+        user_agent: str,
+        user_id: str,
+        ssecurity: str,
+        service_token: str,
+        path: str,
+        payload: dict[str, Any],
+        timeout: float = 12.0,
+    ) -> Any:
+        return self._api_post_with_conn(
+            endpoints=endpoints,
+            user_agent=user_agent,
+            user_id=user_id,
+            ssecurity=ssecurity,
+            service_token=service_token,
+            path=path,
+            payload=payload,
+            timeout=timeout,
+        )
 
     def _extract_bundle(
         self,
@@ -622,8 +735,10 @@ class MiCloudQrManager:
         ssecurity: str,
         service_token: str,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
+        conn_pool = _KeepAliveHostPool(endpoints.api_base)
+
         def _call(path: str, payload: dict[str, Any]) -> Any:
-            return self._api_post(
+            return self._api_post_with_conn(
                 endpoints=endpoints,
                 user_agent=user_agent,
                 user_id=user_id,
@@ -631,193 +746,248 @@ class MiCloudQrManager:
                 service_token=service_token,
                 path=path,
                 payload=payload,
+                conn_holder=conn_pool,
             )
 
-        # 1. Fetch BLE Mesh family keys (NetKey / AppKey / IV Index)
-        net_key = ""
-        app_key = ""
-        iv_index = 0
-        ctl_err = ""
         try:
-            ctl = _call("/v2/blemesh/ctl_info", {})
-        except Exception as exc:  # noqa: BLE001
-            ctl = None
-            ctl_err = str(exc)[:120]
-        if isinstance(ctl, dict):
-            net_key = _extract_ctl_key(ctl, "primary_netkey", ("net_key", "netkey"), "net_keys")
-            app_key = _extract_ctl_key(ctl, "ctl_appkey", ("app_key", "appkey"), "app_keys")
-            iv_index = _parse_iv_index(ctl.get("iv_index"))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="micloud") as pool:
+                # 1. Fetch Mesh family keys, primary device list, and home list concurrently
+                f_ctl = pool.submit(_call, "/v2/blemesh/ctl_info", {})
+                f_devs = pool.submit(
+                    _call,
+                    "/home/device_list",
+                    {
+                        "getVirtualModel": True,
+                        "getHuamiDevices": 1,
+                        "get_split_device": True,
+                        "support_smart_home": True,
+                    },
+                )
+                f_homes = pool.submit(
+                    _call,
+                    "/v2/homeroom/gethome",
+                    {
+                        "fg": True,
+                        "fetch_share": True,
+                        "fetch_share_dev": True,
+                        "limit": 300,
+                        "app_ver": 7,
+                    },
+                )
 
-        # 2. Fetch account devices + multi-home / shared-home devices + virtual multi-gang children
-        raw_rows: list[dict[str, Any]] = []
-        seen_raw_dids: set[str] = set()
-
-        def _append_rows(items: Any) -> None:
-            if not isinstance(items, list):
-                return
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                did_s = str(item.get("did") or "").strip()
-                if did_s and did_s in seen_raw_dids:
-                    continue
-                if did_s:
-                    seen_raw_dids.add(did_s)
-                raw_rows.append(item)
-
-        dev_list_err: Exception | None = None
-        try:
-            dev_res = _call(
-                "/home/device_list",
-                {
-                    "getVirtualModel": True,
-                    "getHuamiDevices": 1,
-                    "get_split_device": True,
-                    "support_smart_home": True,
-                },
-            )
-            _append_rows(dev_res.get("list") if isinstance(dev_res, dict) else None)
-        except Exception as exc:  # noqa: BLE001
-            dev_list_err = exc
-
-        try:
-            homes_res = _call(
-                "/v2/homeroom/gethome",
-                {
-                    "fg": True,
-                    "fetch_share": True,
-                    "fetch_share_dev": True,
-                    "limit": 300,
-                    "app_ver": 7,
-                },
-            )
-            home_list = homes_res.get("homelist") if isinstance(homes_res, dict) else None
-            if isinstance(home_list, list):
-                for hm in home_list[:12]:
-                    if not isinstance(hm, dict):
-                        continue
-                    hid = hm.get("id")
-                    owner = hm.get("uid")
-                    if not hid or not owner:
-                        continue
-                    try:
-                        hdevs = _call(
-                            "/v2/home/home_device_list",
-                            {
-                                "home_owner": int(owner),
-                                "home_id": int(hid),
-                                "limit": 200,
-                                "get_split_device": True,
-                                "support_smart_home": True,
-                            },
-                        )
-                        _append_rows(hdevs.get("list") if isinstance(hdevs, dict) else None)
-                    except Exception:  # noqa: BLE001
-                        continue
-        except Exception:  # noqa: BLE001
-            pass
-
-        if not raw_rows and dev_list_err is not None and not (net_key and app_key):
-            raise MiCloudError(f"拉取米家设备列表失败: {dev_list_err}") from dev_list_err
-        split_nums: dict[str, set[int]] = {}
-        real_rows: list[dict[str, Any]] = []
-        for r in raw_rows:
-            did = str(r.get("did") or "").strip()
-            if not did or did.startswith("miwifi."):
-                continue
-            m_split = _SPLIT_DID_RE.match(did)
-            if m_split:
-                parent_did = m_split.group(1)
-                split_nums.setdefault(parent_did, set()).add(int(m_split.group(2)))
-                continue
-            real_rows.append(r)
-
-        split_gangs: dict[str, int] = {
-            p_did: (len(nums) if (len(nums) >= 2 and min(nums) >= 2 and max(nums) - len(nums) >= 1 and 1 not in nums and max(nums) > 3) else max(nums))
-            for p_did, nums in split_nums.items()
-            if nums
-        }
-
-        mesh_devices: list[dict[str, Any]] = []
-        mibeacon_devices: list[dict[str, Any]] = []
-        model_ele_cache: dict[int, int] = {}
-
-        for r in real_rows:
-            did = str(r.get("did") or "").strip()
-            model = str(r.get("model") or "").strip()
-            name = str(r.get("name") or "").strip()
-            urn = str(r.get("spec_type") or r.get("urn") or "").strip()
-            mac = _norm_mac(r.get("mac"))
-            pdid = int(r.get("pdid") or 0) if str(r.get("pdid") or "").isdigit() else 0
-
-            if _is_mesh_device(r) and len(mesh_devices) < _MAX_DEVICES_DETAIL:
-                qdev: dict[str, Any] = {}
+                net_key = ""
+                app_key = ""
+                iv_index = 0
+                ctl_err = ""
                 try:
-                    qd = _call("/v2/blemesh/query_dev", {"did": did})
-                    if isinstance(qd, dict):
-                        qdev = qd
+                    ctl = f_ctl.result()
+                except Exception as exc:  # noqa: BLE001
+                    ctl = None
+                    ctl_err = str(exc)[:120]
+                if isinstance(ctl, dict):
+                    net_key = _extract_ctl_key(ctl, "primary_netkey", ("net_key", "netkey"), "net_keys")
+                    app_key = _extract_ctl_key(ctl, "ctl_appkey", ("app_key", "appkey"), "app_keys")
+                    iv_index = _parse_iv_index(ctl.get("iv_index"))
+
+                # 2. Merge account devices + multi-home / shared-home devices + virtual multi-gang children
+                raw_rows: list[dict[str, Any]] = []
+                seen_raw_dids: set[str] = set()
+
+                def _append_rows(items: Any) -> None:
+                    if not isinstance(items, list):
+                        return
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        did_s = str(item.get("did") or "").strip()
+                        if did_s and did_s in seen_raw_dids:
+                            continue
+                        if did_s:
+                            seen_raw_dids.add(did_s)
+                        raw_rows.append(item)
+
+                dev_list_err: Exception | None = None
+                try:
+                    dev_res = f_devs.result()
+                    _append_rows(dev_res.get("list") if isinstance(dev_res, dict) else None)
+                except Exception as exc:  # noqa: BLE001
+                    dev_list_err = exc
+
+                try:
+                    homes_res = f_homes.result()
+                    home_list = homes_res.get("homelist") if isinstance(homes_res, dict) else None
+                    if isinstance(home_list, list):
+                        home_futs: list[concurrent.futures.Future[Any]] = []
+                        for hm in home_list[:12]:
+                            if not isinstance(hm, dict):
+                                continue
+                            hid = hm.get("id")
+                            owner = hm.get("uid")
+                            if not hid or not owner:
+                                continue
+                            home_futs.append(
+                                pool.submit(
+                                    _call,
+                                    "/v2/home/home_device_list",
+                                    {
+                                        "home_owner": int(owner),
+                                        "home_id": int(hid),
+                                        "limit": 200,
+                                        "get_split_device": True,
+                                        "support_smart_home": True,
+                                    },
+                                )
+                            )
+                        for hf in home_futs:
+                            with contextlib.suppress(Exception):
+                                hdevs = hf.result()
+                                _append_rows(hdevs.get("list") if isinstance(hdevs, dict) else None)
                 except Exception:  # noqa: BLE001
-                    qdev = {}
+                    pass
 
-                if not mac:
-                    mac = _norm_mac(qdev.get("mac"))
-                if pdid <= 0 and isinstance(qdev.get("pdid"), int):
-                    pdid = int(qdev["pdid"])
+                if not raw_rows and dev_list_err is not None and not (net_key and app_key):
+                    raise MiCloudError(f"拉取米家设备列表失败: {dev_list_err}") from dev_list_err
 
-                pri = 0
-                for k_addr in ("pri_address", "unicast_address", "uni_address", "address", "addr"):
-                    pri = _parse_unicast(qdev.get(k_addr, r.get(k_addr)))
-                    if pri > 0:
-                        break
+                split_nums: dict[str, set[int]] = {}
+                real_rows: list[dict[str, Any]] = []
+                for r in raw_rows:
+                    did = str(r.get("did") or "").strip()
+                    if not did or did.startswith("miwifi."):
+                        continue
+                    m_split = _SPLIT_DID_RE.match(did)
+                    if m_split:
+                        parent_did = m_split.group(1)
+                        split_nums.setdefault(parent_did, set()).add(int(m_split.group(2)))
+                        continue
+                    real_rows.append(r)
 
-                dkey = _parse_hex_key(qdev.get("dev_key") or qdev.get("device_key"), _HEX32_RE)
-                split_n = split_gangs.get(did, 0)
-                model_ele_n = 0
-                if pdid > 0:
-                    if pdid in model_ele_cache:
-                        model_ele_n = model_ele_cache[pdid]
-                    else:
-                        try:
-                            qm = _call("/v2/blemesh/query_model", {"pdid": pdid})
-                            elems = qm.get("elements") if isinstance(qm, dict) else None
-                            if isinstance(elems, list) and 1 <= len(elems) <= 8:
-                                model_ele_n = len(elems)
-                        except Exception:  # noqa: BLE001
-                            model_ele_n = 0
-                        model_ele_cache[pdid] = model_ele_n
-
-                ele_num = _infer_ele_num(model, split_count=max(split_n, model_ele_n), model_ele_count=model_ele_n)
-                cat = _infer_mesh_category(model, urn)
-                if pri > 0 or mac:
-                    mesh_devices.append(
-                        {
-                            "did": did,
-                            "name": (name or (f"Mesh {mac[-5:]}" if mac else f"Mesh 0x{pri:04X}"))[:64],
-                            "mac": mac,
-                            "pdid": pdid,
-                            "model": model[:64],
-                            "urn": urn[:128],
-                            "pri_address": pri,
-                            "ele_num": ele_num,
-                            "category": cat,
-                            "proto": "auto",
-                            "dev_key": dkey,
-                        }
+                split_gangs: dict[str, int] = {
+                    p_did: (
+                        len(nums)
+                        if (len(nums) >= 2 and min(nums) >= 2 and max(nums) - len(nums) >= 1 and 1 not in nums and max(nums) > 3)
+                        else max(nums)
                     )
-                    # Dual-mode Mesh + MiBeacon sensor (if beaconkey returned)
-                    bkey = _parse_hex_key(qdev.get("beaconkey") or r.get("beaconkey"), _HEX24_OR_32_RE)
-                    if bkey and mac and len(mibeacon_devices) < _MAX_DEVICES_DETAIL:
-                        mibeacon_devices.append(_make_mibeacon_entry(mac, name, bkey, model))
-            elif _is_mibeacon_device(r) and mac and len(mibeacon_devices) < _MAX_DEVICES_DETAIL:
-                bkey = _parse_hex_key(r.get("beaconkey") or r.get("bindkey"), _HEX24_OR_32_RE)
-                if not bkey:
-                    try:
-                        bk = _call("/v2/device/blt_get_beaconkey", {"did": did, "pdid": 1})
+                    for p_did, nums in split_nums.items()
+                    if nums
+                }
+
+                # 3. Classify Mesh & MiBeacon rows and fan out per-device detail RPCs concurrently
+                mesh_work: list[tuple[int, dict[str, Any], str]] = []
+                mibeacon_work: list[tuple[int, dict[str, Any], str, str]] = []
+                for idx, r in enumerate(real_rows):
+                    did = str(r.get("did") or "").strip()
+                    mac = _norm_mac(r.get("mac"))
+                    if _is_mesh_device(r) and len(mesh_work) < _MAX_DEVICES_DETAIL:
+                        mesh_work.append((idx, r, did))
+                    elif _is_mibeacon_device(r) and mac and len(mibeacon_work) < _MAX_DEVICES_DETAIL:
+                        bkey = _parse_hex_key(r.get("beaconkey") or r.get("bindkey"), _HEX24_OR_32_RE)
+                        mibeacon_work.append((idx, r, did, bkey))
+
+                qdev_futs: dict[int, concurrent.futures.Future[Any]] = {
+                    idx: pool.submit(_call, "/v2/blemesh/query_dev", {"did": did})
+                    for idx, _r, did in mesh_work
+                }
+                bkey_futs: dict[int, concurrent.futures.Future[Any]] = {
+                    idx: pool.submit(_call, "/v2/device/blt_get_beaconkey", {"did": did, "pdid": 1})
+                    for idx, _r, did, bkey in mibeacon_work
+                    if not bkey
+                }
+
+                qdev_results: dict[int, dict[str, Any]] = {}
+                needed_pdids: set[int] = set()
+                for idx, r, _did in mesh_work:
+                    qdev: dict[str, Any] = {}
+                    with contextlib.suppress(Exception):
+                        qd = qdev_futs[idx].result()
+                        if isinstance(qd, dict):
+                            qdev = qd
+                    qdev_results[idx] = qdev
+                    pdid = int(r.get("pdid") or 0) if str(r.get("pdid") or "").isdigit() else 0
+                    if pdid <= 0 and isinstance(qdev.get("pdid"), int):
+                        pdid = int(qdev["pdid"])
+                    if pdid > 0:
+                        needed_pdids.add(pdid)
+
+                model_futs: dict[int, concurrent.futures.Future[Any]] = {
+                    pdid: pool.submit(_call, "/v2/blemesh/query_model", {"pdid": pdid})
+                    for pdid in sorted(needed_pdids)
+                }
+                model_ele_cache: dict[int, int] = {}
+                for pdid, mf in model_futs.items():
+                    model_ele_n = 0
+                    with contextlib.suppress(Exception):
+                        qm = mf.result()
+                        elems = qm.get("elements") if isinstance(qm, dict) else None
+                        if isinstance(elems, list) and 1 <= len(elems) <= 8:
+                            model_ele_n = len(elems)
+                    model_ele_cache[pdid] = model_ele_n
+
+                bkey_results: dict[int, str] = {}
+                for idx, bf in bkey_futs.items():
+                    fetched = ""
+                    with contextlib.suppress(Exception):
+                        bk = bf.result()
                         if isinstance(bk, dict):
-                            bkey = _parse_hex_key(bk.get("beaconkey"), _HEX24_OR_32_RE)
-                    except Exception:  # noqa: BLE001
-                        bkey = ""
-                mibeacon_devices.append(_make_mibeacon_entry(mac, name, bkey, model))
+                            fetched = _parse_hex_key(bk.get("beaconkey"), _HEX24_OR_32_RE)
+                    bkey_results[idx] = fetched
+
+                mesh_idx_set = {idx for idx, _r, _did in mesh_work}
+                mibeacon_init = {idx: bkey for idx, _r, _did, bkey in mibeacon_work}
+
+                mesh_devices: list[dict[str, Any]] = []
+                mibeacon_devices: list[dict[str, Any]] = []
+
+                for idx, r in enumerate(real_rows):
+                    did = str(r.get("did") or "").strip()
+                    model = str(r.get("model") or "").strip()
+                    name = str(r.get("name") or "").strip()
+                    urn = str(r.get("spec_type") or r.get("urn") or "").strip()
+                    mac = _norm_mac(r.get("mac"))
+                    pdid = int(r.get("pdid") or 0) if str(r.get("pdid") or "").isdigit() else 0
+
+                    if idx in mesh_idx_set:
+                        qdev = qdev_results.get(idx, {})
+                        if not mac:
+                            mac = _norm_mac(qdev.get("mac"))
+                        if pdid <= 0 and isinstance(qdev.get("pdid"), int):
+                            pdid = int(qdev["pdid"])
+
+                        pri = 0
+                        for k_addr in ("pri_address", "unicast_address", "uni_address", "address", "addr"):
+                            pri = _parse_unicast(qdev.get(k_addr, r.get(k_addr)))
+                            if pri > 0:
+                                break
+
+                        dkey = _parse_hex_key(qdev.get("dev_key") or qdev.get("device_key"), _HEX32_RE)
+                        split_n = split_gangs.get(did, 0)
+                        model_ele_n = model_ele_cache.get(pdid, 0) if pdid > 0 else 0
+                        ele_num = _infer_ele_num(model, split_count=max(split_n, model_ele_n), model_ele_count=model_ele_n)
+                        cat = _infer_mesh_category(model, urn)
+                        if pri > 0 or mac:
+                            mesh_devices.append(
+                                {
+                                    "did": did,
+                                    "name": (name or (f"Mesh {mac[-5:]}" if mac else f"Mesh 0x{pri:04X}"))[:64],
+                                    "mac": mac,
+                                    "pdid": pdid,
+                                    "model": model[:64],
+                                    "urn": urn[:128],
+                                    "pri_address": pri,
+                                    "ele_num": ele_num,
+                                    "category": cat,
+                                    "proto": "auto",
+                                    "dev_key": dkey,
+                                }
+                            )
+                            # Dual-mode Mesh + MiBeacon sensor (if beaconkey returned)
+                            bkey = _parse_hex_key(qdev.get("beaconkey") or r.get("beaconkey"), _HEX24_OR_32_RE)
+                            if bkey and mac and len(mibeacon_devices) < _MAX_DEVICES_DETAIL:
+                                mibeacon_devices.append(_make_mibeacon_entry(mac, name, bkey, model))
+                    elif idx in mibeacon_init and mac and len(mibeacon_devices) < _MAX_DEVICES_DETAIL:
+                        bkey = mibeacon_init[idx] or bkey_results.get(idx, "")
+                        mibeacon_devices.append(_make_mibeacon_entry(mac, name, bkey, model))
+        finally:
+            conn_pool.close_all()
 
         if not (net_key and app_key) and not mibeacon_devices and not mesh_devices:
             detail = f"（ctl_info: {ctl_err}）" if ctl_err else ""

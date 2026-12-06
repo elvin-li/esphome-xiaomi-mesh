@@ -2,13 +2,19 @@
 from __future__ import annotations
 
 import struct
+import tempfile
 import unittest
+from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 
+from xiaomi_mesh.app import BridgeApp
 from xiaomi_mesh.mibeacon import (
+    MiBeaconCounterTracker,
+    ParsedBleAdv,
     decode_mibeacon_eid,
     decrypt_mibeacon,
+    extract_mibeacon_frame_counter,
     mac_int_to_str,
     mac_str_to_int,
     parse_mibeacon,
@@ -121,6 +127,76 @@ class TestMiBeaconAndRawAdv(unittest.TestCase):
         self.assertEqual(decode_mibeacon_eid(0x4C03, bytes([88]))[0][:2], ("battery", 88))
         self.assertEqual(decode_mibeacon_eid(0x4E16, b"")[0][:2], ("occupancy", "ON"))
         self.assertEqual(decode_mibeacon_eid(0x4E17, b"")[0][:2], ("occupancy", "OFF"))
+
+    def test_counter_tracker_spoof_rejection_v5_float_guards_and_buttons(self) -> None:
+        mac = "A4:C1:38:11:22:33"
+        mac_le = bytes(int(x, 16) for x in mac.split(":"))[::-1]
+        bkey = bytes.fromhex("0123456789abcdef0123456789abcdef")
+
+        # 1. Pre-decrypt counter extraction matches decrypt_mibeacon full counter
+        plain = struct.pack("<HBB", 0x100A, 1, 77)
+        nonce = mac_le + struct.pack("<HB", 0x055B, 0x12) + b"\x34\x56\x00"
+        ct_mic = AESCCM(bkey, tag_length=4).encrypt(nonce, plain, b"\x11")
+        raw_v5 = struct.pack("<HHB", 0x5058, 0x055B, 0x12) + mac_le + ct_mic[:-4] + b"\x34\x56\x00" + ct_mic[-4:]
+        frame = parse_mibeacon(raw_v5)
+        assert frame is not None
+        self.assertEqual(extract_mibeacon_frame_counter(frame), 0x00563412)
+        self.assertEqual(extract_mibeacon_frame_counter(raw_v5), 0x00563412)
+
+        # 2. MiBeaconCounterTracker: pre-decrypt dedup + reboot-safe reset (2 ascending OR silence)
+        tracker = MiBeaconCounterTracker(max_entries=32, silence_s=600.0)
+        self.assertTrue(tracker.should_decrypt(mac, 100, 10.0, strict_v4=True))
+        self.assertTrue(tracker.commit(mac, 100, 10.0, strict_v4=True))
+        # Exact duplicate rejected before decrypt
+        self.assertFalse(tracker.should_decrypt(mac, 100, 11.0, strict_v4=True))
+        self.assertFalse(tracker.commit(mac, 100, 11.0, strict_v4=True))
+        # Single lower counter (reboot candidate) does not commit yet; repeat of same candidate skipped pre-decrypt
+        self.assertTrue(tracker.should_decrypt(mac, 1, 12.0, strict_v4=True))
+        self.assertFalse(tracker.commit(mac, 1, 12.0, strict_v4=True))
+        self.assertFalse(tracker.should_decrypt(mac, 1, 13.0, strict_v4=True))
+        # Second ascending post-reboot frame commits reset!
+        self.assertTrue(tracker.should_decrypt(mac, 2, 14.0, strict_v4=True))
+        self.assertTrue(tracker.commit(mac, 2, 14.0, strict_v4=True))
+        # Silence >= 600s also allows immediate reset to counter 0/1
+        self.assertTrue(tracker.should_decrypt(mac, 1, 700.0, strict_v4=True))
+        self.assertTrue(tracker.commit(mac, 1, 700.0, strict_v4=True))
+
+        # 3. Plaintext spoof rejection when bindkey is configured (both v5 and downgraded v3)
+        with tempfile.TemporaryDirectory() as td:
+            app = BridgeApp(Path(td) / "cfg.json")
+            app.store.upsert_mibeacon_device(mac, name="Sensor", beaconkey=bkey.hex())
+            for ver_bits in (0x5050, 0x3050):  # unencrypted v5 and v3 spoofs
+                spoof_raw = struct.pack("<HHB", ver_bits, 0x055B, 0x05) + mac_le + plain
+                app._on_mibeacon_adv(
+                    "192.0.2.10:6053",
+                    ParsedBleAdv(mac=mac, rssi=-55, service_data_16={0xFE95: spoof_raw}),
+                )
+            self.assertEqual(app._mb_readings.get(mac), None)
+            # Legitimate encrypted v5 frame decrypts and records battery=77
+            app._on_mibeacon_adv(
+                "192.0.2.10:6053",
+                ParsedBleAdv(mac=mac, rssi=-55, service_data_16={0xFE95: raw_v5}),
+            )
+            self.assertEqual(app._mb_readings[mac]["battery"], 77)
+
+        # 4. v5 float32 NaN / Inf / out-of-range guards
+        for bad_f in (float("nan"), float("inf"), float("-inf")):
+            raw_f = struct.pack("<f", bad_f)
+            self.assertEqual(decode_mibeacon_eid(0x4C01, raw_f), [])
+            self.assertEqual(decode_mibeacon_eid(0x4C02, raw_f), [])
+            self.assertEqual(decode_mibeacon_eid(0x4807, raw_f), [])
+            # 0x4A08 still reports occupancy=ON but drops non-finite illuminance
+            r_bad_4a08 = {k: v for k, v, _, _ in decode_mibeacon_eid(0x4A08, raw_f)}
+            self.assertEqual(r_bad_4a08, {"occupancy": "ON"})
+        self.assertEqual(decode_mibeacon_eid(0x4C01, struct.pack("<f", 999.0)), [])
+        self.assertEqual(decode_mibeacon_eid(0x4C02, struct.pack("<f", 150.0)), [])
+        self.assertEqual(decode_mibeacon_eid(0x4807, struct.pack("<f", -5.0)), [])
+
+        # 5. 0x4A0C-0x4A0E button EIDs
+        self.assertEqual(decode_mibeacon_eid(0x4A0C, b"\x00")[0][:2], ("action", "single"))
+        self.assertEqual(decode_mibeacon_eid(0x4A0D, b"\x00")[0][:2], ("action", "double"))
+        self.assertEqual(decode_mibeacon_eid(0x4A0E, b"\x00")[0][:2], ("action", "long"))
+        self.assertEqual(decode_mibeacon_eid(0x4A0C, b"\x02")[0][:2], ("action", "single_2"))
 
 
 if __name__ == "__main__":

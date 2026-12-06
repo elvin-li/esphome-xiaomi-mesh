@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from xiaomi_mesh.key_store import KeyStore, parse_import_bundle
+from xiaomi_mesh.key_store import KeyStore, atomic_write_json, parse_import_bundle
 
 
 class TestKeyStore(unittest.TestCase):
@@ -121,6 +121,39 @@ class TestKeyStore(unittest.TestCase):
         self.assertEqual(parsed["mesh"]["iv_index"], 16)
         self.assertEqual(parsed["mesh"]["devices"][0]["pri_address"], 16)
         self.assertEqual(parsed["mibeacon"]["devices"][0]["mac"], "AA:BB:CC:DD:EE:FF")
+
+    def test_atomic_write_json_0600_symlink_refusal_and_mibeacon_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "atomic.json"
+            atomic_write_json(p, {"ok": True, "n": 1})
+            self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600)
+            self.assertEqual([x.name for x in Path(td).iterdir()], ["atomic.json"])
+
+            link = Path(td) / "link.json"
+            os.symlink(p, link)
+            with self.assertRaises(OSError):
+                atomic_write_json(link, {"bad": True})
+
+            ks = KeyStore(Path(td) / "cfg.json")
+            bkey_hex = "0123456789abcdef0123456789abcdef"
+            ks.upsert_mibeacon_device("a4:c1:38:aa:bb:cc", name="Cached Sensor", beaconkey=bkey_hex)
+            e1 = ks.mibeacon_entry_for_mac("A4:C1:38:AA:BB:CC")
+            e2 = ks.mibeacon_entry_for_mac("A4:C1:38:AA:BB:CC")
+            self.assertIsNotNone(e1)
+            assert e1 is not None and e2 is not None
+            self.assertIs(e1, e2)  # zero-copy cached tuple
+            self.assertEqual(e1[1], bytes.fromhex(bkey_hex))
+
+            # Mutation invalidates cache cleanly
+            ks.upsert_mibeacon_device("A4:C1:38:AA:BB:CC", name="Renamed Sensor")
+            e3 = ks.mibeacon_entry_for_mac("A4:C1:38:AA:BB:CC")
+            assert e3 is not None
+            self.assertIsNot(e3, e1)
+            self.assertEqual(e3[0]["name"], "Renamed Sensor")
+            self.assertEqual(e3[1], bytes.fromhex(bkey_hex))
+
+            ks.remove_mibeacon_device("A4:C1:38:AA:BB:CC")
+            self.assertIsNone(ks.mibeacon_entry_for_mac("A4:C1:38:AA:BB:CC"))
 
 
 if __name__ == "__main__":

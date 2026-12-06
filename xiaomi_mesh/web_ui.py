@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import gzip
+import hashlib
 import json
 import logging
 import threading
@@ -24,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
+from . import __version__
 from .key_store import normalize_mac, parse_address
 
 if TYPE_CHECKING:
@@ -32,18 +34,22 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 _MAX_BODY_BYTES = 256 * 1024
 
-_INDEX_HTML = r"""<!doctype html>
+_INDEX_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>ESPHome Xiaomi Mesh Bridge</title>
 <style>
 :root{
+  color-scheme:dark;
   --bg:#0d1117;--card:#161b22;--card-2:#12171e;--border:#30363d;
   --fg:#e6edf3;--muted:#8b949e;--acc:#38bdf8;--ok:#3fb950;--warn:#d29922;--err:#f85149;
+  scrollbar-color:#484f58 var(--bg);
 }
 *{box-sizing:border-box}
+[hidden]{display:none !important}
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
 header{padding:14px 20px;border-bottom:1px solid var(--border);display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;background:var(--card)}
 header h1{margin:0;font-size:17px;display:flex;align-items:center;gap:8px}
@@ -93,27 +99,28 @@ input,select,textarea{
   background:#0d1117;color:var(--fg);border:1px solid var(--border);border-radius:6px;
   padding:8px 10px;font:inherit;width:100%;min-height:38px;
 }
-input:focus-visible,select:focus-visible,textarea:focus-visible,button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+input:focus-visible,select:focus-visible,textarea:focus-visible,button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 input:user-invalid,select:user-invalid,textarea:user-invalid{border-color:var(--err)}
 input[type="checkbox"]{width:18px;height:18px;min-height:18px;accent-color:var(--acc)}
-input[type="range"]{min-height:24px;padding:0;accent-color:var(--acc)}
-button{
+button,.btn{
   background:#21262d;color:var(--fg);border:1px solid var(--border);border-radius:6px;
   padding:6px 11px;cursor:pointer;font:inherit;min-height:34px;white-space:nowrap;
 }
-button.sm{padding:4px 8px;font-size:12px;min-height:28px}
-button.primary{background:#0284c7;border-color:#0284c7;color:#fff}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;text-decoration:none}
+.btn.secondary{background:#21262d;border-color:var(--border);color:var(--fg)}
+button.sm,.btn.sm{padding:4px 8px;font-size:12px;min-height:28px}
+button.primary,.btn.primary{background:#0284c7;border-color:#0284c7;color:#fff}
 button.ok{background:rgba(63,185,80,.15);border-color:rgba(63,185,80,.5);color:#7ee787}
 button.danger{color:var(--err);border-color:rgba(248,81,73,.35)}
-button:hover{filter:brightness(1.15)}
+button:hover,.btn:hover{filter:brightness(1.15)}
 button:disabled{opacity:.55;cursor:not-allowed}
 .btn-group{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .muted{color:var(--muted);font-size:12px}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
-.log{max-height:240px;overflow:auto;background:#0d1117;border:1px solid var(--border);border-radius:8px;padding:10px;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
+.log{max-height:240px;overflow:auto;background:#0d1117;border:1px solid var(--border);border-radius:8px;padding:10px;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;contain:layout style paint}
 .msg{margin-top:8px;font-size:12px;color:var(--acc);min-height:18px}
 .msg.err{color:var(--err)}
-.ctrl-box{display:flex;flex-direction:column;gap:6px}
+.ctrl-box,.ctrl-primary{display:flex;flex-direction:column;gap:6px}
 .ctrl-row{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
 .spec-details{margin-top:4px;border:1px solid var(--border);border-radius:6px;padding:4px 8px;background:var(--card-2)}
 .spec-details summary{cursor:pointer;font-size:12px;color:var(--acc)}
@@ -137,7 +144,7 @@ dialog h1{margin:0;font-size:16px}
 </head>
 <body>
 <header>
-  <h1>ESPHome Xiaomi Mesh Bridge <span class="pill" id="ver">v0.6.3</span></h1>
+  <h1>ESPHome Xiaomi Mesh Bridge <span class="pill" id="ver">v__EXM_VERSION__</span></h1>
   <div class="btn-group">
     <span class="pill" id="gattBadge">GATT Proxy: --</span>
     <span class="pill" id="mqttBadge">MQTT: --</span>
@@ -199,8 +206,8 @@ dialog h1{margin:0;font-size:16px}
       <summary>三键开关有一路控不到怎么办？</summary>
       <div class="guide-body">
         <ol>
-          <li>确认该设备的「开关路数」为 <code>3</code>，且高级选项中的「控制协议」保持为 <strong>自动识别 / SIG+MIoT 双协议</strong>（部分三键开关存在 SIG <code>0x8202</code> 与小米 MIoT <code>0x038F</code> 混用，<code>v0.3.2</code> 已支持逐路独立学习与双发）。</li>
-          <li>走过去把<strong>实体开关的 3 个按键各按一遍</strong>：若之前先按了中键/右键导致主地址偏移，或第 3 路使用了非常规 <code>siid</code>，系统会自动对齐最小主地址并补齐对应路数按钮。</li>
+          <li>确认该设备的「开关路数」为 <code>3</code>，且高级选项中的「控制协议」保持为 <strong>自动识别 / SIG+MIoT 双协议</strong>（部分三键开关存在 SIG <code>0x8202</code> 与小米 MIoT <code>0x038F</code> 混用，系统支持逐路独立学习与双发）。</li>
+          <li>走过去把<strong>实体开关的 3 个按键各按一遍</strong>：若先按了中键/右键导致主地址偏移，或第 3 路使用了非常规 <code>siid</code>，系统会自动对齐最小主地址并补齐对应路数按钮。</li>
           <li>检查米家 App 中第 3 键是否被设置成了「转无线开关」（转无线模式下该键仅上报事件，不驱动物理继电器）。</li>
         </ol>
       </div>
@@ -220,7 +227,7 @@ dialog h1{margin:0;font-size:16px}
     <h2 id="proxyHeading">ESPHome 蓝牙代理 <button type="button" id="btnScanMdns">mDNS 扫描</button></h2>
     <div tabindex="0" role="region" aria-labelledby="proxyHeading" class="table-wrapper">
       <table>
-        <thead><tr><th>节点</th><th>地址</th><th>状态</th><th>操作</th></tr></thead>
+        <thead><tr><th scope="col">节点</th><th scope="col">地址</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
         <tbody id="proxyList"></tbody>
       </table>
     </div>
@@ -305,7 +312,7 @@ dialog h1{margin:0;font-size:16px}
         <h3>待配网标准 SIG Mesh (<code>0x1827</code> PB-GATT)</h3>
         <div tabindex="0" role="region" aria-label="待配网标准 SIG Mesh 设备" class="table-wrapper">
           <table>
-            <thead><tr><th>MAC / 名称</th><th>RSSI</th><th>代理</th><th>操作</th></tr></thead>
+            <thead><tr><th scope="col">MAC / 名称</th><th scope="col">RSSI</th><th scope="col">代理</th><th scope="col">操作</th></tr></thead>
             <tbody id="unprovSigList"></tbody>
           </table>
         </div>
@@ -314,7 +321,7 @@ dialog h1{margin:0;font-size:16px}
         <h3>已入网 Mesh 节点 (<code>0x1828</code> GATT Proxy)</h3>
         <div tabindex="0" role="region" aria-label="附近已入网 Mesh 代理节点" class="table-wrapper">
           <table>
-            <thead><tr><th>MAC</th><th>NetworkID</th><th>RSSI</th><th>匹配 / 操作</th></tr></thead>
+            <thead><tr><th scope="col">MAC</th><th scope="col">NetworkID</th><th scope="col">RSSI</th><th scope="col">匹配 / 操作</th></tr></thead>
             <tbody id="nearbyProxyList"></tbody>
           </table>
         </div>
@@ -323,7 +330,7 @@ dialog h1{margin:0;font-size:16px}
         <h3>小米待入网设备 (<code>0xFE95</code>)</h3>
         <div tabindex="0" role="region" aria-label="附近小米待入网设备" class="table-wrapper">
           <table>
-            <thead><tr><th>MAC</th><th>PDID</th><th>RSSI</th><th>说明</th></tr></thead>
+            <thead><tr><th scope="col">MAC</th><th scope="col">PDID</th><th scope="col">RSSI</th><th scope="col">说明</th></tr></thead>
             <tbody id="unprovMiList"></tbody>
           </table>
         </div>
@@ -332,7 +339,7 @@ dialog h1{margin:0;font-size:16px}
         <h3>附近 MiBeacon (<code>0xFE95</code>) 传感器</h3>
         <div tabindex="0" role="region" aria-label="附近 MiBeacon 传感器" class="table-wrapper">
           <table>
-            <thead><tr><th>MAC / PDID</th><th>RSSI</th><th>状态</th><th>操作</th></tr></thead>
+            <thead><tr><th scope="col">MAC / PDID</th><th scope="col">RSSI</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
             <tbody id="nearbyMbList"></tbody>
           </table>
         </div>
@@ -350,7 +357,7 @@ dialog h1{margin:0;font-size:16px}
     </h2>
     <div tabindex="0" role="region" aria-labelledby="meshDevHeading" class="table-wrapper">
       <table>
-        <thead><tr><th>名称 / MAC</th><th>连接标识</th><th>类型</th><th>当前状态</th><th>快捷控制</th><th>管理</th></tr></thead>
+        <thead><tr><th scope="col">名称 / MAC</th><th scope="col">连接标识</th><th scope="col">类型</th><th scope="col">当前状态</th><th scope="col">快捷控制</th><th scope="col">管理</th></tr></thead>
         <tbody id="meshDevs"></tbody>
       </table>
     </div>
@@ -369,15 +376,7 @@ dialog h1{margin:0;font-size:16px}
         </div>
         <div class="field">
           <label for="dCat">设备类型</label>
-          <select id="dCat" name="category">
-            <option value="switch">开关 (switch)</option>
-            <option value="light">调光灯 (light)</option>
-            <option value="cct_light">色温吸顶灯 (cct_light)</option>
-            <option value="plug">插座 (plug)</option>
-            <option value="dimmer">调光器 (dimmer)</option>
-            <option value="sensor">传感器 / 人在传感器 (sensor)</option>
-            <option value="curtain">窗帘 (curtain)</option>
-          </select>
+          <select id="dCat" name="category"></select>
         </div>
       </div>
       <div class="row">
@@ -426,7 +425,7 @@ dialog h1{margin:0;font-size:16px}
     <h2 id="mbHeading">MiBeacon (0xFE95) 传感器 Bindkey</h2>
     <div tabindex="0" role="region" aria-labelledby="mbHeading" class="table-wrapper">
       <table>
-        <thead><tr><th>名称</th><th>MAC</th><th>密钥</th><th>最新读数</th><th>操作</th></tr></thead>
+        <thead><tr><th scope="col">名称</th><th scope="col">MAC</th><th scope="col">密钥</th><th scope="col">最新读数</th><th scope="col">操作</th></tr></thead>
         <tbody id="mbDevs"></tbody>
       </table>
     </div>
@@ -532,15 +531,7 @@ dialog h1{margin:0;font-size:16px}
     <div class="row">
       <div class="field">
         <label for="learnCat">设备类型</label>
-        <select id="learnCat" name="category">
-          <option value="switch">开关 (switch)</option>
-          <option value="light">调光灯 (light)</option>
-          <option value="cct_light">色温吸顶灯 (cct_light)</option>
-          <option value="plug">插座 (plug)</option>
-          <option value="dimmer">调光器 (dimmer)</option>
-          <option value="sensor">传感器 / 人在传感器 (sensor)</option>
-          <option value="curtain">窗帘 (curtain)</option>
-        </select>
+        <select id="learnCat" name="category"></select>
       </div>
       <div class="field">
         <label for="learnEle">识别到的路数</label>
@@ -579,15 +570,7 @@ dialog h1{margin:0;font-size:16px}
       </div>
       <div class="field">
         <label for="provCat">默认设备类型（读取 Composition Data 后可自动校正）</label>
-        <select id="provCat" name="category">
-          <option value="switch">开关 (switch)</option>
-          <option value="light">调光灯 (light)</option>
-          <option value="cct_light">色温吸顶灯 (cct_light)</option>
-          <option value="plug">插座 (plug)</option>
-          <option value="dimmer">调光器 (dimmer)</option>
-          <option value="sensor">传感器 / 人在传感器 (sensor)</option>
-          <option value="curtain">窗帘 (curtain)</option>
-        </select>
+        <select id="provCat" name="category"></select>
       </div>
     </div>
     <div class="msg" id="provMsg" role="status" aria-live="polite"></div>
@@ -627,7 +610,7 @@ dialog h1{margin:0;font-size:16px}
       <img id="qrImg" alt="米家扫码登录二维码" width="200" height="200" style="display:none;max-width:200px;max-height:200px">
       <span id="qrPlaceholder" class="muted" style="color:#444">加载中...</span>
     </div>
-    <a id="qrLink" href="#" target="_blank" rel="noopener noreferrer" class="btn secondary" hidden style="text-decoration:none">在浏览器直接打开小米登录确认链接（不挑扫码工具）</a>
+    <a id="qrLink" href="#" target="_blank" rel="noopener noreferrer" class="btn secondary" hidden>在浏览器直接打开小米登录确认链接（不挑扫码工具）</a>
   </div>
   <div class="dialog-actions">
     <button type="button" id="btnCloseCloudQr" autofocus>关闭</button>
@@ -635,18 +618,42 @@ dialog h1{margin:0;font-size:16px}
 </dialog>
 
 <script>
+const APP_VER = '__EXM_VERSION__';
+const DEVICE_CATEGORIES = [
+  ['switch', '开关 (switch)'],
+  ['light', '调光灯 (light)'],
+  ['cct_light', '色温吸顶灯 (cct_light)'],
+  ['plug', '插座 (plug)'],
+  ['dimmer', '调光器 (dimmer)'],
+  ['sensor', '传感器 / 人在传感器 (sensor)'],
+  ['curtain', '窗帘 (curtain)'],
+];
 const state = {
   status: null,
+  statusEtag: '',
   nextAddrHex: '0x0010',
   devicesByDid: {},
   refreshInFlight: false,
+  pollTimer: null,
+  pollErrorCount: 0,
   dirty: { meshKeys: false, mqtt: false },
   lastHtml: {},
   lastText: {},
+  lastEvtId: 0,
+  evtInit: false,
+  evtEmpty: true,
   provRunning: false,
 };
 const $ = id => document.getElementById(id);
 const ESC_MAP = {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'};
+
+{
+  const optsHtml = DEVICE_CATEGORIES.map(([v, label]) => `<option value="${v}">${label}</option>`).join('');
+  for(const id of ['dCat', 'learnCat', 'provCat']){
+    const sel = $(id);
+    if(sel) sel.innerHTML = optsHtml;
+  }
+}
 
 function apiUrl(p){
   const clean = String(p || '').replace(/^\/+/, '');
@@ -658,10 +665,17 @@ function apiUrl(p){
 }
 
 async function api(url, opts={}){
-  const r = await fetch(apiUrl(url), {
-    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
-    ...opts,
-  });
+  const method = (opts.method || 'GET').toUpperCase();
+  const isStatus = method === 'GET' && url === 'api/status';
+  const headers = { ...(opts.headers || {}) };
+  if(method !== 'GET' && method !== 'HEAD' && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+  if(isStatus && state.statusEtag) headers['If-None-Match'] = state.statusEtag;
+  const r = await fetch(apiUrl(url), { ...opts, headers });
+  if(isStatus && r.status === 304) return null;
+  if(isStatus){
+    const etag = r.headers.get('ETag');
+    if(etag) state.statusEtag = etag;
+  }
   const text = await r.text();
   let j = null;
   try{
@@ -679,6 +693,7 @@ function setHtmlIfChanged(id, html){
   if(!el) return;
   el.innerHTML = html;
   state.lastHtml[id] = html;
+  delete state.lastText[id];
 }
 
 function setTextIfChanged(id, text){
@@ -687,6 +702,7 @@ function setTextIfChanged(id, text){
   if(!el) return;
   el.textContent = text;
   state.lastText[id] = text;
+  delete state.lastHtml[id];
 }
 
 function esc(s){
@@ -713,6 +729,17 @@ function fmtAddrSpan(pri, ele){
   return `${start}–${fmtHexAddr(p + n - 1)} (${p})`;
 }
 
+function lightRanges(d){
+  const sp = d && d.spec;
+  const br = sp && Array.isArray(sp.brightness_range) && sp.brightness_range.length >= 2 ? sp.brightness_range : null;
+  const cr = sp && Array.isArray(sp.color_temp_range) && sp.color_temp_range.length >= 2 ? sp.color_temp_range : null;
+  const briMin = br && Number(br[0]) >= 0 ? Number(br[0]) : 1;
+  const briMax = br && Number(br[1]) >= 1 ? Number(br[1]) : 100;
+  const ctMin = cr && Number(cr[0]) >= 1000 && Number(cr[1]) > Number(cr[0]) ? Number(cr[0]) : 2700;
+  const ctMax = cr && Number(cr[0]) >= 1000 && Number(cr[1]) > Number(cr[0]) ? Number(cr[1]) : 6500;
+  return { briMin, briMax, ctMin, ctMax };
+}
+
 function fmtValues(d){
   const vals = d.values || {};
   const keys = Object.keys(vals);
@@ -732,8 +759,13 @@ function fmtValues(d){
   }
   const parts = [];
   if(d.category.includes('light') || d.category === 'dimmer'){
+    const { briMax } = lightRanges(d);
     if('2:1' in vals) parts.push(vals['2:1'] ? '开' : '关');
-    if('2:2' in vals) parts.push(`亮度 ${vals['2:2']}%`);
+    if('2:2' in vals){
+      const rawBri = Number(vals['2:2']);
+      const pct = Number.isFinite(rawBri) ? Math.round(rawBri * 100 / briMax) : vals['2:2'];
+      parts.push(`亮度 ${pct}%`);
+    }
     if('2:3' in vals) parts.push(`色温 ${vals['2:3']}K`);
   }else{
     const channels = Array.isArray(d.channels) && d.channels.length
@@ -751,60 +783,32 @@ function fmtValues(d){
   return parts.length ? esc(parts.join(' · ')) : `<span class="mono">${esc(JSON.stringify(vals))}</span>`;
 }
 
-function renderSpecControls(d){
-  if(!d.spec || !Array.isArray(d.spec.props) || !d.spec.props.length) return '';
-  const did = esc(d.did);
-  const items = d.spec.props.map(p => {
-    const label = `<span class="muted">${esc(p.name)}:</span>`;
-    if(p.kind === 'switch'){
-      const onCls = p.value === true ? 'primary' : 'ok';
-      return `<div class="spec-item">${label}
-        <button type="button" class="sm ${onCls}" data-act="ctrl" data-did="${did}" data-siid="${p.siid}" data-piid="${p.piid}" data-val="true">开</button>
-        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${p.siid}" data-piid="${p.piid}" data-val="false">关</button>
-      </div>`;
-    }
-    if(p.kind === 'select' && Array.isArray(p.options)){
-      const opts = p.options.map(o =>
-        `<option value="${o.value}"${String(p.value) === String(o.value) ? ' selected' : ''}>${esc(o.label)}</option>`
-      ).join('');
-      return `<div class="spec-item">${label}<select data-act="ctrl-select" data-did="${did}" data-siid="${p.siid}" data-piid="${p.piid}">${opts}</select></div>`;
-    }
-    if(p.kind === 'number'){
-      const cur = p.value ?? p.min ?? 0;
-      return `<div class="spec-item">${label}
-        <input type="number" min="${p.min ?? 0}" max="${p.max ?? 100}" step="${p.step ?? 1}" value="${esc(cur)}" style="width:76px" data-num-for="${did}_${p.siid}_${p.piid}">
-        ${p.unit ? `<span class="muted">${esc(p.unit)}</span>` : ''}
-        <button type="button" class="sm" data-act="ctrl-num" data-did="${did}" data-siid="${p.siid}" data-piid="${p.piid}">设</button>
-      </div>`;
-    }
-    const disp = p.value_label ?? (p.value === undefined || p.value === null ? '--' : (String(p.value) + (p.unit ? ' ' + p.unit : '')));
-    return `<div class="spec-item">${label}<span class="pill mono">${esc(disp)}</span></div>`;
-  }).join('');
-  return `<details class="spec-details"><summary>MIoT 扩展参数与设置 (${d.spec.props.length})</summary><div class="spec-grid">${items}</div></details>`;
-}
-
-function renderControls(d){
-  const specHtml = renderSpecControls(d);
+function renderPrimaryControls(d){
   if(d.category === 'sensor'){
-    return `<div class="ctrl-box"><span class="muted">传感器（自动同步到 HA binary_sensor / sensor）</span>${specHtml}</div>`;
+    return '<span class="muted">传感器（自动同步到 HA binary_sensor / sensor）</span>';
   }
   const did = esc(d.did);
   const rows = [];
   if(d.category.includes('light') || d.category === 'dimmer'){
-    const bri = Number((d.values && d.values['2:2']) ?? 50);
+    const { briMin, briMax, ctMin, ctMax } = lightRanges(d);
+    const rawBri = Number((d.values && d.values['2:2']) ?? Math.round(briMax * 0.5));
+    const briPct = Math.max(0, Math.min(100, Math.round(rawBri * 100 / briMax)));
+    const b20 = Math.max(briMin, Math.round(briMax * 0.2));
+    const b60 = Math.max(briMin, Math.round(briMax * 0.6));
     rows.push(`<div class="ctrl-row">
       <button type="button" class="sm ok" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="1" data-val="true">开</button>
       <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="1" data-val="false">关</button>
-      <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="2" data-val="20">20%</button>
-      <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="2" data-val="60">60%</button>
-      <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="2" data-val="100">100%</button>
-      <span class="muted">${bri}%</span>
+      <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="2" data-val="${b20}">20%</button>
+      <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="2" data-val="${b60}">60%</button>
+      <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="2" data-val="${briMax}">100%</button>
+      <span class="muted">${briPct}%</span>
     </div>`);
     if(d.category === 'cct_light'){
+      const ctMid = (ctMin === 2700 && ctMax === 6500) ? 4000 : Math.round((ctMin + ctMax) / 200) * 100;
       rows.push(`<div class="ctrl-row">
-        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="3" data-val="2700">暖光 2700K</button>
-        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="3" data-val="4000">自然 4000K</button>
-        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="3" data-val="6500">白光 6500K</button>
+        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="3" data-val="${ctMin}">暖光 ${ctMin}K</button>
+        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="3" data-val="${ctMid}">自然 ${ctMid}K</button>
+        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="3" data-val="${ctMax}">白光 ${ctMax}K</button>
       </div>`);
     }
   }else{
@@ -819,28 +823,305 @@ function renderControls(d){
     });
     rows.push(`<div class="ctrl-row">${btns.join('')}</div>`);
   }
-  return `<div class="ctrl-box">${rows.join('')}${specHtml}</div>`;
+  return rows.join('');
+}
+
+function buildSpecItemEl(d, p){
+  const item = document.createElement('div');
+  item.className = 'spec-item';
+  item.dataset.sp = `${p.siid}_${p.piid}`;
+  item._kind = p.kind;
+  const did = esc(d.did);
+  const label = `<span class="muted">${esc(p.name)}:</span>`;
+  if(p.kind === 'switch'){
+    item.innerHTML = `${label}
+      <button type="button" class="sm ok" data-act="ctrl" data-did="${did}" data-siid="${p.siid}" data-piid="${p.piid}" data-val="true">开</button>
+      <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${p.siid}" data-piid="${p.piid}" data-val="false">关</button>`;
+    item._onBtn = item.querySelector('button[data-val="true"]');
+  }else if(p.kind === 'select' && Array.isArray(p.options)){
+    item.innerHTML = `${label}<select data-act="ctrl-select" data-did="${did}" data-siid="${p.siid}" data-piid="${p.piid}"></select>`;
+    item._sel = item.querySelector('select');
+  }else if(p.kind === 'number'){
+    item.innerHTML = `${label}
+      <input type="number" style="width:76px" data-num-for="${did}_${p.siid}_${p.piid}">
+      ${p.unit ? `<span class="muted">${esc(p.unit)}</span>` : ''}
+      <button type="button" class="sm" data-act="ctrl-num" data-did="${did}" data-siid="${p.siid}" data-piid="${p.piid}">设</button>`;
+    item._inp = item.querySelector('input');
+  }else{
+    item.innerHTML = `${label}<span class="pill mono"></span>`;
+    item._pill = item.querySelector('.pill');
+  }
+  patchSpecItemEl(item, p);
+  return item;
+}
+
+function patchSpecItemEl(item, p){
+  if(p.kind === 'switch' && item._onBtn){
+    item._onBtn.classList.toggle('primary', p.value === true);
+    item._onBtn.classList.toggle('ok', p.value !== true);
+  }else if(p.kind === 'select' && item._sel && Array.isArray(p.options)){
+    const sel = item._sel;
+    if(document.activeElement === sel) return;
+    const optsSig = p.options.map(o => `${o.value}:${o.label}`).join('|');
+    if(item._optsSig !== optsSig){
+      sel.innerHTML = p.options.map(o => `<option value="${o.value}">${esc(o.label)}</option>`).join('');
+      item._optsSig = optsSig;
+    }
+    if(p.value !== undefined && p.value !== null){
+      const nextVal = String(p.value);
+      if(sel.value !== nextVal) sel.value = nextVal;
+    }
+  }else if(p.kind === 'number' && item._inp){
+    const inp = item._inp;
+    if(document.activeElement === inp) return;
+    const lo = String(p.min ?? 0), hi = String(p.max ?? 100), st = String(p.step ?? 1);
+    const cur = String(p.value ?? p.min ?? 0);
+    if(inp.min !== lo) inp.min = lo;
+    if(inp.max !== hi) inp.max = hi;
+    if(inp.step !== st) inp.step = st;
+    if(inp.value !== cur) inp.value = cur;
+  }else if(item._pill){
+    const disp = String(p.value_label ?? (p.value === undefined || p.value === null ? '--' : (String(p.value) + (p.unit ? ' ' + p.unit : ''))));
+    if(item._pill.textContent !== disp) item._pill.textContent = disp;
+  }
+}
+
+function patchSpecDetails(ctrlBox, d){
+  const props = (d.spec && Array.isArray(d.spec.props)) ? d.spec.props : [];
+  if(!props.length){
+    if(ctrlBox._specDetails){
+      ctrlBox._specDetails.remove();
+      ctrlBox._specDetails = null;
+    }
+    return;
+  }
+  let details = ctrlBox._specDetails;
+  if(!details){
+    details = document.createElement('details');
+    details.className = 'spec-details';
+    const sum = document.createElement('summary');
+    const grid = document.createElement('div');
+    grid.className = 'spec-grid';
+    details.append(sum, grid);
+    details._sum = sum;
+    details._grid = grid;
+    ctrlBox.appendChild(details);
+    ctrlBox._specDetails = details;
+  }
+  const sumTxt = `MIoT 扩展参数与设置 (${props.length})`;
+  if(details._sum.textContent !== sumTxt) details._sum.textContent = sumTxt;
+
+  const grid = details._grid;
+  const existing = new Map();
+  for(const ch of grid.children){
+    if(ch.dataset && ch.dataset.sp) existing.set(ch.dataset.sp, ch);
+  }
+  const nextKeys = new Set(props.map(p => `${p.siid}_${p.piid}`));
+  for(const [k, node] of existing){
+    if(!nextKeys.has(k)) node.remove();
+  }
+  props.forEach((p, idx) => {
+    const k = `${p.siid}_${p.piid}`;
+    let node = existing.get(k);
+    if(!node || node._kind !== p.kind){
+      const fresh = buildSpecItemEl(d, p);
+      if(node) node.replaceWith(fresh);
+      else grid.insertBefore(fresh, grid.children[idx] || null);
+      node = fresh;
+    }else{
+      if(grid.children[idx] !== node) grid.insertBefore(node, grid.children[idx] || null);
+      patchSpecItemEl(node, p);
+    }
+  });
+}
+
+function patchCellHtml(td, html){
+  if(td._h === html) return;
+  td.innerHTML = html;
+  td._h = html;
+}
+
+function patchMeshDevices(devices){
+  const tbody = $('meshDevs');
+  if(!tbody) return;
+  if(!devices.length){
+    if(!tbody.querySelector('tr[data-empty="1"]')){
+      tbody.innerHTML = '<tr data-empty="1"><td colspan="6" class="muted">尚未添加 Mesh 设备：点右上角「按键识别添加开关 / 灯」，按一下领普开关即可自动识别保存！</td></tr>';
+    }
+    return;
+  }
+  const emptyRow = tbody.querySelector('tr[data-empty="1"]');
+  if(emptyRow) emptyRow.remove();
+
+  const existing = new Map();
+  for(const tr of tbody.children){
+    if(tr.dataset && tr.dataset.did) existing.set(tr.dataset.did, tr);
+  }
+  const nextDids = new Set(devices.map(d => d.did));
+  for(const [did, tr] of existing){
+    if(!nextDids.has(did)) tr.remove();
+  }
+
+  devices.forEach((d, idx) => {
+    let tr = existing.get(d.did);
+    if(!tr){
+      tr = document.createElement('tr');
+      tr.dataset.did = d.did;
+      for(let i = 0; i < 6; i++) tr.appendChild(document.createElement('td'));
+    }
+    if(tbody.children[idx] !== tr) tbody.insertBefore(tr, tbody.children[idx] || null);
+
+    const did = esc(d.did);
+    const pending = !d.pri_address;
+    const badges = [];
+    if(!d.saved) badges.push('<span class="pill warn">自动发现·未保存</span>');
+    if(pending) badges.push('<span class="pill warn">待按键绑定</span>');
+    const effProto = (d.proto && d.proto !== 'auto') ? d.proto : (d.learned_proto || '');
+    if(effProto === 'miot') badges.push('<span class="pill info">MIoT 0x038F</span>');
+    else if(effProto === 'sig') badges.push('<span class="pill info">SIG</span>');
+    if(d.has_dev_key) badges.push('<span class="pill info">DevKey</span>');
+    const macLine = d.mac ? `<div class="mono muted">${esc(d.mac)}</div>` : '';
+    const addrCol = pending
+      ? '<span class="pill warn">尚未绑定（请按一下开关）</span>'
+      : `<div class="mono">${esc(d.mac || fmtAddrSpan(d.pri_address, d.ele_num))}</div>${d.mac ? `<div class="muted mono">内部 ${esc(fmtAddrSpan(d.pri_address, d.ele_num))}</div>` : ''}`;
+
+    patchCellHtml(tr.cells[0], `<div>${esc(d.name)}</div>${macLine}<div class="btn-group" style="margin-top:3px">${badges.join('')}</div>`);
+    patchCellHtml(tr.cells[1], addrCol);
+    patchCellHtml(tr.cells[2], `${esc(d.category)} (${d.ele_num}路)`);
+    patchCellHtml(tr.cells[3], fmtValues(d));
+
+    const ctrlCell = tr.cells[4];
+    if(pending){
+      ctrlCell._ctrlBox = null;
+      patchCellHtml(ctrlCell, `<button type="button" class="sm primary" data-act="bind-learn" data-did="${did}" data-name="${esc(d.name)}">按键绑定</button>`);
+    }else{
+      let box = ctrlCell._ctrlBox;
+      if(!box){
+        ctrlCell.textContent = '';
+        ctrlCell._h = '';
+        box = document.createElement('div');
+        box.className = 'ctrl-box';
+        const prim = document.createElement('div');
+        prim.className = 'ctrl-primary';
+        box.appendChild(prim);
+        box._prim = prim;
+        box._specDetails = null;
+        ctrlCell.appendChild(box);
+        ctrlCell._ctrlBox = box;
+      }
+      const primHtml = renderPrimaryControls(d);
+      if(box._prim._h !== primHtml){
+        box._prim.innerHTML = primHtml;
+        box._prim._h = primHtml;
+      }
+      patchSpecDetails(box, d);
+    }
+
+    patchCellHtml(tr.cells[5], `<div class="btn-group">
+      ${!d.saved ? `<button type="button" class="sm primary" data-act="save-disc" data-did="${did}">保存</button>` : ''}
+      ${!pending ? `<button type="button" class="sm" data-act="query-dev" data-did="${did}">查状态</button>` : ''}
+      <button type="button" class="sm" data-act="edit-dev" data-did="${did}">编辑</button>
+      ${d.has_dev_key && !pending ? `<button type="button" class="sm" data-act="cfg-dev" data-did="${did}">下发AppKey</button>` : ''}
+      <button type="button" class="sm danger" data-act="del-dev" data-did="${did}">删</button>
+    </div>`);
+  });
+}
+
+function makeEvtRow(e){
+  const row = document.createElement('div');
+  const ts = document.createElement('span');
+  ts.className = 'muted';
+  ts.textContent = e.ts || '';
+  row.append(ts, ` [${e.kind || ''}] ${e.summary || ''}`);
+  return row;
+}
+
+function patchEvtLog(events){
+  const el = $('evtLog');
+  if(!el) return;
+  if(!events.length){
+    if(!state.evtInit || !state.evtEmpty){
+      el.textContent = '等待 BLE 广播或 Mesh 事件...';
+      state.evtInit = true;
+      state.evtEmpty = true;
+      state.lastEvtId = 0;
+    }
+    return;
+  }
+  const latestId = Number(events[events.length - 1].id || 0);
+  const firstId = Number(events[0].id || 0);
+  if(!latestId){
+    const html = events.slice().reverse().map(e =>
+      `<div><span class="muted">${esc(e.ts)}</span> [${esc(e.kind)}] ${esc(e.summary)}</div>`
+    ).join('');
+    setHtmlIfChanged('evtLog', html);
+    state.evtInit = true;
+    state.evtEmpty = false;
+    return;
+  }
+  if(state.evtInit && !state.evtEmpty && latestId === state.lastEvtId) return;
+  if(!state.evtInit || state.evtEmpty || firstId > state.lastEvtId){
+    const frag = document.createDocumentFragment();
+    for(let i = events.length - 1; i >= 0; i--) frag.appendChild(makeEvtRow(events[i]));
+    el.textContent = '';
+    el.appendChild(frag);
+    state.lastEvtId = latestId;
+    state.evtInit = true;
+    state.evtEmpty = false;
+    return;
+  }
+  const added = events.filter(e => Number(e.id || 0) > state.lastEvtId);
+  if(!added.length) return;
+  const prevTop = el.scrollTop;
+  const prevHeight = el.scrollHeight;
+  const frag = document.createDocumentFragment();
+  for(let i = added.length - 1; i >= 0; i--) frag.appendChild(makeEvtRow(added[i]));
+  el.prepend(frag);
+  while(el.childElementCount > 80) el.lastElementChild.remove();
+  if(prevTop > 4) el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
+  state.lastEvtId = latestId;
 }
 
 function setMsg(id, text, isErr=false){
-  const el = document.getElementById(id);
+  const el = $(id);
   if(!el) return;
   el.textContent = text;
   el.classList.toggle('err', !!isErr);
 }
 
+function clearPollTimer(){
+  if(state.pollTimer){ clearTimeout(state.pollTimer); state.pollTimer = null; }
+}
+
+function nextPollDelayMs(){
+  const dlg = $('learnDialog');
+  const baseMs = (dlg && dlg.open) ? 1000 : 4000;
+  return state.pollErrorCount > 0
+    ? Math.min(30000, baseMs * Math.pow(2, Math.min(state.pollErrorCount, 4)))
+    : baseMs;
+}
+
+function scheduleNextPoll(){
+  clearPollTimer();
+  if(document.visibilityState === 'hidden') return;
+  state.pollTimer = setTimeout(refresh, nextPollDelayMs());
+}
+
 async function refresh(){
   if(state.refreshInFlight) return;
+  clearPollTimer();
   state.refreshInFlight = true;
   try{
     const s = await api('api/status');
-    document.getElementById('connCard').hidden = true;
+    $('connCard').hidden = true;
+    state.pollErrorCount = 0;
+    if(!s) return;
     state.status = s;
     state.nextAddrHex = s.mesh.next_free_address_hex || '0x0010';
     state.devicesByDid = {};
     for(const d of (s.mesh.devices || [])) state.devicesByDid[d.did] = d;
 
-    setTextIfChanged('ver', 'v' + (s.version || '0.6.3'));
+    setTextIfChanged('ver', 'v' + (s.version || APP_VER));
     setTextIfChanged('nextAddrPill', `建议空闲地址: ${state.nextAddrHex} (${s.mesh.next_free_address || 16})`);
 
     const gb = $('gattBadge');
@@ -934,39 +1215,11 @@ async function refresh(){
         <td><button type="button" class="sm" data-act="fill-mb" data-mac="${esc(b.mac)}" data-name="${esc(b.saved_name || b.local_name || ('MiBeacon ' + b.mac.slice(-5)))}">填入表单</button></td>
       </tr>`).join('') || '<tr><td colspan="4" class="muted">暂未扫到 MiBeacon 传感器</td></tr>');
 
-    // Mesh devices table (MAC-first display)
-    setHtmlIfChanged('meshDevs', (s.mesh.devices || []).map(d => {
-      const did = esc(d.did);
-      const pending = !d.pri_address;
-      const badges = [];
-      if(!d.saved) badges.push('<span class="pill warn">自动发现·未保存</span>');
-      if(pending) badges.push('<span class="pill warn">待按键绑定</span>');
-      const effProto = (d.proto && d.proto !== 'auto') ? d.proto : (d.learned_proto || '');
-      if(effProto === 'miot') badges.push('<span class="pill info">MIoT 0x038F</span>');
-      else if(effProto === 'sig') badges.push('<span class="pill info">SIG</span>');
-      if(d.has_dev_key) badges.push('<span class="pill info">DevKey</span>');
-      const macLine = d.mac ? `<div class="mono muted">${esc(d.mac)}</div>` : '';
-      const addrCol = pending
-        ? '<span class="pill warn">尚未绑定（请按一下开关）</span>'
-        : `<div class="mono">${esc(d.mac || fmtAddrSpan(d.pri_address, d.ele_num))}</div>${d.mac ? `<div class="muted mono">内部 ${esc(fmtAddrSpan(d.pri_address, d.ele_num))}</div>` : ''}`;
-      return `<tr>
-        <td><div>${esc(d.name)}</div>${macLine}<div class="btn-group" style="margin-top:3px">${badges.join('')}</div></td>
-        <td>${addrCol}</td>
-        <td>${esc(d.category)} (${d.ele_num}路)</td>
-        <td>${fmtValues(d)}</td>
-        <td>${pending ? `<button type="button" class="sm primary" data-act="bind-learn" data-did="${did}" data-name="${esc(d.name)}">按键绑定</button>` : renderControls(d)}</td>
-        <td><div class="btn-group">
-          ${!d.saved ? `<button type="button" class="sm primary" data-act="save-disc" data-did="${did}">保存</button>` : ''}
-          ${!pending ? `<button type="button" class="sm" data-act="query-dev" data-did="${did}">查状态</button>` : ''}
-          <button type="button" class="sm" data-act="edit-dev" data-did="${did}">编辑</button>
-          ${d.has_dev_key && !pending ? `<button type="button" class="sm" data-act="cfg-dev" data-did="${did}">下发AppKey</button>` : ''}
-          <button type="button" class="sm danger" data-act="del-dev" data-did="${did}">删</button>
-        </div></td>
-      </tr>`;
-    }).join('') || '<tr><td colspan="6" class="muted">尚未添加 Mesh 设备：点右上角「按键识别添加开关 / 灯」，按一下领普开关即可自动识别保存！</td></tr>');
+    // Mesh devices table (keyed incremental patching preserves open <details> & active inputs)
+    patchMeshDevices(s.mesh.devices || []);
 
     // Sync live Learn Mode dialog if open
-    if(typeof renderLearnState === 'function') renderLearnState(s.mesh.learn);
+    renderLearnState(s.mesh.learn);
 
     // Saved MiBeacon table
     setHtmlIfChanged('mbDevs', (s.mibeacon || []).map(b => `
@@ -981,33 +1234,34 @@ async function refresh(){
     // Sync MQTT fields only when form is not dirty
     const mq = s.config.mqtt;
     if(!state.dirty.mqtt){
-      document.getElementById('mHost').value = mq.host || '';
-      document.getElementById('mPort').value = mq.port || 1883;
-      document.getElementById('mUser').value = mq.username || '';
-      document.getElementById('mEn').checked = !!mq.enabled;
-      document.getElementById('mTls').checked = !!mq.tls;
+      $('mHost').value = mq.host || '';
+      $('mPort').value = mq.port || 1883;
+      $('mUser').value = mq.username || '';
+      $('mEn').checked = !!mq.enabled;
+      $('mTls').checked = !!mq.tls;
     }
 
-    setHtmlIfChanged('evtLog', (s.recent_events || []).slice().reverse().map(e =>
-      `<div><span class="muted">${esc(e.ts)}</span> [${esc(e.kind)}] ${esc(e.summary)}</div>`
-    ).join('') || '等待 BLE 广播或 Mesh 事件...');
+    patchEvtLog(s.recent_events || []);
   }catch(e){
     console.error(e);
-    document.getElementById('connBanner').textContent = '与后端服务通信失败（' + (e.message || '网络异常') + '），将在下次轮询自动重试...';
-    document.getElementById('connCard').hidden = false;
+    state.pollErrorCount += 1;
+    const waitS = Math.round(nextPollDelayMs() / 1000);
+    $('connBanner').textContent = `与后端服务通信失败（${e.message || '网络异常'}），将在 ${waitS} 秒后重试...`;
+    $('connCard').hidden = false;
   }finally{
     state.refreshInFlight = false;
+    scheduleNextPoll();
   }
 }
 
-// Track unsaved edits in polled forms so 4s refresh never reverts user input
+// Track unsaved edits in polled forms so background refresh never reverts user input
 for(const id of ['netKey', 'appKey', 'ivIndex', 'uniAddr']){
-  const el = document.getElementById(id);
+  const el = $(id);
   el.addEventListener('input', () => { state.dirty.meshKeys = true; });
   el.addEventListener('change', () => { state.dirty.meshKeys = true; });
 }
 for(const id of ['mHost', 'mPort', 'mUser', 'mPass', 'mEn', 'mTls']){
-  const el = document.getElementById(id);
+  const el = $(id);
   el.addEventListener('input', () => { state.dirty.mqtt = true; });
   el.addEventListener('change', () => { state.dirty.mqtt = true; });
 }
@@ -1021,11 +1275,11 @@ if(!('closedBy' in HTMLDialogElement.prototype)){
   for(const dlg of document.querySelectorAll('dialog[closedby="any"]')){
     let pressedOutside = false;
     dlg.addEventListener('pointerdown', e => {
-      pressedOutside = (e.target === dlg) && outside(e, dlg);
+      pressedOutside = outside(e, dlg);
     });
     dlg.addEventListener('pointerup', e => {
       if(dlg.id === 'provDialog' && state.provRunning) return;
-      if(pressedOutside && e.target === dlg && outside(e, dlg)) dlg.close();
+      if(pressedOutside && outside(e, dlg)) dlg.close();
     });
   }
 }
@@ -1034,7 +1288,7 @@ for(const dlg of document.querySelectorAll('dialog')){
 }
 
 // Validation helpers for unicast address (validate on blur/submit, clear on input)
-const dAddrEl = document.getElementById('dAddr');
+const dAddrEl = $('dAddr');
 function validateAddrField(el){
   const v = el.value.trim();
   if(!v){ el.setCustomValidity(''); el.removeAttribute('aria-invalid'); return false; }
@@ -1051,10 +1305,14 @@ dAddrEl.addEventListener('blur', () => { if(dAddrEl.value.trim()) validateAddrFi
 dAddrEl.addEventListener('input', () => { dAddrEl.setCustomValidity(''); dAddrEl.removeAttribute('aria-invalid'); });
 
 // Header & toolbar actions
-document.getElementById('btnRefresh').addEventListener('click', refresh);
+$('btnRefresh').addEventListener('click', () => {
+  state.statusEtag = '';
+  state.pollErrorCount = 0;
+  refresh();
+});
 
-document.getElementById('btnScanMdns').addEventListener('click', async () => {
-  const out = document.getElementById('mdnsOut');
+$('btnScanMdns').addEventListener('click', async () => {
+  const out = $('mdnsOut');
   out.textContent = '正在扫描局域网 _esphomelib._tcp.local. ...';
   try{
     const r = await api('api/discover/esphome');
@@ -1070,62 +1328,62 @@ document.getElementById('btnScanMdns').addEventListener('click', async () => {
   }
 });
 
-document.getElementById('mdnsOut').addEventListener('click', e => {
+$('mdnsOut').addEventListener('click', e => {
   const btn = e.target.closest('button[data-act="fill-proxy"]');
   if(!btn) return;
-  document.getElementById('pHost').value = btn.dataset.host || '';
-  document.getElementById('pPort').value = btn.dataset.port || '6053';
-  document.getElementById('pName').value = btn.dataset.name || '';
-  document.getElementById('pPsk').focus();
+  $('pHost').value = btn.dataset.host || '';
+  $('pPort').value = btn.dataset.port || '6053';
+  $('pName').value = btn.dataset.name || '';
+  $('pPsk').focus();
 });
 
-document.getElementById('proxyForm').addEventListener('submit', async e => {
+$('proxyForm').addEventListener('submit', async e => {
   e.preventDefault();
-  const host = document.getElementById('pHost').value.trim();
-  if(!host){ setMsg('proxyMsg', '请填写 ESP32 IP 或主机名', true); document.getElementById('pHost').focus(); return; }
+  const host = $('pHost').value.trim();
+  if(!host){ setMsg('proxyMsg', '请填写 ESP32 IP 或主机名', true); $('pHost').focus(); return; }
   try{
     await api('api/proxies', {
       method: 'POST',
       body: JSON.stringify({
         host,
-        port: +document.getElementById('pPort').value || 6053,
-        name: document.getElementById('pName').value,
-        noise_psk: document.getElementById('pPsk').value,
+        port: +$('pPort').value || 6053,
+        name: $('pName').value,
+        noise_psk: $('pPsk').value,
       }),
     });
-    document.getElementById('pPsk').value = '';
+    $('pPsk').value = '';
     setMsg('proxyMsg', '已保存代理配置');
     refresh();
   }catch(err){ setMsg('proxyMsg', '错误: ' + err.message, true); }
 });
 
-document.getElementById('meshKeyForm').addEventListener('submit', async e => {
+$('meshKeyForm').addEventListener('submit', async e => {
   e.preventDefault();
   try{
-    const uniVal = parseAddrClient(document.getElementById('uniAddr').value);
+    const uniVal = parseAddrClient($('uniAddr').value);
     if(uniVal === null){
       setMsg('meshMsg', '控制端单播地址格式无效（请输入 1～32767 或 0x0001～0x7FFF）', true);
-      document.getElementById('uniAddr').focus();
+      $('uniAddr').focus();
       return;
     }
     const r = await api('api/mesh/keys', {
       method: 'POST',
       body: JSON.stringify({
-        net_key: document.getElementById('netKey').value,
-        app_key: document.getElementById('appKey').value,
-        iv_index: +document.getElementById('ivIndex').value || 0,
+        net_key: $('netKey').value,
+        app_key: $('appKey').value,
+        iv_index: +$('ivIndex').value || 0,
         unicast_address: uniVal,
       }),
     });
-    document.getElementById('netKey').value = '';
-    document.getElementById('appKey').value = '';
+    $('netKey').value = '';
+    $('appKey').value = '';
     state.dirty.meshKeys = false;
     setMsg('meshMsg', `Mesh 密钥已更新 (NetworkID: ${r.network_id})`);
     refresh();
   }catch(err){ setMsg('meshMsg', '错误: ' + err.message, true); }
 });
 
-document.getElementById('btnRotateAddr').addEventListener('click', async () => {
+$('btnRotateAddr').addEventListener('click', async () => {
   try{
     const r = await api('api/mesh/rotate-addr', { method: 'POST', body: '{}' });
     state.dirty.meshKeys = false;
@@ -1134,41 +1392,41 @@ document.getElementById('btnRotateAddr').addEventListener('click', async () => {
   }catch(err){ setMsg('meshMsg', '切换失败: ' + err.message, true); }
 });
 
-document.getElementById('importForm').addEventListener('submit', async e => {
+$('importForm').addEventListener('submit', async e => {
   e.preventDefault();
   try{
-    const obj = JSON.parse(document.getElementById('importJson').value);
+    const obj = JSON.parse($('importJson').value);
     const r = await api('api/import', { method: 'POST', body: JSON.stringify(obj) });
-    document.getElementById('importJson').value = '';
+    $('importJson').value = '';
     state.dirty.meshKeys = false;
     setMsg('meshMsg', '导入成功: ' + (r.imported || []).join(', '));
     refresh();
   }catch(err){ setMsg('meshMsg', '导入失败: ' + err.message, true); }
 });
 
-const keyDialog = document.getElementById('keyDialog');
-const exportIncludeSecrets = document.getElementById('exportIncludeSecrets');
+const keyDialog = $('keyDialog');
+const exportIncludeSecrets = $('exportIncludeSecrets');
 
 async function loadExportIntoDialog(includeSecrets){
   const r = await api('api/export', { method: 'POST', body: JSON.stringify({ include_secrets: !!includeSecrets }) });
-  document.getElementById('keyDialogText').value = JSON.stringify(r.bundle, null, 2);
+  $('keyDialogText').value = JSON.stringify(r.bundle, null, 2);
 }
 
-document.getElementById('btnGenKeys').addEventListener('click', async () => {
+$('btnGenKeys').addEventListener('click', async () => {
   const hasKeys = !!(state.status && state.status.mesh && state.status.mesh.keys_ready);
   const warnText = hasKeys
-    ? '当前已配置 Mesh 密钥！生成新的本地离线密钥会覆盖现有 NetKey / AppKey，导致之前已导入的小米设备无法解密/控制。确定继续吗？'
+    ? '当前已配置 Mesh 密钥！生成新的本地离线密钥会覆盖现有 NetKey / AppKey，导致已导入的小米设备无法解密/控制。确定继续吗？'
     : '将生成一组全新的纯本地私有 SIG Mesh 密钥（仅适用于标准 0x1827 设备或开源固件；米家已入网设备请改用导入密钥）。确定生成吗？';
   if(!window.confirm(warnText)) return;
   try{
     const r = await api('api/mesh/generate', { method: 'POST', body: '{}' });
     state.dirty.meshKeys = false;
     setMsg('meshMsg', '已生成本地离线密钥 (NetworkID: ' + r.network_id + ')');
-    document.getElementById('keyDialogTitle').textContent = '已生成本地离线 SIG Mesh 密钥（一次性展示）';
-    document.getElementById('keyDialogDesc').textContent =
+    $('keyDialogTitle').textContent = '已生成本地离线 SIG Mesh 密钥（一次性展示）';
+    $('keyDialogDesc').textContent =
       '这组密钥仅适用于支持标准 0x1827 PB-GATT 离线配网或开源固件的设备。请妥善保存下方 JSON（可直接导入 HACS 集成或抄录 NetKey/AppKey 到 nRF Mesh）：';
-    document.getElementById('exportSecretRow').hidden = true;
-    document.getElementById('keyDialogText').value = JSON.stringify({
+    $('exportSecretRow').hidden = true;
+    $('keyDialogText').value = JSON.stringify({
       network_id: r.network_id,
       mesh: {
         net_key: r.net_key,
@@ -1183,12 +1441,12 @@ document.getElementById('btnGenKeys').addEventListener('click', async () => {
   }catch(err){ setMsg('meshMsg', '生成失败: ' + err.message, true); }
 });
 
-document.getElementById('btnExportJson').addEventListener('click', async () => {
+$('btnExportJson').addEventListener('click', async () => {
   try{
-    document.getElementById('keyDialogTitle').textContent = '导出配置包 JSON（备份 / 迁移到 HACS）';
-    document.getElementById('keyDialogDesc').textContent =
+    $('keyDialogTitle').textContent = '导出配置包 JSON（备份 / 迁移到 HACS）';
+    $('keyDialogDesc').textContent =
       '默认仅导出设备单播地址与拓扑结构（不含明文密钥）；如需完整迁移到 HACS 集成或 nRF Mesh，请勾选下方包含密钥选项。';
-    document.getElementById('exportSecretRow').hidden = false;
+    $('exportSecretRow').hidden = false;
     exportIncludeSecrets.checked = false;
     await loadExportIntoDialog(false);
     setMsg('keyDialogMsg', '');
@@ -1202,8 +1460,8 @@ exportIncludeSecrets.addEventListener('change', async () => {
   }catch(err){ setMsg('keyDialogMsg', '导出失败: ' + err.message, true); }
 });
 
-document.getElementById('btnCopyKeyJson').addEventListener('click', async () => {
-  const el = document.getElementById('keyDialogText');
+$('btnCopyKeyJson').addEventListener('click', async () => {
+  const el = $('keyDialogText');
   const txt = el.value;
   if(navigator.clipboard && window.isSecureContext){
     try{
@@ -1219,7 +1477,7 @@ document.getElementById('btnCopyKeyJson').addEventListener('click', async () => 
 });
 
 // Mi Home QR login & one-click Mesh key/device extractor
-const cloudQrDialog = document.getElementById('cloudQrDialog');
+const cloudQrDialog = $('cloudQrDialog');
 let qrFlowId = '';
 let qrPollTimer = null;
 let qrPolling = false;
@@ -1231,10 +1489,10 @@ function stopQrPoll(){
 
 async function startCloudQrFlow(){
   stopQrPoll();
-  const banner = document.getElementById('qrStatusBanner');
-  const img = document.getElementById('qrImg');
-  const ph = document.getElementById('qrPlaceholder');
-  const lnk = document.getElementById('qrLink');
+  const banner = $('qrStatusBanner');
+  const img = $('qrImg');
+  const ph = $('qrPlaceholder');
+  const lnk = $('qrLink');
   banner.className = 'banner warn';
   banner.textContent = '正在向小米账号服务请求二维码...';
   img.style.display = 'none';
@@ -1244,7 +1502,7 @@ async function startCloudQrFlow(){
   lnk.hidden = true;
   qrFlowId = '';
   try{
-    const region = document.getElementById('qrRegion').value || 'cn';
+    const region = $('qrRegion').value || 'cn';
     const r = await api('api/cloud/qr/start', { method: 'POST', body: JSON.stringify({ region }) });
     qrFlowId = r.flow_id || '';
     const src = r.qr_data_uri || r.qr_image_url || '';
@@ -1274,7 +1532,7 @@ async function pollCloudQrOnce(){
   qrPolling = true;
   try{
     const r = await api('api/cloud/qr/poll', { method: 'POST', body: JSON.stringify({ flow_id: qrFlowId }) });
-    const banner = document.getElementById('qrStatusBanner');
+    const banner = $('qrStatusBanner');
     if(r.state === 'done'){
       stopQrPoll();
       const s = r.summary || {};
@@ -1297,15 +1555,15 @@ async function pollCloudQrOnce(){
   }
 }
 
-document.getElementById('btnCloudQr').addEventListener('click', () => {
+$('btnCloudQr').addEventListener('click', () => {
   cloudQrDialog.showModal();
   startCloudQrFlow();
 });
-document.getElementById('btnRefreshQr').addEventListener('click', startCloudQrFlow);
-document.getElementById('qrRegion').addEventListener('change', () => {
+$('btnRefreshQr').addEventListener('click', startCloudQrFlow);
+$('qrRegion').addEventListener('change', () => {
   if(cloudQrDialog.open) startCloudQrFlow();
 });
-document.getElementById('btnCloseCloudQr').addEventListener('click', () => cloudQrDialog.close());
+$('btnCloseCloudQr').addEventListener('click', () => cloudQrDialog.close());
 cloudQrDialog.addEventListener('close', () => {
   stopQrPoll();
   qrFlowId = '';
@@ -1313,60 +1571,60 @@ cloudQrDialog.addEventListener('close', () => {
 
 // Device form: add / edit / fill next free address
 function resetDevForm(){
-  document.getElementById('dEditDid').value = '';
-  document.getElementById('dName').value = '';
-  document.getElementById('dAddr').value = '';
-  document.getElementById('dCat').value = 'switch';
-  document.getElementById('dEle').value = '1';
-  document.getElementById('dMac').value = '';
-  document.getElementById('dModel').value = '';
-  document.getElementById('dProto').value = 'auto';
-  document.getElementById('btnSaveDev').textContent = '添加设备';
-  document.getElementById('btnCancelEdit').hidden = true;
+  $('dEditDid').value = '';
+  $('dName').value = '';
+  $('dAddr').value = '';
+  $('dCat').value = 'switch';
+  $('dEle').value = '1';
+  $('dMac').value = '';
+  $('dModel').value = '';
+  $('dProto').value = 'auto';
+  $('btnSaveDev').textContent = '添加设备';
+  $('btnCancelEdit').hidden = true;
 }
 
-document.getElementById('btnFillNextAddr').addEventListener('click', () => {
+$('btnFillNextAddr').addEventListener('click', () => {
   dAddrEl.value = state.nextAddrHex;
   validateAddrField(dAddrEl);
   dAddrEl.focus();
 });
 
-document.getElementById('btnCancelEdit').addEventListener('click', resetDevForm);
+$('btnCancelEdit').addEventListener('click', resetDevForm);
 
-document.getElementById('btnQueryAll').addEventListener('click', async () => {
+$('btnQueryAll').addEventListener('click', async () => {
   try{
     const r = await api('api/mesh/query', { method: 'POST', body: '{}' });
     setMsg('devMsg', r.queried ? `已向 ${r.queried} 台设备发送状态查询` : '当前无可用 GATT Proxy 或无设备可查询', !r.queried);
   }catch(err){ setMsg('devMsg', '查询失败: ' + err.message, true); }
 });
 
-document.getElementById('meshDevForm').addEventListener('submit', async e => {
+$('meshDevForm').addEventListener('submit', async e => {
   e.preventDefault();
-  const name = document.getElementById('dName').value.trim();
-  const mac = document.getElementById('dMac').value.trim();
+  const name = $('dName').value.trim();
+  const mac = $('dMac').value.trim();
   const addrRaw = dAddrEl.value.trim();
-  if(!name){ setMsg('devMsg', '请填写设备名称', true); document.getElementById('dName').focus(); return; }
+  if(!name){ setMsg('devMsg', '请填写设备名称', true); $('dName').focus(); return; }
   if(!mac && !addrRaw){
     setMsg('devMsg', '请填写设备 MAC 地址（或展开高级选项填写单播地址），也可直接用「按键识别添加」', true);
-    document.getElementById('dMac').focus();
+    $('dMac').focus();
     return;
   }
   if(addrRaw && !validateAddrField(dAddrEl)){
     setMsg('devMsg', dAddrEl.validationMessage || '单播地址格式错误（需为 0x0001～0x7FFF）', true);
-    document.getElementById('advAddrDetails').open = true;
+    $('advAddrDetails').open = true;
     dAddrEl.focus();
     return;
   }
   const payload = {
     name,
     mac,
-    model: document.getElementById('dModel').value.trim(),
+    model: $('dModel').value.trim(),
     pri_address: addrRaw || 0,
-    category: document.getElementById('dCat').value,
-    ele_num: +document.getElementById('dEle').value || 1,
-    proto: document.getElementById('dProto').value || 'auto',
+    category: $('dCat').value,
+    ele_num: +$('dEle').value || 1,
+    proto: $('dProto').value || 'auto',
   };
-  const editDid = document.getElementById('dEditDid').value.trim();
+  const editDid = $('dEditDid').value.trim();
   if(editDid) payload.did = editDid;
   try{
     const r = await api('api/mesh/devices', { method: 'POST', body: JSON.stringify(payload) });
@@ -1377,38 +1635,38 @@ document.getElementById('meshDevForm').addEventListener('submit', async e => {
   }catch(err){ setMsg('devMsg', '错误: ' + err.message, true); }
 });
 
-document.getElementById('mbForm').addEventListener('submit', async e => {
+$('mbForm').addEventListener('submit', async e => {
   e.preventDefault();
   try{
     await api('api/mibeacon/devices', {
       method: 'POST',
       body: JSON.stringify({
-        mac: document.getElementById('mbMac').value,
-        name: document.getElementById('mbName').value,
-        beaconkey: document.getElementById('mbKey').value,
+        mac: $('mbMac').value,
+        name: $('mbName').value,
+        beaconkey: $('mbKey').value,
       }),
     });
-    document.getElementById('mbKey').value = '';
+    $('mbKey').value = '';
     setMsg('mbMsg', '已保存传感器');
     refresh();
   }catch(err){ setMsg('mbMsg', '错误: ' + err.message, true); }
 });
 
-document.getElementById('mqttForm').addEventListener('submit', async e => {
+$('mqttForm').addEventListener('submit', async e => {
   e.preventDefault();
   try{
     await api('api/mqtt', {
       method: 'POST',
       body: JSON.stringify({
-        enabled: document.getElementById('mEn').checked,
-        tls: document.getElementById('mTls').checked,
-        host: document.getElementById('mHost').value,
-        port: +document.getElementById('mPort').value || 1883,
-        username: document.getElementById('mUser').value,
-        password: document.getElementById('mPass').value,
+        enabled: $('mEn').checked,
+        tls: $('mTls').checked,
+        host: $('mHost').value,
+        port: +$('mPort').value || 1883,
+        username: $('mUser').value,
+        password: $('mPass').value,
       }),
     });
-    document.getElementById('mPass').value = '';
+    $('mPass').value = '';
     state.dirty.mqtt = false;
     setMsg('mqttMsg', 'MQTT 配置已更新');
     refresh();
@@ -1416,98 +1674,100 @@ document.getElementById('mqttForm').addEventListener('submit', async e => {
 });
 
 // Interactive Switch-Press Learn Mode Dialog
-const learnDialog = document.getElementById('learnDialog');
-let learnPollTimer = null;
+const learnDialog = $('learnDialog');
 let learnHadHit = false;
 let learnProto = 'auto';
 
 function renderLearnState(learn){
   if(!learnDialog.open || !learn) return;
-  const banner = document.getElementById('learnStatusBanner');
-  const log = document.getElementById('learnHitsLog');
+  const banner = $('learnStatusBanner');
   const hits = learn.hits || [];
   const sug = learn.suggested;
   if(hits.length){
-    log.innerHTML = hits.slice().reverse().map(h =>
+    setHtmlIfChanged('learnHitsLog', hits.slice().reverse().map(h =>
       `<div><span class="muted">${esc(h.ts)}</span> ${h.mac ? `<span class="mono">${esc(h.mac)}</span> · ` : ''}内部 ${esc(h.src_hex)} · ${esc(h.summary)} (${esc(h.bearer)})</div>`
-    ).join('');
+    ).join(''));
   }else{
-    log.textContent = learn.active ? `正在监听... 剩余 ${Math.ceil(learn.remaining_s)} 秒（请按一下开关或在米家点一下该设备）` : '尚未收到按键信号，可关闭后重新开启或检查上方密钥是否匹配。';
+    setTextIfChanged(
+      'learnHitsLog',
+      learn.active
+        ? `正在监听... 剩余 ${Math.ceil(learn.remaining_s)} 秒（请按一下开关或在米家点一下该设备）`
+        : '尚未收到按键信号，可关闭后重新开启或检查上方密钥是否匹配。'
+    );
   }
+  let bannerCls = 'banner warn';
+  let bannerTxt = '识别窗口已结束。如未收到信号，请确认上方 GATT Proxy 已连接且 NetKey 匹配。';
   if(sug){
     learnProto = sug.proto || 'auto';
-    banner.className = 'banner ok';
-    banner.textContent = `已识别到设备！${sug.mac ? `MAC: ${sug.mac} · ` : ''}检测到 ${sug.ele_num} 路 (${(sug.channels_seen||[]).join(', ')})${learnProto !== 'auto' ? ` · 协议 ${learnProto.toUpperCase()}` : ''}。如果是多键开关，可继续按其他按键自动累加路数，确认后起名保存即可。`;
-    document.getElementById('learnAddr').value = String(sug.pri_address);
-    if(sug.mac && document.activeElement !== document.getElementById('learnMac') && !document.getElementById('learnMac').value){
-      document.getElementById('learnMac').value = sug.mac;
+    bannerCls = 'banner ok';
+    bannerTxt = `已识别到设备！${sug.mac ? `MAC: ${sug.mac} · ` : ''}检测到 ${sug.ele_num} 路 (${(sug.channels_seen||[]).join(', ')})${learnProto !== 'auto' ? ` · 协议 ${learnProto.toUpperCase()}` : ''}。如果是多键开关，可继续按其他按键自动累加路数，确认后起名保存即可。`;
+    $('learnAddr').value = String(sug.pri_address);
+    if(sug.mac && document.activeElement !== $('learnMac') && !$('learnMac').value){
+      $('learnMac').value = sug.mac;
     }
-    if(document.activeElement !== document.getElementById('learnEle')){
-      const curEle = Number(document.getElementById('learnEle').value) || 1;
-      document.getElementById('learnEle').value = String(Math.max(curEle, Number(sug.ele_num) || 1));
+    if(document.activeElement !== $('learnEle')){
+      const curEle = Number($('learnEle').value) || 1;
+      $('learnEle').value = String(Math.max(curEle, Number(sug.ele_num) || 1));
     }
-    if(document.activeElement !== document.getElementById('learnCat') && !document.getElementById('learnTargetDid').value){
-      document.getElementById('learnCat').value = sug.category || 'switch';
+    if(document.activeElement !== $('learnCat') && !$('learnTargetDid').value){
+      $('learnCat').value = sug.category || 'switch';
     }
-    document.getElementById('btnSaveLearn').disabled = false;
+    $('btnSaveLearn').disabled = false;
     if(!learnHadHit){
       learnHadHit = true;
-      if(!document.getElementById('learnName').value){
-        document.getElementById('learnName').focus();
+      if(!$('learnName').value){
+        $('learnName').focus();
       }
     }
   }else if(learn.active){
-    banner.className = 'banner warn';
-    banner.textContent = `监听中（剩余 ${Math.ceil(learn.remaining_s)} 秒）：请走过去按一下你要添加的领普开关（双键/三键把各键各按一遍可自动识别路数）...`;
-  }else{
-    banner.className = 'banner warn';
-    banner.textContent = '识别窗口已结束。如未收到信号，请确认上方 GATT Proxy 已连接且 NetKey 匹配。';
+    bannerTxt = `监听中（剩余 ${Math.ceil(learn.remaining_s)} 秒）：请走过去按一下你要添加的领普开关（双键/三键把各键各按一遍可自动识别路数）...`;
   }
+  if(banner.className !== bannerCls) banner.className = bannerCls;
+  if(banner.textContent !== bannerTxt) banner.textContent = bannerTxt;
 }
 
 async function openLearnDialog(targetDid='', targetName=''){
   learnHadHit = false;
   const existing = targetDid ? state.devicesByDid[targetDid] : null;
   learnProto = (existing && existing.proto) ? existing.proto : 'auto';
-  document.getElementById('learnTargetDid').value = targetDid || '';
-  document.getElementById('learnAddr').value = '';
-  document.getElementById('learnName').value = (existing && existing.name) || targetName || '';
-  document.getElementById('learnMac').value = (existing && existing.mac) || '';
-  document.getElementById('learnCat').value = (existing && existing.category) || 'switch';
-  document.getElementById('learnEle').value = String((existing && existing.ele_num) || 1);
-  document.getElementById('btnSaveLearn').disabled = true;
+  $('learnTargetDid').value = targetDid || '';
+  $('learnAddr').value = '';
+  $('learnName').value = (existing && existing.name) || targetName || '';
+  $('learnMac').value = (existing && existing.mac) || '';
+  $('learnCat').value = (existing && existing.category) || 'switch';
+  $('learnEle').value = String((existing && existing.ele_num) || 1);
+  $('btnSaveLearn').disabled = true;
   setMsg('learnMsg', '');
   try{
     const r = await api('api/mesh/learn/start', { method: 'POST', body: JSON.stringify({ duration_s: 45, target_did: targetDid }) });
     learnDialog.showModal();
     renderLearnState(r.learn);
-    if(learnPollTimer) clearInterval(learnPollTimer);
-    learnPollTimer = setInterval(refresh, 1000);
+    scheduleNextPoll();
   }catch(err){
     setMsg('devMsg', '开启按键识别失败: ' + err.message, true);
   }
 }
 
-document.getElementById('btnStartLearn').addEventListener('click', () => openLearnDialog());
-document.getElementById('btnCloseLearn').addEventListener('click', () => learnDialog.close());
+$('btnStartLearn').addEventListener('click', () => openLearnDialog());
+$('btnCloseLearn').addEventListener('click', () => learnDialog.close());
 learnDialog.addEventListener('close', () => {
-  if(learnPollTimer){ clearInterval(learnPollTimer); learnPollTimer = null; }
+  scheduleNextPoll();
   api('api/mesh/learn/stop', { method: 'POST', body: '{}' }).catch(() => {});
 });
 
-document.getElementById('learnSaveForm').addEventListener('submit', async e => {
+$('learnSaveForm').addEventListener('submit', async e => {
   e.preventDefault();
-  const name = document.getElementById('learnName').value.trim();
-  const pri = document.getElementById('learnAddr').value.trim();
-  const tdid = document.getElementById('learnTargetDid').value.trim();
-  if(!name){ setMsg('learnMsg', '请先给设备起个名字', true); document.getElementById('learnName').focus(); return; }
+  const name = $('learnName').value.trim();
+  const pri = $('learnAddr').value.trim();
+  const tdid = $('learnTargetDid').value.trim();
+  if(!name){ setMsg('learnMsg', '请先给设备起个名字', true); $('learnName').focus(); return; }
   if(!pri){ setMsg('learnMsg', '尚未收到设备按键信号', true); return; }
   const payload = {
     name,
-    mac: document.getElementById('learnMac').value.trim(),
+    mac: $('learnMac').value.trim(),
     pri_address: Number(pri),
-    category: document.getElementById('learnCat').value,
-    ele_num: +document.getElementById('learnEle').value || 1,
+    category: $('learnCat').value,
+    ele_num: +$('learnEle').value || 1,
     proto: learnProto || 'auto',
   };
   if(tdid) payload.did = tdid;
@@ -1523,16 +1783,16 @@ document.getElementById('learnSaveForm').addEventListener('submit', async e => {
 });
 
 // PB-GATT Provisioning Dialog
-const provDialog = document.getElementById('provDialog');
-const btnCloseProv = document.getElementById('btnCloseProv');
+const provDialog = $('provDialog');
+const btnCloseProv = $('btnCloseProv');
 btnCloseProv.addEventListener('click', () => { if(!state.provRunning) provDialog.close(); });
 provDialog.addEventListener('cancel', e => { if(state.provRunning) e.preventDefault(); });
 
-document.getElementById('provForm').addEventListener('submit', async e => {
+$('provForm').addEventListener('submit', async e => {
   e.preventDefault();
   if(state.provRunning) return;
-  const btn = document.getElementById('btnRunProv');
-  const stepsEl = document.getElementById('provSteps');
+  const btn = $('btnRunProv');
+  const stepsEl = $('provSteps');
   state.provRunning = true;
   btn.disabled = true;
   btnCloseProv.disabled = true;
@@ -1544,11 +1804,11 @@ document.getElementById('provForm').addEventListener('submit', async e => {
     const r = await api('api/mesh/provision', {
       method: 'POST',
       body: JSON.stringify({
-        mac: document.getElementById('provMac').value,
-        name: document.getElementById('provName').value,
-        pri_address: document.getElementById('provAddr').value,
-        category: document.getElementById('provCat').value,
-        proxy_key: document.getElementById('provProxy').value,
+        mac: $('provMac').value,
+        name: $('provName').value,
+        pri_address: $('provAddr').value,
+        category: $('provCat').value,
+        proxy_key: $('provProxy').value,
         auto_configure: true,
       }),
     });
@@ -1612,26 +1872,26 @@ document.addEventListener('click', async e => {
       refresh();
     }else if(act === 'fill-mesh-mac'){
       resetDevForm();
-      document.getElementById('dMac').value = btn.dataset.mac || '';
-      document.getElementById('dName').value = 'Mesh ' + (btn.dataset.mac || '').slice(-5);
-      document.getElementById('dName').focus();
+      $('dMac').value = btn.dataset.mac || '';
+      $('dName').value = 'Mesh ' + (btn.dataset.mac || '').slice(-5);
+      $('dName').focus();
       setMsg('devMsg', '已填入 MAC，填写设备名称后直接点「添加设备」即可（无需填单播地址）');
     }else if(act === 'bind-learn'){
       await openLearnDialog(btn.dataset.did || '', btn.dataset.name || '');
     }else if(act === 'edit-dev'){
       const d = state.devicesByDid[btn.dataset.did];
       if(!d) return;
-      document.getElementById('dEditDid').value = d.did;
-      document.getElementById('dName').value = d.name || '';
-      document.getElementById('dAddr').value = d.pri_address ? fmtHexAddr(d.pri_address) : '';
-      document.getElementById('dCat').value = d.category || 'switch';
-      document.getElementById('dEle').value = String(d.ele_num || 1);
-      document.getElementById('dMac').value = d.mac || '';
-      document.getElementById('dModel').value = d.model || '';
-      document.getElementById('dProto').value = d.proto || 'auto';
-      document.getElementById('btnSaveDev').textContent = '更新设备';
-      document.getElementById('btnCancelEdit').hidden = false;
-      document.getElementById('dName').focus();
+      $('dEditDid').value = d.did;
+      $('dName').value = d.name || '';
+      $('dAddr').value = d.pri_address ? fmtHexAddr(d.pri_address) : '';
+      $('dCat').value = d.category || 'switch';
+      $('dEle').value = String(d.ele_num || 1);
+      $('dMac').value = d.mac || '';
+      $('dModel').value = d.model || '';
+      $('dProto').value = d.proto || 'auto';
+      $('btnSaveDev').textContent = '更新设备';
+      $('btnCancelEdit').hidden = false;
+      $('dName').focus();
     }else if(act === 'query-dev'){
       const r = await api('api/mesh/query', { method: 'POST', body: JSON.stringify({ did: btn.dataset.did }) });
       setMsg('devMsg', r.queried ? `已查询 ${btn.dataset.did} 状态` : '查询失败: 无可用 GATT Proxy', !r.queried);
@@ -1644,23 +1904,23 @@ document.addEventListener('click', async e => {
       const d = state.devicesByDid[btn.dataset.did];
       if(!window.confirm(`确定删除 Mesh 设备「${(d && d.name) || btn.dataset.did}」吗？`)) return;
       await api('api/mesh/devices', { method: 'DELETE', body: JSON.stringify({ did: btn.dataset.did }) });
-      if(document.getElementById('dEditDid').value === btn.dataset.did) resetDevForm();
+      if($('dEditDid').value === btn.dataset.did) resetDevForm();
       refresh();
     }else if(act === 'fill-mb'){
-      document.getElementById('mbMac').value = btn.dataset.mac || '';
-      document.getElementById('mbName').value = btn.dataset.name || '';
-      document.getElementById('mbKey').focus();
+      $('mbMac').value = btn.dataset.mac || '';
+      $('mbName').value = btn.dataset.name || '';
+      $('mbKey').focus();
     }else if(act === 'del-mb'){
       if(!window.confirm(`确定删除 MiBeacon 传感器 ${btn.dataset.mac} 吗？`)) return;
       await api('api/mibeacon/devices', { method: 'DELETE', body: JSON.stringify({ mac: btn.dataset.mac }) });
       refresh();
     }else if(act === 'open-prov'){
-      document.getElementById('provMac').value = btn.dataset.mac || '';
-      document.getElementById('provProxy').value = btn.dataset.proxy || '';
-      document.getElementById('provAddr').value = state.nextAddrHex;
-      document.getElementById('provName').value = btn.dataset.name || `SIG Mesh ${state.nextAddrHex}`;
-      document.getElementById('provSteps').hidden = true;
-      document.getElementById('provSteps').textContent = '';
+      $('provMac').value = btn.dataset.mac || '';
+      $('provProxy').value = btn.dataset.proxy || '';
+      $('provAddr').value = state.nextAddrHex;
+      $('provName').value = btn.dataset.name || `SIG Mesh ${state.nextAddrHex}`;
+      $('provSteps').hidden = true;
+      $('provSteps').textContent = '';
       setMsg('provMsg', '');
       provDialog.showModal();
     }
@@ -1685,17 +1945,42 @@ document.addEventListener('change', async e => {
 });
 
 document.addEventListener('visibilitychange', () => {
-  if(!document.hidden) refresh();
+  if(document.visibilityState === 'hidden') clearPollTimer();
+  else refresh();
 });
 refresh();
-setInterval(() => { if(!document.hidden) refresh(); }, 4000);
 </script>
 </body>
 </html>
-"""
+""".replace("__EXM_VERSION__", __version__)
 
-_INDEX_HTML_BYTES = _INDEX_HTML.encode("utf-8")
-_INDEX_HTML_GZIP = gzip.compress(_INDEX_HTML_BYTES, compresslevel=6)
+_INDEX_CACHE_LOCK = threading.Lock()
+_INDEX_HTML_GZIP: bytes | None = None
+_INDEX_HTML_ETAG: str = ""
+
+
+def _get_index_gzip_and_etag() -> tuple[bytes, str]:
+    global _INDEX_HTML_GZIP, _INDEX_HTML_ETAG
+    gz = _INDEX_HTML_GZIP
+    if gz is not None:
+        return gz, _INDEX_HTML_ETAG
+    with _INDEX_CACHE_LOCK:
+        if _INDEX_HTML_GZIP is None:
+            raw = _INDEX_HTML.encode("utf-8")
+            _INDEX_HTML_GZIP = gzip.compress(raw, compresslevel=9)
+            _INDEX_HTML_ETAG = f'W/"idx-{__version__}-{hashlib.blake2b(raw, digest_size=6).hexdigest()}"'
+        return _INDEX_HTML_GZIP, _INDEX_HTML_ETAG
+
+
+def _etag_matches(header_val: str, etag: str) -> bool:
+    if not header_val or not etag:
+        return False
+    norm = etag.removeprefix("W/").strip()
+    for part in header_val.split(","):
+        tok = part.strip()
+        if tok == "*" or tok == etag or tok.removeprefix("W/").strip() == norm:
+            return True
+    return False
 
 
 def _accepts_gzip(accept_encoding: str) -> bool:
@@ -1771,7 +2056,7 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
     class Handler(BaseHTTPRequestHandler):
         timeout = 15.0
 
-        def log_message(self, fmt: str, *args: object) -> None:  # noqa: A002
+        def log_message(self, fmt: str, *args: object) -> None:
             _LOGGER.debug("web: " + fmt, *args)
 
         def _send_bytes(
@@ -1782,6 +2067,8 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
             *,
             gzip_bytes: bytes | None = None,
             compress_threshold: int = 1024,
+            etag: str = "",
+            cache_control: str = "no-store",
         ) -> None:
             body = raw
             encoded_gzip = False
@@ -1800,18 +2087,55 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
             self.send_header("Vary", "Accept-Encoding")
             if encoded_gzip:
                 self.send_header("Content-Encoding", "gzip")
-            self.send_header("Cache-Control", "no-store")
+            if etag:
+                self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_control)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_json(self, code: int, obj: dict) -> None:
-            raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            self._send_bytes(code, "application/json; charset=utf-8", raw)
+        def _send_not_modified(self, etag: str) -> None:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
 
-        def _send_html(self, html_bytes: bytes, *, gzip_bytes: bytes | None = None) -> None:
-            self._send_bytes(200, "text/html; charset=utf-8", html_bytes, gzip_bytes=gzip_bytes)
+        def _send_json(self, code: int, obj: dict, *, etag: str = "", cache_control: str = "no-store") -> None:
+            raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            self._send_bytes(
+                code,
+                "application/json; charset=utf-8",
+                raw,
+                etag=etag,
+                cache_control=cache_control,
+            )
+
+        def _send_index_html(self) -> None:
+            gz, etag = _get_index_gzip_and_etag()
+            if _etag_matches(str(self.headers.get("If-None-Match") or ""), etag):
+                self._send_not_modified(etag)
+                return
+            if _accepts_gzip(str(self.headers.get("Accept-Encoding") or "")):
+                self._send_bytes(
+                    200,
+                    "text/html; charset=utf-8",
+                    b"",
+                    gzip_bytes=gz,
+                    etag=etag,
+                    cache_control="no-cache",
+                )
+            else:
+                self._send_bytes(
+                    200,
+                    "text/html; charset=utf-8",
+                    _INDEX_HTML.encode("utf-8"),
+                    etag=etag,
+                    cache_control="no-cache",
+                )
 
         def _check_mutation_security(self) -> bool:
             """Guard state-changing POST/DELETE endpoints against browser CSRF attacks."""
@@ -1881,15 +2205,25 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                 raise ValueError("expected JSON object")
             return obj
 
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             path = _normalize_req_path(self.path)
             try:
                 if path in ("/", "/index.html"):
-                    self._send_html(_INDEX_HTML_BYTES, gzip_bytes=_INDEX_HTML_GZIP)
+                    self._send_index_html()
                     return
                 if path == "/api/status":
-                    snap = _call_in_loop(loop, app.status_snapshot)
-                    self._send_json(200, snap)
+                    inm = str(self.headers.get("If-None-Match") or "")
+                    etag, raw = _call_in_loop(loop, lambda: app.status_payload(inm))
+                    if raw is None:
+                        self._send_not_modified(etag)
+                    else:
+                        self._send_bytes(
+                            200,
+                            "application/json; charset=utf-8",
+                            raw,
+                            etag=etag,
+                            cache_control="no-cache",
+                        )
                     return
                 if path == "/api/discover/esphome":
                     devices = app.discover_esphome(timeout=1.8)
@@ -1900,7 +2234,7 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                 _LOGGER.debug("GET %s error: %s", path, exc)
                 self._send_json(500, {"error": str(exc)})
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             if not self._check_mutation_security():
                 return
             path = _normalize_req_path(self.path)
@@ -2056,12 +2390,14 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     return
                 if path == "/api/mibeacon/devices":
                     def _upsert_mb() -> dict:
-                        return app.store.upsert_mibeacon_device(
+                        res = app.store.upsert_mibeacon_device(
                             str(body.get("mac") or ""),
                             name=str(body.get("name") or ""),
                             beaconkey=str(body.get("beaconkey") or ""),
                             model=str(body.get("model") or ""),
                         )
+                        app.bump_rev()
+                        return res
 
                     rec = _call_in_loop(loop, _upsert_mb)
                     self._send_json(200, {"ok": True, "mac": rec["mac"]})
@@ -2095,6 +2431,7 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                         for dev in list(app.mesh.devices_by_did.values()):
                             if dev.saved:
                                 app.mqtt.register_mesh_device(dev, force=True)
+                        app.bump_rev()
 
                     _call_in_loop(loop, _update_mqtt)
                     self._send_json(200, {"ok": True})
@@ -2103,7 +2440,7 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
             except Exception as exc:  # noqa: BLE001
                 self._send_json(400, {"error": str(exc)})
 
-        def do_DELETE(self) -> None:  # noqa: N802
+        def do_DELETE(self) -> None:
             if not self._check_mutation_security():
                 return
             path = _normalize_req_path(self.path)
@@ -2138,9 +2475,9 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                             existing = app.store.mibeacon_keys_by_mac().get(norm)
                             did = str(existing.get("did")) if existing and existing.get("did") else f"ble_{norm.replace(':', '').lower()}"
                             app.mqtt.unregister_mibeacon_device(did)
-                            app._mb_readings.pop(norm, None)
-                            app._mb_last_cnt.pop(norm, None)
+                            app.discard_mibeacon_state(norm)
                         app.store.remove_mibeacon_device(raw_mac)
+                        app.bump_rev()
 
                     _call_in_loop(loop, _del_mb)
                     self._send_json(200, {"ok": True})

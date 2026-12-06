@@ -11,8 +11,10 @@ import contextlib
 import logging
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
+from .esphome_api import finish_cleanup
+from .esphome_pool import ConnectionBackoff, put_lru
 from .mesh_crypto import (
     GATT_PROXY_DATA_IN_UUID,
     GATT_PROXY_DATA_OUT_UUID,
@@ -25,6 +27,9 @@ from .mibeacon import ParsedBleAdv
 
 _LOGGER = logging.getLogger(__name__)
 _CANDIDATE_TTL_S = 45.0
+_MAX_BACKOFF_ENTRIES = 256
+_GATT_WRITE_TIMEOUT_S = 6.0
+_DISCONNECT_TIMEOUT_S = 4.0
 
 
 def has_bleak() -> bool:
@@ -59,6 +64,7 @@ class LocalBleakBackend:
         self._cand_backoff: dict[str, tuple[int, float]] = {}  # mac -> (fails, retry_at)
         self._tx_lock = asyncio.Lock()
         self._task: asyncio.Task | None = None
+        self._bg_tasks: set[asyncio.Task] = set()
 
     @property
     def connected(self) -> bool:
@@ -68,6 +74,24 @@ class LocalBleakBackend:
     def connected_mac(self) -> str:
         return self._connected_mac if self.connected else ""
 
+    def _spawn_bg(self, coro: Awaitable[object], *, name: str = "") -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            if asyncio.iscoroutine(coro):
+                coro.close()
+            return
+        task = loop.create_task(coro, name=name or None)
+        self._bg_tasks.add(task)
+
+        def _done(t: asyncio.Task) -> None:
+            self._bg_tasks.discard(t)
+            if not t.cancelled():
+                with contextlib.suppress(BaseException):
+                    t.exception()
+
+        task.add_done_callback(_done)
+
     def reset_network(self) -> None:
         """Clear discovered GATT Proxy candidates and drop active session after key rotation."""
         self._candidates.clear()
@@ -76,24 +100,25 @@ class LocalBleakBackend:
         self._client = None
         self._connected_mac = ""
         if client is not None:
-            try:
-                asyncio.get_running_loop().create_task(self._safe_disconnect(client))
-            except RuntimeError:
-                pass
+            self._spawn_bg(self._safe_disconnect(client), name="local-bleak-disc")
 
     @staticmethod
     async def _safe_disconnect(client) -> None:
-        try:
-            await client.disconnect()
-        except Exception:  # noqa: BLE001
-            pass
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(client.disconnect(), timeout=_DISCONNECT_TIMEOUT_S)
 
     def _record_failure(self, mac: str) -> None:
         now = time.monotonic()
         fails, _ = self._cand_backoff.get(mac, (0, 0.0))
         fails += 1
-        delay = min(120.0, 5.0 * (2 ** min(fails - 1, 5)))
-        self._cand_backoff[mac] = (fails, now + delay)
+        self._cand_backoff[mac] = (fails, now + ConnectionBackoff.cand_delay(fails))
+        if len(self._cand_backoff) > _MAX_BACKOFF_ENTRIES:
+            for k in [bk for bk, (_f, ra) in self._cand_backoff.items() if ra <= now]:
+                self._cand_backoff.pop(k, None)
+            if len(self._cand_backoff) > _MAX_BACKOFF_ENTRIES:
+                oldest = sorted(self._cand_backoff.items(), key=lambda kv: kv[1][1])
+                for bk, _ in oldest[: len(self._cand_backoff) - _MAX_BACKOFF_ENTRIES]:
+                    self._cand_backoff.pop(bk, None)
 
     def _pick_candidate(self) -> str:
         now = time.monotonic()
@@ -144,13 +169,16 @@ class LocalBleakBackend:
             if self.mesh.keys_ready and parsed.mesh_proxy_data and mac:
                 matched, _ = self.mesh.match_proxy_adv(parsed.mesh_proxy_data)
                 if matched:
-                    self._candidates[mac] = (rssi, time.monotonic())
-                    self._candidates.move_to_end(mac)
-                    if len(self._candidates) > 128:
-                        self._candidates.popitem(last=False)
+                    put_lru(self._candidates, mac, (rssi, time.monotonic()), limit=128)
 
-        self._scanner = BleakScanner(detection_callback=_cb, **kwargs)
-        await self._scanner.start()
+        scanner = BleakScanner(detection_callback=_cb, **kwargs)
+        try:
+            await scanner.start()
+        except Exception:
+            self._running = False
+            self._scanner = None
+            raise
+        self._scanner = scanner
         self._task = asyncio.create_task(self._maintain_gatt(), name="local-bleak-gatt")
         return True
 
@@ -196,18 +224,25 @@ class LocalBleakBackend:
                             except Exception:  # noqa: BLE001
                                 pass
 
-                await client.start_notify(GATT_PROXY_DATA_OUT_UUID, _on_notify)
+                await asyncio.wait_for(
+                    client.start_notify(GATT_PROXY_DATA_OUT_UUID, _on_notify),
+                    timeout=_GATT_WRITE_TIMEOUT_S,
+                )
                 mtu = int(getattr(client, "mtu_size", 23) or 23)
                 async with self._tx_lock:
                     for chunk in self.mesh.build_proxy_set_filter_blacklist(mtu=mtu):
-                        await client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False)
+                        await asyncio.wait_for(
+                            client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False),
+                            timeout=_GATT_WRITE_TIMEOUT_S,
+                        )
                 self._client = client
                 self._connected_mac = target
                 self._cand_backoff.pop(target, None)
                 _LOGGER.info("Local BLE GATT Proxy connected to %s", target)
             except asyncio.CancelledError:
                 if connected and client is not None:
-                    await self._safe_disconnect(client)
+                    with contextlib.suppress(BaseException):
+                        await finish_cleanup(self._safe_disconnect(client), grace=3.0)
                 return
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.debug("Local BLE GATT connect to %s failed: %s", target, exc)
@@ -226,7 +261,10 @@ class LocalBleakBackend:
                 mtu = int(getattr(client, "mtu_size", 23) or 23)
                 for net_pdu in net_pdus:
                     for chunk in sar_encode(PROXY_MSG_NETWORK, net_pdu, mtu=mtu):
-                        await client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False)
+                        await asyncio.wait_for(
+                            client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False),
+                            timeout=_GATT_WRITE_TIMEOUT_S,
+                        )
                 return True
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.warning("Local BLE GATT write failed: %s", exc)
@@ -241,11 +279,18 @@ class LocalBleakBackend:
 
     async def stop(self) -> None:
         self._running = False
+        tasks: list[asyncio.Task] = []
         if self._task is not None:
             self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._task
+            tasks.append(self._task)
             self._task = None
+        for bg in list(self._bg_tasks):
+            if not bg.done():
+                bg.cancel()
+            tasks.append(bg)
+        self._bg_tasks.clear()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         if self._client is not None:
             client = self._client
             self._client = None
@@ -253,5 +298,5 @@ class LocalBleakBackend:
             await self._safe_disconnect(client)
         if self._scanner is not None:
             with contextlib.suppress(Exception):
-                await self._scanner.stop()
+                await asyncio.wait_for(self._scanner.stop(), timeout=_DISCONNECT_TIMEOUT_S)
             self._scanner = None

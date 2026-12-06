@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <vector>
 #include "esphome/core/component.h"
 
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
@@ -40,13 +39,10 @@ class XiaomiMeshAdvComponent : public Component
   void on_shutdown() override;
   float get_setup_priority() const override { return setup_priority::AFTER_BLUETOOTH; }
 
-  void set_tx_duration_ms(uint32_t ms) { this->tx_duration_ms_ = ms; }
+  void set_tx_duration_ms(uint16_t ms) { this->tx_duration_ms_ = ms; }
 
   /// Decode hex string and enqueue an AD Type 0x2A Mesh Message broadcast burst.
   bool send_mesh_pdu_hex(const std::string &pdu_hex);
-
-  /// Enqueue raw SIG Mesh Network PDU bytes (14..29 bytes).
-  bool send_mesh_pdu(const std::vector<uint8_t> &net_pdu);
 
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
 #if defined(USE_XIAOMI_MESH_ADV_STATIC_GAP_CB)
@@ -57,7 +53,7 @@ class XiaomiMeshAdvComponent : public Component
 #endif
 
  protected:
-  static constexpr size_t MAX_QUEUE_LEN = 16;
+  static constexpr uint8_t MAX_QUEUE_LEN = 16;
   static constexpr size_t MAX_MESH_PDU_LEN = 29;  // 31-byte BLE ADV cap minus [len][0x2A]
 
   struct PduEntry {
@@ -73,12 +69,12 @@ class XiaomiMeshAdvComponent : public Component
   bool start_next_tx_();
   void stop_current_tx_();
 
-  uint32_t tx_duration_ms_{120};
+  uint16_t tx_duration_ms_{120};
   AdvTxState state_{AdvTxState::IDLE};
+  uint8_t queue_head_{0};
+  uint8_t queue_count_{0};
   uint32_t state_deadline_ms_{0};
   std::array<PduEntry, MAX_QUEUE_LEN> queue_{};
-  size_t queue_head_{0};
-  size_t queue_count_{0};
 };
 
 }  // namespace xiaomi_mesh_adv

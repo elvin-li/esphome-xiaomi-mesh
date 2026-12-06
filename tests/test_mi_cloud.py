@@ -41,7 +41,7 @@ def _make_fake_mi_cloud_server(state: dict[str, Any]) -> tuple[ThreadingHTTPServ
         def log_message(self, _fmt: str, *_args: Any) -> None:
             return
 
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             base_url = f"http://127.0.0.1:{self.server.server_port}"
             if self.path.startswith("/longPolling/loginUrl"):
                 body = {
@@ -112,7 +112,7 @@ def _make_fake_mi_cloud_server(state: dict[str, Any]) -> tuple[ThreadingHTTPServ
             self.send_response(404)
             self.end_headers()
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length") or 0)
             form = parse_qs(self.rfile.read(length).decode("utf-8"))
             nonce = form["_nonce"][0]

@@ -6,9 +6,12 @@ import gzip
 import json
 import tempfile
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 
+from xiaomi_mesh import __version__
+from xiaomi_mesh import web_ui as web_ui_mod
 from xiaomi_mesh.app import BridgeApp
 from xiaomi_mesh.web_ui import create_web_server, start_web_thread
 
@@ -136,6 +139,43 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(js_code, 200)
                 self.assertEqual(js_hdrs.get("content-encoding"), "gzip")
                 self.assertEqual(json.loads(gzip.decompress(js_raw).decode("utf-8"))["mesh"]["keys_ready"], True)
+                self.assertEqual(js_hdrs.get("cache-control"), "no-cache")
+                status_etag = js_hdrs.get("etag", "")
+                self.assertTrue(status_etag.startswith('W/"'))
+
+                # Verify /api/status & GET / ETag 304 Not Modified fast paths
+                def req_if_none_match(path: str, etag: str) -> tuple[int, str]:
+                    r = urllib.request.Request(base + path, headers={"If-None-Match": etag})
+                    try:
+                        with urllib.request.urlopen(r, timeout=5.0) as resp:
+                            return resp.status, str(resp.headers.get("ETag") or "")
+                    except urllib.error.HTTPError as err:
+                        try:
+                            return err.code, str(err.headers.get("ETag") or "")
+                        finally:
+                            err.close()
+
+                st_304, st_304_etag = await asyncio.to_thread(req_if_none_match, "/api/status", status_etag)
+                self.assertEqual(st_304, 304)
+                self.assertEqual(st_304_etag, status_etag)
+
+                idx_etag = g_hdrs.get("etag", "")
+                self.assertTrue(idx_etag.startswith(f'W/"idx-{__version__}-'))
+                idx_304, _ = await asyncio.to_thread(req_if_none_match, "/", idx_etag)
+                self.assertEqual(idx_304, 304)
+
+                # Mutation bumps rev and invalidates /api/status ETag
+                code, _ = await asyncio.to_thread(req, "POST", "/api/mesh/learn/start", {"duration_s": 10})
+                self.assertEqual(code, 200)
+                st_200, new_etag = await asyncio.to_thread(req_if_none_match, "/api/status", status_etag)
+                self.assertEqual(st_200, 200)
+                self.assertNotEqual(new_etag, status_etag)
+
+                # Dynamic __version__ injection & keyed tr[data-did] incremental DOM patching
+                self.assertIn(f"v{__version__}", web_ui_mod._INDEX_HTML)
+                self.assertIn(f"const APP_VER = '{__version__}';", web_ui_mod._INDEX_HTML)
+                self.assertIn("tr.dataset.did = d.did;", web_ui_mod._INDEX_HTML)
+                self.assertIsNotNone(web_ui_mod._INDEX_HTML_GZIP)
             finally:
                 server.shutdown()
                 server.server_close()

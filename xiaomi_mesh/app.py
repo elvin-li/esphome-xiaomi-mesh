@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import hashlib
+import json
 import logging
 import time
 from datetime import datetime
@@ -12,24 +14,49 @@ from pathlib import Path
 from . import __version__
 from .ble_bleak import LocalBleakBackend
 from .esphome_pool import ActiveGattSession, EspHomeProxyPool, ProxyConfig, discover_esphome_mdns
-from .ha_mqtt import HaMqttBridge
+from .ha_mqtt import HaMqttBridge, _light_ranges
 from .key_store import KeyStore, normalize_mac, parse_address
-from .mesh_crypto import MeshEngine
+from .mesh_crypto import MeshDevice, MeshEngine
 from .mesh_provisioner import ProvisioningError, configure_provisioned_node
 from .mi_cloud import MiCloudQrManager
 from .mibeacon import (
+    MiBeaconCounterTracker,
     ParsedBleAdv,
     decode_mibeacon_eid,
     decrypt_mibeacon,
+    extract_mibeacon_frame_counter,
     parse_mibeacon,
     parse_mibeacon_objects,
 )
-from .miot_spec import MiotSpecRegistry
+from .miot_spec import MiotSpecRegistry, default_query_props
 from .web_ui import create_web_server, start_web_thread
 
 _LOGGER = logging.getLogger(__name__)
 _SEQ_PERSIST_STEP = 32
 _SEQ_STARTUP_STRIDE = 64
+
+
+def _query_props_for_device(dev: MeshDevice) -> list[tuple[int, int]]:
+    """Return ordered `(siid, piid)` properties to poll for a Mesh device."""
+    props = default_query_props(dev.category, dev.ele_num, dev.spec)
+    if dev.category in ("switch", "plug"):
+        seen = set(props)
+        for siid in dev.switch_siids():
+            if (siid, 1) not in seen:
+                props.append((siid, 1))
+                seen.add((siid, 1))
+    return props
+
+
+def _etag_matches(header_val: str, etag: str) -> bool:
+    if not header_val:
+        return False
+    norm = etag.removeprefix("W/").strip()
+    for part in header_val.split(","):
+        tok = part.strip()
+        if tok == "*" or tok == etag or tok.removeprefix("W/").strip() == norm:
+            return True
+    return False
 
 
 class BridgeApp:
@@ -57,7 +84,7 @@ class BridgeApp:
         )
         self._web_server = None
         self._recent_events: collections.deque[dict] = collections.deque(maxlen=80)
-        self._mb_last_cnt: collections.OrderedDict[str, int] = collections.OrderedDict()
+        self._mb_counter = MiBeaconCounterTracker(max_entries=512)
         self._mb_readings: collections.OrderedDict[str, dict[str, object]] = collections.OrderedDict()
         self._last_net_id: bytes = b""
         self._persisted_seq: int = int(self.store.config["mesh"].get("seq", 1))
@@ -67,6 +94,9 @@ class BridgeApp:
         self._learn_until: float = 0.0
         self._learn_target_did: str = ""
         self._learn_hits: collections.deque[dict] = collections.deque(maxlen=200)
+        self._rev: int = 1
+        self._event_seq: int = 0
+        self._status_cache: tuple[tuple, str, bytes] | None = None
 
         # Crash-safe startup SEQ stride bump so an abrupt reboot never triggers SIG Mesh replay drops
         if self.store.config["mesh"].get("net_key") and self.store.config["mesh"].get("app_key"):
@@ -74,9 +104,16 @@ class BridgeApp:
 
         self.reload_mesh_config()
 
+    def bump_rev(self) -> int:
+        self._rev += 1
+        self._status_cache = None
+        return self._rev
+
     def _log_event(self, kind: str, summary: str) -> None:
+        self._event_seq += 1
         ts = datetime.now().strftime("%H:%M:%S")
-        self._recent_events.append({"ts": ts, "kind": kind, "summary": summary})
+        self._recent_events.append({"id": self._event_seq, "ts": ts, "kind": kind, "summary": summary})
+        self.bump_rev()
 
     def _maybe_persist_mesh_state(self, *, force: bool = False) -> None:
         if not self.mesh.keys_ready:
@@ -87,12 +124,10 @@ class BridgeApp:
             return
         self.store.config["mesh"]["seq"] = self.mesh.seq
         self.store.config["mesh"]["iv_index"] = self.mesh.iv_index
-        try:
+        with contextlib.suppress(OSError):
             self.store.save()
             self._persisted_seq = self.mesh.seq
             self._persisted_iv = self.mesh.iv_index
-        except OSError:
-            pass
 
     def _republish_all_mqtt(self) -> None:
         for dev in list(self.mesh.devices_by_did.values()):
@@ -180,6 +215,7 @@ class BridgeApp:
             self.pool.recheck_nearby_network_matches()
             if self.local_ble is not None:
                 self.local_ble.reset_network()
+        self.bump_rev()
         return ok
 
     async def sync_missing_specs(self) -> int:
@@ -211,6 +247,8 @@ class BridgeApp:
                 resolved += 1
         if resolved and self.spec_registry.dirty:
             self.spec_registry.save_cache_file(self._spec_cache_path)
+        if resolved:
+            self.bump_rev()
         return resolved
 
     async def reload_proxies(self) -> None:
@@ -226,6 +264,7 @@ class BridgeApp:
             if isinstance(p, dict)
         ]
         self.pool.set_proxies(proxies)
+        self.bump_rev()
 
     def _on_gatt_connected(self, sess: ActiveGattSession) -> None:
         self._maybe_persist_mesh_state()
@@ -256,6 +295,7 @@ class BridgeApp:
     def stop_learn_mode(self) -> dict:
         self._learn_until = 0.0
         self._learn_target_did = ""
+        self.bump_rev()
         return self.learn_snapshot()
 
     def learn_snapshot(self) -> dict:
@@ -475,31 +515,34 @@ class BridgeApp:
                 + f" via {proxy}",
             )
 
+    def discard_mibeacon_state(self, mac: str) -> None:
+        self._mb_readings.pop(mac, None)
+        self._mb_counter.discard(mac)
+
     def _on_mibeacon_adv(self, proxy_key: str, adv: ParsedBleAdv) -> None:
         if adv.mibeacon_raw is None:
             return
         frame = parse_mibeacon(adv.mibeacon_raw, rssi=adv.rssi, fallback_mac=adv.mac)
         if frame is None or not frame.has_object:
             return
-        known = self.store.mibeacon_keys_by_mac().get(frame.mac)
-        bkey = b""
-        if known and known.get("beaconkey"):
-            try:
-                bkey = bytes.fromhex(str(known["beaconkey"]))
-            except ValueError:
-                bkey = b""
+        entry = self.store.mibeacon_entry_for_mac(frame.mac)
+        known = entry[0] if entry is not None else None
+        bkey = entry[1] if entry is not None else b""
         if frame.is_encrypted and not bkey:
+            return
+        if not frame.is_encrypted and bkey:
+            return
+        now = time.monotonic()
+        strict_v4 = bool(frame.is_encrypted and frame.version >= 4)
+        peek_cnt = extract_mibeacon_frame_counter(frame)
+        if peek_cnt is None or not self._mb_counter.should_decrypt(frame.mac, peek_cnt, now, strict_v4=strict_v4):
             return
         dec = decrypt_mibeacon(frame, bkey)
         if dec is None:
             return
         plaintext, full_cnt = dec
-        if self._mb_last_cnt.get(frame.mac) == full_cnt:
+        if not self._mb_counter.commit(frame.mac, full_cnt, now, strict_v4=strict_v4):
             return
-        self._mb_last_cnt[frame.mac] = full_cnt
-        self._mb_last_cnt.move_to_end(frame.mac)
-        while len(self._mb_last_cnt) > 512:
-            self._mb_last_cnt.popitem(last=False)
 
         objs = parse_mibeacon_objects(plaintext)
         if not objs:
@@ -558,10 +601,8 @@ class BridgeApp:
 
         self.store.import_bundle(bundle)
         if int(self.store.config["mesh"].get("unicast_address", 1) or 1) == 1:
-            try:
+            with contextlib.suppress(ValueError):
                 self.store.rotate_controller_address(None, extra_used=set(self.mesh.addr_to_dev.keys()))
-            except ValueError:
-                pass
         self.reload_mesh_config(force_mqtt=True)
         summary = dict(res.get("summary") or {})
         self._log_event(
@@ -633,22 +674,11 @@ class BridgeApp:
         return bool(res["sent"])
 
     async def query_device_state(self, did: str) -> bool:
-        """Send SIG Mesh / MIoT `GET` requests for a registered device's primary properties."""
+        """Send SIG Mesh / MIoT `GET` requests for a registered device's primary and queryable properties."""
         dev = self.mesh.devices_by_did.get(did)
         if dev is None or not self.mesh.keys_ready:
             return False
-        props_to_get: list[tuple[int, int]] = []
-        if dev.category in ("light", "dimmer"):
-            props_to_get = [(2, 1), (2, 2)]
-        elif dev.category == "cct_light":
-            props_to_get = [(2, 1), (2, 2), (2, 3)]
-        elif dev.category == "sensor":
-            props_to_get = [(2, 1)]
-        else:
-            props_to_get = [(s, 1) for s in dev.switch_siids()]
-        if dev.spec is not None and dev.spec.queryable_extended_props:
-            seen_p = set(props_to_get)
-            props_to_get.extend(p for p in dev.spec.queryable_extended_props if p not in seen_p)
+        props_to_get = _query_props_for_device(dev)
 
         sent_any = False
         for siid, piid in props_to_get:
@@ -946,6 +976,72 @@ class BridgeApp:
                 )
         return items
 
+    def _status_fingerprint(self) -> tuple:
+        now = time.monotonic()
+        pool = self.pool
+        proxies_sig = tuple(
+            (
+                key,
+                bool(c and c.connected),
+                c.connections_free if c else 0,
+                c.last_error if c else "",
+                c.adv_count if c else 0,
+            )
+            for key, c in ((k, pool._clients.get(k)) for k in pool._configs)
+        )
+        has_nearby = bool(
+            pool._nearby_proxies or pool._nearby_unprov_sig or pool._nearby_unprov_xiaomi or pool._nearby_mibeacon
+        )
+        learn_rem = int(max(0.0, self._learn_until - now)) if self._learn_until > now else 0
+        dev_sig = tuple(
+            (d.did, d.name, d.category, d.pri_address, d.saved, d.last_seen, d.last_event, id(d.spec), tuple(d.last_values.items()))
+            for d in self.mesh.devices_by_did.values()
+        )
+        return (
+            self._rev,
+            self.mesh.keys_ready,
+            self.mesh.seq,
+            self.mesh.iv_index,
+            self.mesh.unicast_address,
+            self.mesh.rx_adv_unmatched,
+            dev_sig,
+            len(self.store.config["mibeacon"].get("devices", [])),
+            proxies_sig,
+            id(pool._session),
+            len(pool._candidates),
+            pool.last_gatt_error,
+            pool._provisioning,
+            pool.adv_total,
+            pool.mesh_adv_total,
+            pool.mesh_gatt_rx_total,
+            pool.mesh_tx_total,
+            int(now // 15) if has_nearby else 0,
+            self.mqtt.connected,
+            self.mqtt.published,
+            self.mqtt.commands_rx,
+            self.mqtt.last_error,
+            bool(self.local_ble),
+            bool(self.local_ble and self.local_ble.connected),
+            self.local_ble.connected_mac if self.local_ble is not None else "",
+            learn_rem,
+            self._learn_target_did,
+            len(self._learn_hits),
+            self._event_seq,
+        )
+
+    def status_payload(self, if_none_match: str = "") -> tuple[str, bytes | None]:
+        """Return `(etag, json_bytes | None)` for `/api/status`, returning `None` on ETag match (HTTP 304)."""
+        fp = self._status_fingerprint()
+        cached = self._status_cache
+        if cached is not None and cached[0] == fp:
+            etag, raw = cached[1], cached[2]
+            return (etag, None) if _etag_matches(if_none_match, etag) else (etag, raw)
+        snap = self.status_snapshot()
+        raw = json.dumps(snap, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        etag = f'W/"{self._rev}-{hashlib.blake2b(raw, digest_size=6).hexdigest()}"'
+        self._status_cache = (fp, etag, raw)
+        return (etag, None) if _etag_matches(if_none_match, etag) else (etag, raw)
+
     def status_snapshot(self) -> dict:
         pool_snap = self.pool.snapshot()
         redacted = self.store.redacted_config()
@@ -965,9 +1061,22 @@ class BridgeApp:
             nb["saved_name"] = str(meta.get("name") or "") if meta else ""
             nb["readings"] = dict(self._mb_readings.get(mac, {}))
 
+        mesh_devs_out = []
+        for dev in sorted(
+            self.mesh.devices_by_did.values(),
+            key=lambda x: (not x.saved, x.pri_address == 0, x.pri_address),
+        ):
+            d_dict = dev.to_dict()
+            if dev.spec is not None and dev.category in ("light", "dimmer", "cct_light") and isinstance(d_dict.get("spec"), dict):
+                bri_lo, bri_hi, ct_lo, ct_hi = _light_ranges(dev)
+                d_dict["spec"].setdefault("brightness_range", [bri_lo, bri_hi])
+                d_dict["spec"].setdefault("color_temp_range", [ct_lo, ct_hi])
+            mesh_devs_out.append(d_dict)
+
         next_addr = self.store.next_free_unicast_address(extra_used=set(self.mesh.addr_to_dev.keys()))
         return {
             "version": __version__,
+            "rev": self._rev,
             "config": redacted,
             "pool": pool_snap,
             "diagnostics": self._build_diagnostics(pool_snap),
@@ -982,7 +1091,7 @@ class BridgeApp:
                 "next_free_address": next_addr,
                 "next_free_address_hex": f"0x{next_addr:04X}",
                 "learn": self.learn_snapshot(),
-                "devices": [d.to_dict() for d in sorted(self.mesh.devices_by_did.values(), key=lambda x: (not x.saved, x.pri_address == 0, x.pri_address))],
+                "devices": mesh_devs_out,
             },
             "mibeacon": mb_list,
             "local_ble": {

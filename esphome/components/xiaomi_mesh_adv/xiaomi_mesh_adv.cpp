@@ -10,6 +10,19 @@ namespace xiaomi_mesh_adv {
 static const char *const TAG = "xiaomi_mesh_adv";
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
 static constexpr uint32_t GAP_OP_WATCHDOG_MS = 300;
+
+static esp_ble_adv_params_t make_adv_params() {
+  esp_ble_adv_params_t params{};
+  params.adv_int_min = 0x0020;  // 20 ms
+  params.adv_int_max = 0x0020;  // 20 ms
+  params.adv_type = ADV_TYPE_NONCONN_IND;
+  params.own_addr_type = BLE_ADDR_TYPE_PUBLIC;
+  params.channel_map = ADV_CHNL_ALL;
+  params.adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY;
+  return params;
+}
+
+static const esp_ble_adv_params_t ADV_PARAMS = make_adv_params();
 #endif
 
 static int hex_nibble(char c) {
@@ -20,9 +33,14 @@ static int hex_nibble(char c) {
 }
 
 void XiaomiMeshAdvComponent::setup() {
-#if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED) && !defined(USE_XIAOMI_MESH_ADV_STATIC_GAP_CB)
+#if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
+#if !defined(USE_XIAOMI_MESH_ADV_STATIC_GAP_CB)
   esp32_ble::global_ble->register_gap_event_handler(this);
 #endif
+#else
+  ESP_LOGE(TAG, "CONFIG_BT_BLUEDROID_ENABLED is not enabled; 0x2A Mesh ADV TX is unavailable");
+#endif
+  this->disable_loop();
 }
 
 void XiaomiMeshAdvComponent::on_shutdown() {
@@ -33,11 +51,12 @@ void XiaomiMeshAdvComponent::on_shutdown() {
 #endif
   this->state_ = AdvTxState::IDLE;
   this->clear_queue_();
+  this->disable_loop();
 }
 
 void XiaomiMeshAdvComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "Xiaomi Mesh ADV-Bearer TX (AD Type 0x2A Mesh Message):");
-  ESP_LOGCONFIG(TAG, "  Burst duration: %" PRIu32 " ms", this->tx_duration_ms_);
+  ESP_LOGCONFIG(TAG, "  Burst duration: %" PRIu32 " ms", static_cast<uint32_t>(this->tx_duration_ms_));
 }
 
 bool XiaomiMeshAdvComponent::enqueue_pdu_(const uint8_t *data, size_t len) {
@@ -45,16 +64,18 @@ bool XiaomiMeshAdvComponent::enqueue_pdu_(const uint8_t *data, size_t len) {
     ESP_LOGW(TAG, "Mesh PDU length out of bounds: %u", static_cast<unsigned>(len));
     return false;
   }
-  size_t slot;
+  uint8_t slot;
   if (this->queue_count_ >= MAX_QUEUE_LEN) {
+    ESP_LOGW(TAG, "Mesh ADV TX queue full (%u), overwriting oldest PDU", static_cast<unsigned>(MAX_QUEUE_LEN));
     slot = this->queue_head_;
-    this->queue_head_ = (this->queue_head_ + 1) % MAX_QUEUE_LEN;
+    this->queue_head_ = static_cast<uint8_t>((this->queue_head_ + 1U) % MAX_QUEUE_LEN);
   } else {
-    slot = (this->queue_head_ + this->queue_count_) % MAX_QUEUE_LEN;
+    slot = static_cast<uint8_t>((this->queue_head_ + this->queue_count_) % MAX_QUEUE_LEN);
     this->queue_count_++;
   }
   std::memcpy(this->queue_[slot].data, data, len);
   this->queue_[slot].len = static_cast<uint8_t>(len);
+  this->enable_loop();
   return true;
 }
 
@@ -77,10 +98,6 @@ bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const std::string &pdu_hex) {
   return this->enqueue_pdu_(raw, raw_len);
 }
 
-bool XiaomiMeshAdvComponent::send_mesh_pdu(const std::vector<uint8_t> &net_pdu) {
-  return this->enqueue_pdu_(net_pdu.data(), net_pdu.size());
-}
-
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
 void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
   switch (event) {
@@ -92,15 +109,8 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
         this->state_ = AdvTxState::IDLE;
         return;
       }
-      esp_ble_adv_params_t params{};
-      params.adv_int_min = 0x0020;  // 20 ms
-      params.adv_int_max = 0x0020;  // 20 ms
-      params.adv_type = ADV_TYPE_NONCONN_IND;
-      params.own_addr_type = BLE_ADDR_TYPE_PUBLIC;
-      params.channel_map = ADV_CHNL_ALL;
-      params.adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY;
-
-      esp_err_t err = esp_ble_gap_start_advertising(&params);
+      // ESP-IDF takes a non-const pointer even though parameters are read-only
+      esp_err_t err = esp_ble_gap_start_advertising(const_cast<esp_ble_adv_params_t *>(&ADV_PARAMS));
       if (err != ESP_OK) {
         ESP_LOGW(TAG, "esp_ble_gap_start_advertising failed: %d", static_cast<int>(err));
         this->state_ = AdvTxState::IDLE;
@@ -126,6 +136,10 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
       if (this->state_ != AdvTxState::STOPPING)
         return;
       this->state_ = AdvTxState::IDLE;
+      // Chain the next queued PDU immediately instead of waiting for the next loop() tick
+      if (this->queue_count_ > 0) {
+        this->start_next_tx_();
+      }
       break;
     }
     default:
@@ -142,22 +156,24 @@ void XiaomiMeshAdvComponent::loop() {
         this->stop_current_tx_();
       }
       return;
-    case AdvTxState::CONFIGURING_DATA:
     case AdvTxState::STARTING:
+      if (static_cast<int32_t>(now - this->state_deadline_ms_) >= 0) {
+        ESP_LOGW(TAG, "GAP TX state STARTING watchdog timeout, transitioning to STOPPING");
+        this->stop_current_tx_();
+      }
+      return;
+    case AdvTxState::CONFIGURING_DATA:
     case AdvTxState::STOPPING:
       if (static_cast<int32_t>(now - this->state_deadline_ms_) >= 0) {
         ESP_LOGW(TAG, "GAP TX state %u watchdog timeout, resetting to IDLE", static_cast<unsigned>(this->state_));
-#if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
-        if (this->state_ == AdvTxState::STARTING) {
-          esp_ble_gap_stop_advertising();
-        }
-#endif
         this->state_ = AdvTxState::IDLE;
       }
       return;
     case AdvTxState::IDLE:
       if (this->queue_count_ > 0) {
         this->start_next_tx_();
+      } else {
+        this->disable_loop();
       }
       return;
   }
@@ -169,7 +185,7 @@ bool XiaomiMeshAdvComponent::start_next_tx_() {
     return false;
   }
   const PduEntry entry = this->queue_[this->queue_head_];
-  this->queue_head_ = (this->queue_head_ + 1) % MAX_QUEUE_LEN;
+  this->queue_head_ = static_cast<uint8_t>((this->queue_head_ + 1U) % MAX_QUEUE_LEN);
   this->queue_count_--;
 
   // Build BLE Advertising LTV structure: [len = 1 + entry.len][0x2A (SIG Mesh Message)][net_pdu...]
@@ -189,10 +205,12 @@ bool XiaomiMeshAdvComponent::start_next_tx_() {
   }
 
   ESP_LOGD(TAG, "Queued 0x2A Mesh Message PDU (%u bytes, %" PRIu32 " ms)", static_cast<unsigned>(entry.len),
-           this->tx_duration_ms_);
+           static_cast<uint32_t>(this->tx_duration_ms_));
   return true;
 #else
+  ESP_LOGE(TAG, "Cannot transmit 0x2A Mesh PDU: CONFIG_BT_BLUEDROID_ENABLED is not enabled");
   this->clear_queue_();
+  this->disable_loop();
   return false;
 #endif
 }

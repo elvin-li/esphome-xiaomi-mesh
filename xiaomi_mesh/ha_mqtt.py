@@ -30,6 +30,256 @@ _KEEPALIVE_S = 30
 _PING_INTERVAL_S = 20.0
 _RECONNECT_S = 4.0
 _ST_U16_BE = struct.Struct(">H")
+_MISSING = object()
+_NUMERIC_FMTS = frozenset({"uint8", "int8", "uint16", "int16", "uint32", "int32", "float"})
+_NUMBER_DEVICE_CLASSES = frozenset(
+    {
+        "apparent_power",
+        "aqi",
+        "area",
+        "atmospheric_pressure",
+        "battery",
+        "carbon_dioxide",
+        "carbon_monoxide",
+        "conductivity",
+        "current",
+        "data_rate",
+        "data_size",
+        "distance",
+        "duration",
+        "energy",
+        "energy_storage",
+        "frequency",
+        "gas",
+        "humidity",
+        "illuminance",
+        "irradiance",
+        "moisture",
+        "monetary",
+        "nitrogen_dioxide",
+        "nitrogen_monoxide",
+        "nitrous_oxide",
+        "ozone",
+        "ph",
+        "pm1",
+        "pm10",
+        "pm25",
+        "power",
+        "power_factor",
+        "precipitation",
+        "precipitation_intensity",
+        "pressure",
+        "reactive_energy",
+        "reactive_power",
+        "signal_strength",
+        "sound_pressure",
+        "speed",
+        "sulphur_dioxide",
+        "temperature",
+        "temperature_delta",
+        "volatile_organic_compounds",
+        "volatile_organic_compounds_parts",
+        "voltage",
+        "volume",
+        "volume_flow_rate",
+        "volume_storage",
+        "water",
+        "weight",
+        "wind_direction",
+        "wind_speed",
+    }
+)
+_BINARY_DEVICE_CLASSES = frozenset(
+    {
+        "battery",
+        "battery_charging",
+        "carbon_monoxide",
+        "cold",
+        "connectivity",
+        "door",
+        "garage_door",
+        "gas",
+        "glass_break",
+        "heat",
+        "light",
+        "lock",
+        "moisture",
+        "motion",
+        "moving",
+        "occupancy",
+        "opening",
+        "plug",
+        "power",
+        "presence",
+        "problem",
+        "running",
+        "safety",
+        "smoke",
+        "sound",
+        "tamper",
+        "update",
+        "vibration",
+        "window",
+    }
+)
+_EVENT_DEVICE_CLASSES = frozenset({"button", "motion", "doorbell"})
+_UNITLESS_SENSOR_CLASSES = frozenset({"aqi", "date", "enum", "ph", "timestamp"})
+
+
+def _mesh_device_obj(node: str, dev: MeshDevice) -> dict[str, object]:
+    return {
+        "identifiers": [node],
+        "name": dev.name or dev.did,
+        "manufacturer": "Xiaomi",
+        "model": dev.model or f"BLE Mesh ({dev.category})",
+    }
+
+
+def _base_discovery_doc(
+    *,
+    name: str,
+    unique_id: str,
+    state_topic: str,
+    avail_topic: str,
+    device_obj: dict[str, object],
+    **extra: object,
+) -> dict[str, object]:
+    doc: dict[str, object] = {
+        "name": name,
+        "unique_id": unique_id,
+        "state_topic": state_topic,
+        "availability_topic": avail_topic,
+        "device": device_obj,
+    }
+    doc.update(extra)
+    return doc
+
+
+def _light_ranges(dev: MeshDevice) -> tuple[int, int, int, int]:
+    """Return `(bri_min, bri_max, ct_min_k, ct_max_k)` from `dev.spec` with safe defaults."""
+    bri_lo, bri_hi = 1, 100
+    ct_lo, ct_hi = 2700, 6500
+    spec = dev.spec
+    if spec is None:
+        return bri_lo, bri_hi, ct_lo, ct_hi
+    bri_fn = getattr(spec, "light_brightness_range", None)
+    if callable(bri_fn):
+        try:
+            lo, hi = bri_fn()
+            if int(hi) >= 1:
+                bri_lo, bri_hi = max(0, int(lo)), int(hi)
+        except (TypeError, ValueError):
+            pass
+    else:
+        bprop = spec.get_property(2, 2)
+        if bprop is not None and bprop.value_range is not None and bprop.value_range[1] >= 1:
+            bri_lo, bri_hi = max(0, int(round(bprop.value_range[0]))), int(round(bprop.value_range[1]))
+
+    ct_fn = getattr(spec, "light_color_temp_range", None)
+    if callable(ct_fn):
+        try:
+            lo, hi = ct_fn()
+            if 1000 <= int(lo) < int(hi) <= 20000:
+                ct_lo, ct_hi = int(lo), int(hi)
+        except (TypeError, ValueError):
+            pass
+    else:
+        cprop = spec.get_property(2, 3)
+        if cprop is not None and cprop.value_range is not None:
+            lo_f, hi_f = cprop.value_range[0], cprop.value_range[1]
+            if 1000 <= lo_f < hi_f <= 20000:
+                ct_lo, ct_hi = int(round(lo_f)), int(round(hi_f))
+    return bri_lo, bri_hi, ct_lo, ct_hi
+
+
+def _prop_state_class(prop: object) -> str:
+    sc = getattr(prop, "state_class", _MISSING)
+    if sc is not _MISSING:
+        return str(sc or "")
+    if getattr(prop, "value_list", ()):
+        return ""
+    if getattr(prop, "device_class", None) == "energy" or getattr(prop, "prop_type", "") in (
+        "power-consumption",
+        "electric-quantity",
+    ):
+        return "total_increasing"
+    if getattr(prop, "fmt", "") in _NUMERIC_FMTS:
+        return "measurement"
+    return ""
+
+
+def _prop_entity_category(prop: object, kind: str) -> str:
+    ec = getattr(prop, "entity_category", _MISSING)
+    if ec is _MISSING:
+        ec = "config" if getattr(prop, "is_config", False) else ""
+    ec_s = str(ec or "")
+    if ec_s == "config" and kind in ("sensor", "binary_sensor"):
+        return "diagnostic"
+    return ec_s if ec_s in ("config", "diagnostic") else ""
+
+
+def _prop_number_mode(prop: object) -> str:
+    nm = getattr(prop, "number_mode", _MISSING)
+    if nm is not _MISSING:
+        nm_s = str(nm or "")
+        return nm_s if nm_s in ("box", "slider", "auto") else ""
+    vr = getattr(prop, "value_range", None)
+    if vr is not None:
+        lo, hi, step = vr
+        return "box" if (hi - lo) / max(step, 1e-9) > 100 else "slider"
+    return ""
+
+
+def _prop_binary_device_class(prop: object) -> str:
+    bdc = getattr(prop, "binary_device_class", _MISSING)
+    if bdc is not _MISSING:
+        bdc_s = str(bdc or "")
+        return bdc_s if bdc_s in _BINARY_DEVICE_CLASSES else ""
+    dc = str(getattr(prop, "device_class", "") or "")
+    if dc in _BINARY_DEVICE_CLASSES:
+        return dc
+    stype = str(getattr(prop, "service_type", "") or "")
+    ptype = str(getattr(prop, "prop_type", "") or "")
+    combined = f"{stype}:{ptype}"
+    for kw, cls in (
+        ("occup", "occupancy"),
+        ("presence", "occupancy"),
+        ("motion", "motion"),
+        ("door", "door"),
+        ("window", "window"),
+        ("moisture", "moisture"),
+        ("leak", "moisture"),
+        ("smoke", "smoke"),
+        ("gas", "gas"),
+        ("lock", "lock"),
+    ):
+        if kw in combined:
+            return cls
+    return ""
+
+
+def _event_group_device_class(grp: object) -> str:
+    for attr in ("device_class", "event_device_class"):
+        dc = str(getattr(grp, attr, "") or "")
+        if dc in _EVENT_DEVICE_CLASSES:
+            return dc
+    for ev in getattr(grp, "events", ()) or ():
+        ev_dc = str(getattr(ev, "event_device_class", "") or "")
+        if ev_dc in _EVENT_DEVICE_CLASSES:
+            return ev_dc
+    stype = str(getattr(grp, "service_type", "") or "")
+    types = tuple(getattr(grp, "event_types", ()) or ())
+    if "doorbell" in stype:
+        return "doorbell"
+    if stype in ("switch-sensor", "switch", "gateway", "indicator-light") or any(
+        t in ("click", "double_click", "long_press", "single_click") for t in types
+    ):
+        return "button"
+    if stype in ("motion-sensor", "occupancy-sensor") or any(
+        "motion" in t or "approach" in t or "presence" in t for t in types
+    ):
+        return "motion"
+    return ""
 
 
 def node_id_for_did(did: str) -> str:
@@ -238,21 +488,20 @@ class HaMqttBridge:
             disc_key = (node, f"ble_{key}")
             if disc_key not in self._discovered:
                 cfg_topic = f"{disc_prefix}/{component}/{node}/{key}/config"
-                doc = {
-                    "name": f"{name} {key}",
-                    "unique_id": f"{node}_{key}",
-                    "state_topic": state_topic,
-                    "availability_topic": avail_topic,
-                    "device": {
+                doc = _base_discovery_doc(
+                    name=f"{name} {key}",
+                    unique_id=f"{node}_{key}",
+                    state_topic=state_topic,
+                    avail_topic=avail_topic,
+                    device_obj={
                         "identifiers": [node],
                         "name": name,
                         "manufacturer": "Xiaomi",
                         "model": model or "MiBeacon BLE",
                     },
-                }
-                if is_event:
-                    doc["force_update"] = True
-                doc.update(meta)
+                    **({"force_update": True} if is_event else {}),
+                    **meta,
+                )
                 self._queue_discovery_locked(disc_key, cfg_topic, doc)
             self._queue.append((state_topic, str(value).encode("utf-8"), not is_event))
 
@@ -261,52 +510,52 @@ class HaMqttBridge:
             return
         node = node_id_for_did(dev.did)
         self._node_to_did[node] = dev.did
+        if force:
+            for k in [key for key in self._node_spec_props if key[0] == node]:
+                self._node_spec_props.pop(k, None)
         disc_prefix, topic_prefix, avail_topic = self._topic_prefixes_locked()
-        device_obj = {
-            "identifiers": [node],
-            "name": dev.name or dev.did,
-            "manufacturer": "Xiaomi",
-            "model": dev.model or f"BLE Mesh ({dev.category})",
-        }
+        device_obj = _mesh_device_obj(node, dev)
+        dev_label = dev.name or dev.did
 
         desired: dict[tuple[str, str], tuple[str, bytes]] = {}
         if dev.category in ("light", "dimmer", "cct_light"):
-            state_topic = f"{topic_prefix}/mesh/{node}/state"
-            cmd_topic = f"{topic_prefix}/mesh/{node}/set"
-            doc: dict = {
-                "name": dev.name or dev.did,
-                "unique_id": f"{node}_light",
+            _bri_lo, bri_hi, ct_lo, ct_hi = _light_ranges(dev)
+            light_extra: dict[str, object] = {
                 "schema": "json",
-                "state_topic": state_topic,
-                "command_topic": cmd_topic,
-                "availability_topic": avail_topic,
+                "command_topic": f"{topic_prefix}/mesh/{node}/set",
                 "brightness": True,
-                "brightness_scale": 100,
-                "device": device_obj,
+                "brightness_scale": bri_hi,
             }
             if dev.category == "cct_light":
-                doc["supported_color_modes"] = ["color_temp"]
-                doc["color_temp_kelvin"] = True
-                doc["min_kelvin"] = 2700
-                doc["max_kelvin"] = 6500
+                light_extra["supported_color_modes"] = ["color_temp"]
+                light_extra["color_temp_kelvin"] = True
+                light_extra["min_kelvin"] = ct_lo
+                light_extra["max_kelvin"] = ct_hi
             else:
-                doc["supported_color_modes"] = ["brightness"]
+                light_extra["supported_color_modes"] = ["brightness"]
+            doc = _base_discovery_doc(
+                name=dev_label,
+                unique_id=f"{node}_light",
+                state_topic=f"{topic_prefix}/mesh/{node}/state",
+                avail_topic=avail_topic,
+                device_obj=device_obj,
+                **light_extra,
+            )
             desired[(node, "mesh_light")] = (
                 f"{disc_prefix}/light/{node}/light/config",
                 json.dumps(doc, separators=(",", ":")).encode("utf-8"),
             )
         elif dev.category == "sensor":
-            state_topic = f"{topic_prefix}/mesh/{node}/occupancy"
-            doc = {
-                "name": f"{dev.name or dev.did} Occupancy",
-                "unique_id": f"{node}_occupancy",
-                "device_class": "occupancy",
-                "state_topic": state_topic,
-                "availability_topic": avail_topic,
-                "payload_on": "ON",
-                "payload_off": "OFF",
-                "device": device_obj,
-            }
+            doc = _base_discovery_doc(
+                name=f"{dev_label} Occupancy",
+                unique_id=f"{node}_occupancy",
+                state_topic=f"{topic_prefix}/mesh/{node}/occupancy",
+                avail_topic=avail_topic,
+                device_obj=device_obj,
+                device_class="occupancy",
+                payload_on="ON",
+                payload_off="OFF",
+            )
             desired[(node, "mesh_occupancy")] = (
                 f"{disc_prefix}/binary_sensor/{node}/occupancy/config",
                 json.dumps(doc, separators=(",", ":")).encode("utf-8"),
@@ -315,19 +564,17 @@ class HaMqttBridge:
             channels = dev.switch_siids()
             for idx, siid in enumerate(channels):
                 ent_key = f"switch_{siid}"
-                state_topic = f"{topic_prefix}/mesh/{node}/ch{siid}/state"
-                cmd_topic = f"{topic_prefix}/mesh/{node}/ch{siid}/set"
                 suffix = f" Ch{idx + 1}" if len(channels) > 1 else ""
-                doc = {
-                    "name": f"{dev.name or dev.did}{suffix}",
-                    "unique_id": f"{node}_{ent_key}",
-                    "state_topic": state_topic,
-                    "command_topic": cmd_topic,
-                    "availability_topic": avail_topic,
-                    "payload_on": "ON",
-                    "payload_off": "OFF",
-                    "device": device_obj,
-                }
+                doc = _base_discovery_doc(
+                    name=f"{dev_label}{suffix}",
+                    unique_id=f"{node}_{ent_key}",
+                    state_topic=f"{topic_prefix}/mesh/{node}/ch{siid}/state",
+                    avail_topic=avail_topic,
+                    device_obj=device_obj,
+                    command_topic=f"{topic_prefix}/mesh/{node}/ch{siid}/set",
+                    payload_on="ON",
+                    payload_off="OFF",
+                )
                 desired[(node, ent_key)] = (
                     f"{disc_prefix}/switch/{node}/{ent_key}/config",
                     json.dumps(doc, separators=(",", ":")).encode("utf-8"),
@@ -341,15 +588,19 @@ class HaMqttBridge:
                 self._node_spec_props[(node, prop.siid, prop.piid)] = prop
                 ent_key = f"spec_{kind}_{prop.siid}_{prop.piid}"
                 base_topic = f"{topic_prefix}/mesh/{node}/p_{prop.siid}_{prop.piid}"
-                pdoc: dict = {
-                    "name": f"{dev.name or dev.did} {prop.name}",
-                    "unique_id": f"{node}_{ent_key}",
-                    "state_topic": f"{base_topic}/state",
-                    "availability_topic": avail_topic,
-                    "device": device_obj,
-                }
-                if prop.is_config:
-                    pdoc["entity_category"] = "config"
+                pdoc = _base_discovery_doc(
+                    name=f"{dev_label} {prop.name}",
+                    unique_id=f"{node}_{ent_key}",
+                    state_topic=f"{base_topic}/state",
+                    avail_topic=avail_topic,
+                    device_obj=device_obj,
+                )
+                ent_cat = _prop_entity_category(prop, kind)
+                if ent_cat:
+                    pdoc["entity_category"] = ent_cat
+                icon = str(getattr(prop, "icon", "") or "")
+                if icon:
+                    pdoc["icon"] = icon
                 if kind == "switch":
                     pdoc["command_topic"] = f"{base_topic}/set"
                     pdoc["payload_on"] = "ON"
@@ -365,57 +616,77 @@ class HaMqttBridge:
                         pdoc["step"] = prop.value_range[2]
                     if prop.unit:
                         pdoc["unit_of_measurement"] = prop.unit
+                    if prop.device_class and prop.device_class in _NUMBER_DEVICE_CLASSES and prop.unit:
+                        pdoc["device_class"] = prop.device_class
+                    num_mode = _prop_number_mode(prop)
+                    if num_mode:
+                        pdoc["mode"] = num_mode
                 elif kind == "binary_sensor":
                     pdoc["payload_on"] = "ON"
                     pdoc["payload_off"] = "OFF"
+                    bdc = _prop_binary_device_class(prop)
+                    if bdc:
+                        pdoc["device_class"] = bdc
                 elif kind == "sensor":
-                    if prop.unit and not prop.value_list:
-                        pdoc["unit_of_measurement"] = prop.unit
-                    if prop.device_class and not prop.value_list:
-                        pdoc["device_class"] = prop.device_class
-                    if not prop.value_list and prop.fmt in ("uint8", "int8", "uint16", "int16", "uint32", "int32", "float"):
-                        pdoc["state_class"] = "measurement"
+                    if prop.value_list:
+                        pdoc["device_class"] = "enum"
+                        pdoc["options"] = prop.option_labels()
+                    else:
+                        if prop.unit:
+                            pdoc["unit_of_measurement"] = prop.unit
+                        if prop.device_class and (prop.unit or prop.device_class in _UNITLESS_SENSOR_CLASSES):
+                            pdoc["device_class"] = prop.device_class
+                        sc = _prop_state_class(prop)
+                        if sc:
+                            pdoc["state_class"] = sc
+                        prec = getattr(prop, "suggested_display_precision", None)
+                        if isinstance(prec, int) and not isinstance(prec, bool) and prec >= 0:
+                            pdoc["suggested_display_precision"] = prec
                 desired[(node, ent_key)] = (
                     f"{disc_prefix}/{kind}/{node}/{ent_key}/config",
                     json.dumps(pdoc, separators=(",", ":")).encode("utf-8"),
                 )
             if dev.spec.event_groups:
-                ev_doc = {
-                    "name": f"{dev.name or dev.did} Event",
-                    "unique_id": f"{node}_event",
-                    "state_topic": f"{topic_prefix}/mesh/{node}/event",
-                    "availability_topic": avail_topic,
-                    "icon": "mdi:gesture-tap-button",
-                    "force_update": True,
-                    "device": device_obj,
-                }
+                ev_doc = _base_discovery_doc(
+                    name=f"{dev_label} Event",
+                    unique_id=f"{node}_event",
+                    state_topic=f"{topic_prefix}/mesh/{node}/event",
+                    avail_topic=avail_topic,
+                    device_obj=device_obj,
+                    icon="mdi:gesture-tap-button",
+                    force_update=True,
+                )
                 desired[(node, "mesh_event")] = (
                     f"{disc_prefix}/sensor/{node}/event/config",
                     json.dumps(ev_doc, separators=(",", ":")).encode("utf-8"),
                 )
                 for grp in dev.spec.event_groups:
                     grp_key = f"ev_{grp.siid}"
-                    grp_doc: dict = {
-                        "name": f"{dev.name or dev.did} {grp.name}",
-                        "unique_id": f"{node}_{grp_key}",
-                        "state_topic": f"{topic_prefix}/mesh/{node}/{grp_key}",
-                        "availability_topic": avail_topic,
-                        "event_types": list(grp.event_types),
-                        "device": device_obj,
-                    }
-                    if grp.service_type in ("switch-sensor", "switch", "gateway"):
-                        grp_doc["device_class"] = "button"
+                    grp_doc = _base_discovery_doc(
+                        name=f"{dev_label} {grp.name}",
+                        unique_id=f"{node}_{grp_key}",
+                        state_topic=f"{topic_prefix}/mesh/{node}/{grp_key}",
+                        avail_topic=avail_topic,
+                        device_obj=device_obj,
+                        event_types=list(grp.event_types),
+                    )
+                    ev_dc = _event_group_device_class(grp)
+                    if ev_dc:
+                        grp_doc["device_class"] = ev_dc
                     desired[(node, grp_key)] = (
                         f"{disc_prefix}/event/{node}/{grp_key}/config",
                         json.dumps(grp_doc, separators=(",", ":")).encode("utf-8"),
                     )
 
         if force:
-            # Clear stale primary/spec entities if device category, channel count, or spec changed
+            # Clear stale primary/spec/fallback entities when category, channels, or spec changes
             for old_key in list(self._discovered.keys()):
                 if old_key[0] != node:
                     continue
-                if old_key[1].startswith(("mesh_light", "mesh_occupancy", "switch_", "spec_", "ev_")) and old_key not in desired:
+                if (
+                    old_key[1].startswith(("mesh_light", "mesh_occupancy", "mesh_event", "switch_", "spec_", "ev_", "prop_"))
+                    and old_key not in desired
+                ):
                     old_topic = self._discovered.pop(old_key)
                     self._discovery_docs.pop(old_topic, None)
                     self._pending_discovery[old_topic] = b""
@@ -457,27 +728,26 @@ class HaMqttBridge:
                         raw_val = b"ON" if bool(value) else b"OFF"
                     elif sprop.value_list:
                         lbl = sprop.label_for_value(value)
-                        raw_val = (lbl if lbl is not None else str(value)).encode("utf-8")
+                        if lbl is None:
+                            return
+                        raw_val = lbl.encode("utf-8")
                     else:
                         raw_val = str(value).encode("utf-8")
                     self._queue.append((st_topic, raw_val, True))
                     return
 
             if dev.category in ("light", "dimmer", "cct_light"):
+                _bri_lo, bri_hi, ct_lo, ct_hi = _light_ranges(dev)
                 state_doc: dict = {
                     "state": "ON" if bool(dev.last_values.get((2, 1), True)) else "OFF",
                     "color_mode": "color_temp" if dev.category == "cct_light" else "brightness",
                 }
                 if (2, 2) in dev.last_values:
-                    try:
-                        state_doc["brightness"] = max(0, min(100, int(round(float(dev.last_values[(2, 2)])))))  # type: ignore[arg-type]
-                    except (ValueError, TypeError):
-                        pass
+                    with contextlib.suppress(ValueError, TypeError):
+                        state_doc["brightness"] = max(0, min(bri_hi, int(round(float(dev.last_values[(2, 2)])))))  # type: ignore[arg-type]
                 if dev.category == "cct_light" and (2, 3) in dev.last_values:
-                    try:
-                        state_doc["color_temp"] = max(2700, min(6500, int(round(float(dev.last_values[(2, 3)])))))  # type: ignore[arg-type]
-                    except (ValueError, TypeError):
-                        pass
+                    with contextlib.suppress(ValueError, TypeError):
+                        state_doc["color_temp"] = max(ct_lo, min(ct_hi, int(round(float(dev.last_values[(2, 3)])))))  # type: ignore[arg-type]
                 self._queue.append(
                     (
                         f"{topic_prefix}/mesh/{node}/state",
@@ -496,27 +766,21 @@ class HaMqttBridge:
                 state_topic = f"{topic_prefix}/mesh/{node}/{ent_key}"
                 if (node, ent_key) not in self._discovered:
                     cfg_topic = f"{disc_prefix}/sensor/{node}/{ent_key}/config"
-                    device_obj = {
-                        "identifiers": [node],
-                        "name": dev.name or dev.did,
-                        "manufacturer": "Xiaomi",
-                        "model": dev.model or "BLE Mesh (sensor)",
-                    }
-                    meta: dict = {}
+                    meta: dict[str, object] = {}
                     label = f"Prop {siid}:{piid}"
                     if siid == 3 and piid == 1 and isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 100:
                         label = "Battery"
                         meta = {"device_class": "battery", "unit_of_measurement": "%", "state_class": "measurement"}
                     elif isinstance(value, (int, float)) and not isinstance(value, bool):
                         meta = {"state_class": "measurement"}
-                    doc = {
-                        "name": f"{dev.name or dev.did} {label}",
-                        "unique_id": f"{node}_{ent_key}",
-                        "state_topic": state_topic,
-                        "availability_topic": avail_topic,
-                        "device": device_obj,
+                    doc = _base_discovery_doc(
+                        name=f"{dev.name or dev.did} {label}",
+                        unique_id=f"{node}_{ent_key}",
+                        state_topic=state_topic,
+                        avail_topic=avail_topic,
+                        device_obj=_mesh_device_obj(node, dev),
                         **meta,
-                    }
+                    )
                     self._queue_discovery_locked((node, ent_key), cfg_topic, doc)
                 self._queue.append((state_topic, str(value).encode("utf-8"), True))
                 return
@@ -545,20 +809,15 @@ class HaMqttBridge:
             state_topic = f"{topic_prefix}/mesh/{node}/event"
             if (node, "mesh_event") not in self._discovered:
                 cfg_topic = f"{disc_prefix}/sensor/{node}/event/config"
-                doc = {
-                    "name": f"{dev.name or dev.did} Event",
-                    "unique_id": f"{node}_event",
-                    "state_topic": state_topic,
-                    "availability_topic": avail_topic,
-                    "icon": "mdi:gesture-tap-button",
-                    "force_update": True,
-                    "device": {
-                        "identifiers": [node],
-                        "name": dev.name or dev.did,
-                        "manufacturer": "Xiaomi",
-                        "model": dev.model or f"BLE Mesh ({dev.category})",
-                    },
-                }
+                doc = _base_discovery_doc(
+                    name=f"{dev.name or dev.did} Event",
+                    unique_id=f"{node}_event",
+                    state_topic=state_topic,
+                    avail_topic=avail_topic,
+                    device_obj=_mesh_device_obj(node, dev),
+                    icon="mdi:gesture-tap-button",
+                    force_update=True,
+                )
                 self._queue_discovery_locked((node, "mesh_event"), cfg_topic, doc)
             if label:
                 val = f"{label} ({data_hex})" if data_hex else label
@@ -642,6 +901,9 @@ class HaMqttBridge:
                             cmd_val = float(text) if getattr(sprop, "fmt", "") == "float" else int(round(float(text)))
                         except ValueError:
                             return
+                        clamp_fn = getattr(sprop, "clamp_value", None)
+                        if callable(clamp_fn):
+                            cmd_val = clamp_fn(cmd_val)
                 self._on_mesh_command(did, siid, piid, cmd_val)
             return
 
@@ -691,6 +953,8 @@ class HaMqttBridge:
             sel = selectors.DefaultSelector()
             try:
                 raw_sock = socket.create_connection((host, port), timeout=8.0)
+                with contextlib.suppress(OSError):
+                    raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 if cfg.get("tls"):
                     ctx = ssl.create_default_context()
                     sock = ctx.wrap_socket(raw_sock, server_hostname=host)

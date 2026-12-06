@@ -5,10 +5,20 @@ import asyncio
 import base64
 import os
 import struct
+from types import SimpleNamespace
 import unittest
 
 from tests.test_esphome_api import FakeEspHomeServer
-from xiaomi_mesh.esphome_pool import EspHomeProxyPool, ProxyConfig
+from xiaomi_mesh.esphome_pool import (
+    ActiveGattSession,
+    BreakerState,
+    ConnectionBackoff,
+    EspHomeProxyPool,
+    ProxyCandidate,
+    ProxyCircuitBreaker,
+    ProxyConfig,
+    ProxyHealth,
+)
 from xiaomi_mesh.mesh_crypto import (
     OP_GEN_ONOFF_STATUS,
     PROXY_MSG_NETWORK,
@@ -107,6 +117,108 @@ class TestEspHomeProxyPool(unittest.IsolatedAsyncioTestCase):
             await pool.stop()
             await srv1.stop()
             await srv2.stop()
+
+    async def test_backoff_circuit_breaker_health_ranking_stale_disconnect_and_zero_slots(self) -> None:
+        # 1. ConnectionBackoff short-session storm guard vs stable reset
+        bo = ConnectionBackoff(min_s=2.0, max_s=20.0, factor=2.0, spread=0.0, stable_s=15.0, settle_s=1.0)
+        d0 = bo.after_session(1.0)  # flapping short session escalates
+        d1 = bo.after_session(2.0)
+        self.assertEqual(d0, 2.0)
+        self.assertEqual(d1, 4.0)
+        self.assertEqual(bo.attempt, 2)
+        d_reset = bo.after_session(20.0)  # stable session resets
+        self.assertEqual(d_reset, 1.0)
+        self.assertEqual(bo.attempt, 0)
+
+        # 2. ProxyCircuitBreaker: CLOSED -> OPEN -> HALF_OPEN -> cooldown doubling -> CLOSED & force_open
+        now_box = [100.0]
+        br = ProxyCircuitBreaker(failures=2, cooldown=10.0, max_cooldown=60.0, clock=lambda: now_box[0])
+        self.assertEqual(br.state, BreakerState.CLOSED)
+        br.record_failure()
+        self.assertEqual(br.state, BreakerState.CLOSED)
+        br.record_failure()
+        self.assertEqual(br.state, BreakerState.OPEN)
+        self.assertFalse(br.acquire())
+
+        now_box[0] += 10.0
+        self.assertEqual(br.state, BreakerState.HALF_OPEN)
+        self.assertTrue(br.acquire())
+        self.assertFalse(br.acquire())  # single probe in flight
+        br.record_failure()  # half-open failure doubles cooldown to 20s
+        self.assertEqual(br.state, BreakerState.OPEN)
+        now_box[0] += 15.0
+        self.assertEqual(br.state, BreakerState.OPEN)
+        now_box[0] += 5.0
+        self.assertEqual(br.state, BreakerState.HALF_OPEN)
+        self.assertTrue(br.acquire())
+        br.record_success()
+        self.assertEqual(br.state, BreakerState.CLOSED)
+        br.force_open()
+        self.assertEqual(br.state, BreakerState.OPEN)
+
+        # 3. ProxyHealth EWMA + composite ranking + stale disconnect + 0-free-slots error
+        gw = MeshEngine()
+        gw.configure(
+            net_key_hex="0102030405060708090a0b0c0d0e0f10",
+            app_key_hex="100f0e0d0c0b0a090807060504030201",
+            iv_index=0,
+            unicast_address=0x0001,
+        )
+        disc_calls = 0
+
+        def _on_disc() -> None:
+            nonlocal disc_calls
+            disc_calls += 1
+
+        pool = EspHomeProxyPool(gw, on_gatt_disconnected=_on_disc)
+        px_good = "192.0.2.10:6053"
+        px_bad = "192.0.2.11:6053"
+        pool._clients = {
+            px_good: SimpleNamespace(connected=True, connections_free=3, connections_reported=True, supports_active_ble=True, rtt_ms=12.0),
+            px_bad: SimpleNamespace(connected=True, connections_free=1, connections_reported=True, supports_active_ble=True, rtt_ms=180.0),
+        }
+        h_good = ProxyHealth()
+        h_good.observe_rssi(-58)
+        h_good.record_outcome(True)
+        h_good.record_outcome(True)
+        h_bad = ProxyHealth()
+        h_bad.observe_rssi(-56)
+        for _ in range(5):
+            h_bad.record_outcome(False)
+        pool._proxy_health = {px_good: h_good, px_bad: h_bad}
+        self.assertGreater(h_good.success_rate, h_bad.success_rate)
+
+        t = 1000.0
+        pool._candidates = {
+            (px_good, "AA:BB:CC:00:00:01"): ProxyCandidate(px_good, "AA:BB:CC:00:00:01", 0, -58, t, ema_rssi=-58.0),
+            (px_bad, "AA:BB:CC:00:00:01"): ProxyCandidate(px_bad, "AA:BB:CC:00:00:01", 0, -56, t, ema_rssi=-56.0),
+        }
+        best = pool.select_best_candidate(now=t)
+        self.assertIsNotNone(best)
+        assert best is not None
+        self.assertEqual(best.proxy_key, px_good)
+
+        # Stale GATT disconnect clears session & fires callback once
+        pool._session = ActiveGattSession(
+            proxy_key=px_good,
+            ble_mac="AA:BB:CC:00:00:01",
+            ble_addr_int=0xAABBCC000001,
+            mtu=69,
+            handle_data_in=11,
+            handle_data_out=14,
+            connected_at=t,
+        )
+        pool._handle_proxy_disconnect(px_good, "eof")
+        self.assertIsNone(pool.active_session)
+        self.assertEqual(disc_calls, 1)
+        self.assertEqual(pool._breaker_for(px_good).state, BreakerState.OPEN)
+
+        # 0-free-slots produces descriptive last_gatt_error
+        pool._breakers.clear()
+        for cl in pool._clients.values():
+            cl.connections_free = 0
+        self.assertIsNone(pool.select_best_candidate(now=t))
+        self.assertIn("connections_free=0", pool.last_gatt_error)
 
 
 if __name__ == "__main__":

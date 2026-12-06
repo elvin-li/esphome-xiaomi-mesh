@@ -24,7 +24,13 @@ from xiaomi_mesh.mesh_crypto import (
     MeshDevice,
     MeshEngine,
 )
-from xiaomi_mesh.miot_spec import MiotSpecRegistry, build_device_spec, compact_raw_spec
+from xiaomi_mesh.miot_spec import (
+    _CLASS_UNITS,
+    MiotSpecRegistry,
+    build_device_spec,
+    clean_float,
+    compact_raw_spec,
+)
 from xiaomi_mesh.web_ui import create_web_server, start_web_thread
 
 
@@ -224,7 +230,7 @@ class TestMiotSpecCatalogAndEngine(unittest.TestCase):
         hits: list[str] = []
 
         class _Handler(BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            def log_message(self, fmt: str, *args: Any) -> None:
                 return
 
             def do_GET(self) -> None:
@@ -287,6 +293,91 @@ class TestMiotSpecCatalogAndEngine(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_catalog_4498_models_337_specs_ha_compliance_and_helpers(self) -> None:
+        reg = MiotSpecRegistry()
+        reg.preload_catalog()
+        self.assertEqual(reg.catalog_model_count, 4498)
+        self.assertEqual(reg.bundled_spec_count, 337)
+
+        # Verify lossless v2 compact catalog expansion across all 4,498 models
+        for model, urn in reg._models_to_urn.items():
+            self.assertTrue(urn.startswith("urn:miot-spec-v2:device:"), f"unexpanded URN for {model}: {urn}")
+            self.assertNotIn(":~:", urn, f"unexpanded vendor token for {model}: {urn}")
+
+        # Verify all 337 bundled specs have 0 DEVICE_CLASS_UNITS violations, proper energy & enum semantics
+        energy_count = 0
+        enum_count = 0
+        for urn in reg._bundled_urn_tpl:
+            spec = reg.get_cached_spec(urn=urn)
+            self.assertIsNotNone(spec)
+            assert spec is not None
+            for p in spec.extended_properties:
+                if p.entity_kind == "sensor" and p.value_list:
+                    enum_count += 1
+                    self.assertEqual(p.device_class, "enum", f"{urn} {p.siid}:{p.piid}")
+                    self.assertEqual(p.unit, "", f"{urn} {p.siid}:{p.piid}")
+                    self.assertEqual(p.state_class, "", f"{urn} {p.siid}:{p.piid}")
+                    labels = p.option_labels()
+                    self.assertEqual(len(labels), len(set(labels)), f"duplicate enum labels in {urn}")
+                elif p.entity_kind in ("sensor", "number") and p.device_class:
+                    if p.device_class in _CLASS_UNITS:
+                        self.assertIn(p.unit, _CLASS_UNITS[p.device_class], f"{urn} {p.siid}:{p.piid} {p.device_class}/{p.unit}")
+                    if p.entity_kind == "sensor" and p.device_class == "energy":
+                        energy_count += 1
+                        self.assertEqual(p.state_class, "total_increasing", f"{urn} {p.siid}:{p.piid}")
+        self.assertGreaterEqual(energy_count, 20)
+        self.assertGreaterEqual(enum_count, 80)
+
+        # Disambiguated duplicate enum labels, clamp_value, clean_float, and light ranges
+        spec = build_device_spec(
+            {
+                "s": [
+                    {
+                        "i": 2,
+                        "t": "light",
+                        "p": [
+                            {"i": 1, "t": "on", "f": "bool", "a": "rwn"},
+                            {"i": 2, "t": "brightness", "f": "uint16", "a": "rwn", "vr": [1, 65535, 1]},
+                            {"i": 3, "t": "color-temperature", "f": "uint16", "a": "rwn", "u": "kelvin", "vr": [1700, 6500, 1]},
+                        ],
+                    },
+                    {
+                        "i": 3,
+                        "t": "vendor",
+                        "p": [
+                            {"i": 1, "t": "mode", "f": "uint8", "a": "rwn", "vl": [[0, "Auto"], [1, "Auto"], [2, "Manual"]]},
+                            {"i": 2, "t": "delay-time", "f": "uint16", "a": "rwn", "u": "s", "vr": [60, 10, 5]},
+                            {"i": 3, "t": "power-consumption", "f": "float", "a": "rn", "u": "kWh", "vr": [0, 9999, 0.01]},
+                        ],
+                    },
+                ]
+            },
+            urn="urn:miot-spec-v2:device:light:0000A001:test-l:1",
+            model="test.light.l1",
+        )
+        self.assertEqual(spec.light_brightness_range(), (1, 65535))
+        self.assertEqual(spec.light_color_temp_range(), (1700, 6500))
+
+        p_mode = spec.get_property(3, 1)
+        assert p_mode is not None
+        self.assertEqual(p_mode.option_labels(), ["Auto", "Auto (1)", "Manual"])
+        self.assertEqual(p_mode.value_for_label("Auto (1)"), 1)
+        self.assertEqual(p_mode.label_for_value(1), "Auto (1)")
+
+        p_delay = spec.get_property(3, 2)
+        assert p_delay is not None
+        self.assertEqual(p_delay.clamp_value(100), 60)
+        self.assertEqual(p_delay.clamp_value(2), 10)
+        self.assertEqual(p_delay.clamp_value(13), 15)  # snapped to step=5
+        with self.assertRaises(ValueError):
+            p_delay.clamp_value(float("nan"))
+
+        p_energy = spec.get_property(3, 3)
+        assert p_energy is not None
+        self.assertEqual(p_energy.state_class, "total_increasing")
+        self.assertEqual(clean_float(24.700001), 24.7)
+        self.assertEqual(clean_float(1.23456, precision=0, device_class="energy"), 1.23)
 
 
 class TestMiotSpecHacsEndToEnd(unittest.IsolatedAsyncioTestCase):

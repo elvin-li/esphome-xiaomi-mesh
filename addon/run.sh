@@ -5,8 +5,17 @@ WEB_PORT=18090
 LOG_LEVEL="info"
 
 if [ -f /data/options.json ]; then
-  WEB_PORT=$(python3 -c 'import json; d=json.load(open("/data/options.json")); print(int(d.get("web_port", 18090)))' 2>/dev/null || echo 18090)
-  LOG_LEVEL=$(python3 -c 'import json; d=json.load(open("/data/options.json")); v=str(d.get("log_level", "info")).lower(); print(v if v in ("debug","info","warning","error") else "info")' 2>/dev/null || echo info)
+  if opts=$(python3 -c 'import json
+with open("/data/options.json", encoding="utf-8") as fh:
+    d = json.load(fh)
+p = int(d.get("web_port", 18090))
+p = p if 1 <= p <= 65535 else 18090
+v = str(d.get("log_level", "info")).lower()
+v = v if v in ("debug", "info", "warning", "error") else "info"
+print(f"{p} {v}")' 2>/dev/null); then
+    WEB_PORT="${opts%% *}"
+    LOG_LEVEL="${opts#* }"
+  fi
 fi
 
 export EXM_CONFIG=/data/config.json
