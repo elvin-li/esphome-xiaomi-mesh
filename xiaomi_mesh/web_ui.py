@@ -115,6 +115,11 @@ button:disabled{opacity:.55;cursor:not-allowed}
 .msg.err{color:var(--err)}
 .ctrl-box{display:flex;flex-direction:column;gap:6px}
 .ctrl-row{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+.spec-details{margin-top:4px;border:1px solid var(--border);border-radius:6px;padding:4px 8px;background:var(--card-2)}
+.spec-details summary{cursor:pointer;font-size:12px;color:var(--acc)}
+.spec-grid{display:flex;flex-direction:column;gap:6px;margin-top:6px}
+.spec-item{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:12px}
+.spec-item select,.spec-item input{width:auto;min-height:28px;padding:2px 6px;font-size:12px}
 dialog{
   background:var(--card);color:var(--fg);border:1px solid var(--border);border-radius:12px;
   padding:18px;max-width:560px;width:calc(100vw - 32px);box-shadow:0 20px 50px rgba(0,0,0,.6);
@@ -132,7 +137,7 @@ dialog h1{margin:0;font-size:16px}
 </head>
 <body>
 <header>
-  <h1>ESPHome Xiaomi Mesh Bridge <span class="pill" id="ver">v0.5.1</span></h1>
+  <h1>ESPHome Xiaomi Mesh Bridge <span class="pill" id="ver">v0.6.0</span></h1>
   <div class="btn-group">
     <span class="pill" id="gattBadge">GATT Proxy: --</span>
     <span class="pill" id="mqttBadge">MQTT: --</span>
@@ -380,6 +385,11 @@ dialog h1{margin:0;font-size:16px}
           <label for="dEle">开关路数（按键数量）</label>
           <input id="dEle" name="ele_num" inputmode="numeric" value="1" aria-describedby="dEleHelp">
           <span id="dEleHelp" class="hint">单键开关/灯填 1；领普双键开关填 2、三键填 3。</span>
+        </div>
+        <div class="field">
+          <label for="dModel">米家型号 Model（可选，解锁扩展参数与按键事件）</label>
+          <input id="dModel" name="model" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="如 linp.switch.q33 / zimi.switch.dhkg02">
+          <span class="hint">米家扫码提取会自动填入；手填后自动匹配内置 MIoT-Spec 规格库（指示灯/模式/按键事件等）。</span>
         </div>
         <div class="field">
           <details id="advAddrDetails" style="border:1px solid var(--border);border-radius:8px;padding:8px 10px;background:var(--card-2)">
@@ -741,9 +751,42 @@ function fmtValues(d){
   return parts.length ? esc(parts.join(' · ')) : `<span class="mono">${esc(JSON.stringify(vals))}</span>`;
 }
 
+function renderSpecControls(d){
+  if(!d.spec || !Array.isArray(d.spec.props) || !d.spec.props.length) return '';
+  const did = esc(d.did);
+  const items = d.spec.props.map(p => {
+    const label = `<span class="muted">${esc(p.name)}:</span>`;
+    if(p.kind === 'switch'){
+      const onCls = p.value === true ? 'primary' : 'ok';
+      return `<div class="spec-item">${label}
+        <button type="button" class="sm ${onCls}" data-act="ctrl" data-did="${did}" data-siid="${p.siid}" data-piid="${p.piid}" data-val="true">开</button>
+        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${p.siid}" data-piid="${p.piid}" data-val="false">关</button>
+      </div>`;
+    }
+    if(p.kind === 'select' && Array.isArray(p.options)){
+      const opts = p.options.map(o =>
+        `<option value="${o.value}"${String(p.value) === String(o.value) ? ' selected' : ''}>${esc(o.label)}</option>`
+      ).join('');
+      return `<div class="spec-item">${label}<select data-act="ctrl-select" data-did="${did}" data-siid="${p.siid}" data-piid="${p.piid}">${opts}</select></div>`;
+    }
+    if(p.kind === 'number'){
+      const cur = p.value ?? p.min ?? 0;
+      return `<div class="spec-item">${label}
+        <input type="number" min="${p.min ?? 0}" max="${p.max ?? 100}" step="${p.step ?? 1}" value="${esc(cur)}" style="width:76px" data-num-for="${did}_${p.siid}_${p.piid}">
+        ${p.unit ? `<span class="muted">${esc(p.unit)}</span>` : ''}
+        <button type="button" class="sm" data-act="ctrl-num" data-did="${did}" data-siid="${p.siid}" data-piid="${p.piid}">设</button>
+      </div>`;
+    }
+    const disp = p.value_label ?? (p.value === undefined || p.value === null ? '--' : (String(p.value) + (p.unit ? ' ' + p.unit : '')));
+    return `<div class="spec-item">${label}<span class="pill mono">${esc(disp)}</span></div>`;
+  }).join('');
+  return `<details class="spec-details"><summary>MIoT 扩展参数与设置 (${d.spec.props.length})</summary><div class="spec-grid">${items}</div></details>`;
+}
+
 function renderControls(d){
+  const specHtml = renderSpecControls(d);
   if(d.category === 'sensor'){
-    return `<span class="muted">传感器（自动同步到 HA binary_sensor / sensor）</span>`;
+    return `<div class="ctrl-box"><span class="muted">传感器（自动同步到 HA binary_sensor / sensor）</span>${specHtml}</div>`;
   }
   const did = esc(d.did);
   const rows = [];
@@ -776,7 +819,7 @@ function renderControls(d){
     });
     rows.push(`<div class="ctrl-row">${btns.join('')}</div>`);
   }
-  return `<div class="ctrl-box">${rows.join('')}</div>`;
+  return `<div class="ctrl-box">${rows.join('')}${specHtml}</div>`;
 }
 
 function setMsg(id, text, isErr=false){
@@ -797,7 +840,7 @@ async function refresh(){
     state.devicesByDid = {};
     for(const d of (s.mesh.devices || [])) state.devicesByDid[d.did] = d;
 
-    setTextIfChanged('ver', 'v' + (s.version || '0.5.1'));
+    setTextIfChanged('ver', 'v' + (s.version || '0.6.0'));
     setTextIfChanged('nextAddrPill', `建议空闲地址: ${state.nextAddrHex} (${s.mesh.next_free_address || 16})`);
 
     const gb = $('gattBadge');
@@ -1275,6 +1318,7 @@ function resetDevForm(){
   document.getElementById('dCat').value = 'switch';
   document.getElementById('dEle').value = '1';
   document.getElementById('dMac').value = '';
+  document.getElementById('dModel').value = '';
   document.getElementById('dProto').value = 'auto';
   document.getElementById('btnSaveDev').textContent = '添加设备';
   document.getElementById('btnCancelEdit').hidden = true;
@@ -1315,6 +1359,7 @@ document.getElementById('meshDevForm').addEventListener('submit', async e => {
   const payload = {
     name,
     mac,
+    model: document.getElementById('dModel').value.trim(),
     pri_address: addrRaw || 0,
     category: document.getElementById('dCat').value,
     ele_num: +document.getElementById('dEle').value || 1,
@@ -1546,6 +1591,15 @@ document.addEventListener('click', async e => {
           : `下发失败: ${r.detail || '当前无可用的 GATT Proxy 或 0x2A TX 代理'}`,
         !r.sent
       );
+    }else if(act === 'ctrl-num'){
+      const inp = document.querySelector(`input[data-num-for="${CSS.escape(btn.dataset.did + '_' + btn.dataset.siid + '_' + btn.dataset.piid)}"]`);
+      if(!inp) return;
+      const value = Number(inp.value);
+      const r = await api('api/mesh/control', {
+        method: 'POST',
+        body: JSON.stringify({ did: btn.dataset.did, siid: +btn.dataset.siid, piid: +btn.dataset.piid, value }),
+      });
+      setMsg('devMsg', r.sent ? `已设置 ${btn.dataset.did} (${btn.dataset.siid}:${btn.dataset.piid}=${value})` : `下发失败: ${r.detail || ''}`, !r.sent);
     }else if(act === 'save-disc'){
       const d = state.devicesByDid[btn.dataset.did];
       if(!d) return;
@@ -1572,6 +1626,7 @@ document.addEventListener('click', async e => {
       document.getElementById('dCat').value = d.category || 'switch';
       document.getElementById('dEle').value = String(d.ele_num || 1);
       document.getElementById('dMac').value = d.mac || '';
+      document.getElementById('dModel').value = d.model || '';
       document.getElementById('dProto').value = d.proto || 'auto';
       document.getElementById('btnSaveDev').textContent = '更新设备';
       document.getElementById('btnCancelEdit').hidden = false;
@@ -1608,6 +1663,21 @@ document.addEventListener('click', async e => {
       setMsg('provMsg', '');
       provDialog.showModal();
     }
+  }catch(err){
+    setMsg('devMsg', '操作失败: ' + err.message, true);
+  }
+});
+
+document.addEventListener('change', async e => {
+  const sel = e.target.closest('select[data-act="ctrl-select"]');
+  if(!sel) return;
+  try{
+    const value = Number(sel.value);
+    const r = await api('api/mesh/control', {
+      method: 'POST',
+      body: JSON.stringify({ did: sel.dataset.did, siid: +sel.dataset.siid, piid: +sel.dataset.piid, value }),
+    });
+    setMsg('devMsg', r.sent ? `已设置 ${sel.dataset.did} (${sel.dataset.siid}:${sel.dataset.piid}=${value})` : `下发失败: ${r.detail || ''}`, !r.sent);
   }catch(err){
     setMsg('devMsg', '操作失败: ' + err.message, true);
   }
@@ -1949,6 +2019,10 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                 if path == "/api/mesh/learn/stop":
                     learn = _call_in_loop(loop, app.stop_learn_mode)
                     self._send_json(200, {"ok": True, "learn": learn})
+                    return
+                if path == "/api/mesh/spec/sync":
+                    cnt = _run_coro_sync(loop, app.sync_missing_specs(), timeout=30.0)
+                    self._send_json(200, {"ok": True, "resolved": int(cnt)})
                     return
                 if path == "/api/mesh/query":
                     did = str(body.get("did") or "").strip()

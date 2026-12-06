@@ -1,7 +1,7 @@
 """Shared entity, DeviceInfo, state-restore, and ConfigEntry helpers for HACS platforms."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from homeassistant.config_entries import ConfigEntry
@@ -9,7 +9,13 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 
 from ._mesh_crypto import MeshDevice
+from ._miot_spec import MiotSpecProperty
 from .const import CONF_DEVICES, CONF_MIBEACON_DEVICES, DOMAIN
+
+try:
+    from homeassistant.const import EntityCategory
+except ImportError:  # pragma: no cover - lightweight test stubs
+    EntityCategory = None  # type: ignore[assignment,misc]
 
 if TYPE_CHECKING:
     from .coordinator import XiaomiMeshCoordinator
@@ -101,3 +107,23 @@ def update_config_entry_data(
         entry.data.update(data)
         entry.options.clear()
         entry.options.update(options)
+
+
+def config_entity_category(is_config: bool) -> Any:
+    """Return `EntityCategory.CONFIG` for configuration settings when available."""
+    if is_config and EntityCategory is not None:
+        return EntityCategory.CONFIG
+    return None
+
+
+def iter_spec_properties(
+    coordinator: XiaomiMeshCoordinator,
+    entity_kind: str,
+) -> Iterator[tuple[MeshDevice, MiotSpecProperty]]:
+    """Yield `(device, spec_property)` pairs for all exposed devices matching `entity_kind`."""
+    for dev in list(coordinator.mesh.devices_by_did.values()):
+        if not coordinator.is_device_exposed(dev) or dev.spec is None:
+            continue
+        for prop in dev.spec.extended_properties:
+            if prop.entity_kind == entity_kind:
+                yield dev, prop

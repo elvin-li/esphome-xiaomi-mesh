@@ -8,8 +8,14 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from ._entity_base import mesh_device_info, mibeacon_device_info, prune_unexposed_keys
+from ._entity_base import (
+    iter_spec_properties,
+    mesh_device_info,
+    mibeacon_device_info,
+    prune_unexposed_keys,
+)
 from ._mesh_crypto import MeshDevice
+from ._miot_spec import MiotSpecProperty
 from .const import DOMAIN
 from .coordinator import XiaomiMeshCoordinator
 
@@ -30,11 +36,15 @@ async def async_setup_entry(
 ) -> None:
     coordinator: XiaomiMeshCoordinator = hass.data[DOMAIN][entry.entry_id]
     created_mesh: set[str] = set()
+    created_spec: set[tuple[str, int, int]] = set()
     initial: list[BinarySensorEntity] = []
     for dev in list(coordinator.mesh.devices_by_did.values()):
         if coordinator.is_device_exposed(dev) and dev.category == "sensor":
             created_mesh.add(dev.did)
             initial.append(XiaomiMeshOccupancyBinarySensor(coordinator, dev))
+    for dev, prop in iter_spec_properties(coordinator, "binary_sensor"):
+        created_spec.add((dev.did, prop.siid, prop.piid))
+        initial.append(XiaomiMeshSpecBinarySensor(coordinator, dev, prop))
     for mac, meta in coordinator.mibeacon_keys.items():
         name = str(meta.get("name") or f"MiBeacon {mac[-5:]}")
         initial.extend(
@@ -46,12 +56,19 @@ async def async_setup_entry(
     @callback
     def _discover_binary_sensors() -> None:
         prune_unexposed_keys(coordinator, created_mesh, lambda did: did)
+        prune_unexposed_keys(coordinator, created_spec, lambda k: k[0])
         new_entities: list[BinarySensorEntity] = []
         for dev in list(coordinator.mesh.devices_by_did.values()):
             if not coordinator.is_device_exposed(dev) or dev.category != "sensor" or dev.did in created_mesh:
                 continue
             created_mesh.add(dev.did)
             new_entities.append(XiaomiMeshOccupancyBinarySensor(coordinator, dev))
+        for dev, prop in iter_spec_properties(coordinator, "binary_sensor"):
+            skey = (dev.did, prop.siid, prop.piid)
+            if skey in created_spec:
+                continue
+            created_spec.add(skey)
+            new_entities.append(XiaomiMeshSpecBinarySensor(coordinator, dev, prop))
         if new_entities:
             async_add_entities(new_entities)
 
@@ -125,6 +142,43 @@ class XiaomiMiBeaconBinarySensor(RestoreEntity, BinarySensorEntity):
         val = self._coordinator.mibeacon_states.get(self._mac, {}).get(self._key)
         if val is not None:
             return str(val).upper() == "ON"
+        return self._restored
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last = await self.async_get_last_state()
+        if last is not None and last.state in (STATE_ON, STATE_OFF):
+            self._restored = last.state == STATE_ON
+        self.async_on_remove(self._coordinator.async_add_listener(self.async_write_ha_state))
+
+
+class XiaomiMeshSpecBinarySensor(RestoreEntity, BinarySensorEntity):
+    """Read-only MIoT-Spec boolean sensor (e.g. proximity/occupy on screen switches)."""
+
+    _attr_should_poll = False
+
+    def __init__(
+        self,
+        coordinator: XiaomiMeshCoordinator,
+        dev: MeshDevice,
+        prop: MiotSpecProperty,
+    ) -> None:
+        self._coordinator = coordinator
+        self._did = dev.did
+        self._prop = prop
+        self._restored: bool | None = None
+        self._attr_unique_id = f"{DOMAIN}_{dev.did}_spec_bs_{prop.siid}_{prop.piid}"
+        self._attr_name = f"{dev.name or dev.did} {prop.name}"
+        if "occupy" in prop.prop_type or "occupancy" in prop.prop_type or "motion" in prop.prop_type:
+            self._attr_device_class = BinarySensorDeviceClass.OCCUPANCY
+        self._attr_device_info = mesh_device_info(dev)
+
+    @property
+    def is_on(self) -> bool | None:
+        dev = self._coordinator.mesh.devices_by_did.get(self._did)
+        key = (self._prop.siid, self._prop.piid)
+        if dev is not None and key in dev.last_values:
+            return bool(dev.last_values[key])
         return self._restored
 
     async def async_added_to_hass(self) -> None:

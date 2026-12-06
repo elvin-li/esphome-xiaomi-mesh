@@ -153,6 +153,7 @@ class HaMqttBridge:
         self._discovery_docs: dict[str, bytes] = {}
         self._pending_discovery: dict[str, bytes] = {}
         self._node_to_did: dict[str, str] = {}
+        self._node_spec_props: dict[tuple[str, int, int], object] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.connected: bool = False
@@ -203,6 +204,8 @@ class HaMqttBridge:
     def _unregister_node_locked(self, node: str, *, clear_mapping: bool) -> None:
         if clear_mapping:
             self._node_to_did.pop(node, None)
+            for k in [key for key in self._node_spec_props if key[0] == node]:
+                self._node_spec_props.pop(k, None)
         for key in [k for k in self._discovered if k[0] == node]:
             cfg_topic = self._discovered.pop(key)
             self._discovery_docs.pop(cfg_topic, None)
@@ -330,12 +333,89 @@ class HaMqttBridge:
                     json.dumps(doc, separators=(",", ":")).encode("utf-8"),
                 )
 
+        if dev.spec is not None:
+            for prop in dev.spec.extended_properties:
+                kind = prop.entity_kind
+                if kind not in ("switch", "select", "number", "sensor", "binary_sensor"):
+                    continue
+                self._node_spec_props[(node, prop.siid, prop.piid)] = prop
+                ent_key = f"spec_{kind}_{prop.siid}_{prop.piid}"
+                base_topic = f"{topic_prefix}/mesh/{node}/p_{prop.siid}_{prop.piid}"
+                pdoc: dict = {
+                    "name": f"{dev.name or dev.did} {prop.name}",
+                    "unique_id": f"{node}_{ent_key}",
+                    "state_topic": f"{base_topic}/state",
+                    "availability_topic": avail_topic,
+                    "device": device_obj,
+                }
+                if prop.is_config:
+                    pdoc["entity_category"] = "config"
+                if kind == "switch":
+                    pdoc["command_topic"] = f"{base_topic}/set"
+                    pdoc["payload_on"] = "ON"
+                    pdoc["payload_off"] = "OFF"
+                elif kind == "select":
+                    pdoc["command_topic"] = f"{base_topic}/set"
+                    pdoc["options"] = prop.option_labels()
+                elif kind == "number":
+                    pdoc["command_topic"] = f"{base_topic}/set"
+                    if prop.value_range is not None:
+                        pdoc["min"] = prop.value_range[0]
+                        pdoc["max"] = prop.value_range[1]
+                        pdoc["step"] = prop.value_range[2]
+                    if prop.unit:
+                        pdoc["unit_of_measurement"] = prop.unit
+                elif kind == "binary_sensor":
+                    pdoc["payload_on"] = "ON"
+                    pdoc["payload_off"] = "OFF"
+                elif kind == "sensor":
+                    if prop.unit and not prop.value_list:
+                        pdoc["unit_of_measurement"] = prop.unit
+                    if prop.device_class and not prop.value_list:
+                        pdoc["device_class"] = prop.device_class
+                    if not prop.value_list and prop.fmt in ("uint8", "int8", "uint16", "int16", "uint32", "int32", "float"):
+                        pdoc["state_class"] = "measurement"
+                desired[(node, ent_key)] = (
+                    f"{disc_prefix}/{kind}/{node}/{ent_key}/config",
+                    json.dumps(pdoc, separators=(",", ":")).encode("utf-8"),
+                )
+            if dev.spec.event_groups:
+                ev_doc = {
+                    "name": f"{dev.name or dev.did} Event",
+                    "unique_id": f"{node}_event",
+                    "state_topic": f"{topic_prefix}/mesh/{node}/event",
+                    "availability_topic": avail_topic,
+                    "icon": "mdi:gesture-tap-button",
+                    "force_update": True,
+                    "device": device_obj,
+                }
+                desired[(node, "mesh_event")] = (
+                    f"{disc_prefix}/sensor/{node}/event/config",
+                    json.dumps(ev_doc, separators=(",", ":")).encode("utf-8"),
+                )
+                for grp in dev.spec.event_groups:
+                    grp_key = f"ev_{grp.siid}"
+                    grp_doc: dict = {
+                        "name": f"{dev.name or dev.did} {grp.name}",
+                        "unique_id": f"{node}_{grp_key}",
+                        "state_topic": f"{topic_prefix}/mesh/{node}/{grp_key}",
+                        "availability_topic": avail_topic,
+                        "event_types": list(grp.event_types),
+                        "device": device_obj,
+                    }
+                    if grp.service_type in ("switch-sensor", "switch", "gateway"):
+                        grp_doc["device_class"] = "button"
+                    desired[(node, grp_key)] = (
+                        f"{disc_prefix}/event/{node}/{grp_key}/config",
+                        json.dumps(grp_doc, separators=(",", ":")).encode("utf-8"),
+                    )
+
         if force:
-            # Clear stale primary entities if device category or channel count changed
+            # Clear stale primary/spec entities if device category, channel count, or spec changed
             for old_key in list(self._discovered.keys()):
                 if old_key[0] != node:
                     continue
-                if old_key[1].startswith(("mesh_light", "mesh_occupancy", "switch_")) and old_key not in desired:
+                if old_key[1].startswith(("mesh_light", "mesh_occupancy", "switch_", "spec_", "ev_")) and old_key not in desired:
                     old_topic = self._discovered.pop(old_key)
                     self._discovery_docs.pop(old_topic, None)
                     self._pending_discovery[old_topic] = b""
@@ -368,6 +448,20 @@ class HaMqttBridge:
             self._register_mesh_device_locked(dev, force=False)
             node = node_id_for_did(dev.did)
             disc_prefix, topic_prefix, avail_topic = self._topic_prefixes_locked()
+
+            if dev.spec is not None:
+                sprop = dev.spec.get_property(siid, piid)
+                if sprop is not None and sprop.entity_kind and sprop.entity_kind != "primary":
+                    st_topic = f"{topic_prefix}/mesh/{node}/p_{siid}_{piid}/state"
+                    if sprop.entity_kind in ("switch", "binary_sensor"):
+                        raw_val = b"ON" if bool(value) else b"OFF"
+                    elif sprop.value_list:
+                        lbl = sprop.label_for_value(value)
+                        raw_val = (lbl if lbl is not None else str(value)).encode("utf-8")
+                    else:
+                        raw_val = str(value).encode("utf-8")
+                    self._queue.append((st_topic, raw_val, True))
+                    return
 
             if dev.category in ("light", "dimmer", "cct_light"):
                 state_doc: dict = {
@@ -431,7 +525,16 @@ class HaMqttBridge:
                 payload = b"ON" if bool(value) else b"OFF"
                 self._queue.append((f"{topic_prefix}/mesh/{node}/ch{siid}/state", payload, True))
 
-    def publish_mesh_event(self, dev: MeshDevice, siid: int, eiid: int, data_hex: str = "") -> None:
+    def publish_mesh_event(
+        self,
+        dev: MeshDevice,
+        siid: int,
+        eiid: int,
+        data_hex: str = "",
+        *,
+        label: str = "",
+        event_slug: str = "",
+    ) -> None:
         """Publish a Mesh MIoT event (`0xC8`/`0xCB`, e.g. presence approach/away or wireless switch click)."""
         with self._lock:
             if not self._cfg.get("enabled") or not dev.saved or dev.pri_address <= 0:
@@ -457,13 +560,28 @@ class HaMqttBridge:
                     },
                 }
                 self._queue_discovery_locked((node, "mesh_event"), cfg_topic, doc)
-            val = f"{siid}:{eiid}:{data_hex}" if data_hex else f"{siid}:{eiid}"
+            if label:
+                val = f"{label} ({data_hex})" if data_hex else label
+            else:
+                val = f"{siid}:{eiid}:{data_hex}" if data_hex else f"{siid}:{eiid}"
             self._queue.append((state_topic, val.encode("utf-8"), False))
+            if event_slug and (node, f"ev_{siid}") in self._discovered:
+                ev_payload = json.dumps(
+                    {
+                        "event_type": event_slug,
+                        "siid": siid,
+                        "eiid": eiid,
+                        "data_hex": data_hex,
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                self._queue.append((f"{topic_prefix}/mesh/{node}/ev_{siid}", ev_payload, False))
 
     def _handle_incoming_publish(self, topic: str, payload: bytes) -> None:
         with self._lock:
             disc_prefix, topic_prefix, _ = self._topic_prefixes_locked()
             node_map = dict(self._node_to_did)
+            spec_props = dict(self._node_spec_props)
 
         # Home Assistant birth message -> re-announce all discovery docs & states
         if topic == f"{disc_prefix}/status":
@@ -497,6 +615,34 @@ class HaMqttBridge:
                 return
             val = text.upper() in ("ON", "1", "TRUE")
             self._on_mesh_command(did, siid, 1, val)
+            return
+
+        # MIoT-Spec extended property topic: .../mesh/<node>/p_<siid>_<piid>/set
+        if len(rest) == 2 and rest[1].startswith("p_"):
+            parts = rest[1].split("_")
+            if len(parts) == 3:
+                try:
+                    siid = int(parts[1])
+                    piid = int(parts[2])
+                except ValueError:
+                    return
+                sprop = spec_props.get((node, siid, piid))
+                cmd_val: object = text
+                if sprop is not None:
+                    kind = getattr(sprop, "entity_kind", "")
+                    if kind == "switch":
+                        cmd_val = text.upper() in ("ON", "1", "TRUE")
+                    elif kind == "select":
+                        mapped = sprop.value_for_label(text)  # type: ignore[attr-defined]
+                        if mapped is None:
+                            return
+                        cmd_val = mapped
+                    elif kind == "number":
+                        try:
+                            cmd_val = float(text) if getattr(sprop, "fmt", "") == "float" else int(round(float(text)))
+                        except ValueError:
+                            return
+                self._on_mesh_command(did, siid, piid, cmd_val)
             return
 
         # JSON Light topic: .../mesh/<node>/set

@@ -11,8 +11,14 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from ._entity_base import mesh_device_info, prune_unexposed_keys
+from ._entity_base import (
+    config_entity_category,
+    iter_spec_properties,
+    mesh_device_info,
+    prune_unexposed_keys,
+)
 from ._mesh_crypto import MeshDevice
+from ._miot_spec import MiotSpecProperty
 from .const import DOMAIN
 from .coordinator import XiaomiMeshCoordinator
 
@@ -24,11 +30,13 @@ async def async_setup_entry(
 ) -> None:
     coordinator: XiaomiMeshCoordinator = hass.data[DOMAIN][entry.entry_id]
     created: set[tuple[str, int]] = set()
+    created_spec: set[tuple[str, int, int]] = set()
 
     @callback
     def _discover_switches() -> None:
         prune_unexposed_keys(coordinator, created, lambda k: k[0])
-        new_entities: list[XiaomiMeshSwitch] = []
+        prune_unexposed_keys(coordinator, created_spec, lambda k: k[0])
+        new_entities: list[SwitchEntity] = []
         for dev in list(coordinator.mesh.devices_by_did.values()):
             if not coordinator.is_device_exposed(dev) or dev.category not in ("switch", "plug"):
                 continue
@@ -39,6 +47,12 @@ async def async_setup_entry(
                     continue
                 created.add(key)
                 new_entities.append(XiaomiMeshSwitch(coordinator, dev, idx, siid, len(channels)))
+        for dev, prop in iter_spec_properties(coordinator, "switch"):
+            skey = (dev.did, prop.siid, prop.piid)
+            if skey in created_spec:
+                continue
+            created_spec.add(skey)
+            new_entities.append(XiaomiMeshSpecSwitch(coordinator, dev, prop))
         if new_entities:
             async_add_entities(new_entities)
 
@@ -96,5 +110,61 @@ class XiaomiMeshSwitch(RestoreEntity, SwitchEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         ok, reason = await self._coordinator.async_set_property_detailed(self._did, self._siid, 1, False)
+        if not ok:
+            raise HomeAssistantError(f"Failed to turn off {self._attr_name}: {reason}")
+
+
+class XiaomiMeshSpecSwitch(RestoreEntity, SwitchEntity):
+    """Writable MIoT-Spec boolean setting (indicator light, night mode, relay lock, etc.)."""
+
+    _attr_should_poll = False
+
+    def __init__(
+        self,
+        coordinator: XiaomiMeshCoordinator,
+        dev: MeshDevice,
+        prop: MiotSpecProperty,
+    ) -> None:
+        self._coordinator = coordinator
+        self._did = dev.did
+        self._prop = prop
+        self._attr_unique_id = f"{DOMAIN}_{dev.did}_spec_sw_{prop.siid}_{prop.piid}"
+        self._attr_name = f"{dev.name or dev.did} {prop.name}"
+        self._attr_entity_category = config_entity_category(prop.is_config)
+        self._attr_device_info = mesh_device_info(dev)
+
+    @property
+    def available(self) -> bool:
+        return self._coordinator.mesh.devices_by_did.get(self._did) is not None
+
+    @property
+    def is_on(self) -> bool | None:
+        dev = self._coordinator.mesh.devices_by_did.get(self._did)
+        key = (self._prop.siid, self._prop.piid)
+        if dev is None or key not in dev.last_values:
+            return None
+        return bool(dev.last_values[key])
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        dev = self._coordinator.mesh.devices_by_did.get(self._did)
+        key = (self._prop.siid, self._prop.piid)
+        if dev is not None and key not in dev.last_values:
+            last = await self.async_get_last_state()
+            if last is not None and last.state in (STATE_ON, STATE_OFF):
+                dev.last_values[key] = last.state == STATE_ON
+        self.async_on_remove(self._coordinator.async_add_listener(self.async_write_ha_state))
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        ok, reason = await self._coordinator.async_set_property_detailed(
+            self._did, self._prop.siid, self._prop.piid, True
+        )
+        if not ok:
+            raise HomeAssistantError(f"Failed to turn on {self._attr_name}: {reason}")
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        ok, reason = await self._coordinator.async_set_property_detailed(
+            self._did, self._prop.siid, self._prop.piid, False
+        )
         if not ok:
             raise HomeAssistantError(f"Failed to turn off {self._attr_name}: {reason}")

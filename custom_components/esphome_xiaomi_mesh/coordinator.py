@@ -69,6 +69,7 @@ from ._mibeacon import (
     parse_mibeacon_objects,
     parse_raw_ble_adv,
 )
+from ._miot_spec import MiotSpecRegistry
 from .const import (
     CONF_APP_KEY,
     CONF_AUTO_DISCOVER,
@@ -206,10 +207,12 @@ class XiaomiMeshCoordinator:
         self.hass = hass
         self.entry = entry
         self.mesh = MeshEngine()
+        self.spec_registry = MiotSpecRegistry()
         self._store: Store[dict[str, Any]] = Store(
             hass, RUNTIME_STORE_VERSION, runtime_store_key(entry.entry_id)
         )
         self._listeners: list[Callable[[], None]] = []
+        self._event_listeners: list[Callable[[str, int, int, dict], None]] = []
         self._unsub_bt: Callable[[], None] | None = None
         self._adv_mac_unsubs: collections.OrderedDict[str, Callable[[], None]] = (
             collections.OrderedDict()
@@ -217,6 +220,7 @@ class XiaomiMeshCoordinator:
         self._gatt_task: asyncio.Task | None = None
         self._sync_task: asyncio.Task | None = None
         self._mdns_task: asyncio.Task | None = None
+        self._spec_task: asyncio.Task | None = None
         self._client = None
         self._tx_lock = asyncio.Lock()
         self._gatt_conn_lock = asyncio.Lock()
@@ -322,25 +326,28 @@ class XiaomiMeshCoordinator:
                 or (f"mesh_{pri:04x}" if pri > 0 else f"mesh_{mac_s.replace(':', '').lower()}")
             )
             self.suppressed_dids.discard(did)
-            self.mesh.register_device(
-                MeshDevice(
-                    did=did,
-                    name=str(
-                        item.get("name")
-                        or (f"Mesh {mac_s[-5:]}" if mac_s else f"Xiaomi Mesh 0x{pri:04X}")
-                    ),
-                    mac=mac_s,
-                    pdid=int(item.get("pdid") or 0),
-                    model=str(item.get("model") or ""),
-                    pri_address=pri,
-                    ele_num=max(1, min(16, int(item.get("ele_num") or 1))),
-                    mesh_type=int(item.get("mesh_type") or 0),
-                    category=str(item.get("category") or "switch"),
-                    proto=str(item.get("proto") or "auto"),
-                    dev_key=str(item.get("dev_key") or "").strip().lower(),
-                    saved=True,
-                )
+            model_s = str(item.get("model") or "").strip()
+            urn_s = str(item.get("urn") or item.get("spec_type") or "").strip()
+            dev_obj = MeshDevice(
+                did=did,
+                name=str(
+                    item.get("name")
+                    or (f"Mesh {mac_s[-5:]}" if mac_s else f"Xiaomi Mesh 0x{pri:04X}")
+                ),
+                mac=mac_s,
+                pdid=int(item.get("pdid") or 0),
+                model=model_s,
+                urn=urn_s,
+                pri_address=pri,
+                ele_num=max(1, min(16, int(item.get("ele_num") or 1))),
+                mesh_type=int(item.get("mesh_type") or 0),
+                category=str(item.get("category") or "switch"),
+                proto=str(item.get("proto") or "auto"),
+                dev_key=str(item.get("dev_key") or "").strip().lower(),
+                saved=True,
             )
+            self._attach_cached_spec(dev_obj)
+            self.mesh.register_device(dev_obj)
         for mb in data.get(CONF_MIBEACON_DEVICES, []):
             if isinstance(mb, dict) and mb.get("mac"):
                 mac = str(mb["mac"]).strip().upper()
@@ -391,6 +398,47 @@ class XiaomiMeshCoordinator:
     def direct_proxies_online(self) -> list[str]:
         return [k for k, cl in self.pool._clients.items() if cl.connected]
 
+    def _attach_cached_spec(self, dev: MeshDevice) -> bool:
+        if dev.spec is not None or not (dev.model or dev.urn):
+            return dev.spec is not None
+        spec = self.spec_registry.get_cached_spec(model=dev.model, urn=dev.urn)
+        if spec is None:
+            return False
+        dev.spec = spec
+        if not dev.urn and spec.urn:
+            dev.urn = spec.urn
+        return True
+
+    async def _async_fetch_missing_specs(self) -> None:
+        targets = [
+            dev
+            for dev in list(self.mesh.devices_by_did.values())
+            if dev.spec is None and (dev.model or dev.urn)
+        ]
+        if not targets:
+            return
+        updated = False
+        for dev in targets:
+            if not self._running:
+                return
+            try:
+                spec = await self.hass.async_add_executor_job(
+                    lambda m=dev.model, u=dev.urn: self.spec_registry.fetch_spec(model=m, urn=u, timeout=8.0)
+                )
+            except asyncio.CancelledError:
+                return
+            except Exception:  # noqa: BLE001
+                spec = None
+            if spec is not None:
+                dev.spec = spec
+                if not dev.urn and spec.urn:
+                    dev.urn = spec.urn
+                updated = True
+        if updated and self._running:
+            self._runtime_dirty = True
+            self._schedule_runtime_save()
+            self._notify_listeners()
+
     def _serialize_runtime_state(self) -> dict[str, Any]:
         dev_meta: dict[str, dict[str, Any]] = {}
         auto_devs: list[dict[str, Any]] = []
@@ -426,6 +474,7 @@ class XiaomiMeshCoordinator:
             "devices": dev_meta,
             "auto_devices": auto_devs,
             "suppressed_dids": sorted(self.suppressed_dids),
+            "miot_spec_cache": self.spec_registry.export_cache_dict(),
         }
 
     def _apply_saved_dev_meta(self, dev: MeshDevice, meta: dict[str, Any]) -> None:
@@ -460,6 +509,10 @@ class XiaomiMeshCoordinator:
         base_seq = max(1, int(self.mesh.seq))
         base_iv = int(self.mesh.iv_index)
         if isinstance(stored, dict) and stored.get("scope") == self._scope_fingerprint:
+            if isinstance(stored.get("miot_spec_cache"), dict):
+                self.spec_registry.load_cache_dict(stored["miot_spec_cache"])
+                for dev in self.mesh.devices_by_did.values():
+                    self._attach_cached_spec(dev)
             raw_supp = stored.get("suppressed_dids")
             if isinstance(raw_supp, list):
                 # Saved devices explicitly present in config override suppression
@@ -566,6 +619,49 @@ class XiaomiMeshCoordinator:
                 self._listeners.remove(update_callback)
 
         return _remove
+
+    @callback
+    def async_add_event_listener(
+        self,
+        event_callback: Callable[[str, int, int, dict], None],
+    ) -> Callable[[], None]:
+        self._event_listeners.append(event_callback)
+
+        def _remove() -> None:
+            if event_callback in self._event_listeners:
+                self._event_listeners.remove(event_callback)
+
+        return _remove
+
+    @callback
+    def _notify_event_listeners(self, dev: MeshDevice, ev_out: dict) -> None:
+        siid = int(ev_out.get("siid") or 0)
+        eiid = int(ev_out.get("eiid") or 0)
+        for cb in list(self._event_listeners):
+            try:
+                cb(dev.did, siid, eiid, ev_out)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Error notifying event entity listener")
+        bus = getattr(self.hass, "bus", None)
+        fire_fn = getattr(bus, "async_fire", None)
+        if callable(fire_fn):
+            try:
+                fire_fn(
+                    f"{DOMAIN}_event",
+                    {
+                        "did": dev.did,
+                        "name": dev.name,
+                        "mac": dev.mac,
+                        "model": dev.model,
+                        "siid": siid,
+                        "eiid": eiid,
+                        "event": str(ev_out.get("event_slug") or f"{siid}:{eiid}"),
+                        "event_name": str(ev_out.get("event_name") or dev.last_event),
+                        "data_hex": str(ev_out.get("data_hex") or ""),
+                    },
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
     @callback
     def _notify_listeners(self) -> None:
@@ -709,6 +805,12 @@ class XiaomiMeshCoordinator:
                 name=f"esphome_xiaomi_mesh_mdns_{self.entry.entry_id}",
             )
 
+        if any(dev.spec is None and (dev.model or dev.urn) for dev in self.mesh.devices_by_did.values()):
+            self._spec_task = self.hass.async_create_background_task(
+                self._async_fetch_missing_specs(),
+                name=f"esphome_xiaomi_mesh_spec_{self.entry.entry_id}",
+            )
+
         self._gatt_task = self.hass.async_create_background_task(
             self._gatt_loop(),
             name=f"esphome_xiaomi_mesh_gatt_{self.entry.entry_id}",
@@ -743,7 +845,7 @@ class XiaomiMeshCoordinator:
                 pass
         self._adv_mac_unsubs.clear()
 
-        for task_attr in ("_mdns_task", "_sync_task", "_gatt_task"):
+        for task_attr in ("_spec_task", "_mdns_task", "_sync_task", "_gatt_task"):
             task = getattr(self, task_attr, None)
             if task is not None:
                 setattr(self, task_attr, None)
@@ -986,6 +1088,8 @@ class XiaomiMeshCoordinator:
 
         if dev.did in self.suppressed_dids:
             return False
+        if ev_out is not None:
+            self._notify_event_listeners(dev, ev_out)
         return bool(props or ev_out is not None or self.is_device_exposed(dev))
 
     def _handle_mibeacon(
@@ -1534,6 +1638,9 @@ class XiaomiMeshCoordinator:
             props = [(2, 1)]
         else:
             props = [(siid, 1) for siid in dev.switch_siids()]
+        if dev.spec is not None and dev.spec.queryable_extended_props:
+            seen_p = set(props)
+            props.extend(p for p in dev.spec.queryable_extended_props if p not in seen_p)
         sent_any = False
         for siid, piid in props:
             pdus = self.mesh.build_get_property_pdus(did, siid, piid, dual_fallback=True)

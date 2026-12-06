@@ -60,6 +60,7 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     ha_const.STATE_OFF = "off"  # type: ignore[attr-defined]
     ha_const.STATE_UNKNOWN = "unknown"  # type: ignore[attr-defined]
     ha_const.STATE_UNAVAILABLE = "unavailable"  # type: ignore[attr-defined]
+    ha_const.EntityCategory = SimpleNamespace(CONFIG="config", DIAGNOSTIC="diagnostic")  # type: ignore[attr-defined]
 
     ha_exc = _reg("homeassistant.exceptions", types.ModuleType("homeassistant.exceptions"))
 
@@ -268,6 +269,10 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         BATTERY="battery",
         ILLUMINANCE="illuminance",
         DURATION="duration",
+        DISTANCE="distance",
+        POWER="power",
+        VOLTAGE="voltage",
+        ENERGY="energy",
     )  # type: ignore[attr-defined]
     ha_sn.SensorStateClass = SimpleNamespace(MEASUREMENT="measurement")  # type: ignore[attr-defined]
     ha_sn.SensorEntity = _BaseEntity  # type: ignore[attr-defined]
@@ -282,6 +287,32 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         GAS="gas",
     )  # type: ignore[attr-defined]
     ha_bs.BinarySensorEntity = _BaseEntity  # type: ignore[attr-defined]
+
+    ha_sel = _reg("homeassistant.components.select", types.ModuleType("homeassistant.components.select"))
+    ha_sel.SelectEntity = _BaseEntity  # type: ignore[attr-defined]
+
+    ha_num = _reg("homeassistant.components.number", types.ModuleType("homeassistant.components.number"))
+    ha_num.NumberEntity = _BaseEntity  # type: ignore[attr-defined]
+
+    ha_ev = _reg("homeassistant.components.event", types.ModuleType("homeassistant.components.event"))
+
+    class _FakeEventEntity(_BaseEntity):
+        async def async_added_to_hass(self) -> None:
+            return None
+
+        def _trigger_event(self, event_type: str, event_attributes: dict[str, Any] | None = None) -> None:
+            triggered = getattr(self, "triggered_events", None)
+            if triggered is None:
+                triggered = []
+                self.triggered_events = triggered
+            triggered.append((event_type, dict(event_attributes or {})))
+
+    ha_ev.EventDeviceClass = SimpleNamespace(
+        BUTTON="button",
+        DOORBELL="doorbell",
+        MOTION="motion",
+    )  # type: ignore[attr-defined]
+    ha_ev.EventEntity = _FakeEventEntity  # type: ignore[attr-defined]
 
     return saved, store_backend
 
@@ -321,7 +352,11 @@ class _FakeHass:
         self.loop = loop
         self.data: dict[str, Any] = {}
         self.config = SimpleNamespace(components={"bluetooth"})
-        self.bus = SimpleNamespace(async_listen_once=lambda _ev, _cb: (lambda: None))
+        self.fired_events: list[tuple[str, dict[str, Any]]] = []
+        self.bus = SimpleNamespace(
+            async_listen_once=lambda _ev, _cb: (lambda: None),
+            async_fire=lambda ev_type, ev_data=None: self.fired_events.append((str(ev_type), dict(ev_data or {}))),
+        )
         self.services = _FakeServices()
         self.config_entries = SimpleNamespace(
             async_forward_entry_setups=self._forward_setups,
@@ -383,6 +418,9 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
             "custom_components.esphome_xiaomi_mesh.light",
             "custom_components.esphome_xiaomi_mesh.sensor",
             "custom_components.esphome_xiaomi_mesh.binary_sensor",
+            "custom_components.esphome_xiaomi_mesh.select",
+            "custom_components.esphome_xiaomi_mesh.number",
+            "custom_components.esphome_xiaomi_mesh.event",
         ):
             importlib.import_module(mod_name)
 
@@ -527,6 +565,8 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
             ("esphome_api.py", "_esphome_api.py"),
             ("esphome_pool.py", "_esphome_pool.py"),
             ("mi_cloud.py", "_mi_cloud.py"),
+            ("miot_spec.py", "_miot_spec.py"),
+            ("miot_mesh_catalog.json.gz", "_miot_mesh_catalog.json.gz"),
         ):
             self.assertEqual(
                 (xm_dir / src_name).read_bytes(),
@@ -534,13 +574,13 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
                 f"{src_name} and {dst_name} drifted out of sync",
             )
         manifest = json.loads((cc_dir / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "0.5.1")
+        self.assertEqual(manifest["version"], "0.6.0")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.5.1"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.5.1"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.5.1"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
-        self.assertIn("v0.5.1", (xm_dir / "web_ui.py").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.6.0"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.6.0"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.6.0"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn("v0.6.0", (xm_dir / "web_ui.py").read_text(encoding="utf-8"))
 
         def _key_tree(obj: Any) -> Any:
             if isinstance(obj, dict):

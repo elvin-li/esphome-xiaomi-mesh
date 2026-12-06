@@ -32,6 +32,7 @@ import re
 import struct
 import time
 from dataclasses import dataclass, field
+from typing import Any
 
 GATT_PROV_SERVICE_UUID = "00001827-0000-1000-8000-00805f9b34fb"
 GATT_PROV_DATA_IN_UUID = "00002adb-0000-1000-8000-00805f9b34fb"
@@ -540,6 +541,7 @@ class MeshDevice:
     mac: str = ""
     pdid: int = 0
     model: str = ""
+    urn: str = ""
     pri_address: int = 0
     ele_num: int = 1
     mesh_type: int = 0  # 0 = Mesh 1.0, 1 = Mesh 2.0
@@ -554,9 +556,12 @@ class MeshDevice:
     last_values: dict[tuple[int, int], object] = field(default_factory=dict)
     learned_rules: dict[tuple[int, int], MeshSpecRule] = field(default_factory=dict)
     seen_addrs: set[int] = field(default_factory=set)
+    spec: Any = field(default=None, repr=False, compare=False)
 
     def switch_siids(self) -> list[int]:
         """Return ordered controllable `siid` channels for switch/plug devices (including non-consecutive MIoT siids)."""
+        if self.category in ("switch", "plug") and self.spec is not None and getattr(self.spec, "switch_siids", ()):
+            return list(self.spec.switch_siids)
         base = [2 + i for i in range(max(1, min(16, self.ele_num)))]
         if self.category not in ("switch", "plug"):
             return base
@@ -578,6 +583,7 @@ class MeshDevice:
             "mac": self.mac,
             "pdid": self.pdid,
             "model": self.model,
+            "urn": self.urn,
             "pri_address": self.pri_address,
             "ele_num": self.ele_num,
             "mesh_type": self.mesh_type,
@@ -593,6 +599,8 @@ class MeshDevice:
         }
         if self.category in ("switch", "plug"):
             out["channels"] = self.switch_siids()
+        if self.spec is not None:
+            out["spec"] = self.spec.to_ui_summary(self.last_values)
         return out
 
 
@@ -1274,6 +1282,12 @@ class MeshEngine:
         rule = self.rules_by_pdid.get(dev.pdid, {}).get((siid, piid))
         if rule is not None:
             return rule
+        # Extended MIoT-Spec properties (indicator light, switch mode, power-on state, etc.)
+        # always use Xiaomi 0x038F (C5) with their exact MIoT-Spec wire format on element 0.
+        if dev.spec is not None:
+            sp = dev.spec.get_property(siid, piid)
+            if sp is not None and sp.entity_kind != "primary":
+                return MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
         # Explicit user override takes priority over auto-learning
         if dev.proto == "miot":
             lrule = dev.learned_rules.get((siid, piid))
@@ -1486,7 +1500,16 @@ class MeshEngine:
         dst = dev.pri_address + (rule.index if rule is not None else 0)
         pdus = self.build_network_pdus_for_access(dst, access, ttl=ttl)
 
-        is_prop_learned = (siid, piid) in dev.learned_rules or (siid, piid) in self.rules_by_pdid.get(dev.pdid, {})
+        is_ext_spec = bool(
+            dev.spec is not None
+            and (sp := dev.spec.get_property(siid, piid)) is not None
+            and sp.entity_kind != "primary"
+        )
+        is_prop_learned = (
+            is_ext_spec
+            or (siid, piid) in dev.learned_rules
+            or (siid, piid) in self.rules_by_pdid.get(dev.pdid, {})
+        )
         if dual_fallback and dev.proto == "auto" and not is_prop_learned and rule is not None:
             if rule.notify.upper() != "C5":
                 miot_rule = MeshSpecRule(
@@ -1532,7 +1555,16 @@ class MeshEngine:
         access = encode_property_get(rule, siid, piid)
         dst = dev.pri_address + (rule.index if rule is not None else 0)
         pdus = self.build_network_pdus_for_access(dst, access, ttl=ttl)
-        is_prop_learned = (siid, piid) in dev.learned_rules or (siid, piid) in self.rules_by_pdid.get(dev.pdid, {})
+        is_ext_spec = bool(
+            dev.spec is not None
+            and (sp := dev.spec.get_property(siid, piid)) is not None
+            and sp.entity_kind != "primary"
+        )
+        is_prop_learned = (
+            is_ext_spec
+            or (siid, piid) in dev.learned_rules
+            or (siid, piid) in self.rules_by_pdid.get(dev.pdid, {})
+        )
         if dual_fallback and dev.proto == "auto" and not is_prop_learned and rule is not None:
             if rule.notify.upper() != "C5":
                 pdus.extend(
@@ -1925,16 +1957,19 @@ class MeshEngine:
             piid = evt.get("piid")
             raw = bytes.fromhex(str(evt.get("data_hex") or ""))
             if isinstance(siid, int) and isinstance(piid, int) and raw:
+                spec_prop = dev.spec.get_property(siid, piid) if dev.spec is not None else None
+                is_primary_spec = spec_prop is None or spec_prop.entity_kind == "primary"
                 # Only mark device-wide learned_proto='miot' on primary switch/light/sensor properties;
                 # never let an auxiliary MIoT property (e.g. LED/mode) poison a SIG multi-gang switch!
-                if (piid == 1 and 2 <= siid <= 9 and dev.learned_proto != "sig") or (
-                    not dev.learned_proto and dev.category == "sensor"
+                if is_primary_spec and (
+                    (piid == 1 and 2 <= siid <= 9 and dev.learned_proto != "sig")
+                    or (not dev.learned_proto and dev.category == "sensor")
                 ):
                     dev.learned_proto = "miot"
                 known_rule = self.rules_by_pdid.get(dev.pdid, {}).get((siid, piid))
                 prev_learned = dev.learned_rules.get((siid, piid))
-                inferred_fmt = ""
-                if known_rule is None:
+                inferred_fmt = spec_prop.fmt if (spec_prop is not None and spec_prop.fmt) else ""
+                if known_rule is None and not inferred_fmt:
                     if len(raw) == 1:
                         inferred_fmt = "bool" if (piid == 1 and raw[0] in (0, 1)) else "uint8"
                     elif len(raw) == 2:
@@ -1950,14 +1985,23 @@ class MeshEngine:
                             inferred_fmt = "uint32"
                     else:
                         inferred_fmt = "bool" if piid == 1 else ""
+                if known_rule is None:
                     dev.learned_rules[(siid, piid)] = MeshSpecRule(
                         siid=siid,
                         piid=piid,
                         fmt=inferred_fmt,
                         index=elem_idx,
                         notify="C5",
+                        name=spec_prop.name if spec_prop is not None else "",
                     )
-                if not dev.saved and dev.category == "switch" and piid == 1 and inferred_fmt == "bool" and 2 <= siid <= 9:
+                if (
+                    not dev.saved
+                    and dev.category == "switch"
+                    and is_primary_spec
+                    and piid == 1
+                    and inferred_fmt == "bool"
+                    and 2 <= siid <= 9
+                ):
                     dev.ele_num = max(dev.ele_num, siid - 1)
                 decode_fmt = known_rule.fmt if known_rule is not None else inferred_fmt
                 val = decode_miot_value(decode_fmt, raw)
@@ -2044,7 +2088,11 @@ class MeshEngine:
             eiid = evt.get("eiid")
             if isinstance(siid, int) and isinstance(eiid, int):
                 dhex = str(evt.get("data_hex") or "")
-                dev.last_event = f"{siid}:{eiid}" + (f"({dhex})" if dhex else "")
+                spec_ev = dev.spec.get_event(siid, eiid) if dev.spec is not None else None
+                if spec_ev is not None:
+                    dev.last_event = spec_ev.name + (f" ({dhex})" if dhex else "")
+                else:
+                    dev.last_event = f"{siid}:{eiid}" + (f"({dhex})" if dhex else "")
                 ev_out = {
                     "did": dev.did,
                     "src": src,
@@ -2052,4 +2100,8 @@ class MeshEngine:
                     "eiid": eiid,
                     "data_hex": dhex,
                 }
+                if spec_ev is not None:
+                    ev_out["event_slug"] = spec_ev.slug
+                    ev_out["event_name"] = spec_ev.name
+                    ev_out["service_type"] = spec_ev.service_type
         return dev, props, ev_out

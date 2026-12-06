@@ -1,0 +1,614 @@
+"""Unit and end-to-end tests for MIoT-Spec v2 catalog, dynamic resolver, HACS, MQTT, and Web UI."""
+from __future__ import annotations
+
+import asyncio
+import importlib
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+from urllib.request import Request, urlopen
+
+from tests.test_hacs_integration import _FakeHass, _install_ha_stubs, _restore_modules
+from xiaomi_mesh.app import BridgeApp
+from xiaomi_mesh.ha_mqtt import HaMqttBridge, node_id_for_did
+from xiaomi_mesh.mesh_crypto import (
+    OP_MIOT_EVENT,
+    OP_MIOT_SET,
+    OP_MIOT_STATUS,
+    MeshDevice,
+    MeshEngine,
+)
+from xiaomi_mesh.miot_spec import MiotSpecRegistry, build_device_spec, compact_raw_spec
+from xiaomi_mesh.web_ui import create_web_server, start_web_thread
+
+
+class TestMiotSpecCatalogAndEngine(unittest.TestCase):
+    def test_bundled_catalog_covers_linptech_xiaomi_zimi_models(self) -> None:
+        reg = MiotSpecRegistry()
+        self.assertGreaterEqual(reg.catalog_model_count, 4400)
+        self.assertGreaterEqual(reg.bundled_spec_count, 330)
+
+        q33 = reg.get_cached_spec(model="linp.switch.q33")
+        self.assertIsNotNone(q33)
+        assert q33 is not None
+        self.assertEqual(q33.switch_siids, (2, 3, 4))
+        ind = q33.get_property(5, 1)
+        self.assertIsNotNone(ind)
+        assert ind is not None
+        self.assertEqual(ind.entity_kind, "switch")
+        self.assertTrue(ind.is_config)
+        mode_l = q33.get_property(2, 3)
+        self.assertIsNotNone(mode_l)
+        assert mode_l is not None
+        self.assertEqual(mode_l.entity_kind, "select")
+        self.assertEqual(mode_l.value_for_label("无线开关"), 1)
+        self.assertEqual(mode_l.label_for_value(0), "有线和无线开关")
+        ind_br = q33.get_property(5, 3)
+        self.assertIsNotNone(ind_br)
+        assert ind_br is not None
+        self.assertEqual(ind_br.entity_kind, "number")
+        self.assertEqual(ind_br.value_range, (1.0, 100.0, 1.0))
+
+        qh1 = reg.get_cached_spec(model="linp.switch.qh1db3")
+        self.assertIsNotNone(qh1)
+        assert qh1 is not None
+        self.assertEqual(qh1.switch_siids, (2, 3, 4))
+        ev_click = qh1.get_event(9, 1)
+        self.assertIsNotNone(ev_click)
+        assert ev_click is not None
+        self.assertEqual(ev_click.slug, "click")
+        self.assertEqual(len(qh1.event_groups), 4)
+
+        e2 = reg.get_cached_spec(model="linp.switch.e2db3")
+        self.assertIsNotNone(e2)
+        assert e2 is not None
+        occ = e2.get_property(10, 13)
+        self.assertIsNotNone(occ)
+        assert occ is not None
+        self.assertEqual(occ.entity_kind, "binary_sensor")
+
+        zimi = reg.get_cached_spec(model="zimi.switch.dhkg02")
+        self.assertIsNotNone(zimi)
+        assert zimi is not None
+        self.assertEqual(zimi.switch_siids, (2, 3))
+        z_ind = zimi.get_property(10, 1)
+        self.assertIsNotNone(z_ind)
+        assert z_ind is not None
+        self.assertEqual(z_ind.entity_kind, "switch")
+
+        hb01 = reg.get_cached_spec(model="linp.sensor_occupy.hb01")
+        self.assertIsNotNone(hb01)
+        assert hb01 is not None
+        self.assertEqual(hb01.switch_siids, ())
+        lux = hb01.get_property(2, 5)
+        self.assertIsNotNone(lux)
+        assert lux is not None
+        self.assertEqual(lux.entity_kind, "sensor")
+        self.assertEqual(lux.fmt, "float")
+
+    def test_mesh_engine_uses_spec_for_channels_tx_rx_and_events(self) -> None:
+        reg = MiotSpecRegistry()
+        spec = reg.get_cached_spec(model="linp.switch.qh1db3")
+        assert spec is not None
+
+        net_key = "00112233445566778899aabbccddeeff"
+        app_key = "ffeeddccbbaa99887766554433221100"
+        ctrl = MeshEngine()
+        ctrl.configure(net_key_hex=net_key, app_key_hex=app_key, iv_index=0, unicast_address=0x7E01, seq=10)
+        dev = MeshDevice(
+            did="qh1_1",
+            name="Living QH1",
+            mac="AA:BB:CC:DD:EE:10",
+            pri_address=0x0020,
+            ele_num=1,
+            model="linp.switch.qh1db3",
+            category="switch",
+            proto="auto",
+            spec=spec,
+        )
+        ctrl.register_device(dev)
+
+        # switch_siids uses spec (2, 3, 4) and excludes indicator-light (5, 1)
+        self.assertEqual(dev.switch_siids(), [2, 3, 4])
+
+        # Extended spec property TX uses ONLY Xiaomi 0x038F C3 (no SIG fallback)
+        node = MeshEngine()
+        node.configure(net_key_hex=net_key, app_key_hex=app_key, iv_index=0, unicast_address=0x0020, seq=1)
+        pdus = ctrl.build_set_property_pdus("qh1_1", 2, 3, 1, ack=True, dual_fallback=True)
+        self.assertEqual(len(pdus), 1)
+        dec_evts = node.ingest_adv_mesh_pdu(pdus[0])
+        self.assertEqual(len(dec_evts), 1)
+        self.assertEqual(dec_evts[0]["kind"], "miot_vendor")
+        self.assertEqual(dec_evts[0]["opcode"], OP_MIOT_SET.hex())
+        # siid(2) + piid(3) + uint8(1) + tid
+        self.assertTrue(dec_evts[0]["data_hex"].startswith("020301"))
+
+        # Extended spec property RX decodes exact fmt without poisoning learned_proto
+        status_access = OP_MIOT_STATUS + bytes([7, 7, 30])  # Led Time (7,7) uint8 = 30
+        status_pdu = node.build_network_pdus_for_access(0x7E01, status_access)[0]
+        rx_evts = ctrl.ingest_adv_mesh_pdu(status_pdu)
+        self.assertEqual(len(rx_evts), 1)
+        res_dev, props_out, ev_out = ctrl.resolve_decoded_event(rx_evts[0], 100.0)
+        self.assertIs(res_dev, dev)
+        self.assertIsNone(ev_out)
+        self.assertEqual(props_out, [{"did": "qh1_1", "siid": 7, "piid": 7, "value": 30, "src": 0x0020}])
+        self.assertEqual(dev.last_values[(7, 7)], 30)
+        self.assertEqual(dev.learned_proto, "")
+
+        # Incoming MIoT event 0xC8 resolves named button slug & event_name
+        ev_access = OP_MIOT_EVENT + bytes([9, 2])  # First Switch Sensor: double-click
+        ev_pdu = node.build_network_pdus_for_access(0xFFFF, ev_access)[0]
+        ev_msgs = ctrl.ingest_adv_mesh_pdu(ev_pdu)
+        self.assertEqual(len(ev_msgs), 1)
+        res_dev2, props_out2, ev_out2 = ctrl.resolve_decoded_event(ev_msgs[0], 101.0)
+        self.assertIs(res_dev2, dev)
+        self.assertEqual(props_out2, [])
+        self.assertIsNotNone(ev_out2)
+        assert ev_out2 is not None
+        self.assertEqual(ev_out2["event_slug"], "double_click")
+        self.assertIn("First Switch Sensor", ev_out2["event_name"])
+        self.assertIn("double-click", dev.last_event)
+
+        # to_dict includes UI spec summary
+        d_dict = dev.to_dict()
+        self.assertEqual(d_dict["model"], "linp.switch.qh1db3")
+        self.assertIsNotNone(d_dict["spec"])
+        self.assertGreaterEqual(len(d_dict["spec"]["props"]), 10)
+        self.assertEqual(len(d_dict["spec"]["events"]), 4)
+
+    def test_loopback_http_fetch_and_disk_cache_persistence(self) -> None:
+        custom_urn = "urn:miot-spec-v2:device:switch:0000A003:demo-sw1:1:0000C808"
+        raw_instance = {
+            "type": custom_urn,
+            "description": "Demo Switch",
+            "services": [
+                {
+                    "iid": 2,
+                    "type": "urn:miot-spec-v2:service:switch:0000780C:demo-sw1:1",
+                    "description": "Switch",
+                    "properties": [
+                        {
+                            "iid": 1,
+                            "type": "urn:miot-spec-v2:property:on:00000006:demo-sw1:1",
+                            "description": "Switch Status",
+                            "format": "bool",
+                            "access": ["read", "write", "notify"],
+                        },
+                        {
+                            "iid": 2,
+                            "type": "urn:miot-spec-v2:property:mode:00000008:demo-sw1:1",
+                            "description": "Switch Mode",
+                            "format": "uint8",
+                            "access": ["read", "write", "notify"],
+                            "value-list": [
+                                {"value": 0, "description": "Wired"},
+                                {"value": 1, "description": "Wireless"},
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "iid": 3,
+                    "type": "urn:miot-spec-v2:service:indicator-light:00007803:demo-sw1:1",
+                    "description": "Indicator Light",
+                    "properties": [
+                        {
+                            "iid": 1,
+                            "type": "urn:miot-spec-v2:property:on:00000006:demo-sw1:1",
+                            "description": "Indicator Light",
+                            "format": "bool",
+                            "access": ["read", "write", "notify"],
+                        }
+                    ],
+                },
+                {
+                    "iid": 4,
+                    "type": "urn:miot-spec-v2:service:switch-sensor:00007828:demo-sw1:1",
+                    "description": "Switch Sensor",
+                    "events": [
+                        {
+                            "iid": 1,
+                            "type": "urn:miot-spec-v2:event:click:00005007:demo-sw1:1",
+                            "description": "Click",
+                        }
+                    ],
+                },
+            ],
+        }
+        hits: list[str] = []
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:
+                parsed = urlparse(self.path)
+                hits.append(parsed.path)
+                if parsed.path == "/instances":
+                    body = json.dumps({"instances": [{"model": "demo.switch.sw1", "type": custom_urn}]}).encode()
+                elif parsed.path == "/instance":
+                    qs = parse_qs(parsed.query)
+                    if qs.get("type") == [custom_urn]:
+                        body = json.dumps(raw_instance).encode()
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cache_file = Path(tmp) / "miot_specs_cache.json"
+                reg = MiotSpecRegistry(base_url=f"http://127.0.0.1:{port}")
+                self.assertIsNone(reg.get_cached_spec(model="demo.switch.sw1"))
+                sp = reg.fetch_spec(model="demo.switch.sw1", timeout=3.0)
+                self.assertIsNotNone(sp)
+                assert sp is not None
+                self.assertEqual(sp.urn, custom_urn)
+                self.assertEqual(sp.switch_siids, (2,))
+                self.assertIsNotNone(sp.get_property(2, 2))
+                self.assertIsNotNone(sp.get_property(3, 1))
+                self.assertIsNotNone(sp.get_event(4, 1))
+                reg.save_cache_file(cache_file)
+                self.assertTrue(cache_file.exists())
+
+                # Second registry instance loads directly from disk cache with zero HTTP hits
+                hits.clear()
+                reg2 = MiotSpecRegistry(base_url=f"http://127.0.0.1:{port}")
+                reg2.load_cache_file(cache_file)
+                sp2 = reg2.get_cached_spec(model="demo.switch.sw1")
+                self.assertIsNotNone(sp2)
+                assert sp2 is not None
+                self.assertEqual(sp2.urn, custom_urn)
+                self.assertEqual(hits, [])
+
+                # compact_raw_spec + build_device_spec direct roundtrip check
+                compact = compact_raw_spec(raw_instance)
+                built = build_device_spec(compact, urn=custom_urn, model="demo.switch.sw1")
+                self.assertEqual(built.switch_siids, (2,))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+class TestMiotSpecHacsEndToEnd(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._saved_mods, self._store_backend = _install_ha_stubs()
+
+    def tearDown(self) -> None:
+        _restore_modules(self._saved_mods)
+
+    async def test_hacs_spec_entities_control_events_and_store_cache(self) -> None:
+        cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
+        const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+        crypto = importlib.import_module("custom_components.esphome_xiaomi_mesh._mesh_crypto")
+        pool_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh._esphome_pool")
+        sw_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.switch")
+        sel_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.select")
+        num_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.number")
+        ev_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.event")
+        sn_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.sensor")
+        bs_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.binary_sensor")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+        ha_const = sys.modules["homeassistant.const"]
+        ha_ev = sys.modules["homeassistant.components.event"]
+        ha_bs = sys.modules["homeassistant.components.binary_sensor"]
+
+        net_key = "00112233445566778899aabbccddeeff"
+        app_key = "ffeeddccbbaa99887766554433221100"
+        hass = _FakeHass(asyncio.get_running_loop())
+        entry = ha_ce.ConfigEntry(
+            "entry_spec",
+            {
+                const.CONF_NET_KEY: net_key,
+                const.CONF_APP_KEY: app_key,
+                const.CONF_IV_INDEX: 0,
+                const.CONF_UNICAST_ADDRESS: 0x7E20,
+                const.CONF_DEVICES: [
+                    {
+                        "did": "qh1_sw",
+                        "name": "客厅开关",
+                        "mac": "AA:BB:CC:11:22:01",
+                        "pri_address": 0x0010,
+                        "ele_num": 3,
+                        "model": "linp.switch.qh1db3",
+                        "category": "switch",
+                    },
+                    {
+                        "did": "e2_sw",
+                        "name": "卧室屏显",
+                        "mac": "AA:BB:CC:11:22:02",
+                        "pri_address": 0x0018,
+                        "ele_num": 3,
+                        "model": "linp.switch.e2db3",
+                        "category": "switch",
+                    },
+                    {
+                        "did": "hb01_occ",
+                        "name": "玄关人在",
+                        "mac": "AA:BB:CC:11:22:03",
+                        "pri_address": 0x0024,
+                        "ele_num": 1,
+                        "model": "linp.sensor_occupy.hb01",
+                        "category": "sensor",
+                    },
+                ],
+                const.CONF_MIBEACON_DEVICES: [],
+            },
+        )
+        self.assertTrue(await cc.async_setup_entry(hass, entry))
+        self.assertEqual(
+            hass.forwarded,
+            ["light", "switch", "sensor", "binary_sensor", "select", "number", "event"],
+        )
+        coord = hass.data[const.DOMAIN][entry.entry_id]
+
+        # Attach a fake connected direct proxy to capture outgoing GATT Proxy PDUs
+        written_pdus: list[bytes] = []
+
+        class _FakeClient:
+            connected = True
+            supports_adv_tx = False
+
+            async def ble_write_gatt(self, _addr: int, _handle: int, data: bytes, response: bool = False) -> None:
+                written_pdus.append(bytes(data))
+
+        coord.pool._running = True
+        coord.pool._clients = {"10.0.0.10:6053": _FakeClient()}
+        coord.pool._session = pool_mod.ActiveGattSession(
+            proxy_key="10.0.0.10:6053",
+            ble_mac="AA:BB:CC:DD:EE:FF",
+            ble_addr_int=0xAABBCCDDEEFF,
+            mtu=69,
+            handle_data_in=11,
+            handle_data_out=12,
+            connected_at=0.0,
+        )
+
+        # 1. Switch platform: 3 relays for qh1 + 3 relays for e2 + spec boolean switches (indicator light, night mode, etc.)
+        sw_entities: list[Any] = []
+        await sw_mod.async_setup_entry(hass, entry, sw_entities.extend)
+        qh1_relays = [e for e in sw_entities if isinstance(e, sw_mod.XiaomiMeshSwitch) and e._did == "qh1_sw"]
+        self.assertEqual([e._siid for e in qh1_relays], [2, 3, 4])
+        qh1_ind = next(
+            e for e in sw_entities if isinstance(e, sw_mod.XiaomiMeshSpecSwitch) and e._did == "qh1_sw" and (e._prop.siid, e._prop.piid) == (5, 1)
+        )
+        self.assertEqual(qh1_ind._attr_entity_category, ha_const.EntityCategory.CONFIG)
+        await qh1_ind.async_turn_off()
+        self.assertFalse(qh1_ind.is_on)
+        self.assertGreaterEqual(len(written_pdus), 1)
+
+        # 2. Select platform: Left Switch Mode -> 无线开关 (1)
+        sel_entities: list[Any] = []
+        await sel_mod.async_setup_entry(hass, entry, sel_entities.extend)
+        left_mode = next(
+            e for e in sel_entities if e._did == "qh1_sw" and (e._prop.siid, e._prop.piid) == (2, 3)
+        )
+        self.assertEqual(left_mode._attr_options, ["有线和无线开关", "无线开关"])
+        await left_mode.async_select_option("无线开关")
+        self.assertEqual(left_mode.current_option, "无线开关")
+        self.assertEqual(coord.mesh.devices_by_did["qh1_sw"].last_values[(2, 3)], 1)
+
+        # 3. Number platform: Led Time (7, 7) -> 30
+        num_entities: list[Any] = []
+        await num_mod.async_setup_entry(hass, entry, num_entities.extend)
+        led_time = next(
+            e for e in num_entities if e._did == "qh1_sw" and (e._prop.siid, e._prop.piid) == (7, 7)
+        )
+        self.assertEqual(led_time._attr_native_min_value, 15.0)
+        self.assertEqual(led_time._attr_native_max_value, 60.0)
+        await led_time.async_set_native_value(30)
+        self.assertEqual(led_time.native_value, 30.0)
+
+        # 4. Event platform + HA event bus + Event sensor
+        ev_entities: list[Any] = []
+        await ev_mod.async_setup_entry(hass, entry, ev_entities.extend)
+        for ent in ev_entities:
+            await ent.async_added_to_hass()
+        first_btn = next(e for e in ev_entities if e._did == "qh1_sw" and e._group.siid == 9)
+        self.assertEqual(first_btn._attr_device_class, ha_ev.EventDeviceClass.BUTTON)
+        self.assertEqual(first_btn._attr_event_types, ["click", "double_click", "long_press"])
+
+        sn_entities: list[Any] = []
+        await sn_mod.async_setup_entry(hass, entry, sn_entities.extend)
+        qh1_ev_sensor = next(
+            e for e in sn_entities if isinstance(e, sn_mod.XiaomiMeshEventSensor) and e._did == "qh1_sw"
+        )
+        # hb01 spec sensor must not duplicate generic Prop 2:2..3:1 entities
+        hb01_generic_props = [
+            e for e in sn_entities if isinstance(e, sn_mod.XiaomiMeshPropertySensor) and e._did == "hb01_occ"
+        ]
+        self.assertEqual(hb01_generic_props, [])
+        hb01_lux = next(
+            e for e in sn_entities if isinstance(e, sn_mod.XiaomiMeshSpecSensor) and e._did == "hb01_occ" and (e._prop.siid, e._prop.piid) == (2, 5)
+        )
+        self.assertEqual(hb01_lux._attr_native_unit_of_measurement, "lx")
+
+        # Simulate incoming Mesh 0x038F C8 button click (siid=9, eiid=1) from qh1_sw
+        node = crypto.MeshEngine()
+        node.configure(net_key_hex=net_key, app_key_hex=app_key, iv_index=0, unicast_address=0x0010, seq=1)
+        click_pdu = node.build_network_pdus_for_access(0xFFFF, crypto.OP_MIOT_EVENT + bytes([9, 1]))[0]
+        click_evts = coord.mesh.ingest_adv_mesh_pdu(click_pdu)
+        self.assertEqual(len(click_evts), 1)
+        coord._apply_resolved_event(click_evts[0], 0.0)
+        self.assertEqual(len(first_btn.triggered_events), 1)
+        self.assertEqual(first_btn.triggered_events[0][0], "click")
+        self.assertTrue(
+            any(
+                ev_type == f"{const.DOMAIN}_event" and ev_data["did"] == "qh1_sw" and ev_data["event"] == "click"
+                for ev_type, ev_data in hass.fired_events
+            )
+        )
+        self.assertIn("click", str(qh1_ev_sensor.native_value))
+
+        # 5. Binary sensor platform: e2db3 proximity/occupy exposed with OCCUPANCY class
+        bs_entities: list[Any] = []
+        await bs_mod.async_setup_entry(hass, entry, bs_entities.extend)
+        e2_occ = next(
+            e for e in bs_entities if isinstance(e, bs_mod.XiaomiMeshSpecBinarySensor) and e._did == "e2_sw" and (e._prop.siid, e._prop.piid) == (10, 13)
+        )
+        self.assertEqual(e2_occ._attr_device_class, ha_bs.BinarySensorDeviceClass.OCCUPANCY)
+
+        # 6. Dynamic cache entry persists through Store across unload/reload
+        demo_urn = "urn:miot-spec-v2:device:switch:0000A003:demo-x:1:0000C808"
+        coord.spec_registry.load_cache_dict(
+            {
+                "models": {"demo.switch.x": demo_urn},
+                "specs": {
+                    demo_urn: {
+                        "s": [
+                            {
+                                "i": 2,
+                                "t": "switch",
+                                "d": "Switch",
+                                "p": [{"i": 1, "t": "on", "d": "On", "f": "bool", "a": ["r", "w", "n"]}],
+                            }
+                        ]
+                    }
+                },
+            }
+        )
+        coord.pool._running = False
+        coord.pool._clients.clear()
+        coord.pool._session = None
+        await cc.async_unload_entry(hass, entry)
+
+        entry2 = ha_ce.ConfigEntry("entry_spec", entry.data)
+        self.assertTrue(await cc.async_setup_entry(hass, entry2))
+        coord2 = hass.data[const.DOMAIN][entry2.entry_id]
+        self.assertEqual(coord2.spec_registry.resolve_urn("demo.switch.x"), demo_urn)
+        self.assertIsNotNone(coord2.spec_registry.get_cached_spec(model="demo.switch.x"))
+        await cc.async_unload_entry(hass, entry2)
+        await cc.async_remove_entry(hass, entry2)
+
+
+class TestMiotSpecMqttAndWebUi(unittest.IsolatedAsyncioTestCase):
+    async def test_mqtt_discovery_commands_events_and_web_ui_status(self) -> None:
+        reg = MiotSpecRegistry()
+        spec = reg.get_cached_spec(model="linp.switch.qh1db3")
+        assert spec is not None
+
+        received_cmds: list[tuple[str, int, int, object]] = []
+        bridge = HaMqttBridge(
+            {
+                "enabled": True,
+                "host": "127.0.0.1",
+                "port": 1883,
+                "discovery_prefix": "homeassistant",
+                "topic_prefix": "xiaomi_mesh",
+            },
+            on_mesh_command=lambda did, siid, piid, val: received_cmds.append((did, siid, piid, val)),
+        )
+        dev = MeshDevice(
+            did="qh1_mqtt",
+            name="Hall QH1",
+            mac="AA:BB:CC:DD:EE:22",
+            pri_address=0x0012,
+            ele_num=3,
+            model="linp.switch.qh1db3",
+            category="switch",
+            spec=spec,
+        )
+        bridge.register_mesh_device(dev, force=True)
+
+        # Verify extended discovery topics for switch, select, number, sensor, and event
+        node = node_id_for_did("qh1_mqtt")
+        disc_topics = set(bridge._discovery_docs.keys())
+        self.assertIn(f"homeassistant/switch/{node}/spec_switch_5_1/config", disc_topics)
+        self.assertIn(f"homeassistant/select/{node}/spec_select_2_3/config", disc_topics)
+        self.assertIn(f"homeassistant/number/{node}/spec_number_7_7/config", disc_topics)
+        self.assertIn(f"homeassistant/sensor/{node}/spec_sensor_7_2/config", disc_topics)
+        self.assertIn(f"homeassistant/event/{node}/ev_9/config", disc_topics)
+
+        # Verify incoming MQTT commands translate cleanly to wire types
+        bridge._handle_incoming_publish(f"xiaomi_mesh/mesh/{node}/p_5_1/set", b"OFF")
+        bridge._handle_incoming_publish(f"xiaomi_mesh/mesh/{node}/p_2_3/set", "无线开关".encode("utf-8"))
+        bridge._handle_incoming_publish(f"xiaomi_mesh/mesh/{node}/p_7_7/set", b"35")
+        self.assertEqual(
+            received_cmds,
+            [
+                ("qh1_mqtt", 5, 1, False),
+                ("qh1_mqtt", 2, 3, 1),
+                ("qh1_mqtt", 7, 7, 35),
+            ],
+        )
+
+        # Verify state & event publishing payloads
+        bridge._queue.clear()
+        bridge.publish_mesh_state(dev, 2, 3, 1)
+        bridge.publish_mesh_state(dev, 5, 1, True)
+        bridge.publish_mesh_event(dev, 9, 1, "", label="First Switch Sensor: click", event_slug="click")
+        queued = {topic: payload for topic, payload, _ret in bridge._queue}
+        self.assertEqual(queued[f"xiaomi_mesh/mesh/{node}/p_2_3/state"], "无线开关".encode("utf-8"))
+        self.assertEqual(queued[f"xiaomi_mesh/mesh/{node}/p_5_1/state"], b"ON")
+        ev_payload = json.loads(queued[f"xiaomi_mesh/mesh/{node}/ev_9"].decode("utf-8"))
+        self.assertEqual(ev_payload["event_type"], "click")
+
+        # Verify BridgeApp + Web UI exposes MIoT-Spec metadata in /api/status
+        with tempfile.TemporaryDirectory() as tmp:
+            app = BridgeApp(Path(tmp) / "config.json")
+            app.store.upsert_mesh_device(
+                {
+                    "did": "qh1_web",
+                    "name": "Web QH1",
+                    "mac": "AA:BB:CC:DD:EE:33",
+                    "pri_address": 0x0015,
+                    "ele_num": 3,
+                    "model": "linp.switch.qh1db3",
+                    "category": "switch",
+                }
+            )
+            app.reload_mesh_config()
+            loop = asyncio.get_running_loop()
+            server = create_web_server(app, loop, "127.0.0.1", 0)
+            port = server.server_address[1]
+            start_web_thread(server)
+            try:
+                def _get_status() -> dict[str, Any]:
+                    with urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                status = await asyncio.to_thread(_get_status)
+                self.assertGreaterEqual(status["miot_spec"]["catalog_models"], 4400)
+                self.assertGreaterEqual(status["miot_spec"]["bundled_specs"], 330)
+                web_dev = next(d for d in status["mesh"]["devices"] if d["did"] == "qh1_web")
+                self.assertIsNotNone(web_dev["spec"])
+                self.assertGreaterEqual(len(web_dev["spec"]["props"]), 10)
+
+                def _post_sync() -> dict[str, Any]:
+                    req = Request(
+                        f"http://127.0.0.1:{port}/api/mesh/spec/sync",
+                        data=b"{}",
+                        headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
+                        method="POST",
+                    )
+                    with urlopen(req, timeout=3) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                sync_res = await asyncio.to_thread(_post_sync)
+                self.assertTrue(sync_res["ok"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

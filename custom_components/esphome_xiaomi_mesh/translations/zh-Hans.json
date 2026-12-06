@@ -55,6 +55,7 @@
           "pick_discovered": "快捷选择已自动发现的设备（可选）",
           "device_name": "设备名称",
           "mac": "设备 BLE MAC 地址（推荐，如 AA:BB:CC:DD:EE:FF）",
+          "model": "米家型号 Model（可选，如 linp.switch.q33，填写后自动解锁指示灯、无线按键事件与扩展设置）",
           "category": "设备类型",
           "ele_num": "开关路数 / 按键数（如双键开关填 2）",
           "pri_address": "高级：底层单播地址（可留空自动识别，或填如 0x0010）",

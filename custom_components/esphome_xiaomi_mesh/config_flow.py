@@ -103,6 +103,10 @@ def _merge_parsed_bundle(updated: dict[str, Any], parsed: dict[str, Any]) -> dic
             if prev is not None:
                 if not d_copy.get("dev_key") and prev.get("dev_key"):
                     d_copy["dev_key"] = str(prev["dev_key"]).strip().lower()
+                if not d_copy.get("model") and prev.get("model"):
+                    d_copy["model"] = str(prev["model"]).strip()[:64]
+                if not d_copy.get("urn") and prev.get("urn"):
+                    d_copy["urn"] = str(prev["urn"]).strip()[:128]
                 if int(d_copy.get("pri_address") or 0) == 0 and int(prev.get("pri_address") or 0) > 0:
                     d_copy["pri_address"] = int(prev["pri_address"])
                 if int(d_copy.get("ele_num") or 1) < int(prev.get("ele_num") or 1):
@@ -357,6 +361,8 @@ def _parse_bundle_dict(obj: Any) -> dict[str, Any]:
                     "did": str(d.get("did") or default_did).strip(),
                     "name": str(d.get("name") or default_name).strip()[:64],
                     "mac": mac,
+                    "model": str(d.get("model") or "").strip()[:64],
+                    "urn": str(d.get("urn") or d.get("spec_type") or "").strip()[:128],
                     "pri_address": pri,
                     "ele_num": max(1, min(16, int(d.get("ele_num") or 1))),
                     "category": cat,
@@ -720,6 +726,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 picked = disc_by_did.get(picked_did)
                 name = str(user_input.get("device_name") or "").strip()
                 mac_raw = str(user_input.get("mac") or "").strip()
+                model_raw = str(user_input.get("model") or "").strip()[:64]
                 addr_str = str(user_input.get("pri_address") or "").strip()
                 cat = str(user_input.get("category") or "switch").strip().lower()
                 proto = str(user_input.get("proto") or "auto").strip().lower()
@@ -783,6 +790,8 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                             "did": did,
                             "name": name,
                             "mac": mac or (str(existing.get("mac") or "").upper() if existing else ""),
+                            "model": model_raw or (str(existing.get("model") or "").strip()[:64] if existing else ""),
+                            "urn": str(existing.get("urn") or "").strip()[:128] if existing else "",
                             "pri_address": pri,
                             "category": cat if cat in _VALID_CATEGORIES else "switch",
                             "ele_num": ele_num,
@@ -801,6 +810,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
             {
                 vol.Required("device_name", default=""): str,
                 vol.Optional("mac", default=suggested_mac): str,
+                vol.Optional("model", default=""): str,
                 vol.Optional("category", default="switch"): vol.In(list(_VALID_CATEGORIES)),
                 vol.Optional("ele_num", default=1): int,
                 vol.Optional("pri_address", default=suggested_addr): str,

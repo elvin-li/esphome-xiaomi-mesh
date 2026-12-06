@@ -9,12 +9,14 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from ._entity_base import (
+    iter_spec_properties,
     mesh_device_info,
     mibeacon_device_info,
     parse_restored_number,
     prune_unexposed_keys,
 )
 from ._mesh_crypto import MeshDevice
+from ._miot_spec import MiotSpecProperty
 from .const import DOMAIN
 from .coordinator import XiaomiMeshCoordinator
 
@@ -43,23 +45,45 @@ async def async_setup_entry(
     coordinator: XiaomiMeshCoordinator = hass.data[DOMAIN][entry.entry_id]
     created_mesh_events: set[str] = set()
     created_mesh_props: set[tuple[str, int, int]] = set()
+    created_spec_sensors: set[tuple[str, int, int]] = set()
     entities: list[SensorEntity] = [XiaomiMeshProxyStatusSensor(coordinator, entry.entry_id)]
 
     def _collect_mesh_sensors(target: list[SensorEntity]) -> None:
         for dev in list(coordinator.mesh.devices_by_did.values()):
-            if not coordinator.is_device_exposed(dev) or dev.category != "sensor":
+            if not coordinator.is_device_exposed(dev):
                 continue
-            if dev.did not in created_mesh_events:
+            has_spec_events = bool(dev.spec is not None and dev.spec.event_groups)
+            if (dev.category == "sensor" or has_spec_events or dev.last_event) and dev.did not in created_mesh_events:
                 created_mesh_events.add(dev.did)
                 target.append(XiaomiMeshEventSensor(coordinator, dev))
+            if dev.category != "sensor":
+                continue
+            spec_prop_keys = (
+                {(p.siid, p.piid) for p in dev.spec.extended_properties}
+                if dev.spec is not None
+                else set()
+            )
+            if dev.spec is None:
                 for siid, piid, label in _DEFAULT_MESH_SENSOR_PROPS:
-                    created_mesh_props.add((dev.did, siid, piid))
-                    target.append(XiaomiMeshPropertySensor(coordinator, dev, siid, piid, label))
+                    if (dev.did, siid, piid) not in created_mesh_props:
+                        created_mesh_props.add((dev.did, siid, piid))
+                        target.append(XiaomiMeshPropertySensor(coordinator, dev, siid, piid, label))
             for siid, piid in list(dev.last_values.keys()):
-                if (siid, piid) == (2, 1) or (dev.did, siid, piid) in created_mesh_props:
+                if (
+                    (siid, piid) == (2, 1)
+                    or (siid, piid) in spec_prop_keys
+                    or (dev.did, siid, piid) in created_mesh_props
+                ):
                     continue
                 created_mesh_props.add((dev.did, siid, piid))
                 target.append(XiaomiMeshPropertySensor(coordinator, dev, siid, piid, f"Prop {siid}:{piid}"))
+
+        for dev, prop in iter_spec_properties(coordinator, "sensor"):
+            skey = (dev.did, prop.siid, prop.piid)
+            if skey in created_spec_sensors:
+                continue
+            created_spec_sensors.add(skey)
+            target.append(XiaomiMeshSpecSensor(coordinator, dev, prop))
 
     _collect_mesh_sensors(entities)
 
@@ -73,6 +97,7 @@ async def async_setup_entry(
     def _discover_dynamic_mesh_props() -> None:
         prune_unexposed_keys(coordinator, created_mesh_events, lambda did: did)
         prune_unexposed_keys(coordinator, created_mesh_props, lambda k: k[0])
+        prune_unexposed_keys(coordinator, created_spec_sensors, lambda k: k[0])
         new_entities: list[SensorEntity] = []
         _collect_mesh_sensors(new_entities)
         if new_entities:
@@ -93,7 +118,9 @@ class XiaomiMeshEventSensor(SensorEntity):
         self._did = dev.did
         self._attr_unique_id = f"{DOMAIN}_{dev.did}_event"
         self._attr_name = f"{dev.name or dev.did} Event"
-        self._attr_device_info = mesh_device_info(dev, default_model="BLE Mesh Sensor")
+        self._attr_device_info = mesh_device_info(
+            dev, default_model="BLE Mesh Sensor" if dev.category == "sensor" else None
+        )
 
     @property
     def native_value(self):
@@ -138,6 +165,54 @@ class XiaomiMeshPropertySensor(RestoreEntity, SensorEntity):
         last = await self.async_get_last_state()
         if last is not None and last.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
             self._restored = parse_restored_number(last.state)
+        self.async_on_remove(self._coordinator.async_add_listener(self.async_write_ha_state))
+
+
+class XiaomiMeshSpecSensor(RestoreEntity, SensorEntity):
+    """Read-only MIoT-Spec telemetry/enum sensor with automatic unit and device class."""
+
+    _attr_should_poll = False
+
+    def __init__(
+        self,
+        coordinator: XiaomiMeshCoordinator,
+        dev: MeshDevice,
+        prop: MiotSpecProperty,
+    ) -> None:
+        self._coordinator = coordinator
+        self._did = dev.did
+        self._prop = prop
+        self._restored: object = None
+        self._attr_unique_id = f"{DOMAIN}_{dev.did}_spec_s_{prop.siid}_{prop.piid}"
+        self._attr_name = f"{dev.name or dev.did} {prop.name}"
+        if prop.unit and not prop.value_list:
+            self._attr_native_unit_of_measurement = prop.unit
+        if prop.device_class and not prop.value_list:
+            dc = getattr(SensorDeviceClass, prop.device_class.upper(), None)
+            if dc is not None:
+                self._attr_device_class = dc
+        if not prop.value_list and prop.fmt in ("uint8", "int8", "uint16", "int16", "uint32", "int32", "float"):
+            self._attr_state_class = SensorStateClass.MEASUREMENT
+        self._attr_device_info = mesh_device_info(
+            dev, default_model="BLE Mesh Sensor" if dev.category == "sensor" else None
+        )
+
+    @property
+    def native_value(self):
+        dev = self._coordinator.mesh.devices_by_did.get(self._did)
+        key = (self._prop.siid, self._prop.piid)
+        if dev is not None and key in dev.last_values:
+            raw = dev.last_values[key]
+            if self._prop.value_list:
+                return self._prop.label_for_value(raw) or str(raw)
+            return raw
+        return self._restored
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last = await self.async_get_last_state()
+        if last is not None and last.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
+            self._restored = last.state if self._prop.value_list else parse_restored_number(last.state)
         self.async_on_remove(self._coordinator.async_add_listener(self.async_write_ha_state))
 
 

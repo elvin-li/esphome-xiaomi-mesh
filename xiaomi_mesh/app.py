@@ -24,6 +24,7 @@ from .mibeacon import (
     parse_mibeacon,
     parse_mibeacon_objects,
 )
+from .miot_spec import MiotSpecRegistry
 from .web_ui import create_web_server, start_web_thread
 
 _LOGGER = logging.getLogger(__name__)
@@ -37,6 +38,9 @@ class BridgeApp:
     def __init__(self, config_path: str | Path) -> None:
         self.store = KeyStore(config_path)
         self.mesh = MeshEngine()
+        self.spec_registry = MiotSpecRegistry()
+        self._spec_cache_path = Path(config_path).with_name("miot_specs_cache.json")
+        self.spec_registry.load_cache_file(self._spec_cache_path)
         self._loop: asyncio.AbstractEventLoop | None = None
         self.pool = EspHomeProxyPool(
             self.mesh,
@@ -59,6 +63,7 @@ class BridgeApp:
         self._persisted_seq: int = int(self.store.config["mesh"].get("seq", 1))
         self._persisted_iv: int = int(self.store.config["mesh"].get("iv_index", 0))
         self._sync_task: asyncio.Task | None = None
+        self._spec_task: asyncio.Task | None = None
         self._learn_until: float = 0.0
         self._learn_target_did: str = ""
         self._learn_hits: collections.deque[dict] = collections.deque(maxlen=200)
@@ -139,6 +144,7 @@ class BridgeApp:
         network_changed = new_net_id != prev_net_id
         self._last_net_id = new_net_id
 
+        needs_spec_fetch = False
         for dev in self.store.mesh_devices():
             if not network_changed and dev.did in prev_state:
                 (
@@ -148,8 +154,20 @@ class BridgeApp:
                     dev.learned_proto,
                     dev.learned_rules,
                 ) = prev_state[dev.did]
+            if dev.model or dev.urn:
+                sp = self.spec_registry.get_cached_spec(model=dev.model, urn=dev.urn)
+                if sp is not None:
+                    dev.spec = sp
+                    if not dev.urn and sp.urn:
+                        dev.urn = sp.urn
+                else:
+                    needs_spec_fetch = True
             self.mesh.register_device(dev)
             self.mqtt.register_mesh_device(dev, force=force_mqtt)
+
+        if needs_spec_fetch and self._loop is not None and self._loop.is_running():
+            if self._spec_task is None or self._spec_task.done():
+                self._spec_task = self._loop.create_task(self.sync_missing_specs(), name="miot-spec-sync")
 
         # Keep unsaved auto-discovered devices if we are still on the same Mesh network
         if not network_changed:
@@ -163,6 +181,37 @@ class BridgeApp:
             if self.local_ble is not None:
                 self.local_ble.reset_network()
         return ok
+
+    async def sync_missing_specs(self) -> int:
+        """Resolve MIoT-Spec definitions for any device with `model`/`urn` not yet in offline catalog."""
+        targets = [
+            dev
+            for dev in list(self.mesh.devices_by_did.values())
+            if dev.spec is None and (dev.model or dev.urn)
+        ]
+        resolved = 0
+        for dev in targets:
+            try:
+                sp = await asyncio.to_thread(
+                    self.spec_registry.fetch_spec,
+                    model=dev.model,
+                    urn=dev.urn,
+                    timeout=8.0,
+                )
+            except asyncio.CancelledError:
+                return resolved
+            except Exception:  # noqa: BLE001
+                sp = None
+            if sp is not None:
+                dev.spec = sp
+                if not dev.urn and sp.urn:
+                    dev.urn = sp.urn
+                if dev.saved:
+                    self.mqtt.register_mesh_device(dev, force=True)
+                resolved += 1
+        if resolved and self.spec_registry.dirty:
+            self.spec_registry.save_cache_file(self._spec_cache_path)
+        return resolved
 
     async def reload_proxies(self) -> None:
         proxies = [
@@ -404,16 +453,26 @@ class BridgeApp:
                 f"{dev.name} ({dev.mac or f'0x{dev.pri_address:04X}'}) {prop['siid']}:{prop['piid']}={prop['value']} via {proxy}",
             )
         if ev_out is not None:
+            ev_siid = int(ev_out["siid"])
+            ev_eiid = int(ev_out["eiid"])
+            ev_slug = str(ev_out.get("event_slug") or "")
+            ev_label = str(ev_out.get("event_name") or "")
+            ev_data_hex = str(ev_out.get("data_hex") or "")
             if dev.saved:
                 self.mqtt.publish_mesh_event(
                     dev,
-                    int(ev_out["siid"]),
-                    int(ev_out["eiid"]),
-                    str(ev_out.get("data_hex") or ""),
+                    ev_siid,
+                    ev_eiid,
+                    ev_data_hex,
+                    label=ev_label,
+                    event_slug=ev_slug,
                 )
+            ev_desc = ev_label or f"{ev_siid}:{ev_eiid}"
             self._log_event(
                 bearer,
-                f"{dev.name} event {ev_out['siid']}:{ev_out['eiid']} ({ev_out['data_hex']}) via {proxy}",
+                f"{dev.name} event {ev_desc}"
+                + (f" ({ev_data_hex})" if ev_data_hex else "")
+                + f" via {proxy}",
             )
 
     def _on_mibeacon_adv(self, proxy_key: str, adv: ParsedBleAdv) -> None:
@@ -587,6 +646,9 @@ class BridgeApp:
             props_to_get = [(2, 1)]
         else:
             props_to_get = [(s, 1) for s in dev.switch_siids()]
+        if dev.spec is not None and dev.spec.queryable_extended_props:
+            seen_p = set(props_to_get)
+            props_to_get.extend(p for p in dev.spec.queryable_extended_props if p not in seen_p)
 
         sent_any = False
         for siid, piid in props_to_get:
@@ -935,6 +997,10 @@ class BridgeApp:
                 "commands_rx": self.mqtt.commands_rx,
                 "last_error": self.mqtt.last_error,
             },
+            "miot_spec": {
+                "catalog_models": self.spec_registry.catalog_model_count,
+                "bundled_specs": self.spec_registry.bundled_spec_count,
+            },
             "recent_events": list(self._recent_events),
         }
 
@@ -961,6 +1027,8 @@ class BridgeApp:
                 self.local_ble = None
 
         self.mqtt.start()
+        if any(d.spec is None and (d.model or d.urn) for d in self.mesh.devices_by_did.values()):
+            self._spec_task = self._loop.create_task(self.sync_missing_specs(), name="miot-spec-sync")
 
         if enable_web:
             web_cfg = self.store.config.get("web", {})
@@ -972,11 +1040,14 @@ class BridgeApp:
 
     async def stop(self) -> None:
         try:
-            if self._sync_task is not None and not self._sync_task.done():
-                self._sync_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await self._sync_task
-                self._sync_task = None
+            for task_attr in ("_spec_task", "_sync_task"):
+                task = getattr(self, task_attr, None)
+                if task is not None:
+                    setattr(self, task_attr, None)
+                    if not task.done():
+                        task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
             if self._web_server is not None:
                 srv = self._web_server
                 self._web_server = None

@@ -640,6 +640,7 @@ class MiCloudQrManager:
                             "mac": mac,
                             "pdid": pdid,
                             "model": model[:64],
+                            "urn": urn[:128],
                             "pri_address": pri,
                             "ele_num": ele_num,
                             "category": cat,

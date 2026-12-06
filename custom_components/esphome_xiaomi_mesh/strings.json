@@ -55,6 +55,7 @@
           "pick_discovered": "Quick-Pick Auto-Discovered Device (optional)",
           "device_name": "Device Name",
           "mac": "Device BLE MAC Address (recommended, e.g. AA:BB:CC:DD:EE:FF)",
+          "model": "MIoT Model (optional, e.g. linp.switch.q33 — unlocks indicator light, button events & settings)",
           "category": "Device Category",
           "ele_num": "Switch Channels / Element Count (e.g. 2 for 2-gang)",
           "pri_address": "Advanced: Primary Unicast Address (optional, e.g. 0x0010)",

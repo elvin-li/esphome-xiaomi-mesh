@@ -14,4 +14,4 @@ CONF_IMPORT_JSON = "import_json"
 CONF_PROXIES = "proxies"
 CONF_AUTO_DISCOVER = "auto_discover"
 
-PLATFORMS = ["light", "switch", "sensor", "binary_sensor"]
+PLATFORMS = ["light", "switch", "sensor", "binary_sensor", "select", "number", "event"]

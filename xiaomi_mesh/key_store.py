@@ -262,6 +262,7 @@ def parse_import_bundle(payload: dict) -> dict:
                 "mac": mac,
                 "pdid": pdid,
                 "model": str(item.get("model") or "").strip()[:64],
+                "urn": str(item.get("urn") or item.get("spec_type") or "").strip()[:128],
                 "pri_address": pri,
                 "ele_num": ele_num,
                 "mesh_type": int(item.get("mesh_type") or 0),
@@ -382,6 +383,10 @@ class KeyStore:
                             # Preserve existing secret dev_key & learned addressing when merging cloud/export rows
                             if not dev_copy.get("dev_key") and prev.get("dev_key"):
                                 dev_copy["dev_key"] = str(prev["dev_key"]).strip().lower()
+                            if not dev_copy.get("model") and prev.get("model"):
+                                dev_copy["model"] = str(prev["model"]).strip()[:64]
+                            if not dev_copy.get("urn") and prev.get("urn"):
+                                dev_copy["urn"] = str(prev["urn"]).strip()[:128]
                             if int(dev_copy.get("pri_address") or 0) == 0 and int(prev.get("pri_address") or 0) > 0:
                                 dev_copy["pri_address"] = int(prev["pri_address"])
                             if int(dev_copy.get("ele_num") or 1) < int(prev.get("ele_num") or 1):
@@ -682,6 +687,7 @@ class KeyStore:
                 "mac": mac or (normalize_mac(str(existing.get("mac") or "")) if existing else ""),
                 "pdid": int(dev.get("pdid") or (existing.get("pdid") if existing else 0) or 0),
                 "model": str(dev.get("model") or (existing.get("model") if existing else "") or "").strip()[:64],
+                "urn": str(dev.get("urn") or dev.get("spec_type") or (existing.get("urn") if existing else "") or "").strip()[:128],
                 "pri_address": pri,
                 "ele_num": ele_num,
                 "mesh_type": int(dev.get("mesh_type") or (existing.get("mesh_type") if existing else 0) or 0),
@@ -740,6 +746,7 @@ class KeyStore:
                     "mac": d.get("mac", ""),
                     "pdid": int(d.get("pdid") or 0),
                     "model": d.get("model", ""),
+                    "urn": d.get("urn", ""),
                     "pri_address": int(d.get("pri_address") or 0),
                     "ele_num": int(d.get("ele_num") or 1),
                     "mesh_type": int(d.get("mesh_type") or 0),
@@ -819,6 +826,7 @@ class KeyStore:
                         mac=normalize_mac(str(d.get("mac") or "")),
                         pdid=int(d.get("pdid") or 0),
                         model=str(d.get("model") or ""),
+                        urn=str(d.get("urn") or ""),
                         pri_address=int(d.get("pri_address") or 0),
                         ele_num=int(d.get("ele_num") or 1),
                         mesh_type=int(d.get("mesh_type") or 0),

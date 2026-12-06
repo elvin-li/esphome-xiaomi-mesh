@@ -20,6 +20,15 @@
   2. **被动 `AD Type 0x2A` Mesh Message 实时解密 + `0x2B` Secure Network Beacon IV Index 追踪**：严格遵循蓝牙官方 Assigned Numbers（`0x2A` = Mesh Message，`0x2B` = Mesh Beacon），所有 ESPHome 代理收到的原始 `0x2A` 广播帧实时汇总、去重、本地解密，零火/单火开关状态无需 GATT 连接也能毫秒级上报。
   3. **可选 `0x2A` ADV-Bearer 主动发包组件 (`esphome/components/xiaomi_mesh_adv`)**：针对「附近无广播 `0x1828` GATT Proxy 的常电节点（如部分单火/Mesh 2.0 开关）」场景，只需在 ESPHome YAML 引入该外部组件即可直接发射标准 `0x2A` Mesh 控制广播。
   4. **MIoT (`0x038F`) + SIG (`0x8202`) 自动学习与双协议控制 + 防重放独立控制地址**：收到 `0xC5 0x8F 0x03` 自动切换为小米 MIoT 控制，未学习前默认双协议下发；支持一键切换高位控制端地址（如 `0x7E88`），彻底解决从在用小米网关导出密钥后与原网关 `0x0001` 的 SEQ 防重放冲突。
+- **完整米家 MIoT-Spec v2 物模型库（离线内置 + 全量按需动态同步）**：
+  - 内置压缩索引覆盖米家 **4,498 款** 已发布 BLE Mesh 型号（`:0000C8xx`）及 **337 套** 完整离线物模型（100% 覆盖领普 `linp.*` 全系开关/屏显/人在传感器、小米/紫米/平头熊/乐式/易来/伴宇等热门开关灯具与人在传感器，总包体积仅约 76 KB），无需外网即可离线匹配；其余全量 **16,518 款** 米家型号首次使用时自动从 `miot-spec.org` 按需拉取并持久化缓存到本地，断网后继续生效。
+  - **自动生成完整扩展实体（HACS 原生集成 / HA MQTT / Web UI 三端同步）**：
+    - `event`：无线开关 / 转无线模式按键事件（`click` 单击 / `double_click` 双击 / `long_press` 长按等，同时触发 `esphome_xiaomi_mesh_event` 总线事件）；
+    - `switch`（配置类）：面板指示灯、夜间模式、继电器锁定、防闪烁/兼容模式、断电记忆等布尔设置；
+    - `select`（配置类）：各路有线/无线模式切换、通电默认状态、面板背光/指示灯颜色、按键极速/多功能模式、雷达灵敏度等枚举选项；
+    - `number`（配置类）：指示灯亮度、亮屏/灭灯时长、无人判定延时、雷达侦测距离等数值参数；
+    - `sensor` / `binary_sensor`：精准单位与设备类型（光照 `lx`、目标距离 `m`、屏显靠近感应等）。
+  - 只需通过「米家扫码提取」自动带出设备 `model`（或在添加/编辑设备时填写型号如 `linp.switch.qh1db3`），全部扩展参数与按键事件即刻自动出现。
 - **小白零门槛：MAC 优先 + 按键识别多键开关**：彻底隐藏晦涩的单播地址概念——点击 **「按键识别添加开关 / 灯」**，走过去把领普等双键/三键开关各键按一遍，系统自动识别 **BLE MAC、路数（1/2/3 键）与底层地址**，起个名字即可保存；也支持仅填名称 + MAC 保存并在按键时自动绑定。
 - **内置标准 SIG Mesh PB-GATT (`0x1827`) 纯本地离线配网器 + `DeviceKey` 自动配置**：针对支持标准 SIG Mesh / 开源固件的设备，无需任何云端或手机 App，直接通过 ESPHome 蓝牙代理完成 ECDH P-256 离线入网、自动分配空闲单播地址，并用 `DeviceKey` 自动执行 `Config Composition Data Get` → `Config AppKey Add` → `Config Model App Bind`。
 - **实时扫描发现、自动寻址与防重放持久化**：
@@ -63,7 +72,7 @@ flowchart LR
   E1 <--> Core
   E2 <--> Core
   E3 <--> Core
-  Core <--> HA["Home Assistant<br/>light / switch / sensor / binary_sensor"]
+  Core <--> HA["Home Assistant<br/>light / switch / select / number / event / sensor / binary_sensor"]
 ```
 
 ---
@@ -243,6 +252,7 @@ python3 -m unittest discover -s tests -v
 - MiBeacon v2–v5 加密解密与原始 BLE AD 结构解析（`0xFE95`/`0x1828`/`0x2A`/`0x2B`）
 - 端到端环回 Fake ESPHome `:6053` 服务端测试（同时覆盖 **Plaintext** 与真实 **`Noise_NNpsk0_25519_ChaChaPoly_SHA256`** 握手、原始广播流、GATT 连接/服务发现/`0x2902` CCCD 订阅/Notify/Write、自定义 `send_mesh_pdu` 服务）
 - 多代理 RSSI 选优、跨代理去重、故障转移、MQTT 自动发现环回测试与 Web UI 密钥脱敏测试
+- MIoT-Spec v2 离线物模型目录、环回 HTTP 动态拉取与持久化缓存、HACS 7 平台（`light`/`switch`/`select`/`number`/`event`/`sensor`/`binary_sensor`）及 MQTT/Web UI 端到端测试
 
 ---
 
@@ -252,7 +262,7 @@ python3 -m unittest discover -s tests -v
 
 - **3 deployment options**: Native **HACS** integration (reuses HA's built-in Bluetooth / ESPHome proxies automatically), standalone **Docker** container with Web UI (`:18090`) & HA MQTT Auto-Discovery, or **HAOS Add-on**.
 - **Pure-Python ESPHome Native API (`:6053`)**: Supports both Plaintext and **Noise encryption (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`)**, raw BLE advertisement streaming (`0xFE95`, `0x1828`, `0x2A` Mesh Message, `0x2B` Mesh Beacon), GATT Proxy sessions (`0x2ADD` / `0x2ADE` + `0x2902` CCCD), and optional `0x2A` ADV-Bearer TX via `esphome/components/xiaomi_mesh_adv`.
-- **Standard SIG Mesh 1.0/2.0 + Xiaomi `0x038F` MIoT-Spec**: Auto-learns MIoT vs SIG protocol per device with dual-protocol fallback and replay-safe independent controller address rotation (`0x7E88`).
+- **Standard SIG Mesh 1.0/2.0 + Xiaomi `0x038F` MIoT-Spec v2 Library**: Auto-learns MIoT vs SIG protocol per device with dual-protocol fallback, replay-safe independent controller address rotation (`0x7E88`), and a full MIoT-Spec v2 catalog (4,498 BLE Mesh models indexed, 337 bundled offline specs including all Linptech/Xiaomi/Zimi switches & presence sensors, plus on-demand `miot-spec.org` caching) exposing native `event` (button clicks), `select` (switch modes / power-on state), `switch` (indicator lights / night mode), `number` (timers / brightness / radar distance), `sensor`, and `binary_sensor` entities across HACS, MQTT, and Web UI.
 
 ---
 
