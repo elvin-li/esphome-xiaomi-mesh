@@ -74,9 +74,14 @@ flowchart LR
 
 **最大优势**：直接接入 Home Assistant 内置的 `bluetooth` 栈，**零配置自动复用你在 HA 中已接入的所有 ESPHome Bluetooth Proxy 和本机蓝牙适配器**，无需再填 ESP32 IP 或 Noise 密钥！
 
-1. 在 HACS → **自定义存储库** 中添加 `https://github.com/elvin-li/esphome-xiaomi-mesh`（类别选择 **Integration**）。
-2. 安装 **ESPHome Xiaomi BLE Mesh** 并重启 Home Assistant。
-3. 进入 **设置 → 设备与服务 → 添加集成 → ESPHome Xiaomi BLE Mesh**，填入 `NetKey` + `AppKey`（或一键粘贴 XiaomiHub / 网关导出 JSON，或留空生成本地离线密钥）。
+1. 已安装 HACS 可直接点击按钮一键添加仓库（或手动在 HACS → **自定义存储库** 中添加 `https://github.com/elvin-li/esphome-xiaomi-mesh`，类别选择 **Integration**）：
+
+   [![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=elvin-li&repository=esphome-xiaomi-mesh&category=integration)
+
+2. 下载安装 **ESPHome Xiaomi BLE Mesh** 并重启 Home Assistant。
+3. 点击下方按钮一键添加集成（或进入 **设置 → 设备与服务 → 添加集成 → 搜索 `ESPHome Xiaomi BLE Mesh`**），勾选「米家扫码一键提取」、填入 `NetKey` + `AppKey` 或一键粘贴 JSON 导入：
+
+   [![Open your Home Assistant instance and start setting up a new integration.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=esphome_xiaomi_mesh)
 
 ### 方式 B：Docker / Docker Compose（带独立 Web UI + HA MQTT 自动发现）
 
@@ -93,7 +98,10 @@ docker compose up -d
 
 ### 方式 C：Home Assistant OS 加载项（Add-on）
 
-1. 在 Home Assistant → **设置 → 加载项 → 加载项商店 → 仓库** 添加 `https://github.com/elvin-li/esphome-xiaomi-mesh`。
+1. 点击下方按钮一键添加加载项仓库（或在 Home Assistant → **设置 → 加载项 → 加载项商店 → 仓库** 手动添加 `https://github.com/elvin-li/esphome-xiaomi-mesh`）：
+
+   [![Open your Home Assistant instance and show the add add-on repository dialog with a specific repository URL pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Felvin-li%2Fesphome-xiaomi-mesh)
+
 2. 安装并启动 **ESPHome Xiaomi BLE Mesh**，点击 **打开 Web UI** 完成配置。
 
 ---
