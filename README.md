@@ -4,7 +4,9 @@
 
 [![Tests](https://github.com/elvin-li/esphome-xiaomi-mesh/actions/workflows/tests.yml/badge.svg)](https://github.com/elvin-li/esphome-xiaomi-mesh/actions/workflows/tests.yml)
 [![Docker](https://github.com/elvin-li/esphome-xiaomi-mesh/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/elvin-li/esphome-xiaomi-mesh/actions/workflows/docker-publish.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: Source-Available NC-ND](https://img.shields.io/badge/License-Source--Available%20NC--ND-orange.svg)](LICENSE)
+
+> **许可声明 / License**：本项目为 **源码公开・仅限个人非商用原样自用**（Source-Available, Personal Non-Commercial, No-Derivatives），非开源软件。未经 `elvin-li` 书面许可，禁止复制代码、私自修改衍生、再分发及任何商业用途。详见 [LICENSE](LICENSE)。
 
 *English summary at the bottom.*
 
@@ -243,3 +245,11 @@ python3 -m unittest discover -s tests -v
 - **3 deployment options**: Native **HACS** integration (reuses HA's built-in Bluetooth / ESPHome proxies automatically), standalone **Docker** container with Web UI (`:18090`) & HA MQTT Auto-Discovery, or **HAOS Add-on**.
 - **Pure-Python ESPHome Native API (`:6053`)**: Supports both Plaintext and **Noise encryption (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`)**, raw BLE advertisement streaming (`0xFE95`, `0x1828`, `0x2A` Mesh Message, `0x2B` Mesh Beacon), GATT Proxy sessions (`0x2ADD` / `0x2ADE` + `0x2902` CCCD), and optional `0x2A` ADV-Bearer TX via `esphome/components/xiaomi_mesh_adv`.
 - **Standard SIG Mesh 1.0/2.0 + Xiaomi `0x038F` MIoT-Spec**: Auto-learns MIoT vs SIG protocol per device with dual-protocol fallback and replay-safe independent controller address rotation (`0x7E88`).
+
+---
+
+## License / 许可协议
+
+Copyright (c) 2026 elvin-li. All rights reserved.
+
+本项目为 **源码公开・仅限个人非商用原样自用**（Source-Available, Personal Non-Commercial, No-Derivatives），**并非开源软件**。未经著作权人书面许可，禁止复制代码、私自修改衍生、再分发、发布第三方镜像/HACS/加载项仓库或用于任何商业用途（含硬件预装与收费代装）。完整条款见 [LICENSE](LICENSE)。
