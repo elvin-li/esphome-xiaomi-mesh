@@ -431,6 +431,7 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
         last_err = self._coordinator.last_gatt_error or self._coordinator.pool.last_gatt_error
         return {
             "keys_ready": mesh.keys_ready,
+            "network_id": mesh.network_id.hex() if mesh.keys_ready else "",
             "unicast_address": f"0x{mesh.unicast_address:04X}",
             "active_proxy_source": self._coordinator.active_proxy_source or "none",
             "direct_proxies_online": self._coordinator.direct_proxies_online,
@@ -440,6 +441,8 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
             "mibeacon_device_count": len(self._coordinator.mibeacon_keys),
             "discovered_count": len(self._coordinator.discovered_unsaved_devices),
             "nearby_unprov_xiaomi_macs": sorted(self._coordinator.all_nearby_unprov_xiaomi.keys())[:8],
+            "mismatched_network_ids": sorted(self._coordinator.all_mismatched_network_ids)[:6],
+            "rx_adv_pdus": mesh.rx_adv_pdus,
             "last_gatt_error": last_err,
         }
 
@@ -449,6 +452,7 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
         return (
             self.native_value,
             mesh.keys_ready,
+            mesh.network_id if mesh.keys_ready else b"",
             mesh.unicast_address,
             self._coordinator.active_proxy_source,
             tuple(self._coordinator.direct_proxies_online),
@@ -458,6 +462,8 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
             len(self._coordinator.mibeacon_keys),
             len(self._coordinator.discovered_unsaved_devices),
             len(self._coordinator.all_nearby_unprov_xiaomi),
+            tuple(sorted(self._coordinator.all_mismatched_network_ids)[:6]),
+            mesh.rx_adv_pdus,
             last_err,
         )
 

@@ -103,11 +103,45 @@ class LocalBleakBackend:
 
         task.add_done_callback(_done)
 
-    def reset_network(self) -> None:
-        """Clear discovered GATT Proxy candidates and drop active session after key rotation."""
+    @property
+    def candidate_count(self) -> int:
+        now = time.monotonic()
+        cutoff = now - _CANDIDATE_TTL_S
+        return sum(1 for _rssi, ts in list(self._candidates.values()) if ts >= cutoff)
+
+    def get_mismatched_network_ids(self) -> set[str]:
+        if not self.mesh.keys_ready:
+            return set()
+        own = self.mesh.network_id.hex()
+        out: set[str] = set()
+        for rec in list(self._nearby_proxies.values()):
+            nid = str(rec.get("network_id") or "")
+            if nid and not rec.get("matches_network") and nid != own:
+                out.add(nid)
+        return out
+
+    def recheck_nearby_network_matches(self) -> None:
+        """Re-evaluate cached nearby `0x1828` advertisements after NetKey/AppKey updates."""
+        now = time.monotonic()
         self._candidates.clear()
         self._cand_backoff.clear()
-        self._nearby_proxies.clear()
+        for mac, rec in list(self._nearby_proxies.items()):
+            raw_svc = rec.get("_raw_svc")
+            if isinstance(raw_svc, bytes) and self.mesh.keys_ready and raw_svc:
+                matched, matched_addr = self.mesh.match_proxy_adv(raw_svc)
+            else:
+                matched, matched_addr = False, None
+            rec["matches_network"] = bool(matched)
+            rec["matched_addr"] = matched_addr
+            if matched:
+                self.mesh.bind_node_identity_mac(matched_addr, mac)
+                ts = float(rec.get("last_seen", now))
+                if mac and (now - ts) <= _CANDIDATE_TTL_S:
+                    put_lru(self._candidates, mac, (int(rec.get("rssi", -75)), ts), limit=128)
+
+    def reset_network(self) -> None:
+        """Clear active GATT session and re-evaluate cached `0x1828` nodes after key rotation."""
+        self.recheck_nearby_network_matches()
         client = self._client
         self._client = None
         self._connected_mac = ""
@@ -171,6 +205,7 @@ class LocalBleakBackend:
                         "matches_network": bool(matched),
                         "matched_addr": matched_addr,
                         "last_seen": now,
+                        "_raw_svc": raw_svc,
                     },
                     limit=_MAX_NEARBY_ENTRIES,
                 )

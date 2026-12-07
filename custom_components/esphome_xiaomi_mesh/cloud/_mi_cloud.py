@@ -33,15 +33,15 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 try:
-    from .mesh_crypto import normalize_mac, parse_mesh_address
+    from .mesh_crypto import k3, normalize_mac, parse_mesh_address
 except ImportError:
-    from ..mesh._mesh_crypto import normalize_mac, parse_mesh_address
+    from ..mesh._mesh_crypto import k3, normalize_mac, parse_mesh_address
 
 CLOUD_REGIONS: tuple[str, ...] = ("cn", "de", "us", "ru", "sg", "in", "tw")
 SID = "xiaomiio"
@@ -385,6 +385,62 @@ def _extract_ctl_key(ctl: dict[str, Any], obj_key: str, flat_keys: tuple[str, ..
         first = ctl[list_key][0]
         raw = first.get("key") if isinstance(first, dict) else first
     return _parse_hex_key(raw, _HEX32_RE)
+
+
+def _norm_key_id(raw: Any) -> str:
+    return str(raw or "").strip().lower()
+
+
+def _collect_key_map(
+    items: Any,
+    *,
+    primary_obj: Any = None,
+    id_field: str = "id",
+    bind_field: str = "",
+) -> dict[str, tuple[str, str]]:
+    """Index validated 32-hex Mesh keys as `{id_str: (key_hex, bind_id_str)}`."""
+    out: dict[str, tuple[str, str]] = {}
+
+    def _add(obj: Any, *, fallback_id: str = "") -> None:
+        if not isinstance(obj, dict):
+            return
+        khex = _parse_hex_key(obj.get("key"), _HEX32_RE)
+        if not khex:
+            return
+        kid = _norm_key_id(obj.get(id_field)) or fallback_id
+        bind_val = _norm_key_id(obj.get(bind_field)) if bind_field else ""
+        if kid and kid not in out:
+            out[kid] = (khex, bind_val)
+
+    _add(primary_obj, fallback_id="primary")
+    if isinstance(items, list):
+        for idx, item in enumerate(items):
+            if isinstance(item, dict):
+                _add(item, fallback_id=f"#{idx}")
+            else:
+                khex = _parse_hex_key(item, _HEX32_RE)
+                if khex:
+                    out.setdefault(f"#{idx}", (khex, ""))
+    return out
+
+
+def _lookup_mapped_key(key_map: dict[str, tuple[str, str]], target_id: str) -> tuple[str, str] | None:
+    if not key_map or not target_id:
+        return None
+    norm = _norm_key_id(target_id)
+    if norm in key_map:
+        return key_map[norm]
+    try:
+        target_num = int(norm, 16)
+    except ValueError:
+        return None
+    for kid, pair in key_map.items():
+        try:
+            if int(kid, 16) == target_num:
+                return pair
+        except ValueError:
+            continue
+    return None
 
 
 def _make_mibeacon_entry(mac: str, name: str, bkey: str, model: str) -> dict[str, Any]:
@@ -782,6 +838,10 @@ class MiCloudQrManager:
                 app_key = ""
                 iv_index = 0
                 ctl_err = ""
+                primary_net_id = ""
+                primary_app_id = ""
+                netkey_map: dict[str, tuple[str, str]] = {}
+                appkey_map: dict[str, tuple[str, str]] = {}
                 try:
                     ctl = f_ctl.result()
                 except Exception as exc:  # noqa: BLE001
@@ -791,18 +851,54 @@ class MiCloudQrManager:
                     net_key = _extract_ctl_key(ctl, "primary_netkey", ("net_key", "netkey"), "net_keys")
                     app_key = _extract_ctl_key(ctl, "ctl_appkey", ("app_key", "appkey"), "app_keys")
                     iv_index = _parse_iv_index(ctl.get("iv_index"))
+                    pn_obj = ctl.get("primary_netkey")
+                    ca_obj = ctl.get("ctl_appkey")
+                    if isinstance(pn_obj, dict):
+                        primary_net_id = _norm_key_id(pn_obj.get("id"))
+                    if isinstance(ca_obj, dict):
+                        primary_app_id = _norm_key_id(ca_obj.get("id"))
+                    netkey_map = _collect_key_map(
+                        ctl.get("net_keys") or ctl.get("netkey_list"),
+                        primary_obj=pn_obj,
+                    )
+                    appkey_map = _collect_key_map(
+                        ctl.get("app_keys") or ctl.get("appkey_list"),
+                        primary_obj=ca_obj,
+                        bind_field="bind_id",
+                    )
 
                 # 2. Merge account devices + multi-home / shared-home devices + virtual multi-gang children
                 raw_rows: list[dict[str, Any]] = []
                 seen_raw_dids: set[str] = set()
+                owned_home_dids: set[str] = set()
+                shared_home_dids: dict[str, str] = {}
+                dev_list_shared_dids: set[str] = set()
+                uid_norm = str(user_id or "").strip()
 
-                def _append_rows(items: Any) -> None:
+                def _append_rows(
+                    items: Any,
+                    *,
+                    home_is_shared: bool | None = None,
+                    home_name: str = "",
+                ) -> None:
                     if not isinstance(items, list):
                         return
                     for item in items:
                         if not isinstance(item, dict):
                             continue
                         did_s = str(item.get("did") or "").strip()
+                        if did_s:
+                            item_uid = str(item.get("uid") or "").strip()
+                            item_shared = bool(item.get("isShared") or item.get("share_flag"))
+                            if home_is_shared is True:
+                                shared_home_dids.setdefault(did_s, home_name)
+                            elif home_is_shared is False:
+                                if not item_shared:
+                                    owned_home_dids.add(did_s)
+                                else:
+                                    shared_home_dids.setdefault(did_s, home_name)
+                            elif item_shared or (uid_norm and item_uid and item_uid != uid_norm):
+                                dev_list_shared_dids.add(did_s)
                         if did_s and did_s in seen_raw_dids:
                             continue
                         if did_s:
@@ -820,7 +916,7 @@ class MiCloudQrManager:
                     homes_res = f_homes.result()
                     home_list = homes_res.get("homelist") if isinstance(homes_res, dict) else None
                     if isinstance(home_list, list):
-                        home_futs: list[concurrent.futures.Future[Any]] = []
+                        home_futs: list[tuple[str, bool, concurrent.futures.Future[Any]]] = []
                         for hm in home_list[:12]:
                             if not isinstance(hm, dict):
                                 continue
@@ -828,23 +924,33 @@ class MiCloudQrManager:
                             owner = hm.get("uid")
                             if not hid or not owner:
                                 continue
+                            hm_name = str(hm.get("name") or "").strip()
+                            is_shared_hm = bool(uid_norm and str(owner).strip() != uid_norm)
                             home_futs.append(
-                                pool.submit(
-                                    _call,
-                                    "/v2/home/home_device_list",
-                                    {
-                                        "home_owner": int(owner),
-                                        "home_id": int(hid),
-                                        "limit": 200,
-                                        "get_split_device": True,
-                                        "support_smart_home": True,
-                                    },
+                                (
+                                    hm_name,
+                                    is_shared_hm,
+                                    pool.submit(
+                                        _call,
+                                        "/v2/home/home_device_list",
+                                        {
+                                            "home_owner": int(owner),
+                                            "home_id": int(hid),
+                                            "limit": 200,
+                                            "get_split_device": True,
+                                            "support_smart_home": True,
+                                        },
+                                    ),
                                 )
                             )
-                        for hf in home_futs:
+                        for hm_name, is_shared_hm, hf in home_futs:
                             with contextlib.suppress(Exception):
                                 hdevs = hf.result()
-                                _append_rows(hdevs.get("list") if isinstance(hdevs, dict) else None)
+                                _append_rows(
+                                    hdevs.get("list") if isinstance(hdevs, dict) else None,
+                                    home_is_shared=is_shared_hm,
+                                    home_name=hm_name,
+                                )
                 except Exception:  # noqa: BLE001
                     pass
 
@@ -910,6 +1016,85 @@ class MiCloudQrManager:
                         pdid = int(qdev["pdid"])
                     if pdid > 0:
                         needed_pdids.add(pdid)
+
+                def _did_is_shared(did_s: str) -> bool:
+                    return (did_s in shared_home_dids or did_s in dev_list_shared_dids) and did_s not in owned_home_dids
+
+                # Reconcile secondary NetKey / AppKey references from query_dev (appkey_id_list)
+                pair_counts: Counter[tuple[str, str]] = Counter()
+                own_mesh_work = [(idx, r, did) for idx, r, did in mesh_work if not _did_is_shared(did)]
+                key_scope_work = own_mesh_work or mesh_work
+                for idx, _r, _did in key_scope_work:
+                    ak_list = qdev_results.get(idx, {}).get("appkey_id_list")
+                    if not isinstance(ak_list, list):
+                        continue
+                    for entry in ak_list:
+                        if not isinstance(entry, dict):
+                            continue
+                        nid_s = _norm_key_id(entry.get("net_id") or entry.get("netkey_id"))
+                        aid_s = _norm_key_id(entry.get("app_id") or entry.get("appkey_id"))
+                        if nid_s or aid_s:
+                            pair_counts[(nid_s, aid_s)] += 1
+
+                target_net_id, target_app_id = pair_counts.most_common(1)[0][0] if pair_counts else ("", "")
+                differs_from_primary = bool(
+                    (target_net_id and primary_net_id and target_net_id != primary_net_id)
+                    or (target_app_id and primary_app_id and target_app_id != primary_app_id)
+                )
+                if not (net_key and app_key) or differs_from_primary:
+                    need_net_rpc = (not net_key) or (
+                        bool(target_net_id) and _lookup_mapped_key(netkey_map, target_net_id) is None
+                    )
+                    need_app_rpc = (not app_key) or (
+                        bool(target_app_id) and _lookup_mapped_key(appkey_map, target_app_id) is None
+                    )
+                    if need_net_rpc:
+                        with contextlib.suppress(Exception):
+                            n_res = _call("/v2/blemesh/ctl_netkey_get", {"offset": 0, "limit": 20})
+                            if isinstance(n_res, dict):
+                                netkey_map.update(
+                                    _collect_key_map(n_res.get("netkey_list") or n_res.get("net_keys"))
+                                )
+                    if need_app_rpc:
+                        with contextlib.suppress(Exception):
+                            a_res = _call("/v2/blemesh/ctl_appkey_get", {"offset": 0, "limit": 20})
+                            if isinstance(a_res, dict):
+                                appkey_map.update(
+                                    _collect_key_map(
+                                        a_res.get("appkey_list") or a_res.get("app_keys"),
+                                        bind_field="bind_id",
+                                    )
+                                )
+
+                    cand_nk = ""
+                    cand_ak = ""
+                    if target_net_id:
+                        nk_pair = _lookup_mapped_key(netkey_map, target_net_id)
+                        if nk_pair is not None:
+                            cand_nk = nk_pair[0]
+                    elif netkey_map:
+                        cand_nk = next(iter(netkey_map.values()))[0]
+                    elif net_key:
+                        cand_nk = net_key
+
+                    if target_app_id:
+                        ak_pair = _lookup_mapped_key(appkey_map, target_app_id)
+                        if ak_pair is not None:
+                            cand_ak = ak_pair[0]
+                    if not cand_ak and target_net_id:
+                        for ak_hex, bind_id in appkey_map.values():
+                            if bind_id == target_net_id:
+                                cand_ak = ak_hex
+                                break
+                    if not cand_ak and not target_app_id:
+                        if appkey_map:
+                            cand_ak = next(iter(appkey_map.values()))[0]
+                        elif app_key:
+                            cand_ak = app_key
+
+                    if cand_nk and cand_ak:
+                        net_key = cand_nk
+                        app_key = cand_ak
 
                 model_futs: dict[int, concurrent.futures.Future[Any]] = {
                     pdid: pool.submit(_call, "/v2/blemesh/query_model", {"pdid": pdid})
@@ -999,6 +1184,10 @@ class MiCloudQrManager:
                 "请确认开关已在米家 App 用手机蓝牙配网完成且区域选择正确"
             )
 
+        mesh_own_cnt = sum(1 for d in mesh_devices if not _did_is_shared(str(d.get("did") or "")))
+        mesh_shared_cnt = len(mesh_devices) - mesh_own_cnt
+        network_id_hex = k3(bytes.fromhex(net_key)).hex() if net_key else ""
+
         bundle: dict[str, Any] = {
             "mesh": {
                 "iv_index": iv_index,
@@ -1014,15 +1203,34 @@ class MiCloudQrManager:
         summary: dict[str, Any] = {
             "region": endpoints.region,
             "has_mesh_keys": bool(net_key and app_key),
+            "network_id": network_id_hex,
             "iv_index": iv_index,
             "mesh_devices": len(mesh_devices),
+            "own_mesh_devices": mesh_own_cnt,
+            "shared_mesh_devices": mesh_shared_cnt,
             "mibeacon_devices": len(mibeacon_devices),
         }
         if not (net_key and app_key) and mesh_devices:
+            if mesh_shared_cnt > 0 and mesh_own_cnt == 0:
+                summary["warning"] = (
+                    f"已提取 {mesh_shared_cnt} 台他人共享家庭的 Mesh 设备，但米家云端仅向家庭创建者（房主）账号返回 NetKey/AppKey；"
+                    "请改用家庭创建者账号扫码提取，或从原家庭导出导入真实 NetKey/AppKey"
+                )
+            else:
+                summary["warning"] = (
+                    f"已提取 {len(mesh_devices)} 台 Mesh 设备，但云端未返回 NetKey/AppKey"
+                    + (f"（{ctl_err}）" if ctl_err else "")
+                    + "；请在设备配置中导入家庭 NetKey/AppKey"
+                )
+        elif mesh_shared_cnt > 0 and mesh_own_cnt == 0:
             summary["warning"] = (
-                f"已提取 {len(mesh_devices)} 台 Mesh 设备，但云端未返回 NetKey/AppKey"
-                + (f"（{ctl_err}）" if ctl_err else "")
-                + "；请在设备配置中导入家庭 NetKey/AppKey"
+                f"检测到的 {mesh_shared_cnt} 台 Mesh 设备来自他人共享家庭；米家云端仅向家庭创建者（房主）账号返回该家庭真实的 NetKey/AppKey，"
+                f"当前账号提取的密钥（NetworkID: {network_id_hex or '--'}）可能与实际开关不匹配，请使用家庭创建者账号扫码提取"
+            )
+        elif mesh_shared_cnt > 0 and mesh_own_cnt > 0:
+            summary["warning"] = (
+                f"其中 {mesh_shared_cnt} 台 Mesh 设备来自他人共享家庭（仅家庭创建者账号可提取该共享家庭的 NetKey/AppKey），"
+                f"本账号自身 {mesh_own_cnt} 台设备不受影响"
             )
         return bundle, summary
 

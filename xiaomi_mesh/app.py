@@ -713,9 +713,13 @@ class BridgeApp:
                 self.store.rotate_controller_address(None, extra_used=set(self.mesh.addr_to_dev.keys()))
         self.reload_mesh_config(force_mqtt=True)
         summary = dict(res.get("summary") or {})
+        if self.mesh.keys_ready and not summary.get("network_id"):
+            summary["network_id"] = self.mesh.network_id.hex()
+        nid_note = f"（NetworkID: {summary['network_id']}）" if summary.get("network_id") else ""
         self._log_event(
             "cloud",
-            f"已通过米家扫码（{summary.get('region', 'cn')} 区）提取配置：Mesh 设备 {summary.get('mesh_devices', 0)} 台、MiBeacon {summary.get('mibeacon_devices', 0)} 台",
+            f"已通过米家扫码（{summary.get('region', 'cn')} 区）提取配置：Mesh 设备 {summary.get('mesh_devices', 0)} 台、"
+            f"MiBeacon {summary.get('mibeacon_devices', 0)} 台{nid_note}",
         )
         return {"state": "done", "summary": summary}
 
@@ -1163,6 +1167,15 @@ class BridgeApp:
             )
         else:
             mismatched = pool_snap.get("mismatched_network_ids") or []
+            nearby_proxies = (pool_snap.get("nearby") or {}).get("mesh_proxies") or []
+            own_mismatched_proxies = [
+                p
+                for p in nearby_proxies
+                if isinstance(p, dict)
+                and p.get("is_saved_device")
+                and not p.get("matches_network")
+                and p.get("network_id")
+            ]
             stats = pool_snap.get("stats") or {}
             mesh_adv_rx = int(stats.get("mesh_adv_rx", 0))
             mesh_adv_unmatched = int(stats.get("mesh_adv_rx_unmatched", 0))
@@ -1171,19 +1184,28 @@ class BridgeApp:
             has_adv_tx = any(bool(p.get("supports_adv_tx")) for p in online)
             has_any_proxy = bool(online) or local_ble_active
             last_gatt_err = str(pool_snap.get("last_gatt_error") or "")
+            own_nid = self.mesh.network_id.hex()
 
             if mismatched and not has_gatt and candidates == 0 and mesh_adv_rx == 0:
-                items.append(
-                    {
-                        "level": "err",
-                        "code": "network_id_mismatch",
-                        "message": (
-                            f"已扫描到附近 Mesh 代理节点（NetworkID: {', '.join(mismatched[:3])}），"
-                            f"但与当前配置的 NetKey（NetworkID: {self.mesh.network_id.hex()}）不匹配！"
-                            "如果你要控制米家已入网设备，请导入该家庭真实的 NetKey/AppKey，不要点击「生成本地离线密钥」。"
-                        ),
-                    }
-                )
+                if own_mismatched_proxies:
+                    dev_desc = "、".join(
+                        f"{p.get('saved_name') or p.get('mac')} ({p.get('mac')}, NetworkID: {p.get('network_id')})"
+                        for p in own_mismatched_proxies[:2]
+                    )
+                    msg = (
+                        f"已检测到您自己的 Mesh 设备 {dev_desc} 正在广播 0x1828，"
+                        f"但其与当前配置的 NetKey（NetworkID: {own_nid}）不匹配！"
+                        "若扫码账号属于共享家庭成员，请改用家庭创建者（房主）账号重新扫码提取，或手动导入该家庭真实的 NetKey/AppKey（切勿点击「生成本地离线密钥」）。"
+                    )
+                else:
+                    msg = (
+                        f"已扫描到附近 0x1828 Mesh 代理节点（NetworkID: {', '.join(mismatched[:3])}），"
+                        f"与当前配置的 NetKey（NetworkID: {own_nid}）不匹配。"
+                        "常见原因：① 尚未导入真实家庭 NetKey/AppKey（或误点了「生成本地离线密钥」）；"
+                        "② 当前扫码的是共享家庭成员账号而非家庭创建者（房主）；"
+                        "③ 该 0x1828 节点属于邻居/其他网络设备（请对照下方「已入网 Mesh 节点」MAC 核对是否为您自己的设备；若确认是邻居节点且自家开关不广播 0x1828，需接入 1 个同网 0x1828 常电节点或给 ESP32 刷入 xiaomi_mesh_adv）。"
+                    )
+                items.append({"level": "err", "code": "network_id_mismatch", "message": msg})
             elif mesh_adv_unmatched > 0 and mesh_adv_rx == 0 and not has_gatt:
                 items.append(
                     {
@@ -1208,6 +1230,11 @@ class BridgeApp:
                         }
                     )
                 elif candidates == 0 and (mesh_adv_rx > 0 or len(self.mesh.devices_by_did) > 0):
+                    extra_note = (
+                        f"（当前 NetKey NetworkID: {own_nid} 已正常解密 0x2A 状态；附近扫到的 0x1828 {', '.join(mismatched[:3])} 属于邻居或其他网络，并非密钥错误。）"
+                        if (mismatched and mesh_adv_rx > 0)
+                        else ""
+                    )
                     items.append(
                         {
                             "level": "err",
@@ -1216,7 +1243,7 @@ class BridgeApp:
                                 "已通过标准 ESPHome 代理被动收到 0x2A 设备状态，但当前没有可用的发送（控制）通道："
                                 "附近未扫到广播 0x1828 GATT Proxy 的常电节点，且 ESP32 未刷入 xiaomi_mesh_adv 组件，"
                                 "因此「能看状态但不能控制」。解决（二选一）：① 附近接入至少 1 个广播 0x1828 的常电 Mesh 设备；"
-                                "② 给 1 台 ESP32 刷入 esphome/components/xiaomi_mesh_adv 直接发 0x2A 广播控全屋。"
+                                f"② 给 1 台 ESP32 刷入 esphome/components/xiaomi_mesh_adv 直接发 0x2A 广播控全屋。{extra_note}"
                             ),
                         }
                     )
@@ -1316,6 +1343,8 @@ class BridgeApp:
             bool(self.local_ble),
             bool(self.local_ble and self.local_ble.connected),
             self.local_ble.connected_mac if self.local_ble is not None else "",
+            self.local_ble.candidate_count if self.local_ble is not None else 0,
+            len(self.local_ble._nearby_proxies) if self.local_ble is not None else 0,
             self.local_ble_error,
             str(self.store.config.get("local_ble", {}).get("adapter") or ""),
             bool(self.store.config.get("local_ble", {}).get("enabled", True)),
@@ -1382,6 +1411,22 @@ class BridgeApp:
                 nearby.get("mibeacon") or [],
                 self.local_ble.get_nearby_mibeacon(),
             )
+            pool_snap["candidates"] = int(pool_snap.get("candidates", 0)) + self.local_ble.candidate_count
+
+        own_nid = self.mesh.network_id.hex() if self.mesh.keys_ready else ""
+        merged_proxies = (pool_snap.get("nearby") or {}).get("mesh_proxies") or []
+        mismatched_set = set(pool_snap.get("mismatched_network_ids") or [])
+        for p in merged_proxies:
+            if not isinstance(p, dict):
+                continue
+            mac = str(p.get("mac") or "").strip().upper()
+            dev = self.mesh.devices_by_mac.get(mac) if mac else None
+            p["is_saved_device"] = bool(dev is not None and dev.saved)
+            p["saved_name"] = dev.name if (dev is not None and dev.saved) else ""
+            nid_s = str(p.get("network_id") or "")
+            if nid_s and not p.get("matches_network") and (not own_nid or nid_s != own_nid):
+                mismatched_set.add(nid_s)
+        pool_snap["mismatched_network_ids"] = sorted(mismatched_set)
 
         redacted = self.store.redacted_config()
         saved_mb = self.store.mibeacon_keys_by_mac()

@@ -1583,12 +1583,12 @@ async function refresh(){
 
     setHtmlIfChanged('nearbyProxyList', (nb.mesh_proxies || []).map(p => `
       <tr>
-        <td class="mono">${esc(p.mac)}</td>
+        <td><div class="mono">${esc(p.mac)}</div>${p.saved_name ? `<div class="muted">${esc(p.saved_name)}</div>` : ''}</td>
         <td class="mono">${esc(p.network_id || (p.id_type === 1 ? 'NodeIdentity' : '--'))}</td>
         <td class="mono">${p.rssi} dBm</td>
         <td><div class="btn-group">${p.matches_network
           ? `<span class="pill ok">已匹配</span><button type="button" class="sm" data-act="fill-mesh-mac" data-mac="${esc(p.mac)}">按 MAC 添加</button>`
-          : (m.keys_ready ? '<span class="pill err">密钥不匹配</span>' : '<span class="pill warn">未配密钥</span>')}</div></td>
+          : (m.keys_ready ? (p.is_saved_device ? '<span class="pill err">自家设备·密钥不匹配</span>' : '<span class="pill warn">其他网络/邻居</span>') : '<span class="pill warn">未配密钥</span>')}</div></td>
       </tr>`).join('') || '<tr><td colspan="4" class="muted">暂未扫到 0x1828 Mesh Proxy 节点</td></tr>');
 
     setHtmlIfChanged('unprovMiList', (nb.unprov_xiaomi || []).map(u => `
@@ -1979,7 +1979,8 @@ async function pollCloudQrOnce(){
       stopQrPoll();
       const s = r.summary || {};
       const warn = s.warning ? `（提示：${s.warning}）` : '';
-      const msg = `提取成功（${s.region || 'cn'} 区）：Mesh 设备 ${s.mesh_devices || 0} 台、MiBeacon ${s.mibeacon_devices || 0} 台${s.has_mesh_keys ? '，已导入 NetKey/AppKey' : ''}${warn}`;
+      const nidNote = (s.has_mesh_keys && s.network_id) ? `（NetworkID: ${s.network_id}）` : '';
+      const msg = `提取成功（${s.region || 'cn'} 区）：Mesh 设备 ${s.mesh_devices || 0} 台、MiBeacon ${s.mibeacon_devices || 0} 台${s.has_mesh_keys ? '，已导入 NetKey/AppKey' : ''}${nidNote}${warn}`;
       banner.className = s.warning ? 'banner warn' : 'banner ok';
       banner.textContent = msg;
       setMsg('meshMsg', msg);

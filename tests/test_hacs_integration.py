@@ -984,12 +984,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "0.9.3")
+        self.assertEqual(manifest["version"], "0.9.4")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.9.3"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.9.3"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.9.3"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.9.4"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.9.4"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.9.4"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         web_ui_mod = importlib.import_module("xiaomi_mesh.web_ui")
         self.assertIn(f"v{manifest['version']}", web_ui_mod._INDEX_HTML)
         self.assertIn(f"const APP_VER = '{manifest['version']}';", web_ui_mod._INDEX_HTML)
@@ -2079,6 +2079,99 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(single_triggers), 3)
 
         await cc.async_unload_entry(hass, entry)
+
+    async def test_network_id_mismatch_error_details_and_proxy_sensor_attrs(self) -> None:
+        cf_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.config_flow")
+        coord_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.core.coordinator")
+        sn_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.sensor")
+        crypto = importlib.import_module("custom_components.esphome_xiaomi_mesh.mesh._mesh_crypto")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+
+        net_key = "00112233445566778899aabbccddeeff"
+        app_key = "ffeeddccbbaa99887766554433221100"
+        other_eng = crypto.MeshEngine()
+        other_eng.configure(
+            net_key_hex="11223344556677889900aabbccddeeff",
+            app_key_hex="aabbccddeeff00112233445566778899",
+            iv_index=0,
+            unicast_address=1,
+        )
+        hass = _FakeHass(asyncio.get_running_loop())
+        entry = ha_ce.ConfigEntry(
+            "entry_nid_diag",
+            {
+                "net_key": net_key,
+                "app_key": app_key,
+                "iv_index": 0,
+                "unicast_address": 0x7E88,
+                "devices": [
+                    {
+                        "did": "900001",
+                        "name": "安想开关",
+                        "mac": "AA:BB:CC:DD:EE:01",
+                        "pri_address": 0x0010,
+                        "ele_num": 3,
+                        "category": "switch",
+                    }
+                ],
+                "mibeacon_devices": [],
+                "proxies": [],
+                "auto_discover": True,
+            },
+        )
+        coord = coord_mod.XiaomiMeshCoordinator(hass, entry)
+        own_nid = coord.mesh.network_id.hex()
+        other_nid = other_eng.network_id.hex()
+
+        # Neighbor 0x1828 advertisement (unknown MAC) with rx_adv_pdus == 0 shows BOTH IDs
+        svc_1828 = b"\x00" + other_eng.network_id
+        coord._handle_bt_adv(
+            SimpleNamespace(
+                address="DE:AD:BE:EF:00:99",
+                rssi=-62,
+                service_data={"00001828-0000-1000-8000-00805f9b34fb": svc_1828},
+                service_uuids=[],
+                connectable=True,
+                device=object(),
+            ),
+            None,
+        )
+        ok, msg = await coord._send_any_mesh_pdus([b"\x01\x02"])
+        self.assertFalse(ok)
+        self.assertIn(own_nid, msg)
+        self.assertIn(other_nid, msg)
+
+        # When 0x2A RX already works, error clarifies configured NetKey works & nearby 0x1828 is neighbor/other network
+        coord.mesh.rx_adv_pdus = 3
+        ok2, msg2 = await coord._send_any_mesh_pdus([b"\x01\x02"])
+        self.assertFalse(ok2)
+        self.assertIn("already decrypts 0x2A", msg2)
+        self.assertIn("xiaomi_mesh_adv", msg2)
+
+        # When mismatched 0x1828 MAC belongs to user's saved device, explicitly diagnose own-device mismatch
+        coord.mesh.rx_adv_pdus = 0
+        coord._handle_bt_adv(
+            SimpleNamespace(
+                address="AA:BB:CC:DD:EE:01",
+                rssi=-55,
+                service_data={"00001828-0000-1000-8000-00805f9b34fb": svc_1828},
+                service_uuids=[],
+                connectable=True,
+                device=object(),
+            ),
+            None,
+        )
+        ok3, msg3 = await coord._send_any_mesh_pdus([b"\x01\x02"])
+        self.assertFalse(ok3)
+        self.assertIn("own device 0x1828 NetworkID mismatch", msg3)
+        self.assertIn("安想开关", msg3)
+
+        proxy_sensor = sn_mod.XiaomiMeshProxyStatusSensor(coord, entry.entry_id)
+        attrs = proxy_sensor.extra_state_attributes
+        self.assertEqual(attrs["network_id"], own_nid)
+        self.assertEqual(attrs["mismatched_network_ids"], [other_nid])
+        self.assertEqual(attrs["rx_adv_pdus"], 0)
+        self.assertTrue(callable(cf_mod._handle_qr_step))
 
 
 if __name__ == "__main__":

@@ -423,6 +423,43 @@ class XiaomiMeshCoordinator:
     def all_mismatched_network_ids(self) -> set[str]:
         return set(self.nearby_mismatched_network_ids) | self.pool.get_mismatched_network_ids()
 
+    def mismatched_network_details(self) -> tuple[list[str], list[str], list[str]]:
+        """Return `(all_mismatched_nids, own_device_mismatched_nids, own_device_labels)`."""
+        own_nid = self.mesh.network_id.hex() if self.mesh.keys_ready else ""
+        all_nids = set(self.all_mismatched_network_ids)
+        own_dev_nids: set[str] = set()
+        own_dev_labels: list[str] = []
+        seen_mac_nid: set[tuple[str, str]] = set()
+
+        def _check_entry(mac: str, nid_hex: str, matches_net: bool) -> None:
+            if not nid_hex or matches_net or nid_hex == own_nid:
+                return
+            all_nids.add(nid_hex)
+            norm_mac = mac.strip().upper()
+            dev = self.mesh.devices_by_mac.get(norm_mac) if norm_mac else None
+            if dev is not None and dev.saved:
+                own_dev_nids.add(nid_hex)
+                pair = (norm_mac, nid_hex)
+                if pair not in seen_mac_nid:
+                    seen_mac_nid.add(pair)
+                    own_dev_labels.append(f"{dev.name or norm_mac} ({nid_hex})")
+
+        for mac, (proxy_bytes, _rssi, _ts, _dev_obj, _conn) in list(self._nearby_proxies.items()):
+            if isinstance(proxy_bytes, (bytes, bytearray)) and len(proxy_bytes) >= 9 and proxy_bytes[0] == 0x00:
+                nid_hex = bytes(proxy_bytes[1:9]).hex()
+                matched = bool(self.mesh.keys_ready and nid_hex == own_nid)
+                _check_entry(mac, nid_hex, matched)
+
+        for mac, rec in list(self.pool._nearby_proxies.items()):
+            if isinstance(rec, dict):
+                _check_entry(
+                    str(rec.get("mac") or mac),
+                    str(rec.get("network_id") or ""),
+                    bool(rec.get("matches_network")),
+                )
+
+        return sorted(all_nids), sorted(own_dev_nids), own_dev_labels
+
     @property
     def direct_proxies_online(self) -> list[str]:
         return self.pool.connected_proxy_keys
@@ -438,6 +475,7 @@ class XiaomiMeshCoordinator:
         all_devs = list(mesh.devices_by_did.values())
         exposed_count = sum(1 for d in all_devs if self.is_device_exposed(d))
         unsaved_count = sum(1 for d in all_devs if not d.saved and d.did not in self.suppressed_dids)
+        mismatched, own_mismatched, own_labels = self.mismatched_network_details()
         snapshot: dict[str, Any] = {
             "keys_ready": mesh.keys_ready,
             "network_id": mesh.network_id.hex() if mesh.keys_ready else "",
@@ -476,7 +514,9 @@ class XiaomiMeshCoordinator:
                 "spec_cache_size": len(getattr(self.spec_registry, "_cached_compact", ())),
                 "catalog_loaded": bool(getattr(self.spec_registry, "_catalog_loaded", False)),
             },
-            "mismatched_network_ids": sorted(self.all_mismatched_network_ids),
+            "mismatched_network_ids": mismatched,
+            "own_device_mismatched_network_ids": own_mismatched,
+            "own_device_mismatched_labels": own_labels,
         }
         if device_did is not None:
             dev = mesh.devices_by_did.get(device_did)
@@ -1940,15 +1980,38 @@ class XiaomiMeshCoordinator:
         # 5. Build clear diagnostic reason for UI notification
         reasons: list[str] = ["no active Mesh GATT Proxy connection"]
         if not self._proxy_candidates and self.pool.candidate_count == 0:
-            mismatched = sorted(self.all_mismatched_network_ids)
-            if mismatched:
+            own_nid = self.mesh.network_id.hex() if self.mesh.keys_ready else "unset"
+            mismatched, own_mismatched, own_labels = self.mismatched_network_details()
+            if own_mismatched:
                 reasons.append(
-                    f"nearby 0x1828 NetworkID mismatch ({', '.join(mismatched[:2])}) — verify NetKey/AppKey"
+                    f"own device 0x1828 NetworkID mismatch (device {', '.join(own_labels[:2])} vs configured {own_nid}) "
+                    "— re-scan with the Mi Home owner account or import this home's real NetKey/AppKey"
+                )
+            elif mismatched and self.mesh.rx_adv_pdus > 0:
+                reasons.append(
+                    f"configured NetKey (NetworkID {own_nid}) already decrypts 0x2A states, so nearby 0x1828 "
+                    f"({', '.join(mismatched[:2])}) belongs to another/neighbor Mesh network; your own devices are not "
+                    "advertising 0x1828 GATT Proxy — add a same-network 0x1828 constant-power Mesh node or flash "
+                    "xiaomi_mesh_adv on an ESP32 for 0x2A TX"
+                )
+            elif mismatched:
+                reasons.append(
+                    f"nearby 0x1828 NetworkID ({', '.join(mismatched[:2])}) differs from configured NetKey "
+                    f"(NetworkID {own_nid}) — verify whether that 0x1828 node is your own device (if so, re-scan "
+                    "with the Mi Home owner account / import real NetKey) or a neighbor's device (if your switch does "
+                    "not advertise 0x1828, add a same-network 0x1828 node or ESP32 xiaomi_mesh_adv)"
                 )
             elif self._bt_scanner_count() == 0 and not self.direct_proxies_online:
                 reasons.append("0 active HA Bluetooth scanners and 0 direct :6053 ESPHome proxies online")
+            elif self.mesh.rx_adv_pdus > 0:
+                reasons.append(
+                    f"receiving 0x2A states (NetworkID {own_nid}) but no matching 0x1828 GATT Proxy seen nearby "
+                    "— add a same-network 0x1828 constant-power Mesh node or flash xiaomi_mesh_adv on an ESP32"
+                )
             else:
-                reasons.append("no matching 0x1828 Mesh GATT Proxy advertisements seen nearby")
+                reasons.append(
+                    f"no matching 0x1828 Mesh GATT Proxy advertisements seen nearby (configured NetworkID {own_nid})"
+                )
         elif self.last_gatt_error or self.pool.last_gatt_error:
             reasons.append(self.last_gatt_error or self.pool.last_gatt_error)
         return False, "; ".join(reasons)

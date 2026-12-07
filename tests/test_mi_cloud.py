@@ -123,83 +123,100 @@ def _make_fake_mi_cloud_server(state: dict[str, Any]) -> tuple[ThreadingHTTPServ
             api_path = self.path[len("/app") :] if self.path.startswith("/app") else self.path
 
             if api_path == "/v2/blemesh/ctl_info":
-                resp_obj = {
-                    "code": 0,
-                    "result": {
-                        "iv_index": "00000005",
-                        "primary_netkey": {"key": net_key},
-                        "ctl_appkey": {"key": app_key},
-                    },
-                }
+                if state.get("omit_ctl_keys"):
+                    resp_obj = {"code": 0, "result": {}}
+                else:
+                    resp_obj = {
+                        "code": 0,
+                        "result": {
+                            "iv_index": "00000005",
+                            "primary_netkey": {"id": "00", "key": net_key},
+                            "ctl_appkey": {"id": "0000000000000000", "bind_id": "00", "key": app_key},
+                        },
+                    }
+            elif api_path == "/v2/blemesh/ctl_netkey_get":
+                if state.get("omit_ctl_keys"):
+                    resp_obj = {"code": 0, "result": {"netkey_list": []}}
+                else:
+                    nk_list = [{"id": "00", "key": net_key}]
+                    if state.get("secondary_net_key"):
+                        nk_list.append({"id": "01", "key": state["secondary_net_key"]})
+                    resp_obj = {"code": 0, "result": {"netkey_list": nk_list}}
+            elif api_path == "/v2/blemesh/ctl_appkey_get":
+                if state.get("omit_ctl_keys"):
+                    resp_obj = {"code": 0, "result": {"appkey_list": []}}
+                else:
+                    ak_list = [{"id": "0000000000000000", "bind_id": "00", "key": app_key}]
+                    if state.get("secondary_app_key"):
+                        ak_list.append({"id": "0000000000000001", "bind_id": "01", "key": state["secondary_app_key"]})
+                    resp_obj = {"code": 0, "result": {"appkey_list": ak_list}}
             elif api_path == "/home/device_list":
-                resp_obj = {
-                    "code": 0,
-                    "result": {
-                        "list": [
-                            {
-                                "did": "900001",
-                                "name": "客厅三键领普开关",
-                                "model": "linp.switch.sw3b1",
-                                "mac": "aa:bb:cc:11:22:33",
-                                "pid": 16,
-                                "pdid": 4567,
-                                "spec_type": "urn:miot-spec-v2:device:switch:0000A003:linp-sw3b1:1:0000C802",
-                            },
-                            {"did": "900001.s2", "name": "中键", "model": "linp.switch.sw3b1", "pid": 16},
-                            {"did": "900001.s3", "name": "右键", "model": "linp.switch.sw3b1", "pid": 16},
-                            {
-                                "did": "blt.3.es3test",
-                                "name": "卧室 ES3 人在",
-                                "model": "linp.sensor_occupy.es3",
-                                "mac": "11:22:33:44:55:66",
-                                "pid": 6,
-                                "pdid": 19999,
-                            },
-                            {
-                                "did": "123456",
-                                "name": "WiFi Router",
-                                "model": "xiaomi.router.be6500",
-                                "localip": "192.0.2.1",
-                                "pid": 0,
-                            },
-                        ]
-                    },
-                }
+                dev_items = (
+                    []
+                    if state.get("shared_home_only")
+                    else [
+                        {
+                            "did": "900001",
+                            "name": "客厅三键领普开关",
+                            "model": "linp.switch.sw3b1",
+                            "mac": "aa:bb:cc:11:22:33",
+                            "pid": 16,
+                            "pdid": 4567,
+                            "spec_type": "urn:miot-spec-v2:device:switch:0000A003:linp-sw3b1:1:0000C802",
+                        },
+                        {"did": "900001.s2", "name": "中键", "model": "linp.switch.sw3b1", "pid": 16},
+                        {"did": "900001.s3", "name": "右键", "model": "linp.switch.sw3b1", "pid": 16},
+                        {
+                            "did": "blt.3.es3test",
+                            "name": "卧室 ES3 人在",
+                            "model": "linp.sensor_occupy.es3",
+                            "mac": "11:22:33:44:55:66",
+                            "pid": 6,
+                            "pdid": 19999,
+                        },
+                        {
+                            "did": "123456",
+                            "name": "WiFi Router",
+                            "model": "xiaomi.router.be6500",
+                            "localip": "192.0.2.1",
+                            "pid": 0,
+                        },
+                    ]
+                )
+                resp_obj = {"code": 0, "result": {"list": dev_items}}
             elif api_path == "/v2/homeroom/gethome":
-                resp_obj = {
-                    "code": 0,
-                    "result": {
-                        "homelist": [{"id": "778899", "uid": 100012345}] if state.get("extra_home_device") else []
-                    },
-                }
+                if state.get("shared_home_only"):
+                    hl = [{"id": "889900", "uid": 200099999, "name": "他人共享家庭"}]
+                elif state.get("extra_home_device"):
+                    hl = [{"id": "778899", "uid": 100012345}]
+                else:
+                    hl = []
+                resp_obj = {"code": 0, "result": {"homelist": hl}}
             elif api_path == "/v2/home/home_device_list":
-                resp_obj = {
-                    "code": 0,
-                    "result": {
-                        "list": [
-                            {
-                                "did": "900099",
-                                "name": "共享家庭开关",
-                                "model": "linp.switch.q33",
-                                "mac": "aa:bb:cc:44:55:66",
-                                "pid": 16,
-                                "pdid": 4567,
-                                "spec_type": "urn:miot-spec-v2:device:switch:0000A003:linp-q33:2:0000C810",
-                            }
-                        ]
-                        if state.get("extra_home_device")
-                        else []
-                    },
-                }
+                if state.get("shared_home_only") or state.get("extra_home_device"):
+                    hlist = [
+                        {
+                            "did": "900099",
+                            "name": "共享家庭开关",
+                            "model": "linp.switch.q33",
+                            "mac": "aa:bb:cc:44:55:66",
+                            "pid": 16,
+                            "pdid": 4567,
+                            "spec_type": "urn:miot-spec-v2:device:switch:0000A003:linp-q33:2:0000C810",
+                        }
+                    ]
+                else:
+                    hlist = []
+                resp_obj = {"code": 0, "result": {"list": hlist}}
             elif api_path == "/v2/blemesh/query_dev":
-                resp_obj = {
-                    "code": 0,
-                    "result": {
-                        "did": req_data.get("did"),
-                        "mac": "AA:BB:CC:11:22:33",
-                        "pdid": 4567,
-                    },
+                qd_res: dict[str, Any] = {
+                    "did": req_data.get("did"),
+                    "mac": "AA:BB:CC:11:22:33",
+                    "pdid": 4567,
                 }
+                if state.get("secondary_net_key"):
+                    qd_res["appkey_id_list"] = [{"net_id": "01", "app_id": "0000000000000001"}]
+                resp_obj = {"code": 0, "result": qd_res}
             elif api_path == "/v2/device/blt_get_beaconkey":
                 resp_obj = {
                     "code": 0,
@@ -381,6 +398,49 @@ class TestMiCloudQrExtractor(unittest.IsolatedAsyncioTestCase):
                     opt_done = await opt.async_step_cloud_qr_sync({"cloud_region": "cn"})
                     self.assertEqual(opt_done["type"], "create_entry")
                     self.assertEqual(len(opt_done["data"][const.CONF_DEVICES]), 2)
+
+                    # Secondary NetKey/AppKey selection via query_dev appkey_id_list + netkey_get/appkey_get
+                    sec_nk = "abcdef0123456789abcdef0123456789"
+                    sec_ak = "9876543210fedcba9876543210fedcba"
+                    state["secondary_net_key"] = sec_nk
+                    state["secondary_app_key"] = sec_ak
+                    state["lp_calls"] = 0
+                    state["confirm_on_call"] = 1
+                    flow_sec = cf_mod.EspHomeXiaomiMeshConfigFlow()
+                    flow_sec.hass = flow.hass
+                    await flow_sec.async_step_user({"qr_cloud_sync": True, "cloud_region": "cn"})
+                    created_sec = await flow_sec.async_step_cloud_qr({})
+                    self.assertEqual(created_sec["type"], "create_entry")
+                    self.assertEqual(created_sec["data"][const.CONF_NET_KEY], sec_nk)
+                    self.assertEqual(created_sec["data"][const.CONF_APP_KEY], sec_ak)
+                    state.pop("secondary_net_key", None)
+                    state.pop("secondary_app_key", None)
+
+                    state["shared_home_only"] = True
+                    state["omit_ctl_keys"] = False
+                    state["lp_calls"] = 0
+                    state["confirm_on_call"] = 1
+                    sess_sh = cf_mod._QR_MANAGER.start_session("cn")
+                    res_sh = await asyncio.to_thread(cf_mod._QR_MANAGER.poll_and_extract, sess_sh.flow_id, poll_timeout=4.0)
+                    self.assertEqual(res_sh["state"], "done")
+                    self.assertEqual(res_sh["summary"]["shared_mesh_devices"], 1)
+                    self.assertEqual(res_sh["summary"]["own_mesh_devices"], 0)
+                    self.assertEqual(len(res_sh["summary"]["network_id"]), 16)
+                    self.assertIn("共享家庭", res_sh["summary"]["warning"])
+
+                    # Missing NetKey rejection (never silently generate fake random keys!)
+                    state["omit_ctl_keys"] = True
+                    state["lp_calls"] = 0
+                    state["confirm_on_call"] = 1
+                    flow_shared = cf_mod.EspHomeXiaomiMeshConfigFlow()
+                    flow_shared.hass = flow.hass
+                    await flow_shared.async_step_user({"qr_cloud_sync": True, "cloud_region": "cn"})
+                    err_shared = await flow_shared.async_step_cloud_qr({})
+                    self.assertEqual(err_shared["type"], "form")
+                    self.assertEqual(err_shared["errors"]["base"], "cloud_sync_failed")
+                    self.assertIn("共享家庭", err_shared["description_placeholders"]["qr_markdown"])
+                    state.pop("shared_home_only", None)
+                    state.pop("omit_ctl_keys", None)
                 cf_mod._QR_MANAGER.clear()
             finally:
                 _restore_modules(saved_mods)

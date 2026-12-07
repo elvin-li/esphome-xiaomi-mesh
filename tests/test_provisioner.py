@@ -10,6 +10,8 @@ from pathlib import Path
 
 from tests.test_esphome_api import FakeEspHomeServer
 from xiaomi_mesh.app import BridgeApp
+from xiaomi_mesh.ble_bleak import LocalBleakBackend
+from xiaomi_mesh.mibeacon import ParsedBleAdv
 from xiaomi_mesh.mesh_crypto import (
     OP_CFG_APPKEY_ADD,
     OP_CFG_APPKEY_STATUS,
@@ -509,6 +511,70 @@ class TestProvisionerAndDiagnostics(unittest.IsolatedAsyncioTestCase):
             finally:
                 await app.stop()
                 await srv.stop()
+
+    async def test_local_ble_mismatched_network_ids_and_own_device_annotation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app = BridgeApp(Path(td) / "config.json")
+            app.store.import_bundle(
+                {
+                    "net_key": "00112233445566778899aabbccddeeff",
+                    "app_key": "ffeeddccbbaa99887766554433221100",
+                    "devices": [
+                        {
+                            "did": "900001",
+                            "name": "客厅三开",
+                            "mac": "AA:BB:CC:11:22:33",
+                            "pri_address": 0x0010,
+                            "ele_num": 3,
+                            "category": "switch",
+                        }
+                    ],
+                }
+            )
+            app.reload_mesh_config()
+            app.local_ble = LocalBleakBackend(app.mesh)
+
+            other_eng = MeshEngine()
+            other_eng.configure(
+                net_key_hex="11223344556677889900aabbccddeeff",
+                app_key_hex="aabbccddeeff00112233445566778899",
+                iv_index=0,
+                unicast_address=1,
+            )
+            svc_other = b"\x00" + other_eng.network_id
+            # First: neighbor unknown MAC
+            app.local_ble.process_adv(
+                ParsedBleAdv(mac="DE:AD:BE:EF:00:11", rssi=-60, service_data_16={0x1828: svc_other})
+            )
+            snap = app.status_snapshot()
+            self.assertEqual(snap["pool"]["mismatched_network_ids"], [other_eng.network_id.hex()])
+            self.assertFalse(snap["pool"]["nearby"]["mesh_proxies"][0]["is_saved_device"])
+            diag = next(d for d in snap["diagnostics"] if d["code"] == "network_id_mismatch")
+            self.assertIn(app.mesh.network_id.hex(), diag["message"])
+            self.assertIn(other_eng.network_id.hex(), diag["message"])
+
+            # Second: user's saved switch MAC also seen broadcasting mismatched 0x1828
+            app.local_ble.process_adv(
+                ParsedBleAdv(mac="AA:BB:CC:11:22:33", rssi=-50, service_data_16={0x1828: svc_other})
+            )
+            snap2 = app.status_snapshot()
+            own_entry = next(p for p in snap2["pool"]["nearby"]["mesh_proxies"] if p["mac"] == "AA:BB:CC:11:22:33")
+            self.assertTrue(own_entry["is_saved_device"])
+            self.assertEqual(own_entry["saved_name"], "客厅三开")
+            diag2 = next(d for d in snap2["diagnostics"] if d["code"] == "network_id_mismatch")
+            self.assertIn("客厅三开", diag2["message"])
+
+            # Updating keys to other_eng immediately re-evaluates LocalBleakBackend candidates
+            app.store.import_bundle(
+                {
+                    "net_key": "11223344556677889900aabbccddeeff",
+                    "app_key": "aabbccddeeff00112233445566778899",
+                }
+            )
+            app.reload_mesh_config()
+            snap3 = app.status_snapshot()
+            self.assertEqual(snap3["pool"]["mismatched_network_ids"], [])
+            self.assertGreaterEqual(snap3["pool"]["candidates"], 1)
 
 
 if __name__ == "__main__":

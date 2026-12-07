@@ -264,6 +264,7 @@ async def _handle_qr_step(
     user_input: dict[str, Any] | None,
     allow_region_switch: bool,
     log_prefix: str,
+    require_mesh_keys_when_devices_present: bool = False,
 ) -> tuple[dict[str, Any] | None, str, str, MiCloudQrSession | None, dict[str, str], str]:
     """Shared QR start/refresh/poll state machine for ConfigFlow and OptionsFlow."""
     errors: dict[str, str] = {}
@@ -306,7 +307,25 @@ async def _handle_qr_step(
     res = await _run_blocking(hass, _QR_MANAGER.poll_and_extract, flow_id, poll_timeout=8.0)
     state = str(res.get("state") or "")
     if state == "done":
+        summary = res.get("summary") if isinstance(res.get("summary"), dict) else {}
+        warn_msg = str(summary.get("warning") or "").strip()
+        if warn_msg:
+            _LOGGER.warning("%s warning (%s): %s", log_prefix, region, warn_msg)
         parsed = _parse_bundle_dict(res["bundle"])
+        has_keys = bool(parsed.get("net_key") and parsed.get("app_key"))
+        if require_mesh_keys_when_devices_present and parsed.get("devices") and not has_keys:
+            detail = warn_msg or (
+                "云端已发现 Mesh 设备，但未返回该家庭的 NetKey/AppKey（如当前账号为共享家庭成员，请改用家庭创建者账号扫码或手动导入密钥）。"
+            )
+            errors["base"] = "cloud_sync_failed"
+            sess, start_err = await _try_start_qr_session(hass, region, replace_flow_id=flow_id)
+            if sess is not None:
+                flow_id = sess.flow_id
+            else:
+                flow_id = ""
+                if not detail:
+                    detail = start_err
+            return None, flow_id, region, sess, errors, detail
         _prune_and_drop_qr_session(flow_id)
         return parsed, "", region, None, errors, detail
     if state == "pending":
@@ -441,6 +460,7 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             user_input=user_input,
             allow_region_switch=False,
             log_prefix="Mi Cloud QR sync",
+            require_mesh_keys_when_devices_present=True,
         )
         if parsed is not None:
             nk = str(parsed.get("net_key") or "")
