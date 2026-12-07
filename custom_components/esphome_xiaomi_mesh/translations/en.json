@@ -275,6 +275,9 @@
       "smoke": { "name": "Smoke" },
       "tamper": { "name": "Tamper" }
     },
+    "event": {
+      "button": { "name": "Button" }
+    },
     "sensor": {
       "action": { "name": "Action" },
       "active_proxy": { "name": "Active GATT Proxy" },

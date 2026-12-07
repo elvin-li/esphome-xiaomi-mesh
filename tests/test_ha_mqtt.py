@@ -525,6 +525,59 @@ class TestHaMqttBridge(unittest.TestCase):
         self.assertEqual(bridge._pending_discovery.get(cl_topic), b"")
         self.assertNotIn(cl_topic, bridge._discovery_docs)
 
+    def test_mibeacon_button_event_and_device_trigger_discovery(self) -> None:
+        bridge = HaMqttBridge(
+            {
+                "enabled": True,
+                "host": "192.0.2.22",
+                "port": 1883,
+                "discovery_prefix": "homeassistant",
+                "topic_prefix": "exm",
+            }
+        )
+        bridge.publish_mibeacon_reading(
+            "ble_btn1",
+            "PTX Wireless",
+            "action",
+            "single",
+            "sensor",
+            {"icon": "mdi:gesture-tap-button"},
+            model="ptx.btn.v1",
+        )
+        bnode = node_id_for_did("ble_btn1")
+        ev_cfg = f"homeassistant/event/{bnode}/button/config"
+        trig_cfg = f"homeassistant/device_automation/{bnode}/action_single/config"
+        self.assertIn(f"homeassistant/sensor/{bnode}/action/config", bridge._discovery_docs)
+        self.assertIn(ev_cfg, bridge._discovery_docs)
+        self.assertIn(trig_cfg, bridge._discovery_docs)
+        ev_doc = json.loads(bridge._discovery_docs[ev_cfg].decode("utf-8"))
+        self.assertEqual(ev_doc["device_class"], "button")
+        self.assertIn("single", ev_doc["event_types"])
+        self.assertEqual(ev_doc["state_topic"], f"exm/ble/{bnode}/button_event")
+        trig_doc = json.loads(bridge._discovery_docs[trig_cfg].decode("utf-8"))
+        self.assertEqual(trig_doc["automation_type"], "trigger")
+        self.assertEqual(trig_doc["type"], "button_short_press")
+        self.assertEqual(trig_doc["subtype"], "button_1")
+        self.assertEqual(trig_doc["payload"], "single")
+
+        # Dynamic custom button slug appends to event_types and re-queues discovery
+        bridge._queue.clear()
+        bridge.publish_mibeacon_reading(
+            "ble_btn1",
+            "PTX Wireless",
+            "action",
+            "button_2_double",
+            "sensor",
+            {"icon": "mdi:gesture-tap-button"},
+            model="ptx.btn.v1",
+        )
+        ev_doc2 = json.loads(bridge._discovery_docs[ev_cfg].decode("utf-8"))
+        self.assertIn("button_2_double", ev_doc2["event_types"])
+        self.assertIn(
+            (f"exm/ble/{bnode}/button_event", b'{"event_type":"button_2_double"}', False),
+            list(bridge._queue),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,6 +28,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--web-port", type=int, default=int(os.environ.get("EXM_WEB_PORT") or "0"), help="Override Web UI port")
     p.add_argument("--no-web", action="store_true", help="Disable built-in Web UI")
     p.add_argument(
+        "--local-ble",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable local host Bluetooth adapter via bleak (default: from config / $EXM_LOCAL_BLE)",
+    )
+    p.add_argument(
+        "--ble-adapter",
+        default=os.environ.get("EXM_BLE_ADAPTER", ""),
+        help="Local Bluetooth adapter name, e.g. hci0 (default: $EXM_BLE_ADAPTER or auto)",
+    )
+    p.add_argument(
         "--log-level",
         default=(os.environ.get("EXM_LOG_LEVEL") or "info").lower(),
         choices=["debug", "info", "warning", "error"],
@@ -44,6 +55,15 @@ async def _run(args: argparse.Namespace) -> None:
         app.store.config["web"]["host"] = args.web_host
     if args.web_port > 0:
         app.store.config["web"]["port"] = args.web_port
+    enable_local_ble = args.local_ble
+    if enable_local_ble is None:
+        env_lb = os.environ.get("EXM_LOCAL_BLE", "").strip().lower()
+        if env_lb in ("1", "true", "yes", "on"):
+            enable_local_ble = True
+        elif env_lb in ("0", "false", "no", "off"):
+            enable_local_ble = False
+    if args.ble_adapter:
+        app.store.config.setdefault("local_ble", {})["adapter"] = str(args.ble_adapter).strip()
 
     stop_evt = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -51,7 +71,7 @@ async def _run(args: argparse.Namespace) -> None:
         with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop_evt.set)
 
-    await app.start(enable_web=not args.no_web)
+    await app.start(enable_web=not args.no_web, enable_local_ble=enable_local_ble)
     try:
         await stop_evt.wait()
     finally:

@@ -23,11 +23,13 @@ from .mesh_crypto import (
     ProxySarAssembler,
     sar_encode,
 )
-from .mibeacon import ParsedBleAdv
+from .mibeacon import ParsedBleAdv, parse_mibeacon
 
 _LOGGER = logging.getLogger(__name__)
 _CANDIDATE_TTL_S = 45.0
+_NEARBY_TTL_S = 120.0
 _MAX_BACKOFF_ENTRIES = 256
+_MAX_NEARBY_ENTRIES = 64
 _GATT_WRITE_TIMEOUT_S = 6.0
 _DISCONNECT_TIMEOUT_S = 4.0
 
@@ -51,17 +53,24 @@ class LocalBleakBackend:
         adapter: str = "",
         on_mesh_event: Callable[[dict], None] | None = None,
         on_mibeacon_adv: Callable[[str, ParsedBleAdv], None] | None = None,
+        on_gatt_connected: Callable[[str, int], None] | None = None,
     ) -> None:
         self.mesh = mesh_engine
         self.adapter = adapter.strip()
         self._on_mesh_event = on_mesh_event
         self._on_mibeacon_adv = on_mibeacon_adv
+        self._on_gatt_connected = on_gatt_connected
         self._running = False
         self._scanner = None
         self._client = None
         self._connected_mac: str = ""
+        self.last_error: str = ""
         self._candidates: OrderedDict[str, tuple[int, float]] = OrderedDict()  # mac -> (rssi, last_seen)
         self._cand_backoff: dict[str, tuple[int, float]] = {}  # mac -> (fails, retry_at)
+        self._nearby_proxies: OrderedDict[str, dict] = OrderedDict()
+        self._nearby_unprov_sig: OrderedDict[str, dict] = OrderedDict()
+        self._nearby_unprov_xiaomi: OrderedDict[str, dict] = OrderedDict()
+        self._nearby_mibeacon: OrderedDict[str, dict] = OrderedDict()
         self._tx_lock = asyncio.Lock()
         self._task: asyncio.Task | None = None
         self._bg_tasks: set[asyncio.Task] = set()
@@ -96,11 +105,131 @@ class LocalBleakBackend:
         """Clear discovered GATT Proxy candidates and drop active session after key rotation."""
         self._candidates.clear()
         self._cand_backoff.clear()
+        self._nearby_proxies.clear()
         client = self._client
         self._client = None
         self._connected_mac = ""
         if client is not None:
             self._spawn_bg(self._safe_disconnect(client), name="local-bleak-disc")
+
+    @staticmethod
+    def _fresh_nearby(store: OrderedDict[str, dict], now: float) -> list[dict]:
+        cutoff = now - _NEARBY_TTL_S
+        out: list[dict] = []
+        for k, rec in list(store.items()):
+            ts = float(rec.get("last_seen", 0.0))
+            if ts < cutoff:
+                store.pop(k, None)
+                continue
+            item = {fk: fv for fk, fv in rec.items() if not fk.startswith("_")}
+            item["age_s"] = round(max(0.0, now - ts), 1)
+            out.append(item)
+        out.sort(key=lambda x: int(x.get("rssi", -127)), reverse=True)
+        return out
+
+    def get_nearby_mesh_proxies(self) -> list[dict]:
+        return self._fresh_nearby(self._nearby_proxies, time.monotonic())
+
+    def get_nearby_unprovisioned(self) -> list[dict]:
+        now = time.monotonic()
+        return self._fresh_nearby(self._nearby_unprov_sig, now)
+
+    def get_nearby_unprovisioned_xiaomi(self) -> list[dict]:
+        return self._fresh_nearby(self._nearby_unprov_xiaomi, time.monotonic())
+
+    def get_nearby_mibeacon(self) -> list[dict]:
+        return self._fresh_nearby(self._nearby_mibeacon, time.monotonic())
+
+    def process_adv(self, parsed: ParsedBleAdv) -> None:
+        """Ingest one parsed local BLE advertisement for MiBeacon, Mesh Proxy, and provisioning."""
+        now = time.monotonic()
+        mac = parsed.mac
+        rssi = parsed.rssi
+
+        if parsed.mesh_proxy_data or (0x1828 in parsed.service_uuids_16):
+            raw_svc = parsed.mesh_proxy_data or b""
+            matched, matched_addr = (
+                self.mesh.match_proxy_adv(raw_svc) if (self.mesh.keys_ready and raw_svc) else (False, None)
+            )
+            if matched:
+                self.mesh.bind_node_identity_mac(matched_addr, mac)
+                if mac:
+                    put_lru(self._candidates, mac, (rssi, now), limit=128)
+            if mac:
+                put_lru(
+                    self._nearby_proxies,
+                    mac,
+                    {
+                        "mac": mac,
+                        "proxy": "local_ble",
+                        "rssi": rssi,
+                        "address_type": parsed.address_type,
+                        "id_type": parsed.mesh_proxy_id_type,
+                        "network_id": parsed.mesh_proxy_network_id,
+                        "matches_network": bool(matched),
+                        "matched_addr": matched_addr,
+                        "last_seen": now,
+                    },
+                    limit=_MAX_NEARBY_ENTRIES,
+                )
+
+        if parsed.is_sig_unprovisioned and mac:
+            put_lru(
+                self._nearby_unprov_sig,
+                mac,
+                {
+                    "mac": mac,
+                    "proxy": "local_ble",
+                    "rssi": rssi,
+                    "address_type": parsed.address_type,
+                    "uuid": parsed.mesh_prov_uuid,
+                    "local_name": parsed.local_name,
+                    "last_seen": now,
+                },
+                limit=_MAX_NEARBY_ENTRIES,
+            )
+
+        if parsed.mibeacon_raw is not None:
+            frame = parse_mibeacon(parsed.mibeacon_raw, rssi=rssi, fallback_mac=mac)
+            if frame is not None:
+                if frame.is_mesh and frame.is_unprov:
+                    put_lru(
+                        self._nearby_unprov_xiaomi,
+                        frame.mac,
+                        {
+                            "mac": frame.mac,
+                            "proxy": "local_ble",
+                            "rssi": rssi,
+                            "pdid": frame.pdid,
+                            "mesh_ver": frame.mesh_ver,
+                            "pb_type": frame.pb_type,
+                            "local_name": parsed.local_name,
+                            "last_seen": now,
+                        },
+                        limit=_MAX_NEARBY_ENTRIES,
+                    )
+                else:
+                    put_lru(
+                        self._nearby_mibeacon,
+                        frame.mac,
+                        {
+                            "mac": frame.mac,
+                            "proxy": "local_ble",
+                            "rssi": rssi,
+                            "pdid": frame.pdid,
+                            "version": frame.version,
+                            "encrypted": frame.is_encrypted,
+                            "has_object": frame.has_object,
+                            "local_name": parsed.local_name,
+                            "last_seen": now,
+                        },
+                        limit=_MAX_NEARBY_ENTRIES,
+                    )
+            if self._on_mibeacon_adv is not None:
+                try:
+                    self._on_mibeacon_adv("local_ble", parsed)
+                except Exception:  # noqa: BLE001
+                    pass
 
     @staticmethod
     async def _safe_disconnect(client) -> None:
@@ -155,21 +284,23 @@ class LocalBleakBackend:
                     svc16[0xFE95] = bytes(data)
                 elif u.startswith("00001828"):
                     svc16[0x1828] = bytes(data)
+                elif u.startswith("00001827"):
+                    svc16[0x1827] = bytes(data)
+            svc_uuids_16: list[int] = []
+            for uuid_str in getattr(adv_data, "service_uuids", None) or ():
+                u = uuid_str.lower()
+                if u.startswith("00001828"):
+                    svc_uuids_16.append(0x1828)
+                elif u.startswith("00001827"):
+                    svc_uuids_16.append(0x1827)
             parsed = ParsedBleAdv(
                 mac=mac,
                 rssi=rssi,
                 local_name=str(getattr(adv_data, "local_name", "") or ""),
                 service_data_16=svc16,
+                service_uuids_16=tuple(svc_uuids_16),
             )
-            if parsed.mibeacon_raw is not None and self._on_mibeacon_adv is not None:
-                try:
-                    self._on_mibeacon_adv("local_ble", parsed)
-                except Exception:  # noqa: BLE001
-                    pass
-            if self.mesh.keys_ready and parsed.mesh_proxy_data and mac:
-                matched, _ = self.mesh.match_proxy_adv(parsed.mesh_proxy_data)
-                if matched:
-                    put_lru(self._candidates, mac, (rssi, time.monotonic()), limit=128)
+            self.process_adv(parsed)
 
         scanner = BleakScanner(detection_callback=_cb, **kwargs)
         try:
@@ -212,17 +343,7 @@ class LocalBleakBackend:
                 connected = True
 
                 def _on_notify(_sender, data: bytearray, assembler: ProxySarAssembler = sar) -> None:
-                    assembled = assembler.feed(bytes(data))
-                    if assembled is None:
-                        return
-                    mtype, payload = assembled
-                    for evt in self.mesh.ingest_proxy_pdu(mtype, payload):
-                        evt["proxy"] = "local_ble"
-                        if self._on_mesh_event is not None:
-                            try:
-                                self._on_mesh_event(evt)
-                            except Exception:  # noqa: BLE001
-                                pass
+                    self._ingest_notify(assembler, bytes(data))
 
                 await asyncio.wait_for(
                     client.start_notify(GATT_PROXY_DATA_OUT_UUID, _on_notify),
@@ -240,18 +361,41 @@ class LocalBleakBackend:
                         )
                 self._client = client
                 self._connected_mac = target
+                self.last_error = ""
                 self._cand_backoff.pop(target, None)
-                _LOGGER.info("Local BLE GATT Proxy connected to %s", target)
+                _LOGGER.info("Local BLE GATT Proxy connected to %s (MTU %d)", target, mtu)
+                if self._on_gatt_connected is not None:
+                    try:
+                        self._on_gatt_connected(target, mtu)
+                    except Exception:  # noqa: BLE001
+                        pass
             except asyncio.CancelledError:
                 if connected and client is not None:
                     with contextlib.suppress(BaseException):
                         await finish_cleanup(self._safe_disconnect(client), grace=3.0)
                 return
             except Exception as exc:  # noqa: BLE001
+                self.last_error = str(exc)
                 _LOGGER.debug("Local BLE GATT connect to %s failed: %s", target, exc)
                 self._record_failure(target)
                 if connected and client is not None:
                     await self._safe_disconnect(client)
+
+    def _ingest_notify(self, assembler: ProxySarAssembler, data: bytes) -> None:
+        assembled = assembler.feed(data)
+        if assembled is None:
+            return
+        mtype, payload = assembled
+        for evt in self.mesh.ingest_proxy_pdu(mtype, payload):
+            evt["proxy"] = "local_ble"
+            if self._on_mesh_event is not None:
+                try:
+                    self._on_mesh_event(evt)
+                except Exception:  # noqa: BLE001
+                    pass
+        acks = self.mesh.pop_pending_segment_acks()
+        if acks:
+            self._spawn_bg(self.send_mesh_pdus(acks), name="local-bleak-seg-ack")
 
     async def send_mesh_pdus(self, net_pdus: list[bytes]) -> bool:
         if not net_pdus or not self.connected or self._client is None:

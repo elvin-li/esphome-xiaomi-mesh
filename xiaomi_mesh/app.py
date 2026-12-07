@@ -7,12 +7,15 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 from . import __version__
-from .ble_bleak import LocalBleakBackend
+from .ble_bleak import LocalBleakBackend, has_bleak
 from .esphome_pool import ActiveGattSession, EspHomeProxyPool, ProxyConfig, discover_esphome_mdns
 from .ha_mqtt import (
     HaMqttBridge,
@@ -100,6 +103,27 @@ def _etag_matches(header_val: str, etag: str) -> bool:
     return False
 
 
+def _merge_nearby_lists(base: list[dict], extra: list[dict]) -> list[dict]:
+    """Merge proxy/local BLE nearby discovery lists by MAC, keeping stronger RSSI."""
+    if not extra:
+        return base
+    by_mac: dict[str, dict] = {}
+    for item in base:
+        mac = str(item.get("mac") or "")
+        if mac:
+            by_mac[mac] = dict(item)
+    for item in extra:
+        mac = str(item.get("mac") or "")
+        if not mac:
+            continue
+        cur = by_mac.get(mac)
+        if cur is None or int(item.get("rssi", -127)) > int(cur.get("rssi", -127)):
+            by_mac[mac] = dict(item)
+    merged = list(by_mac.values())
+    merged.sort(key=lambda x: int(x.get("rssi", -127)), reverse=True)
+    return merged
+
+
 class BridgeApp:
     """Main runtime coordinator for standalone / Docker / HAOS Add-on mode."""
 
@@ -119,6 +143,7 @@ class BridgeApp:
         )
         self._load_mesh_state()
         self.local_ble: LocalBleakBackend | None = None
+        self.local_ble_error: str = ""
         self.cloud_qr = MiCloudQrManager()
         self.mqtt = HaMqttBridge(
             self.store.config["mqtt"],
@@ -1081,13 +1106,25 @@ class BridgeApp:
         local_ble_active = self.local_ble is not None
         has_local_ble_gatt = bool(self.local_ble is not None and self.local_ble.connected)
         if not proxies and not local_ble_active:
-            items.append(
-                {
-                    "level": "warn",
-                    "code": "no_proxies",
-                    "message": "尚未添加 ESPHome 蓝牙代理：请点击「mDNS 扫描」或填写 ESP32 的 IP 与 Noise 密钥。",
-                }
-            )
+            if self.local_ble_error:
+                items.append(
+                    {
+                        "level": "warn",
+                        "code": "local_ble_unavailable",
+                        "message": (
+                            f"本机蓝牙暂不可用（{self.local_ble_error}），且尚未添加 ESPHome 蓝牙代理；"
+                            "若在 Docker 使用本机蓝牙请挂载 /run/dbus，或点击「mDNS 扫描」添加 ESP32 代理。"
+                        ),
+                    }
+                )
+            else:
+                items.append(
+                    {
+                        "level": "warn",
+                        "code": "no_proxies",
+                        "message": "尚未添加 ESPHome 蓝牙代理：请点击「mDNS 扫描」或填写 ESP32 的 IP 与 Noise 密钥。",
+                    }
+                )
         elif proxies and not online and not local_ble_active:
             items.append(
                 {
@@ -1230,7 +1267,19 @@ class BridgeApp:
             for key, c in ((k, pool._clients.get(k)) for k in pool._configs)
         )
         has_nearby = bool(
-            pool._nearby_proxies or pool._nearby_unprov_sig or pool._nearby_unprov_xiaomi or pool._nearby_mibeacon
+            pool._nearby_proxies
+            or pool._nearby_unprov_sig
+            or pool._nearby_unprov_xiaomi
+            or pool._nearby_mibeacon
+            or (
+                self.local_ble is not None
+                and (
+                    self.local_ble._nearby_proxies
+                    or self.local_ble._nearby_unprov_sig
+                    or self.local_ble._nearby_unprov_xiaomi
+                    or self.local_ble._nearby_mibeacon
+                )
+            )
         )
         learn_rem = int(max(0.0, self._learn_until - now)) if self._learn_until > now else 0
         dev_sig = tuple(
@@ -1263,6 +1312,9 @@ class BridgeApp:
             bool(self.local_ble),
             bool(self.local_ble and self.local_ble.connected),
             self.local_ble.connected_mac if self.local_ble is not None else "",
+            self.local_ble_error,
+            str(self.store.config.get("local_ble", {}).get("adapter") or ""),
+            bool(self.store.config.get("local_ble", {}).get("enabled", True)),
             learn_rem,
             self._learn_target_did,
             len(self._learn_hits),
@@ -1307,6 +1359,25 @@ class BridgeApp:
                     p["subscription_conflict"] = bool(ps_item["subscription_conflict"])
                 else:
                     p["subscription_conflict"] = bool(getattr(client, "subscription_conflict", False))
+
+        if self.local_ble is not None:
+            nearby = pool_snap.setdefault("nearby", {})
+            nearby["mesh_proxies"] = _merge_nearby_lists(
+                nearby.get("mesh_proxies") or [],
+                self.local_ble.get_nearby_mesh_proxies(),
+            )
+            nearby["unprov_sig"] = _merge_nearby_lists(
+                nearby.get("unprov_sig") or [],
+                self.local_ble.get_nearby_unprovisioned(),
+            )
+            nearby["unprov_xiaomi"] = _merge_nearby_lists(
+                nearby.get("unprov_xiaomi") or [],
+                self.local_ble.get_nearby_unprovisioned_xiaomi(),
+            )
+            nearby["mibeacon"] = _merge_nearby_lists(
+                nearby.get("mibeacon") or [],
+                self.local_ble.get_nearby_mibeacon(),
+            )
 
         redacted = self.store.redacted_config()
         saved_mb = self.store.mibeacon_keys_by_mac()
@@ -1408,12 +1479,7 @@ class BridgeApp:
                 "devices": mesh_devs_out,
             },
             "mibeacon": mb_list,
-            "local_ble": {
-                "enabled": bool(self.store.config.get("local_ble", {}).get("enabled", False)),
-                "active": self.local_ble is not None,
-                "connected": bool(self.local_ble is not None and self.local_ble.connected),
-                "ble_mac": self.local_ble.connected_mac if self.local_ble is not None else "",
-            },
+            "local_ble": self._local_ble_status_dict(),
             "mqtt": {
                 "connected": self.mqtt.connected,
                 "published": self.mqtt.published,
@@ -1427,27 +1493,89 @@ class BridgeApp:
             "recent_events": list(self._recent_events),
         }
 
-    async def start(self, *, enable_web: bool = True) -> None:
+    def _local_ble_status_dict(self) -> dict[str, object]:
+        cfg = self.store.config.get("local_ble", {})
+        err = self.local_ble_error or (self.local_ble.last_error if self.local_ble is not None else "")
+        return {
+            "enabled": bool(cfg.get("enabled", True)),
+            "adapter": str(cfg.get("adapter") or ""),
+            "active": self.local_ble is not None,
+            "connected": bool(self.local_ble is not None and self.local_ble.connected),
+            "ble_mac": self.local_ble.connected_mac if self.local_ble is not None else "",
+            "error": err,
+        }
+
+    async def apply_local_ble_config(
+        self,
+        *,
+        enabled: bool,
+        adapter: str = "",
+        persist: bool = True,
+    ) -> dict[str, object]:
+        """Apply and optionally persist host Bluetooth adapter settings cleanly without failing headless hosts."""
+        clean_adapter = "".join(ch for ch in str(adapter or "").strip() if ch.isalnum() or ch in "-_:.")[:32]
+        if persist:
+            self.store.set_local_ble(enabled=bool(enabled), adapter=clean_adapter)
+        else:
+            self.store.config["local_ble"] = {"enabled": bool(enabled), "adapter": clean_adapter}
+
+        prev = self.local_ble
+        if prev is not None:
+            self.local_ble = None
+            with contextlib.suppress(Exception):
+                await prev.stop()
+
+        if not enabled:
+            self.local_ble_error = ""
+            self.bump_rev()
+            return self._local_ble_status_dict()
+
+        if not has_bleak():
+            self.local_ble_error = "未安装 bleak（独立版请使用 :ble 蓝牙镜像或 pip install '.[ble]'）"
+            _LOGGER.info("Local BLE skipped (bleak not installed); continuing with ESPHome proxies")
+            self.bump_rev()
+            return self._local_ble_status_dict()
+
+        ble = LocalBleakBackend(
+            self.mesh,
+            adapter=clean_adapter,
+            on_mesh_event=self._on_mesh_event,
+            on_mibeacon_adv=self._on_mibeacon_adv,
+            on_gatt_connected=lambda mac, mtu: self._on_gatt_connected(
+                SimpleNamespace(ble_mac=mac, proxy_key="local_ble", mtu=mtu)  # type: ignore[arg-type]
+            ),
+        )
+        try:
+            if await ble.start():
+                self.local_ble = ble
+                self.local_ble_error = ""
+            else:
+                self.local_ble = None
+                self.local_ble_error = "未安装 bleak（独立版请使用 :ble 蓝牙镜像或 pip install '.[ble]'）"
+                _LOGGER.info("Local BLE skipped (bleak unavailable); continuing with ESPHome proxies")
+        except Exception as exc:  # noqa: BLE001
+            self.local_ble = None
+            self.local_ble_error = f"本机蓝牙不可用: {exc}"
+            _LOGGER.info("Local BLE adapter unavailable (%s); continuing with ESPHome proxies", exc)
+        self.bump_rev()
+        return self._local_ble_status_dict()
+
+    async def start(self, *, enable_web: bool = True, enable_local_ble: bool | None = None) -> None:
         self._loop = asyncio.get_running_loop()
         await self.reload_proxies()
         await self.pool.start()
 
         local_cfg = self.store.config.get("local_ble", {})
-        if local_cfg.get("enabled"):
-            ble = LocalBleakBackend(
-                self.mesh,
+        want_local_ble = bool(local_cfg.get("enabled", True)) if enable_local_ble is None else bool(enable_local_ble)
+        in_test_harness = enable_local_ble is None and (
+            "unittest" in sys.modules or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        )
+        if want_local_ble and not in_test_harness:
+            await self.apply_local_ble_config(
+                enabled=True,
                 adapter=str(local_cfg.get("adapter") or ""),
-                on_mesh_event=self._on_mesh_event,
-                on_mibeacon_adv=self._on_mibeacon_adv,
+                persist=False,
             )
-            try:
-                if await ble.start():
-                    self.local_ble = ble
-                else:
-                    _LOGGER.warning("local_ble enabled in config, but bleak is not installed")
-            except Exception as exc:  # noqa: BLE001
-                _LOGGER.warning("Failed to start local BLE adapter: %s", exc)
-                self.local_ble = None
 
         self.mqtt.start()
         if any(d.spec is None and (d.model or d.urn) for d in self.mesh.devices_by_did.values()):

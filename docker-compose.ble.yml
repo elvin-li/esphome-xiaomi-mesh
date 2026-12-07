@@ -1,0 +1,16 @@
+services:
+  esphome-xiaomi-mesh-ble:
+    image: ghcr.io/elvin-li/esphome-xiaomi-mesh:ble
+    container_name: esphome-xiaomi-mesh
+    restart: unless-stopped
+    # host network + host D-Bus socket allow BlueZ access to box onboard / USB BLE adapters
+    network_mode: host
+    volumes:
+      - ./data:/data
+      - /run/dbus:/run/dbus:ro
+    environment:
+      - EXM_CONFIG=/data/config.json
+      - EXM_WEB_PORT=18090
+      - EXM_LOCAL_BLE=true
+      # Optional: pin a specific BlueZ adapter such as hci0
+      # - EXM_BLE_ADAPTER=hci0

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from xiaomi_mesh.key_store import KeyStore, atomic_write_json, parse_import_bundle
+from xiaomi_mesh.key_store import KeyStore, atomic_write_json, default_config, parse_import_bundle
 
 
 class TestKeyStore(unittest.TestCase):
@@ -209,6 +209,21 @@ class TestKeyStore(unittest.TestCase):
             self.assertEqual(parsed["mesh"]["devices"][0]["pri_address"], 0xC002)
             self.assertEqual(parsed["mesh"]["devices"][0]["ele_num"], 1)
             self.assertEqual(parsed["mesh"]["devices"][0]["category"], "curtain")
+
+    def test_default_local_ble_enabled_and_set_local_ble_persistence(self) -> None:
+        dflt = default_config()
+        self.assertTrue(dflt["local_ble"]["enabled"])
+        self.assertEqual(dflt["local_ble"]["adapter"], "")
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            ks = KeyStore(cfg_path)
+            self.assertTrue(ks.config["local_ble"]["enabled"])
+            updated = ks.set_local_ble(enabled=False, adapter="hci0; rm -rf /")
+            self.assertFalse(updated["enabled"])
+            self.assertEqual(updated["adapter"], "hci0rm-rf")
+            ks2 = KeyStore(cfg_path)
+            self.assertFalse(ks2.config["local_ble"]["enabled"])
+            self.assertEqual(ks2.config["local_ble"]["adapter"], "hci0rm-rf")
 
 
 if __name__ == "__main__":

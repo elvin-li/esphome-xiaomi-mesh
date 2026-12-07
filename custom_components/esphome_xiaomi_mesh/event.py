@@ -13,12 +13,18 @@ from .core import (
     XiaomiMeshConfigEntry,
     XiaomiMeshCoordinator,
     mesh_device_info,
+    mibeacon_device_info,
     prune_unexposed_keys,
 )
-from .core._entity_base import XiaomiMeshEntityMixin, async_setup_mesh_platform
+from .core._entity_base import (
+    XiaomiMeshEntityMixin,
+    XiaomiMiBeaconEntityMixin,
+    async_setup_mesh_platform,
+)
 from .mesh import MeshDevice, MiotEventGroup
 
 _IGNORED_EVENT_TYPES = frozenset({"", "na", "n_a", "n/a"})
+_BASE_MIBEACON_BUTTON_EVENTS = ("single", "double", "long", "triple", "hold", "rotate")
 
 
 async def async_setup_entry(
@@ -28,10 +34,11 @@ async def async_setup_entry(
 ) -> None:
     coordinator = entry.runtime_data
     created: set[tuple[str, int]] = set()
+    created_mb_buttons: set[str] = set()
 
-    def _collect_events() -> list[XiaomiMeshEventEntity]:
+    def _collect_events() -> list[EventEntity]:
         prune_unexposed_keys(coordinator, created, lambda k: k[0])
-        new_entities: list[XiaomiMeshEventEntity] = []
+        new_entities: list[EventEntity] = []
         for dev in list(coordinator.mesh.devices_by_did.values()):
             if not coordinator.is_device_exposed(dev) or dev.spec is None:
                 continue
@@ -41,6 +48,26 @@ async def async_setup_entry(
                     continue
                 created.add(key)
                 new_entities.append(XiaomiMeshEventEntity(coordinator, dev, grp))
+        for mac in list(created_mb_buttons):
+            if mac not in coordinator.mibeacon_keys:
+                created_mb_buttons.discard(mac)
+        for mac, meta in list(coordinator.mibeacon_keys.items()):
+            if mac in created_mb_buttons:
+                continue
+            mb_state = coordinator.mibeacon_states.get(mac)
+            if not mb_state or not mb_state.get("action"):
+                continue
+            created_mb_buttons.add(mac)
+            dev_name = str(meta.get("name") or f"MiBeacon {mac[-5:]}")
+            init_act = str(mb_state.get("action") or "")
+            new_entities.append(
+                XiaomiMiBeaconButtonEventEntity(
+                    coordinator,
+                    mac,
+                    dev_name,
+                    initial_action=init_act,
+                )
+            )
         return new_entities
 
     async_setup_mesh_platform(entry, async_add_entities, _collect_events)
@@ -111,3 +138,51 @@ class XiaomiMeshEventEntity(XiaomiMeshEntityMixin, EventEntity):
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         self.async_on_remove(self._coordinator.async_add_event_listener(self._on_mesh_event))
+
+
+class XiaomiMiBeaconButtonEventEntity(XiaomiMiBeaconEntityMixin, EventEntity):
+    """Home Assistant `event` entity for MiBeacon wireless switches (`0x1001`/`0x4A0C`–`0x4E0E`)."""
+
+    _attr_device_class = EventDeviceClass.BUTTON
+    _attr_translation_key = "button"
+
+    def __init__(
+        self,
+        coordinator: XiaomiMeshCoordinator,
+        mac: str,
+        dev_name: str,
+        *,
+        initial_action: str = "",
+    ) -> None:
+        self._coordinator = coordinator
+        self._mac = mac
+        self._initial_action = initial_action
+        mac_flat = mac.replace(":", "").lower()
+        self._attr_unique_id = f"{DOMAIN}_mb_{mac_flat}_button"
+        self._attr_device_info = mibeacon_device_info(mac, dev_name)
+        ev_types = list(_BASE_MIBEACON_BUTTON_EVENTS)
+        if initial_action and initial_action not in ev_types:
+            ev_types.append(initial_action)
+        self._attr_event_types = ev_types
+
+    @callback
+    def _on_action(self, action: str) -> None:
+        if not action:
+            return
+        if action not in self._attr_event_types:
+            self._attr_event_types = [*self._attr_event_types, action]
+        self._trigger_event(
+            action,
+            {"action": action, "received_at": datetime.now(UTC).isoformat()},
+        )
+        self.async_write_ha_state()
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            self._coordinator.async_add_mibeacon_action_listener(self._mac, self._on_action)
+        )
+        if self._initial_action:
+            init_act = self._initial_action
+            self._initial_action = ""
+            self._on_action(init_act)

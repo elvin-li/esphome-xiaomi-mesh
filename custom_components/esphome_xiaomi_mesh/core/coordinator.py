@@ -238,6 +238,7 @@ class XiaomiMeshCoordinator:
         self._listeners: list[Callable[[], None]] = []
         self._did_listeners: dict[str, list[Callable[[], None]]] = {}
         self._mac_listeners: dict[str, list[Callable[[], None]]] = {}
+        self._mibeacon_action_listeners: dict[str, list[Callable[[str], None]]] = {}
         self._event_listeners: list[Callable[[str, int, int, dict], None]] = []
         self._unsub_bt: Callable[[], None] | None = None
         self._adv_mac_unsubs: collections.OrderedDict[str, Callable[[], None]] = (
@@ -794,6 +795,25 @@ class XiaomiMeshCoordinator:
         def _remove() -> None:
             if event_callback in self._event_listeners:
                 self._event_listeners.remove(event_callback)
+
+        return _remove
+
+    @callback
+    def async_add_mibeacon_action_listener(
+        self,
+        mac: str,
+        listener: Callable[[str], None],
+    ) -> Callable[[], None]:
+        """Register a per-MAC callback fired whenever a MiBeacon button `action` arrives."""
+        norm = mac.strip().upper()
+        self._mibeacon_action_listeners.setdefault(norm, []).append(listener)
+
+        def _remove() -> None:
+            bucket = self._mibeacon_action_listeners.get(norm)
+            if bucket and listener in bucket:
+                bucket.remove(listener)
+                if not bucket:
+                    self._mibeacon_action_listeners.pop(norm, None)
 
         return _remove
 
@@ -1386,13 +1406,27 @@ class XiaomiMeshCoordinator:
             bucket = {}
         put_lru(self.mibeacon_states, frame.mac, bucket, 512)
 
+        had_action = "action" in bucket
         changed = False
+        actions: list[str] = []
         for obj in parse_mibeacon_objects(plaintext):
             for key, val, _comp, _m in decode_mibeacon_eid(obj.eid, obj.edata):
                 bucket[key] = val
                 changed = True
+                if key == "action" and isinstance(val, str) and val:
+                    actions.append(val)
         if changed:
+            if actions and not had_action:
+                # Notify global platform listeners so event.py creates the button EventEntity at once
+                self._notify_listeners()
             self._notify_listeners(mac=frame.mac)
+            if actions:
+                for cb in list(self._mibeacon_action_listeners.get(frame.mac, ())):
+                    for act in actions:
+                        try:
+                            cb(act)
+                        except Exception:
+                            _LOGGER.exception("Error notifying MiBeacon button listener")
 
     # ------------------------------------------------------------------
     # Direct ESPHome :6053 Pool Callbacks
@@ -2159,6 +2193,7 @@ class XiaomiMeshCoordinator:
             self.mibeacon_states.pop(mac, None)
             self._mibeacon_last_cnt.pop(mac, None)
             self._mac_listeners.pop(mac, None)
+            self._mibeacon_action_listeners.pop(mac, None)
 
         new_data = strip_device_identifiers_from_config(dict(self.entry.data), mesh_dids, mibeacon_ids)
         new_options = strip_device_identifiers_from_config(dict(self.entry.options), mesh_dids, mibeacon_ids)

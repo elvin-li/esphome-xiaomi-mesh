@@ -984,12 +984,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "0.9.0")
+        self.assertEqual(manifest["version"], "0.9.1")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.9.0"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.9.0"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.9.0"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.9.1"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.9.1"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.9.1"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         web_ui_mod = importlib.import_module("xiaomi_mesh.web_ui")
         self.assertIn(f"v{manifest['version']}", web_ui_mod._INDEX_HTML)
         self.assertIn(f"const APP_VER = '{manifest['version']}';", web_ui_mod._INDEX_HTML)
@@ -2058,6 +2058,25 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(d_diag["mesh_device"]["spec"]["light_count"], 3)
         self.assertEqual(d_diag["mesh_device"]["spec"]["curtain_count"], 2)
         self.assertEqual(d_diag["mesh_device"]["spec"]["climate_count"], 1)
+
+        # 8. MiBeacon wireless switch dynamic EventEntity triggers repeated identical clicks
+        from xiaomi_mesh.mibeacon import _ST_TLV_HDR
+
+        ev_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.event")
+        added_ev: list[Any] = []
+        await ev_mod.async_setup_entry(hass, entry, lambda ents: added_ev.extend(ents))
+        btn_mac = "AA:BB:CC:DD:EE:77"
+        coord._mibeacon_keys[btn_mac] = {"mac": btn_mac, "name": "PTX Switch"}
+        coord.mibeacon_states[btn_mac] = {"action": "single"}
+        coord._notify_listeners()
+        mb_btn = next((e for e in added_ev if getattr(e, "_attr_unique_id", "").endswith("_aabbccddee77_button")), None)
+        self.assertIsNotNone(mb_btn)
+        await mb_btn.async_added_to_hass()
+        for cnt in (10, 11):
+            raw_mb = bytearray([0x40, 0x30, 0x8F, 0x03, cnt]) + _ST_TLV_HDR.pack(0x4E0C, 1) + b"\x00"
+            coord._handle_mibeacon(btn_mac, -45, bytes(raw_mb), 1000.0 + cnt)
+        single_triggers = [t for t in mb_btn.triggered_events if t[0] == "single"]
+        self.assertGreaterEqual(len(single_triggers), 3)
 
         await cc.async_unload_entry(hass, entry)
 

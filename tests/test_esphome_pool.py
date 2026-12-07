@@ -8,8 +8,10 @@ import struct
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock
 
 from tests.test_esphome_api import FakeEspHomeServer
+from xiaomi_mesh.ble_bleak import LocalBleakBackend
 from xiaomi_mesh.esphome_api import BLE_HCI_ERR_CONN_FAIL_TO_ESTABLISH, FEATURE_STATE_AND_MODE
 from xiaomi_mesh.esphome_pool import (
     ActiveGattSession,
@@ -400,6 +402,69 @@ class TestEspHomeProxyPool(unittest.IsolatedAsyncioTestCase):
         }
         ranked = pool2._select_adv_tx_clients()
         self.assertEqual(ranked[0][0], pkey_fast)
+
+    async def test_local_bleak_nearby_discovery_and_segment_ack_drain(self) -> None:
+        from xiaomi_mesh.mesh_crypto import ProxySarAssembler
+        from xiaomi_mesh.mibeacon import ParsedBleAdv
+
+        net_key = "00112233445566778899aabbccddeeff"
+        app_key = "ffeeddccbbaa99887766554433221100"
+        gw = MeshEngine()
+        gw.configure(net_key_hex=net_key, app_key_hex=app_key, iv_index=0, unicast_address=0x0001)
+        node = MeshEngine()
+        node.configure(net_key_hex=net_key, app_key_hex=app_key, iv_index=0, unicast_address=0x0015)
+
+        mesh_events: list[dict] = []
+        mb_events: list[tuple[str, str]] = []
+        backend = LocalBleakBackend(
+            gw,
+            adapter="hci0",
+            on_mesh_event=mesh_events.append,
+            on_mibeacon_adv=lambda px, adv: mb_events.append((px, adv.mac)),
+        )
+        backend.send_mesh_pdus = AsyncMock(return_value=True)  # type: ignore[method-assign]
+
+        nid_adv = bytes([0x00]) + gw.network_id
+        backend.process_adv(
+            ParsedBleAdv(
+                mac="AA:BB:CC:00:00:10",
+                rssi=-48,
+                service_data_16={0x1828: nid_adv},
+            )
+        )
+        backend.process_adv(
+            ParsedBleAdv(
+                mac="AA:BB:CC:00:00:20",
+                rssi=-62,
+                service_uuids_16=(0x1827,),
+                local_name="SIG Unprov",
+            )
+        )
+        backend.process_adv(
+            ParsedBleAdv(
+                mac="AA:BB:CC:00:00:30",
+                rssi=-55,
+                service_data_16={0xFE95: bytes.fromhex("5058950601300000ccbb11100402f400")},
+            )
+        )
+        proxies = backend.get_nearby_mesh_proxies()
+        self.assertEqual(len(proxies), 1)
+        self.assertTrue(proxies[0]["matches_network"])
+        self.assertEqual(proxies[0]["proxy"], "local_ble")
+        self.assertEqual(len(backend.get_nearby_unprovisioned()), 1)
+        self.assertEqual(len(backend.get_nearby_mibeacon()), 1)
+        self.assertEqual(mb_events, [("local_ble", "AA:BB:CC:00:00:30")])
+
+        # Long unicast segmented status via notify triggers Segment Ack drain
+        long_access = OP_MIOT_STATUS + bytes([2, 1, 7]) + (b"\x01" * 16)
+        seg_pdus = node.build_network_pdus_for_access(0x0001, long_access)
+        self.assertGreater(len(seg_pdus), 1)
+        asm = ProxySarAssembler()
+        for net_pdu in seg_pdus:
+            for chunk in sar_encode(PROXY_MSG_NETWORK, net_pdu, mtu=69):
+                backend._ingest_notify(asm, chunk)
+        await asyncio.sleep(0.02)
+        backend.send_mesh_pdus.assert_awaited()
 
 
 if __name__ == "__main__":

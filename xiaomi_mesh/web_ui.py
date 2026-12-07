@@ -154,6 +154,13 @@ dialog::backdrop{background:rgba(0,0,0,.65);backdrop-filter:blur(2px);overflow:h
 dialog h1{margin:0;font-size:16px}
 .dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:4px}
 .check-line{display:flex;align-items:center;gap:8px;margin-block:8px;font-size:13px}
+.local-ble-bar{
+  display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 10px;
+  padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--card-2);
+}
+.local-ble-toggle{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;cursor:pointer}
+.local-ble-bar input[type="checkbox"][switch]{accent-color:var(--acc);cursor:pointer}
+.local-ble-inp{max-width:190px;min-height:32px;padding:4px 8px;font-size:12px}
 .nearby-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
 .defer-card{content-visibility:auto;contain-intrinsic-size:auto none auto 300px}
 @supports not (content-visibility:auto){.defer-card{contain:layout style paint}}
@@ -242,6 +249,15 @@ dialog h1{margin:0;font-size:16px}
 
   <section class="card">
     <h2 id="proxyHeading">ESPHome 蓝牙代理 <button type="button" id="btnScanMdns">mDNS 扫描</button></h2>
+    <div class="local-ble-bar" aria-label="本机 / 盒子自带蓝牙设置">
+      <label class="local-ble-toggle">
+        <input type="checkbox" id="localBleChk" switch checked>
+        <span>启用本机 / 盒子自带蓝牙 (Local BLE)</span>
+      </label>
+      <input id="localBleAdapter" class="local-ble-inp" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="适配器 (默认自动，如 hci0)">
+      <button type="button" id="saveLocalBleBtn" class="sm secondary">应用本机蓝牙</button>
+      <span id="localBlePill" class="pill">本机蓝牙: 检测中</span>
+    </div>
     <div tabindex="0" role="region" aria-labelledby="proxyHeading" class="table-wrapper">
       <table>
         <thead><tr><th scope="col">节点</th><th scope="col">地址</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
@@ -1484,6 +1500,34 @@ async function refresh(){
       ? `MQTT: 已连接 (${s.mqtt.published})`
       : (s.config.mqtt.enabled ? (`MQTT: ${s.mqtt.last_error || '重连中'}`) : 'MQTT: 未启用'));
 
+    // Local host / TV-box BLE bar
+    const lb = s.local_ble || {};
+    const lbChk = $('localBleChk');
+    const lbInp = $('localBleAdapter');
+    const lbPill = $('localBlePill');
+    if(lbChk && document.activeElement !== lbChk) lbChk.checked = lb.enabled !== false;
+    if(lbInp && document.activeElement !== lbInp && (lbInp.value === '' || lbInp.value === (lb.adapter || ''))){
+      lbInp.value = lb.adapter || '';
+    }
+    if(lbPill){
+      if(lb.connected){
+        lbPill.className = 'pill ok';
+        setTextIfChanged('localBlePill', `已连接 0x1828 (${lb.ble_mac || 'local'})`);
+      }else if(lb.active){
+        lbPill.className = 'pill info';
+        setTextIfChanged('localBlePill', '扫描监听中');
+      }else if(lb.enabled === false){
+        lbPill.className = 'pill';
+        setTextIfChanged('localBlePill', '已关闭');
+      }else if(lb.error){
+        lbPill.className = 'pill warn';
+        setTextIfChanged('localBlePill', lb.error);
+      }else{
+        lbPill.className = 'pill warn';
+        setTextIfChanged('localBlePill', '未启动');
+      }
+    }
+
     // Diagnostics banners
     const diagCard = $('diagCard');
     const diags = s.diagnostics || [];
@@ -1710,6 +1754,30 @@ $('mdnsOut').addEventListener('click', e => {
   $('pName').value = btn.dataset.name || '';
   $('pPsk').focus();
 });
+
+async function saveLocalBle(){
+  try{
+    const r = await api('api/local_ble', {
+      method: 'POST',
+      body: JSON.stringify({
+        enabled: !!$('localBleChk').checked,
+        adapter: $('localBleAdapter').value.trim(),
+      }),
+    });
+    const lb = r.local_ble || {};
+    setMsg(
+      'proxyMsg',
+      lb.error
+        ? lb.error
+        : (lb.enabled ? '已启用本机 / 盒子自带蓝牙扫描' : '已关闭本机蓝牙'),
+      !!lb.error
+    );
+    refresh();
+  }catch(err){ setMsg('proxyMsg', '设置本机蓝牙失败: ' + err.message, true); }
+}
+
+$('saveLocalBleBtn').addEventListener('click', saveLocalBle);
+$('localBleChk').addEventListener('change', saveLocalBle);
 
 $('proxyForm').addEventListener('submit', async e => {
   e.preventDefault();
@@ -2659,6 +2727,21 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     entry = _call_in_loop(loop, _upsert_proxy)
                     _run_coro_sync(loop, app.reload_proxies())
                     self._send_json(200, {"ok": True, "host": entry["host"], "port": entry["port"]})
+                    return
+                if path == "/api/local_ble":
+                    raw_en = body.get("enabled", True)
+                    if isinstance(raw_en, str):
+                        s_en = raw_en.strip().lower()
+                        enabled = s_en in ("1", "true", "yes", "on")
+                    else:
+                        enabled = bool(raw_en)
+                    adapter = str(body.get("adapter") or "").strip()
+                    lb_state = _run_coro_sync(
+                        loop,
+                        app.apply_local_ble_config(enabled=enabled, adapter=adapter, persist=True),
+                        timeout=12.0,
+                    )
+                    self._send_json(200, {"ok": True, "local_ble": lb_state})
                     return
                 if path == "/api/cloud/qr/start":
                     region = str(body.get("region") or "cn").strip().lower()

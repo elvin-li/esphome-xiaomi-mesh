@@ -66,6 +66,47 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
+  docker-standalone-ble:
+    needs: test-gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - name: Smoke test Bluetooth-mounted container (amd64)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.ble
+          platforms: linux/amd64
+          load: true
+          tags: esphome-xiaomi-mesh:ble-smoke
+      - name: Verify runtime crypto, bleak & CLI inside BLE container
+        run: |
+          docker run --rm esphome-xiaomi-mesh:ble-smoke --version
+          docker run --rm --entrypoint python3 esphome-xiaomi-mesh:ble-smoke -c "import bleak, dbus_fast, xiaomi_mesh.mesh_crypto as m; assert m.generate_local_mesh_keys()['net_key']"
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v6
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=branch,suffix=-ble
+            type=semver,pattern={{version}}-ble
+            type=raw,value=ble,enable={{is_default_branch}}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.ble
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
   haos-addon:
     needs: test-gate
     runs-on: ubuntu-latest
@@ -101,7 +142,7 @@ jobs:
         if: matrix.arch == 'amd64'
         run: |
           docker run --rm --entrypoint python3 esphome-xiaomi-mesh-addon:smoke -m xiaomi_mesh --version
-          docker run --rm --entrypoint python3 esphome-xiaomi-mesh-addon:smoke -c "import xiaomi_mesh.mesh_crypto as m; assert m.generate_local_mesh_keys()['net_key']"
+          docker run --rm --entrypoint python3 esphome-xiaomi-mesh-addon:smoke -c "import bleak, dbus_fast, xiaomi_mesh.mesh_crypto as m; assert m.generate_local_mesh_keys()['net_key']"
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io

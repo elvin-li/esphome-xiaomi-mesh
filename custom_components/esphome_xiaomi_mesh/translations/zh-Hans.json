@@ -275,6 +275,9 @@
       "smoke": { "name": "烟雾" },
       "tamper": { "name": "防拆告警" }
     },
+    "event": {
+      "button": { "name": "按键事件" }
+    },
     "sensor": {
       "action": { "name": "按键事件" },
       "active_proxy": { "name": "当前 GATT 代理" },

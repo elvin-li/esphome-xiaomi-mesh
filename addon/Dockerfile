@@ -9,9 +9,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install Alpine's matched python3 + prebuilt native py3-cryptography (amd64/aarch64/armv7)
-RUN apk add --no-cache python3 py3-cryptography \
- && python3 -c "from cryptography.hazmat.primitives.ciphers.aead import AESCCM, ChaCha20Poly1305"
+# Install Alpine's matched python3 + prebuilt native py3-cryptography + dbus + pure-Python bleak (amd64/aarch64/armv7)
+RUN apk add --no-cache python3 py3-cryptography dbus \
+ && apk add --no-cache --virtual .build-deps py3-pip \
+ && SKIP_CYTHON=1 PIP_BREAK_SYSTEM_PACKAGES=1 pip3 install --no-cache-dir --no-binary dbus-fast "bleak>=0.21.0" \
+ && apk del .build-deps \
+ && rm -rf /root/.cache \
+ && python3 -c "from cryptography.hazmat.primitives.ciphers.aead import AESCCM, ChaCha20Poly1305; import bleak, dbus_fast"
 
 COPY xiaomi_mesh /app/xiaomi_mesh
 COPY addon/run.sh /run.sh

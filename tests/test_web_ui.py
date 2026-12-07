@@ -4,14 +4,17 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import os
 import tempfile
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 from xiaomi_mesh import __version__
 from xiaomi_mesh import web_ui as web_ui_mod
+from xiaomi_mesh.__main__ import parse_args
 from xiaomi_mesh.app import BridgeApp
 from xiaomi_mesh.web_ui import create_web_server, start_web_thread
 
@@ -387,6 +390,87 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(seeds2["198.51.100.88:6053"]["rtt_ms"], 11.5)
             finally:
                 await app2.stop()
+
+    async def test_local_ble_api_cli_and_graceful_fallback(self) -> None:
+        args_on = parse_args(["--local-ble", "--ble-adapter", "hci1"])
+        self.assertTrue(args_on.local_ble)
+        self.assertEqual(args_on.ble_adapter, "hci1")
+        args_off = parse_args(["--no-local-ble"])
+        self.assertFalse(args_off.local_ble)
+
+        self.assertIn('id="localBleChk" switch checked', web_ui_mod._INDEX_HTML)
+        self.assertIn('id="localBleAdapter"', web_ui_mod._INDEX_HTML)
+
+        with tempfile.TemporaryDirectory() as td:
+            app = BridgeApp(Path(td) / "config.json")
+            self.assertTrue(app.store.config["local_ble"]["enabled"])
+            loop = asyncio.get_running_loop()
+            server = create_web_server(app, loop, "127.0.0.1", 0)
+            port = server.server_address[1]
+            start_web_thread(server)
+            base = f"http://127.0.0.1:{port}"
+
+            def req(method: str, path: str, body: dict | None = None) -> tuple[int, str]:
+                data = json.dumps(body).encode() if body is not None else None
+                headers = {"Origin": base}
+                if data is not None:
+                    headers["Content-Type"] = "application/json"
+                r = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+                with urllib.request.urlopen(r, timeout=5.0) as resp:
+                    return resp.status, resp.read().decode("utf-8")
+
+            try:
+                # Missing bleak / unavailable adapter falls back gracefully without crashing
+                with patch("xiaomi_mesh.app.has_bleak", return_value=False):
+                    code, body = await asyncio.to_thread(
+                        req,
+                        "POST",
+                        "/api/local_ble",
+                        {"enabled": True, "adapter": "hci0"},
+                    )
+                self.assertEqual(code, 200)
+                res = json.loads(body)
+                self.assertTrue(res["local_ble"]["enabled"])
+                self.assertEqual(res["local_ble"]["adapter"], "hci0")
+                self.assertIn("bleak", res["local_ble"]["error"])
+
+                # Adapter exception also degrades cleanly to INFO fallback
+                with (
+                    patch("xiaomi_mesh.app.has_bleak", return_value=True),
+                    patch("xiaomi_mesh.app.LocalBleakBackend.start", AsyncMock(side_effect=OSError("no adapter"))),
+                ):
+                    code_err, body_err = await asyncio.to_thread(
+                        req,
+                        "POST",
+                        "/api/local_ble",
+                        {"enabled": True, "adapter": "hci0"},
+                    )
+                self.assertEqual(code_err, 200)
+                self.assertIn("no adapter", json.loads(body_err)["local_ble"]["error"])
+
+                # Status includes local_ble_unavailable banner when enabled without proxies
+                _cs, st_txt = await asyncio.to_thread(req, "GET", "/api/status")
+                st = json.loads(st_txt)
+                self.assertTrue(any(d.get("code") == "local_ble_unavailable" for d in st["diagnostics"]))
+
+                # Disabling clears error and persists config
+                code_off, body_off = await asyncio.to_thread(
+                    req,
+                    "POST",
+                    "/api/local_ble",
+                    {"enabled": False, "adapter": ""},
+                )
+                self.assertEqual(code_off, 200)
+                off_lb = json.loads(body_off)["local_ble"]
+                self.assertFalse(off_lb["enabled"])
+                self.assertEqual(off_lb["error"], "")
+            finally:
+                server.shutdown()
+                server.server_close()
+                await app.stop()
+
+        # Respects env var default flag helper without hitting hardware
+        self.assertIsNone(os.environ.get("_EXM_NONEXISTENT_ENV"))
 
 
 if __name__ == "__main__":

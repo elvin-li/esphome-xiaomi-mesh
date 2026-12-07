@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import selectors
 import socket
 import ssl
@@ -125,6 +126,32 @@ _BINARY_DEVICE_CLASSES = frozenset(
 )
 _EVENT_DEVICE_CLASSES = frozenset({"button", "motion", "doorbell"})
 _UNITLESS_SENSOR_CLASSES = frozenset({"aqi", "date", "enum", "ph", "timestamp"})
+_BASE_BLE_BUTTON_EVENTS = ("single", "double", "long", "triple", "hold", "rotate")
+_BLE_ACTION_TRIGGERS = {
+    "single": "button_short_press",
+    "double": "button_double_press",
+    "long": "button_long_press",
+    "hold": "button_long_press",
+    "triple": "button_triple_press",
+}
+
+
+def _ble_action_trigger_meta(act: str) -> tuple[str, str]:
+    """Map MiBeacon action slugs (e.g. `single`, `button_2_double`) to HA device_trigger `(type, subtype)`."""
+    clean = re.sub(r"[^a-zA-Z0-9_]", "_", act.strip().lower()).strip("_") or "action"
+    subtype = "button_1"
+    kind = clean
+    if clean.startswith("button_"):
+        parts = clean.split("_", 2)
+        if len(parts) == 3 and parts[1].isdigit():
+            subtype = f"button_{parts[1]}"
+            kind = parts[2]
+    elif "_" in clean:
+        head, tail = clean.rsplit("_", 1)
+        if tail.isdigit():
+            subtype = f"button_{tail}"
+            kind = head
+    return _BLE_ACTION_TRIGGERS.get(kind, clean), subtype
 
 _MIBEACON_DYNAMIC_SPECS: dict[str, tuple[str, str, dict[str, object]]] = {
     "co2": (
@@ -714,6 +741,7 @@ class HaMqttBridge:
         self._node_light_specs: dict[str, list[dict[str, Any]]] = {}
         self._node_climate_specs: dict[str, list[dict[str, Any]]] = {}
         self._node_climate_on: dict[tuple[str, int], bool] = {}
+        self._node_ble_event_types: dict[str, list[str]] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.connected: bool = False
@@ -731,6 +759,7 @@ class HaMqttBridge:
             self._node_light_specs.clear()
             self._node_climate_specs.clear()
             self._node_climate_on.clear()
+            self._node_ble_event_types.clear()
             enabled = bool(self._cfg.get("enabled") and self._cfg.get("host"))
         self.stop()
         if enabled:
@@ -771,6 +800,7 @@ class HaMqttBridge:
             self._node_curtain_specs.pop(node, None)
             self._node_light_specs.pop(node, None)
             self._node_climate_specs.pop(node, None)
+            self._node_ble_event_types.pop(node, None)
             for k in [key for key in self._node_climate_on if key[0] == node]:
                 self._node_climate_on.pop(k, None)
             for k in [key for key in self._node_spec_props if key[0] == node]:
@@ -815,6 +845,12 @@ class HaMqttBridge:
             disc_prefix, topic_prefix, avail_topic = self._topic_prefixes_locked()
             state_topic = f"{topic_prefix}/ble/{node}/{eff_key}"
             is_event = eff_key == "action"
+            device_obj = {
+                "identifiers": [node],
+                "name": name,
+                "manufacturer": "Xiaomi",
+                "model": model or "MiBeacon BLE",
+            }
 
             disc_key = (node, f"ble_{eff_key}")
             if disc_key not in self._discovered:
@@ -824,17 +860,50 @@ class HaMqttBridge:
                     unique_id=f"{node}_{eff_key}",
                     state_topic=state_topic,
                     avail_topic=avail_topic,
-                    device_obj={
-                        "identifiers": [node],
-                        "name": name,
-                        "manufacturer": "Xiaomi",
-                        "model": model or "MiBeacon BLE",
-                    },
+                    device_obj=device_obj,
                     **({"force_update": True} if is_event else {}),
                     **eff_meta,
                 )
                 self._queue_discovery_locked(disc_key, cfg_topic, doc)
             self._queue.append((state_topic, str(eff_val).encode("utf-8"), not is_event))
+            if is_event:
+                act_str = str(eff_val).strip() or "single"
+                ev_types = self._node_ble_event_types.setdefault(node, list(_BASE_BLE_BUTTON_EVENTS))
+                ev_disc_key = (node, "ble_button_event")
+                ev_cfg_topic = f"{disc_prefix}/event/{node}/button/config"
+                ev_state_topic = f"{topic_prefix}/ble/{node}/button_event"
+                types_changed = False
+                if act_str not in ev_types:
+                    ev_types.append(act_str)
+                    types_changed = True
+                if ev_disc_key not in self._discovered or types_changed:
+                    ev_doc = _base_discovery_doc(
+                        name=f"{name} button",
+                        unique_id=f"{node}_button_event",
+                        state_topic=ev_state_topic,
+                        avail_topic=avail_topic,
+                        device_obj=device_obj,
+                        device_class="button",
+                        event_types=list(ev_types),
+                    )
+                    self._queue_discovery_locked(ev_disc_key, ev_cfg_topic, ev_doc)
+                self._queue.append(
+                    (ev_state_topic, json.dumps({"event_type": act_str}, separators=(",", ":")).encode("utf-8"), False)
+                )
+                safe_act = re.sub(r"[^a-zA-Z0-9_]", "_", act_str).strip("_") or "act"
+                trig_key = (node, f"ble_trig_{safe_act}")
+                if trig_key not in self._discovered:
+                    trig_type, trig_subtype = _ble_action_trigger_meta(act_str)
+                    trig_topic = f"{disc_prefix}/device_automation/{node}/action_{safe_act}/config"
+                    trig_doc = {
+                        "automation_type": "trigger",
+                        "type": trig_type,
+                        "subtype": trig_subtype,
+                        "topic": state_topic,
+                        "payload": act_str,
+                        "device": device_obj,
+                    }
+                    self._queue_discovery_locked(trig_key, trig_topic, trig_doc)
 
     def _register_mesh_device_locked(self, dev: MeshDevice, *, force: bool = False) -> None:
         if not self._cfg.get("enabled") or not dev.saved or dev.pri_address <= 0:
@@ -845,6 +914,7 @@ class HaMqttBridge:
             self._node_curtain_specs.pop(node, None)
             self._node_light_specs.pop(node, None)
             self._node_climate_specs.pop(node, None)
+            self._node_ble_event_types.pop(node, None)
             for k in [key for key in self._node_climate_on if key[0] == node]:
                 self._node_climate_on.pop(k, None)
             for k in [key for key in self._node_spec_props if key[0] == node]:
@@ -1813,6 +1883,7 @@ class HaMqttBridge:
                 last_rx = now
                 while not self._stop.is_set():
                     # 1. Flush retained discovery configs first (pop only AFTER send succeeds)
+                    flushed_disc = 0
                     while True:
                         with self._lock:
                             if not self._pending_discovery:
@@ -1824,6 +1895,14 @@ class HaMqttBridge:
                             if self._pending_discovery.get(d_topic) == d_payload:
                                 self._pending_discovery.pop(d_topic, None)
                         self.published += 1
+                        flushed_disc += 1
+
+                    # Let HA subscribe after newly emitted discovery before firing non-retained events
+                    if flushed_disc > 0:
+                        with self._lock:
+                            has_non_retained = any(not item[2] for item in self._queue)
+                        if has_non_retained:
+                            self._stop.wait(0.12)
 
                     # 2. Flush state/event queue (pop only AFTER send succeeds)
                     while True:

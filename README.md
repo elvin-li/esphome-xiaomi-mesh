@@ -99,14 +99,22 @@ flowchart LR
 
 ### 方式 B：Docker / Docker Compose（带独立 Web UI + HA MQTT 自动发现）
 
-适合希望独立运行、多平台部署、或希望通过 **被动 `0x2A` + 可选 `xiaomi_mesh_adv` 直发** 获得完整功能的用户：
+- **轻量版（`latest`，推荐仅使用 ESPHome 蓝牙代理）**：
 
-```bash
-docker compose up -d
-```
+  ```bash
+  docker compose up -d
+  ```
+
+- **蓝牙挂载版（`:ble`，推荐直接插在电视盒子 / 迷你主机 / Armbian 上复用本机 / USB 蓝牙）**：
+
+  ```bash
+  docker compose -f docker-compose.ble.yml up -d
+  ```
+
+  `docker-compose.ble.yml` 基于 `ghcr.io/elvin-li/esphome-xiaomi-mesh:ble`（内置 `dbus` + `bleak`），通过挂载 `/run/dbus:/run/dbus:ro` 直接驱动盒子自带或 USB 蓝牙适配器（默认 `EXM_LOCAL_BLE=true`，无需额外 ESP32 即可扫描 `0xFE95` 并直连常电 `0x1828` 节点；如直接 Python 安装可执行 `pip install ".[ble]"` 或 `pip install -r requirements-ble.txt`）。
 
 打开浏览器访问 `http://<你的IP>:18090`：
-1. 点击 **mDNS 扫描** 一键发现局域网内所有 ESPHome 蓝牙代理（或手动填写 IP + Noise 密钥）。
+1. 如需复用盒子本机蓝牙，页面顶部「启用本机 / 盒子自带蓝牙」默认已开启；如需搭配 ESP32 代理，点击 **mDNS 扫描** 一键发现（或手动填写 IP + Noise 密钥）。
 2. 填入或一键导入 Mesh `NetKey` / `AppKey` 与设备列表。
 3. 填入 Home Assistant MQTT Broker 地址，设备秒级自动出现在 Home Assistant。
 
@@ -116,7 +124,7 @@ docker compose up -d
 
    [![Open your Home Assistant instance and show the add add-on repository dialog with a specific repository URL pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Felvin-li%2Fesphome-xiaomi-mesh)
 
-2. 安装并启动 **ESPHome Xiaomi BLE Mesh**，点击 **打开 Web UI** 完成配置。
+2. 安装并启动 **ESPHome Xiaomi BLE Mesh**（默认已开启 `host_dbus: true` 与 `local_ble: true`，安装即默认勾选使用 HAOS 盒子自带 / USB 蓝牙；如无本机蓝牙或仅用 ESP32 代理，会自动安静回退或在加载项选项中关闭 `local_ble`），点击 **打开 Web UI** 完成配置。
 
 ---
 
@@ -265,7 +273,7 @@ python3 -m unittest discover -s tests -v
 
 **esphome-xiaomi-mesh** turns any stock ESP32 running **ESPHome `bluetooth_proxy` (`active: true`)** into a fully local **Xiaomi BLE Mesh 1.0 / 2.0 & MiBeacon (`0xFE95`)** bridge for Home Assistant — coexisting seamlessly with BTHome and existing HA Bluetooth integrations.
 
-- **3 deployment options**: Native **HACS** integration (requires Home Assistant `2026.9.0+`; reuses HA's built-in Bluetooth / ESPHome proxies automatically — **do not** also add the same ESP32 to the direct `:6053` proxy pool because ESPHome `bluetooth_proxy` allows only one raw advertisement subscriber at a time), standalone **Docker** container with Web UI (`:18090`) & HA MQTT Auto-Discovery, or **HAOS Add-on**.
+- **3 deployment options**: Native **HACS** integration (requires Home Assistant `2026.9.0+`; reuses HA's built-in Bluetooth / ESPHome proxies automatically — **do not** also add the same ESP32 to the direct `:6053` proxy pool because ESPHome `bluetooth_proxy` allows only one raw advertisement subscriber at a time), standalone **Docker** container with Web UI (`:18090`) & HA MQTT Auto-Discovery (slim `latest` image plus a `:ble` Bluetooth-mounted variant `Dockerfile.ble` / `docker-compose.ble.yml` with `/run/dbus` + `bleak` for host/TV-box BLE adapters), or **HAOS Add-on** (`host_dbus: true` & `local_ble: true` enabled by default with graceful fallback).
 - **Pure-Python ESPHome Native API (`:6053`)**: Supports both Plaintext and **Noise encryption (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`)**, `HelloResponse` keepalive negotiation, raw BLE advertisement streaming (`0xFE95`, `0x1828`, `0x2A` Mesh Message, `0x2B` Mesh Beacon) with `BluetoothScannerStateResponse` stale-subscription self-healing (plus HA Repairs issues on proxy slot conflicts), GATT Proxy sessions (`0x2ADD` / `0x2ADE` + `0x2902` CCCD + no-CCCD tolerance + HCI `0x3E` disconnect-retry + Mesh Proxy Filter `Blacklist` + Outbound/Inbound SAR selective retransmit with 12 ms TX pacing & Segment Ack + persisted proxy health seeds), and optional `0x2A` ADV-Bearer TX via `esphome/components/xiaomi_mesh_adv`.
 - **Standard SIG Mesh 1.0/2.0, Group Multicast (`0xC000–0xFEFF`) & Xiaomi `0x038F` MIoT-Spec v2 Library**: Auto-learns MIoT vs SIG protocol per device with dual-protocol fallback, unacknowledged `AppKey` Mesh group multicast (`esphome_xiaomi_mesh.send_group_command` service & `POST /api/mesh/group` with `rgb_color`), replay-safe independent controller address rotation (`0x7E88`), HACS `reconfigure` & `edit_mesh_device` flows, native HA Device Triggers, new MiBeacon v5 sensors (Linptech ES3 occupancy/distance `0x484E`, close-range `0x5413`, CO2 `0x4C1D`, door alerts/tamper `0x0007`, BLE lock `0x000B`), and a full MIoT-Spec v2 catalog (4,498 BLE Mesh models indexed, 337 bundled offline specs plus on-demand `miot-spec.org` caching) exposing native `light` (multi-channel, RGB, effects), `cover` (multi-channel curtain/window-opener), `climate` (AC/thermostat/bath-heater), `switch` (`outlet` device class), `event`, `select`, `number`, `sensor`, and `binary_sensor` entities across HACS, MQTT, and Web UI.
 

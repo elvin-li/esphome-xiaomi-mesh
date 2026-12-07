@@ -53,7 +53,7 @@ def default_config() -> dict:
     return {
         "proxies": [],
         "local_ble": {
-            "enabled": False,
+            "enabled": True,
             "adapter": "",
         },
         "mesh": {
@@ -1012,3 +1012,14 @@ class KeyStore:
                 },
                 "web": dict(cfg.get("web", {})),
             }
+
+    def set_local_ble(self, *, enabled: bool, adapter: str = "") -> dict[str, Any]:
+        """Update and persist local host Bluetooth configuration."""
+        clean_adapter = "".join(ch for ch in str(adapter or "").strip() if ch.isalnum() or ch in "-_:.")[:32]
+        with self._lock:
+            self.config["local_ble"] = {
+                "enabled": bool(enabled),
+                "adapter": clean_adapter,
+            }
+            self.save()
+            return dict(self.config["local_ble"])

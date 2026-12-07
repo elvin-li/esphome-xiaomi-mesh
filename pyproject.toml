@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "esphome-xiaomi-mesh"
-version = "0.9.0"
+version = "0.9.1"
 description = "Bridge Xiaomi BLE Mesh 1.0/2.0 & MiBeacon directly to Home Assistant using standard ESPHome Bluetooth Proxies"
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -14,6 +14,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+ble = ["bleak>=0.21.0"]
 local-ble = ["bleak>=0.21.0"]
 
 [project.scripts]

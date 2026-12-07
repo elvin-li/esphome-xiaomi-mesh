@@ -1,5 +1,5 @@
 name: ESPHome Xiaomi BLE Mesh
-version: "0.9.0"
+version: "0.9.1"
 slug: esphome_xiaomi_mesh
 description: Bridge Xiaomi BLE Mesh 1.0/2.0 & MiBeacon via standard ESPHome Bluetooth Proxies
 url: https://github.com/elvin-li/esphome-xiaomi-mesh
@@ -9,6 +9,7 @@ arch:
   - amd64
   - armv7
 host_network: true
+host_dbus: true
 init: false
 startup: application
 boot: auto
@@ -20,6 +21,10 @@ webui: "http://[HOST]:[PORT:18090]"
 options:
   web_port: 18090
   log_level: info
+  local_ble: true
+  ble_adapter: ""
 schema:
   web_port: port
   log_level: list(debug|info|warning|error)
+  local_ble: bool
+  ble_adapter: str?

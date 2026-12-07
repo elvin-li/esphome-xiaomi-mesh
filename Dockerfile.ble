@@ -1,0 +1,26 @@
+FROM alpine:3.20
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    EXM_CONFIG=/data/config.json \
+    EXM_WEB_HOST=0.0.0.0 \
+    EXM_WEB_PORT=18090 \
+    EXM_LOCAL_BLE=true
+
+WORKDIR /app
+
+# Standalone Bluetooth-mounted variant: adds D-Bus + bleak for host/box BLE adapters alongside ESPHome proxies
+RUN apk add --no-cache python3 py3-cryptography dbus \
+ && apk add --no-cache --virtual .build-deps py3-pip \
+ && SKIP_CYTHON=1 PIP_BREAK_SYSTEM_PACKAGES=1 pip3 install --no-cache-dir --no-binary dbus-fast "bleak>=0.21.0" \
+ && apk del .build-deps \
+ && rm -rf /root/.cache \
+ && python3 -c "from cryptography.hazmat.primitives.ciphers.aead import AESCCM, ChaCha20Poly1305; import bleak, dbus_fast"
+
+COPY xiaomi_mesh /app/xiaomi_mesh
+
+RUN mkdir -p /data
+
+EXPOSE 18090
+
+ENTRYPOINT ["python3", "-m", "xiaomi_mesh"]
