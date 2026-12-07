@@ -311,7 +311,11 @@ class BridgeApp:
         # Keep unsaved auto-discovered devices if we are still on the same Mesh network
         if not network_changed:
             for udev in prev_unsaved:
+                if self.mesh.is_provisioner_address(udev.pri_address):
+                    continue
                 if udev.pri_address not in self.mesh.addr_to_dev and udev.did not in self.mesh.devices_by_did:
+                    if udev.mac and (owner := self.mesh.devices_by_mac.get(udev.mac)) is not None and owner.saved:
+                        udev.mac = ""
                     self.mesh.register_device(udev)
 
         if network_changed:
@@ -1544,6 +1548,7 @@ class BridgeApp:
             on_gatt_connected=lambda mac, mtu: self._on_gatt_connected(
                 SimpleNamespace(ble_mac=mac, proxy_key="local_ble", mtu=mtu)  # type: ignore[arg-type]
             ),
+            has_external_gatt=lambda: self.pool.has_active_gatt,
         )
         try:
             if await ble.start():

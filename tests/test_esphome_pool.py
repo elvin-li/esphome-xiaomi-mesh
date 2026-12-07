@@ -466,6 +466,53 @@ class TestEspHomeProxyPool(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.02)
         backend.send_mesh_pdus.assert_awaited()
 
+    async def test_local_bleak_passive_scan_and_yields_to_external_gatt(self) -> None:
+        import sys
+        import types
+
+        init_calls: list[dict] = []
+
+        class _FakeScanner:
+            def __init__(self, detection_callback=None, **kwargs) -> None:
+                init_calls.append(dict(kwargs))
+
+            async def start(self) -> None:
+                return None
+
+            async def stop(self) -> None:
+                return None
+
+        class _FakeClient:
+            def __init__(self, *args, **kwargs) -> None:
+                self.is_connected = True
+
+            async def disconnect(self) -> None:
+                self.is_connected = False
+
+        fake_bleak = types.ModuleType("bleak")
+        fake_bleak.BleakScanner = _FakeScanner  # type: ignore[attr-defined]
+        fake_bleak.BleakClient = _FakeClient  # type: ignore[attr-defined]
+        prev_bleak = sys.modules.get("bleak")
+        sys.modules["bleak"] = fake_bleak
+        try:
+            gw = MeshEngine()
+            gw.configure(
+                net_key_hex="00112233445566778899aabbccddeeff",
+                app_key_hex="ffeeddccbbaa99887766554433221100",
+                iv_index=0,
+                unicast_address=0x0001,
+            )
+            backend = LocalBleakBackend(gw, has_external_gatt=lambda: True)
+            started = await backend.start()
+            self.assertTrue(started)
+            self.assertEqual(init_calls, [{"scanning_mode": "passive"}])
+            await backend.stop()
+        finally:
+            if prev_bleak is None:
+                sys.modules.pop("bleak", None)
+            else:
+                sys.modules["bleak"] = prev_bleak
+
 
 if __name__ == "__main__":
     unittest.main()

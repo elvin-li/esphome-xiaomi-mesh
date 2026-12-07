@@ -1342,6 +1342,10 @@ class MeshEngine:
             cand += 1
         return 0x0010
 
+    def is_provisioner_address(self, addr: int) -> bool:
+        """Return True for gateway provisioner `0x0001`, own controller unicast, or `0x7F00..0x7FFF`."""
+        return addr == 0x0001 or addr == self.unicast_address or 0x7F00 <= addr <= 0x7FFF
+
     def _unlink_device_indexes(self, dev: MeshDevice, span: tuple[int, int, str] | None) -> None:
         old_pri, old_ele, old_mac = span if span is not None else (dev.pri_address, dev.ele_num, dev.mac.upper())
         if 1 <= old_pri <= 0x7FFF:
@@ -1365,6 +1369,18 @@ class MeshEngine:
         dev.mac = norm_mac if norm_mac else dev.mac.strip().upper()
         self.devices_by_did[dev.did] = dev
         if norm_mac:
+            if dev.saved:
+                for other in list(self.devices_by_did.values()):
+                    if not other.saved and other.did != dev.did and normalize_mac(other.mac) == norm_mac:
+                        if self.is_provisioner_address(other.pri_address):
+                            self.remove_device(other.did)
+                        else:
+                            other.mac = ""
+                            self._registered_spans[other.did] = (
+                                other.pri_address,
+                                max(1, min(16, other.ele_num)),
+                                "",
+                            )
             existing_mac = self.devices_by_mac.get(norm_mac)
             if existing_mac is None or existing_mac.did == dev.did or dev.saved or not existing_mac.saved:
                 self.devices_by_mac[norm_mac] = dev
@@ -2198,9 +2214,10 @@ class MeshEngine:
         removed_orphans: list[str] = []
         entry = self.addr_to_dev.get(src)
         if entry is None:
+            is_prov = self.is_provisioner_address(src)
             # Check if a user already registered this device by MAC (pending unicast auto-binding
             # OR adjacent element of the same multi-gang switch)
-            mac_dev = self.devices_by_mac.get(adv_mac) if adv_mac else None
+            mac_dev = self.devices_by_mac.get(adv_mac) if (adv_mac and not is_prov) else None
             if mac_dev is not None and mac_dev.pri_address == 0:
                 mac_dev.pri_address = src
                 mac_dev.last_seen = now
@@ -2269,7 +2286,14 @@ class MeshEngine:
                 else:
                     mac_dev = None
             if mac_dev is None or (mac_dev.pri_address != 0 and src not in self.addr_to_dev):
-                # Auto-discover unknown Mesh node in our own network
+                if is_prov:
+                    return None, [], None, meta_changed, tuple(removed_orphans)
+                # Auto-discover unknown Mesh node in our own network, stripping relay-hop MACs
+                eff_mac = adv_mac
+                if eff_mac:
+                    owner = self.devices_by_mac.get(eff_mac)
+                    if owner is not None and owner.pri_address > 0:
+                        eff_mac = ""
                 auto_did = f"mesh_{src:04x}"
                 if kind in ("ctl_status", "ctl_temp_status"):
                     inferred_cat = "cct_light"
@@ -2279,12 +2303,12 @@ class MeshEngine:
                     inferred_cat = "sensor"
                 else:
                     inferred_cat = "switch"
-                label = f"Mesh {adv_mac[-5:]}" if adv_mac else f"Xiaomi Mesh 0x{src:04X}"
+                label = f"Mesh {eff_mac[-5:]}" if eff_mac else f"Xiaomi Mesh 0x{src:04X}"
                 dev = self.register_device(
                     MeshDevice(
                         did=auto_did,
                         name=label,
-                        mac=adv_mac,
+                        mac=eff_mac,
                         pri_address=src,
                         ele_num=1,
                         category=inferred_cat,

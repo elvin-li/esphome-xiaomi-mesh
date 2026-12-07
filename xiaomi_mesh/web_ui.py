@@ -1537,7 +1537,7 @@ async function refresh(){
     ).join(''));
 
     // Proxies table
-    const conflictTip = 'ESPHome 蓝牙代理仅允许单个原始广播订阅者；另一个客户端（如 HA 内置 ESPHome 集成）可能正在占用订阅槽位。';
+    const conflictTip = 'ESPHome 蓝牙代理同一时间仅允许单个原始广播订阅者（如 HA 内置 ESPHome / Xiaomi BLE 正在使用）。建议在 HA 中安装本项目的 HACS 集成以零冲突共享 HA 蓝牙管线。';
     setHtmlIfChanged('proxyList', (s.pool.proxies || []).map((p, idx) => {
       const tipId = `proxyConflictTip_${idx}`;
       const conflictBadge = p.subscription_conflict

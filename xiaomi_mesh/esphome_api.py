@@ -669,6 +669,7 @@ class EspHomeProxyClient:
         self.scanner_configured_mode: int | None = None
         self.subscription_confirmed: bool = False
         self.subscription_conflict: bool = False
+        self._sub_max_retries: int = 3
         self.last_ble_error: int = 0
         self.rtt_ms: float | None = None
         self.adv_count: int = 0
@@ -1018,11 +1019,12 @@ class EspHomeProxyClient:
         task.add_done_callback(_done)
 
     async def _subscription_watchdog_loop(self) -> None:
-        """Resubscribe BLE advertisements until `BluetoothScannerStateResponse` confirms the slot."""
+        """Retry BLE advertisement subscribe briefly after connect, then yield if HA holds the slot."""
         attempt = 0
         delays = self._sub_retry_delays or _SUBSCRIPTION_RETRY_DELAYS
+        max_retries = max(1, int(getattr(self, "_sub_max_retries", 3) or 3))
         try:
-            while self._connected and not self._closing and not self.subscription_confirmed:
+            while self._connected and not self._closing and not self.subscription_confirmed and attempt < max_retries:
                 delay = delays[min(attempt, len(delays) - 1)]
                 await asyncio.sleep(delay)
                 if not self._connected or self._closing or self.subscription_confirmed:
@@ -1053,6 +1055,15 @@ class EspHomeProxyClient:
                 except Exception as exc:  # noqa: BLE001
                     _LOGGER.debug("%s: advertisement resubscribe failed (%s); retrying", self.name, exc)
                 attempt += 1
+            if self._connected and not self._closing and not self.subscription_confirmed:
+                self.subscription_conflict = True
+                _LOGGER.warning(
+                    "%s: stopping BLE advertisement resubscribe after %d attempts to avoid "
+                    "interrupting another active client (such as HA's ESPHome/Xiaomi BLE pipeline); "
+                    "use HACS integration mode to share HA's Bluetooth stack without conflict",
+                    self.name,
+                    attempt,
+                )
         except asyncio.CancelledError:
             return
 

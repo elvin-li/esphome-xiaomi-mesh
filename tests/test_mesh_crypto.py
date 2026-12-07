@@ -612,6 +612,70 @@ class TestMeshEngineRoundtrip(unittest.TestCase):
         self.assertTrue(self.gw.build_get_property_pdus("d168", 16, 4)[0] != b"")
         del OP_MIOT_GET
 
+    def test_relay_mac_dedup_and_provisioner_0001_exclusion(self) -> None:
+        """Gateway/provisioner 0x0001 and relay-hop MACs must not duplicate saved devices."""
+        engine = MeshEngine()
+        self.assertTrue(engine.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0002))
+
+        saved_sw = MeshDevice(
+            did="sw_cloak",
+            name="Cloakroom Switch",
+            mac="AA:BB:CC:11:22:33",
+            pri_address=0x0015,
+            ele_num=1,
+            category="switch",
+            saved=True,
+        )
+        engine.register_device(saved_sw)
+
+        # 1. Gateway 0x0001 packet relayed with saved switch's MAC must never create mesh_0001.
+        dev, _props, _ev, _meta, _rm = engine.resolve_decoded_event_with_meta(
+            {"kind": "miot_status", "src": 0x0001, "siid": 2, "piid": 1, "value": False, "adv_mac": "AA:BB:CC:11:22:33"},
+            100.0,
+        )
+        self.assertIsNone(dev)
+        self.assertNotIn("mesh_0001", engine.devices_by_did)
+
+        # 2. Unbound saved device (pri_address=0) relaying 0x0001 must never bind to 0x0001.
+        pending_sw = MeshDevice(
+            did="sw_pending",
+            name="Pending Switch",
+            mac="AA:BB:CC:11:22:44",
+            pri_address=0,
+            ele_num=1,
+            category="switch",
+            saved=True,
+        )
+        engine.register_device(pending_sw)
+        dev2, *_ = engine.resolve_decoded_event_with_meta(
+            {"kind": "gen_onoff_status", "src": 0x0001, "present_onoff": 1, "adv_mac": "AA:BB:CC:11:22:44"},
+            101.0,
+        )
+        self.assertIsNone(dev2)
+        self.assertEqual(pending_sw.pri_address, 0)
+
+        # 3. Distant node 0x0040 relayed via AA:BB:CC:11:22:33 discovers mesh_0040 without stealing saved MAC.
+        dev3, *_ = engine.resolve_decoded_event_with_meta(
+            {"kind": "miot_status", "src": 0x0040, "siid": 2, "piid": 1, "value": True, "adv_mac": "AA:BB:CC:11:22:33"},
+            102.0,
+        )
+        self.assertIsNotNone(dev3)
+        assert dev3 is not None
+        self.assertEqual(dev3.did, "mesh_0040")
+        self.assertEqual(dev3.mac, "")
+        self.assertIs(engine.devices_by_mac["AA:BB:CC:11:22:33"], saved_sw)
+
+        # 4. Registering a saved device removes stale unsaved mesh_0001 and strips duplicate relay MACs.
+        stale_0001 = MeshDevice(did="mesh_0001", name="Mesh 55:66", mac="AA:BB:CC:55:66:77", pri_address=0x0001, saved=False)
+        stale_0041 = MeshDevice(did="mesh_0041", name="Mesh 55:66", mac="AA:BB:CC:55:66:77", pri_address=0x0041, saved=False)
+        engine.register_device(stale_0001)
+        engine.register_device(stale_0041)
+        saved_new = MeshDevice(did="sw_5566", name="Hall", mac="AA:BB:CC:55:66:77", pri_address=0x0018, saved=True)
+        engine.register_device(saved_new)
+        self.assertNotIn("mesh_0001", engine.devices_by_did)
+        self.assertEqual(stale_0041.mac, "")
+        self.assertIs(engine.devices_by_mac["AA:BB:CC:55:66:77"], saved_new)
+
 
 if __name__ == "__main__":
     unittest.main()

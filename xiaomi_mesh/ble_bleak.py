@@ -54,12 +54,14 @@ class LocalBleakBackend:
         on_mesh_event: Callable[[dict], None] | None = None,
         on_mibeacon_adv: Callable[[str, ParsedBleAdv], None] | None = None,
         on_gatt_connected: Callable[[str, int], None] | None = None,
+        has_external_gatt: Callable[[], bool] | None = None,
     ) -> None:
         self.mesh = mesh_engine
         self.adapter = adapter.strip()
         self._on_mesh_event = on_mesh_event
         self._on_mibeacon_adv = on_mibeacon_adv
         self._on_gatt_connected = on_gatt_connected
+        self._has_external_gatt = has_external_gatt
         self._running = False
         self._scanner = None
         self._client = None
@@ -240,7 +242,7 @@ class LocalBleakBackend:
         now = time.monotonic()
         fails, _ = self._cand_backoff.get(mac, (0, 0.0))
         fails += 1
-        self._cand_backoff[mac] = (fails, now + ConnectionBackoff.cand_delay(fails))
+        self._cand_backoff[mac] = (fails, now + max(15.0, ConnectionBackoff.cand_delay(fails)))
         if len(self._cand_backoff) > _MAX_BACKOFF_ENTRIES:
             for k in [bk for bk, (_f, ra) in self._cand_backoff.items() if ra <= now]:
                 self._cand_backoff.pop(k, None)
@@ -302,13 +304,19 @@ class LocalBleakBackend:
             )
             self.process_adv(parsed)
 
-        scanner = BleakScanner(detection_callback=_cb, **kwargs)
-        try:
-            await scanner.start()
-        except Exception:
-            self._running = False
-            self._scanner = None
-            raise
+        scanner = None
+        for scan_kw in ({"scanning_mode": "passive", **kwargs}, dict(kwargs)):
+            try:
+                scanner = BleakScanner(detection_callback=_cb, **scan_kw)
+                await scanner.start()
+                break
+            except Exception as exc:
+                if scan_kw is not kwargs and "scanning_mode" in scan_kw:
+                    _LOGGER.debug("Passive BleakScanner mode unavailable (%s); falling back", exc)
+                    continue
+                self._running = False
+                self._scanner = None
+                raise
         self._scanner = scanner
         self._task = asyncio.create_task(self._maintain_gatt(), name="local-bleak-gatt")
         return True
@@ -318,9 +326,16 @@ class LocalBleakBackend:
 
         while self._running:
             try:
-                await asyncio.sleep(2.0)
+                await asyncio.sleep(5.0)
             except asyncio.CancelledError:
                 return
+            if self._has_external_gatt is not None and self._has_external_gatt():
+                if self._client is not None:
+                    client = self._client
+                    self._client = None
+                    self._connected_mac = ""
+                    await self._safe_disconnect(client)
+                continue
             if not self.mesh.keys_ready or self.connected:
                 continue
             target = self._pick_candidate()
@@ -339,7 +354,7 @@ class LocalBleakBackend:
                         _LOGGER.info("Local BLE GATT Proxy %s disconnected", mac)
 
                 client = BleakClient(target, disconnected_callback=_on_disc, **kwargs)
-                await client.connect(timeout=12.0)
+                await client.connect(timeout=6.0)
                 connected = True
 
                 def _on_notify(_sender, data: bytearray, assembler: ProxySarAssembler = sar) -> None:

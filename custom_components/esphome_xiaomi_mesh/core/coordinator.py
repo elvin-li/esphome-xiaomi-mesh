@@ -673,11 +673,20 @@ class XiaomiMeshCoordinator:
                     did = str(meta.get("did") or "").strip()
                     pri = int(meta.get("pri_address") or 0)
                     mac_s = str(meta.get("mac") or "").strip().upper()
-                    if not did or did in self.suppressed_dids or not (1 <= pri <= 0x7FFF):
+                    if (
+                        not did
+                        or did in self.suppressed_dids
+                        or not (1 <= pri <= 0x7FFF)
+                        or self.mesh.is_provisioner_address(pri)
+                    ):
                         continue
                     existing = self.mesh.devices_by_did.get(did)
                     if existing is None and mac_s:
-                        existing = self.mesh.devices_by_mac.get(mac_s)
+                        mac_owner = self.mesh.devices_by_mac.get(mac_s)
+                        if mac_owner is not None and mac_owner.saved:
+                            mac_s = ""
+                        else:
+                            existing = mac_owner
                     if existing is None:
                         entry = self.mesh.addr_to_dev.get(pri)
                         if entry is not None:

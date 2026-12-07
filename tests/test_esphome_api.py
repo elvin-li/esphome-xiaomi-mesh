@@ -458,6 +458,21 @@ class TestEspHomeApiLoopback(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(scanner_events[-1], ("esp-v08", 2, 1, 1))
             self.assertIsNone(client._sub_watchdog_task)
 
+            # 2b. Watchdog stops after _sub_max_retries instead of hijacking HA's active slot forever
+            srv.ble_sub_adv_count = 0
+            client._sub_max_retries = 2
+            client._sub_retry_delays = (0.02, 0.02)
+            await client.subscribe_bluetooth()
+            await asyncio.sleep(0.10)
+            self.assertTrue(client.subscription_conflict)
+            self.assertFalse(client.subscription_confirmed)
+            self.assertEqual(srv.ble_sub_adv_count, 3)  # 1 initial + 2 retries
+            self.assertIsNone(client._sub_watchdog_task)
+            await srv.push_scanner_state(state=2, mode=1, configured_mode=1)
+            await asyncio.sleep(0.03)
+            self.assertTrue(client.subscription_confirmed)
+            self.assertFalse(client.subscription_conflict)
+
             # 3. HCI 0x3E failure captures last_ble_error and EspHomeApiError.error_code
             addr_int = mac_str_to_int("AA:BB:CC:00:00:3E")
             with self.assertRaises(EspHomeApiError) as ctx:
