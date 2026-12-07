@@ -5,6 +5,7 @@ import asyncio
 import base64
 import os
 import struct
+import time
 from types import SimpleNamespace
 import unittest
 
@@ -331,6 +332,74 @@ class TestEspHomeProxyPool(unittest.IsolatedAsyncioTestCase):
         finally:
             await pool.stop()
             await srv.stop()
+
+    async def test_r3_gatt_12ms_chunk_pacing_and_health_seeds(self) -> None:
+        gw = MeshEngine()
+        gw.configure(
+            net_key_hex="00112233445566778899aabbccddeeff",
+            app_key_hex="ffeeddccbbaa99887766554433221100",
+            iv_index=1,
+            unicast_address=0x0001,
+            seq=1,
+        )
+        pool = EspHomeProxyPool(gw)
+        pool._running = True
+
+        tx_times: list[float] = []
+
+        class _FakeClient:
+            connected = True
+            supports_adv_tx = False
+            rtt_ms = 14.5
+
+            async def ble_write_gatt(self, _addr: int, _handle: int, _data: bytes, response: bool = False) -> None:
+                tx_times.append(time.monotonic())
+
+        pkey_fast = "198.51.100.10:6053"
+        pkey_slow = "198.51.100.11:6053"
+        pool._clients = {pkey_fast: _FakeClient()}
+        pool._session = ActiveGattSession(
+            proxy_key=pkey_fast,
+            ble_mac="AA:BB:CC:00:00:10",
+            ble_addr_int=0xAABBCC000010,
+            mtu=23,  # forces 2 SAR chunks per 25-byte Mesh network PDU
+            handle_data_in=11,
+            handle_data_out=12,
+            connected_at=0.0,
+        )
+
+        # 3-chunk / multi-PDU TX inserts >= 12ms inter-chunk spacing
+        pdus = [bytes([i] * 25) for i in range(2)]
+        ok, bearer, _detail = await pool.send_mesh_pdus_detailed(pdus, prefer_adv_fallback=False)
+        self.assertTrue(ok)
+        self.assertEqual(bearer, "gatt_proxy")
+        self.assertEqual(len(tx_times), 4)
+        self.assertGreaterEqual(tx_times[-1] - tx_times[0], 0.030)
+
+        # export_health_seeds / import_health_seeds roundtrip with clamping & ranking preference
+        h_fast = pool._health_for(pkey_fast)
+        h_fast.observe_rssi(-52)
+        h_fast.record_outcome(True)
+        seeds = pool.export_health_seeds()
+        self.assertEqual(seeds[pkey_fast]["rtt_ms"], 14.5)
+        self.assertEqual(seeds[pkey_fast]["ema_rssi"], -52.0)
+
+        pool2 = EspHomeProxyPool(gw)
+        pool2.import_health_seeds(
+            {
+                pkey_fast: {"rtt_ms": 0.1, "ema_rssi": -50.0, "success_rate": 1.0},
+                pkey_slow: {"rtt_ms": 9999.0, "ema_rssi": -88.0, "success_rate": 0.2},
+            }
+        )
+        exported2 = pool2.export_health_seeds()
+        self.assertEqual(exported2[pkey_fast]["rtt_ms"], 1.0)  # clamped lower bound
+        self.assertEqual(exported2[pkey_slow]["rtt_ms"], 2000.0)  # clamped upper bound
+        pool2._clients = {
+            pkey_slow: SimpleNamespace(connected=True, supports_adv_tx=True, rtt_ms=None),  # type: ignore[dict-item]
+            pkey_fast: SimpleNamespace(connected=True, supports_adv_tx=True, rtt_ms=None),  # type: ignore[dict-item]
+        }
+        ranked = pool2._select_adv_tx_clients()
+        self.assertEqual(ranked[0][0], pkey_fast)
 
 
 if __name__ == "__main__":

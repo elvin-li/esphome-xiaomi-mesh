@@ -202,6 +202,71 @@ _MIBEACON_DYNAMIC_SPECS: dict[str, tuple[str, str, dict[str, object]]] = {
 }
 
 
+def _coerce_int_label_pairs(raw: object) -> list[tuple[int, str]]:
+    """Normalize `(int, str)` or `{label: int}` / `{int: label}` collections into ordered `(int, str)` pairs."""
+    pairs: list[tuple[int, str]] = []
+    seen_vals: set[int] = set()
+    if isinstance(raw, dict):
+        items: list[tuple[object, object]] = list(raw.items())
+    elif isinstance(raw, (list, tuple)):
+        items = []
+        for elem in raw:
+            if isinstance(elem, dict) and "value" in elem and ("label" in elem or "mode" in elem):
+                items.append((elem["value"], elem.get("label") if "label" in elem else elem.get("mode")))
+            elif isinstance(elem, (list, tuple)) and len(elem) >= 2:
+                items.append((elem[0], elem[1]))
+    else:
+        return pairs
+
+    for k, v in items:
+        val_int: int | None = None
+        lbl_str: str = ""
+        if isinstance(k, int) and not isinstance(k, bool):
+            val_int, lbl_str = k, str(v or "").strip()
+        elif isinstance(v, int) and not isinstance(v, bool):
+            val_int, lbl_str = v, str(k or "").strip()
+        elif isinstance(k, str) and k.strip().lstrip("-").isdigit():
+            val_int, lbl_str = int(k.strip()), str(v or "").strip()
+        elif isinstance(v, str) and v.strip().lstrip("-").isdigit():
+            val_int, lbl_str = int(v.strip()), str(k or "").strip()
+        if val_int is not None and lbl_str and val_int not in seen_vals:
+            seen_vals.add(val_int)
+            pairs.append((val_int, lbl_str))
+    return pairs
+
+
+def _lookup_label_for_val(pairs: list[tuple[int, str]], val: object) -> str | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        iv = int(round(float(val)))  # type: ignore[arg-type]
+    except (ValueError, TypeError):
+        s = str(val).strip()
+        for _v, lbl in pairs:
+            if lbl.lower() == s.lower():
+                return lbl
+        return None
+    for v, lbl in pairs:
+        if v == iv:
+            return lbl
+    return None
+
+
+def _lookup_val_for_label(pairs: list[tuple[int, str]], text: str) -> int | None:
+    needle = text.strip().lower()
+    for v, lbl in pairs:
+        if lbl.lower() == needle:
+            return v
+    try:
+        iv = int(needle)
+    except ValueError:
+        return None
+    for v, _lbl in pairs:
+        if v == iv:
+            return v
+    return None
+
+
 def _default_curtain_spec() -> dict[str, Any]:
     return {
         "siid": 2,
@@ -219,6 +284,23 @@ def _default_curtain_spec() -> dict[str, Any]:
     }
 
 
+def _normalize_curtain_obj(cs: object) -> dict[str, Any]:
+    return {
+        "siid": int(getattr(cs, "siid", 2)),
+        "motor_control_piid": getattr(cs, "motor_control_piid", 1),
+        "target_position_piid": getattr(cs, "target_position_piid", 2),
+        "current_position_piid": getattr(cs, "current_position_piid", 3),
+        "status_piid": getattr(cs, "status_piid", None),
+        "open_val": int(getattr(cs, "open_val", 1)),
+        "close_val": int(getattr(cs, "close_val", 2)),
+        "stop_val": int(getattr(cs, "stop_val", 0)),
+        "opening_val": int(getattr(cs, "opening_val", 1)),
+        "closing_val": int(getattr(cs, "closing_val", 2)),
+        "stopped_val": int(getattr(cs, "stopped_val", 0)),
+        "device_class": str(getattr(cs, "device_class", "curtain") or "curtain"),
+    }
+
+
 def _curtain_spec_for_dev(dev: MeshDevice) -> dict[str, Any]:
     spec = dev.spec
     if spec is not None:
@@ -226,21 +308,128 @@ def _curtain_spec_for_dev(dev: MeshDevice) -> dict[str, Any]:
         if callable(fn):
             cs = fn()
             if cs is not None:
-                return {
-                    "siid": int(getattr(cs, "siid", 2)),
-                    "motor_control_piid": getattr(cs, "motor_control_piid", 1),
-                    "target_position_piid": getattr(cs, "target_position_piid", 2),
-                    "current_position_piid": getattr(cs, "current_position_piid", 3),
-                    "status_piid": getattr(cs, "status_piid", None),
-                    "open_val": int(getattr(cs, "open_val", 1)),
-                    "close_val": int(getattr(cs, "close_val", 2)),
-                    "stop_val": int(getattr(cs, "stop_val", 0)),
-                    "opening_val": int(getattr(cs, "opening_val", 1)),
-                    "closing_val": int(getattr(cs, "closing_val", 2)),
-                    "stopped_val": int(getattr(cs, "stopped_val", 0)),
-                    "device_class": str(getattr(cs, "device_class", "curtain") or "curtain"),
-                }
+                return _normalize_curtain_obj(cs)
     return _default_curtain_spec()
+
+
+def _curtain_specs_for_dev(dev: MeshDevice) -> list[dict[str, Any]]:
+    spec = dev.spec
+    if spec is not None:
+        fn = getattr(spec, "curtain_specs", None)
+        if callable(fn):
+            items = fn()
+            if items:
+                return [_normalize_curtain_obj(cs) for cs in items]
+    return [_curtain_spec_for_dev(dev)]
+
+
+def _light_specs_for_dev(dev: MeshDevice) -> list[dict[str, Any]]:
+    spec = dev.spec
+    if spec is not None:
+        fn = getattr(spec, "light_specs", None)
+        if callable(fn):
+            items = fn()
+            if items:
+                out: list[dict[str, Any]] = []
+                for ls in items:
+                    br = getattr(ls, "brightness_range", None)
+                    bri_range = (
+                        (max(0, int(br[0])), max(1, int(br[1])))
+                        if isinstance(br, (list, tuple)) and len(br) >= 2 and int(br[1]) >= 1
+                        else (1, 100)
+                    )
+                    cr = getattr(ls, "color_temp_range", None)
+                    ct_range = (
+                        (int(cr[0]), int(cr[1]))
+                        if isinstance(cr, (list, tuple)) and len(cr) >= 2 and 1000 <= int(cr[0]) < int(cr[1]) <= 20000
+                        else (2700, 6500)
+                    )
+                    out.append(
+                        {
+                            "siid": int(getattr(ls, "siid", 2)),
+                            "on_piid": getattr(ls, "on_piid", 1),
+                            "brightness_piid": getattr(ls, "brightness_piid", None),
+                            "color_temp_piid": getattr(ls, "color_temp_piid", None),
+                            "color_piid": getattr(ls, "color_piid", None),
+                            "mode_piid": getattr(ls, "mode_piid", None),
+                            "brightness_range": bri_range,
+                            "color_temp_range": ct_range,
+                            "effects": _coerce_int_label_pairs(getattr(ls, "effects", ())),
+                        }
+                    )
+                return out
+    bri_lo, bri_hi, ct_lo, ct_hi = _light_ranges(dev)
+    return [
+        {
+            "siid": 2,
+            "on_piid": 1,
+            "brightness_piid": 2,
+            "color_temp_piid": 3 if dev.category == "cct_light" else None,
+            "color_piid": None,
+            "mode_piid": None,
+            "brightness_range": (bri_lo, bri_hi),
+            "color_temp_range": (ct_lo, ct_hi),
+            "effects": [],
+        }
+    ]
+
+
+def _climate_specs_for_dev(dev: MeshDevice) -> list[dict[str, Any]]:
+    spec = dev.spec
+    if spec is not None:
+        fn = getattr(spec, "climate_specs", None)
+        if callable(fn):
+            items = fn()
+            if items:
+                out: list[dict[str, Any]] = []
+                for cl in items:
+                    siid = int(getattr(cl, "siid", 2))
+                    tr = getattr(cl, "temp_range", None)
+                    if isinstance(tr, (list, tuple)) and len(tr) >= 2:
+                        t_min = float(tr[0])
+                        t_max = float(tr[1])
+                        t_step = float(tr[2]) if len(tr) >= 3 and float(tr[2]) > 0 else 1.0
+                    else:
+                        t_min, t_max, t_step = 16.0, 30.0, 1.0
+                    cur_piid = getattr(cl, "current_temp_piid", None)
+                    cur_siid = getattr(cl, "current_temp_siid", None)
+                    if cur_piid is not None and cur_siid is None:
+                        cur_siid = siid
+                    fan_piid = getattr(cl, "fan_piid", None)
+                    fan_siid = getattr(cl, "fan_siid", None)
+                    if fan_piid is not None and fan_siid is None:
+                        fan_siid = siid
+                    out.append(
+                        {
+                            "siid": siid,
+                            "on_piid": getattr(cl, "on_piid", None),
+                            "mode_piid": getattr(cl, "mode_piid", None),
+                            "target_temp_piid": getattr(cl, "target_temp_piid", None),
+                            "current_temp_siid": cur_siid,
+                            "current_temp_piid": cur_piid,
+                            "fan_siid": fan_siid,
+                            "fan_piid": fan_piid,
+                            "temp_range": (t_min, t_max, t_step),
+                            "hvac_modes": _coerce_int_label_pairs(getattr(cl, "hvac_modes", ())),
+                            "fan_modes": _coerce_int_label_pairs(getattr(cl, "fan_modes", ())),
+                        }
+                    )
+                return out
+    return [
+        {
+            "siid": 2,
+            "on_piid": 1,
+            "mode_piid": 2,
+            "target_temp_piid": 4,
+            "current_temp_siid": None,
+            "current_temp_piid": None,
+            "fan_siid": None,
+            "fan_piid": None,
+            "temp_range": (16.0, 32.0, 1.0),
+            "hvac_modes": [(0, "auto"), (1, "cool"), (2, "dry"), (3, "heat"), (4, "fan_only")],
+            "fan_modes": [],
+        }
+    ]
 
 
 def _mesh_device_obj(node: str, dev: MeshDevice) -> dict[str, object]:
@@ -521,7 +710,10 @@ class HaMqttBridge:
         self._pending_discovery: dict[str, bytes] = {}
         self._node_to_did: dict[str, str] = {}
         self._node_spec_props: dict[tuple[str, int, int], object] = {}
-        self._node_curtain_specs: dict[str, dict[str, Any]] = {}
+        self._node_curtain_specs: dict[str, list[dict[str, Any]]] = {}
+        self._node_light_specs: dict[str, list[dict[str, Any]]] = {}
+        self._node_climate_specs: dict[str, list[dict[str, Any]]] = {}
+        self._node_climate_on: dict[tuple[str, int], bool] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.connected: bool = False
@@ -536,6 +728,9 @@ class HaMqttBridge:
             self._discovery_docs.clear()
             self._pending_discovery.clear()
             self._node_curtain_specs.clear()
+            self._node_light_specs.clear()
+            self._node_climate_specs.clear()
+            self._node_climate_on.clear()
             enabled = bool(self._cfg.get("enabled") and self._cfg.get("host"))
         self.stop()
         if enabled:
@@ -574,6 +769,10 @@ class HaMqttBridge:
         if clear_mapping:
             self._node_to_did.pop(node, None)
             self._node_curtain_specs.pop(node, None)
+            self._node_light_specs.pop(node, None)
+            self._node_climate_specs.pop(node, None)
+            for k in [key for key in self._node_climate_on if key[0] == node]:
+                self._node_climate_on.pop(k, None)
             for k in [key for key in self._node_spec_props if key[0] == node]:
                 self._node_spec_props.pop(k, None)
         for key in [k for k in self._discovered if k[0] == node]:
@@ -644,6 +843,10 @@ class HaMqttBridge:
         self._node_to_did[node] = dev.did
         if force:
             self._node_curtain_specs.pop(node, None)
+            self._node_light_specs.pop(node, None)
+            self._node_climate_specs.pop(node, None)
+            for k in [key for key in self._node_climate_on if key[0] == node]:
+                self._node_climate_on.pop(k, None)
             for k in [key for key in self._node_spec_props if key[0] == node]:
                 self._node_spec_props.pop(k, None)
         disc_prefix, topic_prefix, avail_topic = self._topic_prefixes_locked()
@@ -653,67 +856,139 @@ class HaMqttBridge:
 
         desired: dict[tuple[str, str], tuple[str, bytes]] = {}
         if dev.category in ("light", "dimmer", "cct_light"):
-            _bri_lo, bri_hi, ct_lo, ct_hi = _light_ranges(dev)
-            light_extra: dict[str, object] = {
-                "schema": "json",
-                "command_topic": f"{topic_prefix}/mesh/{node}/set",
-                "brightness": True,
-                "brightness_scale": bri_hi,
-            }
-            if dev.category == "cct_light":
-                light_extra["supported_color_modes"] = ["color_temp"]
-                light_extra["color_temp_kelvin"] = True
-                light_extra["min_kelvin"] = ct_lo
-                light_extra["max_kelvin"] = ct_hi
-            else:
-                light_extra["supported_color_modes"] = ["brightness"]
-            if is_grp:
-                light_extra["optimistic"] = True
-            doc = _base_discovery_doc(
-                name=dev_label,
-                unique_id=f"{node}_light",
-                state_topic=f"{topic_prefix}/mesh/{node}/state",
-                avail_topic=avail_topic,
-                device_obj=device_obj,
-                **light_extra,
-            )
-            desired[(node, "mesh_light")] = (
-                f"{disc_prefix}/light/{node}/light/config",
-                json.dumps(doc, separators=(",", ":")).encode("utf-8"),
-            )
+            lspecs = _light_specs_for_dev(dev)
+            self._node_light_specs[node] = lspecs
+            for idx, ls in enumerate(lspecs):
+                ls_siid = int(ls["siid"])
+                ent_key = "mesh_light" if idx == 0 else f"mesh_light_s{ls_siid}"
+                disc_sub = "light" if idx == 0 else ent_key
+                uid = f"{node}_light" if idx == 0 else f"{node}_{ent_key}"
+                base_topic = f"{topic_prefix}/mesh/{node}" if idx == 0 else f"{topic_prefix}/mesh/{node}/light_s{ls_siid}"
+                _bri_lo, bri_hi = ls["brightness_range"]
+                ct_lo, ct_hi = ls["color_temp_range"]
+                color_modes: list[str] = []
+                if ls["color_temp_piid"] is not None:
+                    color_modes.append("color_temp")
+                if ls["color_piid"] is not None:
+                    color_modes.append("rgb")
+                if not color_modes:
+                    color_modes.append("brightness" if ls["brightness_piid"] is not None else "onoff")
+                light_extra: dict[str, object] = {
+                    "schema": "json",
+                    "command_topic": f"{base_topic}/set",
+                    "supported_color_modes": color_modes,
+                }
+                if ls["brightness_piid"] is not None:
+                    light_extra["brightness"] = True
+                    light_extra["brightness_scale"] = bri_hi
+                else:
+                    light_extra["brightness"] = False
+                if "color_temp" in color_modes:
+                    light_extra["color_temp_kelvin"] = True
+                    light_extra["min_kelvin"] = ct_lo
+                    light_extra["max_kelvin"] = ct_hi
+                if ls["effects"] and ls["mode_piid"] is not None:
+                    light_extra["effect"] = True
+                    light_extra["effect_list"] = [lbl for _v, lbl in ls["effects"]]
+                if is_grp:
+                    light_extra["optimistic"] = True
+                ent_name = dev_label if len(lspecs) == 1 else f"{dev_label} Light {idx + 1}"
+                doc = _base_discovery_doc(
+                    name=ent_name,
+                    unique_id=uid,
+                    state_topic=f"{base_topic}/state",
+                    avail_topic=avail_topic,
+                    device_obj=device_obj,
+                    **light_extra,
+                )
+                desired[(node, ent_key)] = (
+                    f"{disc_prefix}/light/{node}/{disc_sub}/config",
+                    json.dumps(doc, separators=(",", ":")).encode("utf-8"),
+                )
         elif dev.category == "curtain":
-            cspec = _curtain_spec_for_dev(dev)
-            self._node_curtain_specs[node] = cspec
-            cover_doc: dict[str, object] = {
-                "name": dev_label,
-                "unique_id": f"{node}_cover",
-                "availability_topic": avail_topic,
-                "device": device_obj,
-                "device_class": "window" if cspec["device_class"] == "window" else "curtain",
-                "command_topic": f"{topic_prefix}/mesh/{node}/cover/set",
-                "payload_open": "OPEN",
-                "payload_close": "CLOSE",
-                "payload_stop": "STOP",
-            }
-            if cspec["current_position_piid"] is not None or cspec["target_position_piid"] is not None:
-                cover_doc["position_topic"] = f"{topic_prefix}/mesh/{node}/cover/position"
-                cover_doc["position_open"] = 100
-                cover_doc["position_closed"] = 0
-            if cspec["target_position_piid"] is not None:
-                cover_doc["set_position_topic"] = f"{topic_prefix}/mesh/{node}/cover_pos/set"
-            if cspec["status_piid"] is not None:
-                cover_doc["state_topic"] = f"{topic_prefix}/mesh/{node}/cover/state"
-                cover_doc["state_open"] = "open"
-                cover_doc["state_closed"] = "closed"
-                cover_doc["state_opening"] = "opening"
-                cover_doc["state_closing"] = "closing"
-                cover_doc["state_stopped"] = "stopped"
-            if is_grp:
-                cover_doc["optimistic"] = True
-            desired[(node, "mesh_cover")] = (
-                f"{disc_prefix}/cover/{node}/mesh_cover/config",
-                json.dumps(cover_doc, separators=(",", ":")).encode("utf-8"),
-            )
+            cspecs = _curtain_specs_for_dev(dev)
+            self._node_curtain_specs[node] = cspecs
+            for idx, cspec in enumerate(cspecs):
+                c_siid = int(cspec["siid"])
+                ent_key = "mesh_cover" if idx == 0 else f"mesh_cover_s{c_siid}"
+                uid = f"{node}_cover" if idx == 0 else f"{node}_cover_s{c_siid}"
+                cmd_sub = "cover" if idx == 0 else f"cover_s{c_siid}"
+                pos_sub = "cover_pos" if idx == 0 else f"cover_pos_s{c_siid}"
+                ent_name = dev_label if len(cspecs) == 1 else f"{dev_label} Ch{idx + 1}"
+                cover_doc: dict[str, object] = {
+                    "name": ent_name,
+                    "unique_id": uid,
+                    "availability_topic": avail_topic,
+                    "device": device_obj,
+                    "device_class": "window" if cspec["device_class"] == "window" else "curtain",
+                    "command_topic": f"{topic_prefix}/mesh/{node}/{cmd_sub}/set",
+                    "payload_open": "OPEN",
+                    "payload_close": "CLOSE",
+                    "payload_stop": "STOP",
+                }
+                if cspec["current_position_piid"] is not None or cspec["target_position_piid"] is not None:
+                    cover_doc["position_topic"] = f"{topic_prefix}/mesh/{node}/{cmd_sub}/position"
+                    cover_doc["position_open"] = 100
+                    cover_doc["position_closed"] = 0
+                if cspec["target_position_piid"] is not None:
+                    cover_doc["set_position_topic"] = f"{topic_prefix}/mesh/{node}/{pos_sub}/set"
+                if cspec["status_piid"] is not None:
+                    cover_doc["state_topic"] = f"{topic_prefix}/mesh/{node}/{cmd_sub}/state"
+                    cover_doc["state_open"] = "open"
+                    cover_doc["state_closed"] = "closed"
+                    cover_doc["state_opening"] = "opening"
+                    cover_doc["state_closing"] = "closing"
+                    cover_doc["state_stopped"] = "stopped"
+                if is_grp:
+                    cover_doc["optimistic"] = True
+                desired[(node, ent_key)] = (
+                    f"{disc_prefix}/cover/{node}/{ent_key}/config",
+                    json.dumps(cover_doc, separators=(",", ":")).encode("utf-8"),
+                )
+        elif dev.category == "climate":
+            clspecs = _climate_specs_for_dev(dev)
+            self._node_climate_specs[node] = clspecs
+            for idx, cl in enumerate(clspecs):
+                cl_siid = int(cl["siid"])
+                ent_key = "mesh_climate" if idx == 0 else f"mesh_climate_s{cl_siid}"
+                uid = f"{node}_climate" if idx == 0 else f"{node}_climate_s{cl_siid}"
+                sfx = "" if idx == 0 else f"_s{cl_siid}"
+                ent_name = dev_label if len(clspecs) == 1 else f"{dev_label} Ch{idx + 1}"
+                t_min, t_max, t_step = cl["temp_range"]
+                cl_doc: dict[str, object] = {
+                    "name": ent_name,
+                    "unique_id": uid,
+                    "availability_topic": avail_topic,
+                    "device": device_obj,
+                    "temperature_unit": "C",
+                    "min_temp": t_min,
+                    "max_temp": t_max,
+                    "temp_step": t_step,
+                }
+                mode_labels = [lbl for _v, lbl in cl["hvac_modes"]]
+                if cl["on_piid"] is not None and "off" not in mode_labels:
+                    mode_labels = ["off", *mode_labels]
+                if not mode_labels and cl["on_piid"] is not None:
+                    mode_labels = ["off", "heat"]
+                if cl["mode_piid"] is not None or cl["on_piid"] is not None:
+                    cl_doc["modes"] = mode_labels
+                    cl_doc["mode_command_topic"] = f"{topic_prefix}/mesh/{node}/climate_mode{sfx}/set"
+                    cl_doc["mode_state_topic"] = f"{topic_prefix}/mesh/{node}/climate_mode{sfx}/state"
+                if cl["target_temp_piid"] is not None:
+                    cl_doc["temperature_command_topic"] = f"{topic_prefix}/mesh/{node}/climate_temp{sfx}/set"
+                    cl_doc["temperature_state_topic"] = f"{topic_prefix}/mesh/{node}/climate_temp{sfx}/state"
+                if cl["current_temp_piid"] is not None:
+                    cl_doc["current_temperature_topic"] = f"{topic_prefix}/mesh/{node}/climate_cur_temp{sfx}/state"
+                if cl["fan_piid"] is not None and cl["fan_modes"]:
+                    cl_doc["fan_modes"] = [lbl for _v, lbl in cl["fan_modes"]]
+                    cl_doc["fan_mode_command_topic"] = f"{topic_prefix}/mesh/{node}/climate_fan{sfx}/set"
+                    cl_doc["fan_mode_state_topic"] = f"{topic_prefix}/mesh/{node}/climate_fan{sfx}/state"
+                if is_grp:
+                    cl_doc["optimistic"] = True
+                desired[(node, ent_key)] = (
+                    f"{disc_prefix}/climate/{node}/{ent_key}/config",
+                    json.dumps(cl_doc, separators=(",", ":")).encode("utf-8"),
+                )
         elif dev.category == "sensor":
             doc = _base_discovery_doc(
                 name=f"{dev_label} Occupancy",
@@ -872,7 +1147,19 @@ class HaMqttBridge:
                 if old_key[0] != node:
                     continue
                 if (
-                    old_key[1].startswith(("mesh_light", "mesh_cover", "mesh_occupancy", "mesh_event", "switch_", "spec_", "ev_", "prop_"))
+                    old_key[1].startswith(
+                        (
+                            "mesh_light",
+                            "mesh_cover",
+                            "mesh_climate",
+                            "mesh_occupancy",
+                            "mesh_event",
+                            "switch_",
+                            "spec_",
+                            "ev_",
+                            "prop_",
+                        )
+                    )
                     and old_key not in desired
                 ):
                     old_topic = self._discovered.pop(old_key)
@@ -908,6 +1195,29 @@ class HaMqttBridge:
             node = node_id_for_did(dev.did)
             disc_prefix, topic_prefix, avail_topic = self._topic_prefixes_locked()
 
+            if dev.category == "climate":
+                clspecs = self._node_climate_specs.get(node) or _climate_specs_for_dev(dev)
+                for idx, cl in enumerate(clspecs):
+                    sfx = "" if idx == 0 else f"_s{cl['siid']}"
+                    if (
+                        cl["current_temp_piid"] is not None
+                        and siid == (cl["current_temp_siid"] or cl["siid"])
+                        and piid == cl["current_temp_piid"]
+                    ):
+                        self._queue.append(
+                            (f"{topic_prefix}/mesh/{node}/climate_cur_temp{sfx}/state", str(value).encode("utf-8"), True)
+                        )
+                    if (
+                        cl["fan_piid"] is not None
+                        and siid == (cl.get("fan_siid") or cl["siid"])
+                        and piid == cl["fan_piid"]
+                    ):
+                        f_lbl = _lookup_label_for_val(cl["fan_modes"], value)
+                        if f_lbl is not None:
+                            self._queue.append(
+                                (f"{topic_prefix}/mesh/{node}/climate_fan{sfx}/state", f_lbl.encode("utf-8"), True)
+                            )
+
             if dev.spec is not None:
                 sprop = dev.spec.get_property(siid, piid)
                 if sprop is not None and sprop.entity_kind and sprop.entity_kind != "primary":
@@ -925,45 +1235,132 @@ class HaMqttBridge:
                     return
 
             if dev.category in ("light", "dimmer", "cct_light"):
-                _bri_lo, bri_hi, ct_lo, ct_hi = _light_ranges(dev)
-                state_doc: dict = {
-                    "state": "ON" if bool(dev.last_values.get((2, 1), True)) else "OFF",
-                    "color_mode": "color_temp" if dev.category == "cct_light" else "brightness",
-                }
-                if (2, 2) in dev.last_values:
-                    with contextlib.suppress(ValueError, TypeError):
-                        state_doc["brightness"] = max(0, min(bri_hi, int(round(float(dev.last_values[(2, 2)])))))  # type: ignore[arg-type]
-                if dev.category == "cct_light" and (2, 3) in dev.last_values:
-                    with contextlib.suppress(ValueError, TypeError):
-                        state_doc["color_temp"] = max(ct_lo, min(ct_hi, int(round(float(dev.last_values[(2, 3)])))))  # type: ignore[arg-type]
-                self._queue.append(
-                    (
-                        f"{topic_prefix}/mesh/{node}/state",
-                        json.dumps(state_doc, separators=(",", ":")).encode("utf-8"),
-                        True,
+                lspecs = self._node_light_specs.get(node) or _light_specs_for_dev(dev)
+                matched = [(idx, ls) for idx, ls in enumerate(lspecs) if ls["siid"] == siid]
+                if not matched and siid == 2 and lspecs:
+                    matched = [(0, lspecs[0])]
+                for idx, ls in matched:
+                    ls_siid = int(ls["siid"])
+                    _bri_lo, bri_hi = ls["brightness_range"]
+                    ct_lo, ct_hi = ls["color_temp_range"]
+                    on_piid = ls["on_piid"] if ls["on_piid"] is not None else 1
+                    bri_piid = ls["brightness_piid"]
+                    ct_piid = ls["color_temp_piid"]
+                    col_piid = ls["color_piid"]
+                    mode_piid = ls["mode_piid"]
+
+                    c_mode = "brightness"
+                    if ct_piid is not None and (
+                        (ls_siid, ct_piid) in dev.last_values or dev.category == "cct_light" or col_piid is None
+                    ):
+                        c_mode = "color_temp"
+                    elif col_piid is not None:
+                        c_mode = "rgb"
+                    if col_piid is not None and piid == col_piid:
+                        c_mode = "rgb"
+                    elif ct_piid is not None and piid == ct_piid:
+                        c_mode = "color_temp"
+
+                    state_doc: dict[str, object] = {
+                        "state": "ON" if bool(dev.last_values.get((ls_siid, on_piid), True)) else "OFF",
+                        "color_mode": c_mode,
+                    }
+                    if bri_piid is not None and (ls_siid, bri_piid) in dev.last_values:
+                        with contextlib.suppress(ValueError, TypeError):
+                            state_doc["brightness"] = max(
+                                0,
+                                min(bri_hi, int(round(float(dev.last_values[(ls_siid, bri_piid)])))),  # type: ignore[arg-type]
+                            )
+                    if ct_piid is not None and (ls_siid, ct_piid) in dev.last_values:
+                        with contextlib.suppress(ValueError, TypeError):
+                            state_doc["color_temp"] = max(
+                                ct_lo,
+                                min(ct_hi, int(round(float(dev.last_values[(ls_siid, ct_piid)])))),  # type: ignore[arg-type]
+                            )
+                    if col_piid is not None and (ls_siid, col_piid) in dev.last_values:
+                        with contextlib.suppress(ValueError, TypeError):
+                            u32 = int(dev.last_values[(ls_siid, col_piid)]) & 0xFFFFFF  # type: ignore[arg-type]
+                            r_c, g_c, b_c = (u32 >> 16) & 0xFF, (u32 >> 8) & 0xFF, u32 & 0xFF
+                            state_doc["color"] = {"r": r_c, "g": g_c, "b": b_c}
+                            rgb_sub = "rgb" if idx == 0 else f"light_s{ls_siid}_rgb"
+                            self._queue.append(
+                                (f"{topic_prefix}/mesh/{node}/{rgb_sub}/state", f"{r_c},{g_c},{b_c}".encode("utf-8"), True)
+                            )
+                    if mode_piid is not None and ls["effects"] and (ls_siid, mode_piid) in dev.last_values:
+                        eff_lbl = _lookup_label_for_val(ls["effects"], dev.last_values[(ls_siid, mode_piid)])
+                        if eff_lbl is not None:
+                            state_doc["effect"] = eff_lbl
+                            eff_sub = "effect" if idx == 0 else f"light_s{ls_siid}_effect"
+                            self._queue.append(
+                                (f"{topic_prefix}/mesh/{node}/{eff_sub}/state", eff_lbl.encode("utf-8"), True)
+                            )
+                    st_sub = "state" if idx == 0 else f"light_s{ls_siid}/state"
+                    self._queue.append(
+                        (
+                            f"{topic_prefix}/mesh/{node}/{st_sub}",
+                            json.dumps(state_doc, separators=(",", ":")).encode("utf-8"),
+                            True,
+                        )
                     )
-                )
                 return
 
             if dev.category == "curtain":
-                cspec = _curtain_spec_for_dev(dev)
-                if siid == cspec["siid"]:
+                cspecs = self._node_curtain_specs.get(node) or _curtain_specs_for_dev(dev)
+                for idx, cspec in enumerate(cspecs):
+                    if siid != int(cspec["siid"]):
+                        continue
+                    cmd_sub = "cover" if idx == 0 else f"cover_s{cspec['siid']}"
                     cur_piid = cspec["current_position_piid"]
                     tgt_piid = cspec["target_position_piid"]
                     st_piid = cspec["status_piid"]
                     if piid is not None and piid in (cur_piid, tgt_piid):
                         with contextlib.suppress(ValueError, TypeError):
                             pos = max(0, min(100, int(round(float(value)))))  # type: ignore[arg-type]
-                            self._queue.append((f"{topic_prefix}/mesh/{node}/cover/position", str(pos).encode("utf-8"), True))
+                            self._queue.append(
+                                (f"{topic_prefix}/mesh/{node}/{cmd_sub}/position", str(pos).encode("utf-8"), True)
+                            )
                     elif st_piid is not None and piid == st_piid:
                         with contextlib.suppress(ValueError, TypeError):
                             st_val = int(value)  # type: ignore[arg-type]
                             if st_val == cspec["opening_val"]:
-                                self._queue.append((f"{topic_prefix}/mesh/{node}/cover/state", b"opening", True))
+                                self._queue.append((f"{topic_prefix}/mesh/{node}/{cmd_sub}/state", b"opening", True))
                             elif st_val == cspec["closing_val"]:
-                                self._queue.append((f"{topic_prefix}/mesh/{node}/cover/state", b"closing", True))
+                                self._queue.append((f"{topic_prefix}/mesh/{node}/{cmd_sub}/state", b"closing", True))
                             elif st_val == cspec["stopped_val"]:
-                                self._queue.append((f"{topic_prefix}/mesh/{node}/cover/state", b"stopped", True))
+                                self._queue.append((f"{topic_prefix}/mesh/{node}/{cmd_sub}/state", b"stopped", True))
+                return
+
+            if dev.category == "climate":
+                clspecs = self._node_climate_specs.get(node) or _climate_specs_for_dev(dev)
+                for idx, cl in enumerate(clspecs):
+                    cl_siid = int(cl["siid"])
+                    if siid != cl_siid:
+                        continue
+                    sfx = "" if idx == 0 else f"_s{cl_siid}"
+                    on_piid = cl["on_piid"]
+                    mode_piid = cl["mode_piid"]
+                    if on_piid is not None and piid == on_piid:
+                        is_on = bool(value)
+                        self._node_climate_on[(node, cl_siid)] = is_on
+                        if not is_on:
+                            self._queue.append((f"{topic_prefix}/mesh/{node}/climate_mode{sfx}/state", b"off", True))
+                        elif mode_piid is not None and (cl_siid, mode_piid) in dev.last_values:
+                            m_lbl = _lookup_label_for_val(cl["hvac_modes"], dev.last_values[(cl_siid, mode_piid)])
+                            if m_lbl is not None:
+                                self._queue.append(
+                                    (f"{topic_prefix}/mesh/{node}/climate_mode{sfx}/state", m_lbl.encode("utf-8"), True)
+                                )
+                    elif mode_piid is not None and piid == mode_piid:
+                        if self._node_climate_on.get((node, cl_siid)) is not False:
+                            m_lbl = _lookup_label_for_val(cl["hvac_modes"], value)
+                            if m_lbl is not None:
+                                self._queue.append(
+                                    (f"{topic_prefix}/mesh/{node}/climate_mode{sfx}/state", m_lbl.encode("utf-8"), True)
+                                )
+                    elif cl["target_temp_piid"] is not None and piid == cl["target_temp_piid"]:
+                        self._queue.append(
+                            (f"{topic_prefix}/mesh/{node}/climate_temp{sfx}/state", str(value).encode("utf-8"), True)
+                        )
                 return
 
             if dev.category == "sensor":
@@ -1045,12 +1442,49 @@ class HaMqttBridge:
                 ).encode("utf-8")
                 self._queue.append((f"{topic_prefix}/mesh/{node}/ev_{siid}", ev_payload, False))
 
+    def _resolve_channel_spec(
+        self,
+        specs: list[dict[str, Any]],
+        sub: str,
+        base_prefix: str,
+    ) -> dict[str, Any] | None:
+        if sub == base_prefix:
+            return specs[0] if specs else None
+        pfx = f"{base_prefix}_s"
+        if sub.startswith(pfx):
+            try:
+                target_siid = int(sub[len(pfx) :])
+            except ValueError:
+                return None
+            return next((s for s in specs if int(s["siid"]) == target_siid), None)
+        return None
+
+    def _resolve_light_spec(self, specs: list[dict[str, Any]], siid_hint: int | None = None) -> dict[str, Any]:
+        if siid_hint is not None:
+            for ls in specs:
+                if int(ls["siid"]) == siid_hint:
+                    return ls
+        if specs:
+            return specs[0]
+        return {
+            "siid": 2,
+            "on_piid": 1,
+            "brightness_piid": 2,
+            "color_temp_piid": 3,
+            "color_piid": None,
+            "mode_piid": None,
+            "effects": [],
+        }
+
     def _handle_incoming_publish(self, topic: str, payload: bytes) -> None:
         with self._lock:
             disc_prefix, topic_prefix, _ = self._topic_prefixes_locked()
             node_map = dict(self._node_to_did)
             spec_props = dict(self._node_spec_props)
-            curtain_specs = dict(self._node_curtain_specs)
+            curtain_specs_map = {k: list(v) for k, v in self._node_curtain_specs.items()}
+            light_specs_map = {k: list(v) for k, v in self._node_light_specs.items()}
+            climate_specs_map = {k: list(v) for k, v in self._node_climate_specs.items()}
+            climate_on_map = dict(self._node_climate_on)
 
         # Home Assistant birth message -> re-announce all discovery docs & states
         if topic == f"{disc_prefix}/status":
@@ -1076,9 +1510,15 @@ class HaMqttBridge:
         text = payload.decode("utf-8", errors="replace").strip()
         self.commands_rx += 1
 
-        # Cover command topic: .../mesh/<node>/cover/set (OPEN / CLOSE / STOP)
-        if len(rest) == 2 and rest[1] == "cover":
-            cspec = curtain_specs.get(node) or _default_curtain_spec()
+        # Cover command topic: .../mesh/<node>/cover[_s<siid>]/set (OPEN / CLOSE / STOP)
+        if len(rest) == 2 and (rest[1] == "cover" or rest[1].startswith("cover_s")):
+            cspec = self._resolve_channel_spec(
+                curtain_specs_map.get(node) or [_default_curtain_spec()],
+                rest[1],
+                "cover",
+            )
+            if cspec is None:
+                return
             cmd = text.upper()
             mc_piid = cspec.get("motor_control_piid")
             tgt_piid = cspec.get("target_position_piid")
@@ -1097,9 +1537,15 @@ class HaMqttBridge:
                 self._on_mesh_command(did, c_siid, int(mc_piid), int(cspec.get("stop_val", 0)))
             return
 
-        # Cover target position topic: .../mesh/<node>/cover_pos/set (0..100)
-        if len(rest) == 2 and rest[1] == "cover_pos":
-            cspec = curtain_specs.get(node) or _default_curtain_spec()
+        # Cover target position topic: .../mesh/<node>/cover_pos[_s<siid>]/set (0..100)
+        if len(rest) == 2 and (rest[1] == "cover_pos" or rest[1].startswith("cover_pos_s")):
+            cspec = self._resolve_channel_spec(
+                curtain_specs_map.get(node) or [_default_curtain_spec()],
+                rest[1],
+                "cover_pos",
+            )
+            if cspec is None:
+                return
             tgt_piid = cspec.get("target_position_piid")
             if tgt_piid is None:
                 return
@@ -1108,6 +1554,89 @@ class HaMqttBridge:
             except ValueError:
                 return
             self._on_mesh_command(did, int(cspec.get("siid", 2)), int(tgt_piid), pos)
+            return
+
+        # Climate mode command topic: .../mesh/<node>/climate_mode[_s<siid>]/set
+        if len(rest) == 2 and (rest[1] == "climate_mode" or rest[1].startswith("climate_mode_s")):
+            cl = self._resolve_channel_spec(climate_specs_map.get(node) or [], rest[1], "climate_mode")
+            if cl is None:
+                return
+            cl_siid = int(cl["siid"])
+            on_piid = cl.get("on_piid")
+            mode_piid = cl.get("mode_piid")
+            mode_low = text.strip().lower()
+            if mode_low == "off":
+                if on_piid is not None:
+                    self._on_mesh_command(did, cl_siid, int(on_piid), False)
+                elif mode_piid is not None:
+                    m_val = _lookup_val_for_label(cl["hvac_modes"], "off")
+                    if m_val is not None:
+                        self._on_mesh_command(did, cl_siid, int(mode_piid), m_val)
+                return
+            if on_piid is not None and climate_on_map.get((node, cl_siid)) is not True:
+                self._on_mesh_command(did, cl_siid, int(on_piid), True)
+            if mode_piid is not None:
+                m_val = _lookup_val_for_label(cl["hvac_modes"], text)
+                if m_val is not None:
+                    self._on_mesh_command(did, cl_siid, int(mode_piid), m_val)
+            return
+
+        # Climate target temperature command topic: .../mesh/<node>/climate_temp[_s<siid>]/set
+        if len(rest) == 2 and (rest[1] == "climate_temp" or rest[1].startswith("climate_temp_s")):
+            cl = self._resolve_channel_spec(climate_specs_map.get(node) or [], rest[1], "climate_temp")
+            if cl is None or cl.get("target_temp_piid") is None:
+                return
+            try:
+                t_val = float(text)
+            except ValueError:
+                return
+            t_min, t_max, t_step = cl["temp_range"]
+            t_val = max(float(t_min), min(float(t_max), t_val))
+            if t_step >= 1.0 and abs(t_val - round(t_val)) < 1e-6:
+                cmd_t: int | float = int(round(t_val))
+            else:
+                cmd_t = round(t_val, 1)
+            self._on_mesh_command(did, int(cl["siid"]), int(cl["target_temp_piid"]), cmd_t)
+            return
+
+        # Climate fan mode command topic: .../mesh/<node>/climate_fan[_s<siid>]/set
+        if len(rest) == 2 and (rest[1] == "climate_fan" or rest[1].startswith("climate_fan_s")):
+            cl = self._resolve_channel_spec(climate_specs_map.get(node) or [], rest[1], "climate_fan")
+            if cl is None or cl.get("fan_piid") is None:
+                return
+            f_val = _lookup_val_for_label(cl["fan_modes"], text)
+            if f_val is not None:
+                self._on_mesh_command(did, int(cl.get("fan_siid") or cl["siid"]), int(cl["fan_piid"]), f_val)
+            return
+
+        # Light RGB command topic: .../mesh/<node>/rgb/set or .../light_s<siid>_rgb/set ("r,g,b")
+        if len(rest) == 2 and (rest[1] == "rgb" or (rest[1].startswith("light_s") and rest[1].endswith("_rgb"))):
+            siid_hint = int(rest[1][7:-4]) if rest[1].startswith("light_s") and rest[1][7:-4].isdigit() else None
+            ls = self._resolve_light_spec(light_specs_map.get(node) or [], siid_hint)
+            col_piid = ls.get("color_piid")
+            if col_piid is None:
+                return
+            parts = [p.strip() for p in text.split(",")]
+            if len(parts) != 3:
+                return
+            try:
+                r_c, g_c, b_c = (max(0, min(255, int(round(float(x))))) for x in parts)
+            except ValueError:
+                return
+            rgb_u32 = ((r_c & 0xFF) << 16) | ((g_c & 0xFF) << 8) | (b_c & 0xFF)
+            self._on_mesh_command(did, int(ls["siid"]), int(col_piid), rgb_u32)
+            return
+
+        # Light Effect command topic: .../mesh/<node>/effect/set or .../light_s<siid>_effect/set
+        if len(rest) == 2 and (rest[1] == "effect" or (rest[1].startswith("light_s") and rest[1].endswith("_effect"))):
+            siid_hint = int(rest[1][7:-7]) if rest[1].startswith("light_s") and rest[1][7:-7].isdigit() else None
+            ls = self._resolve_light_spec(light_specs_map.get(node) or [], siid_hint)
+            mode_piid = ls.get("mode_piid")
+            if mode_piid is None or not ls.get("effects"):
+                return
+            eff_val = _lookup_val_for_label(ls["effects"], text)
+            if eff_val is not None:
+                self._on_mesh_command(did, int(ls["siid"]), int(mode_piid), eff_val)
             return
 
         # Switch channel topic: .../mesh/<node>/ch<siid>/set
@@ -1151,7 +1680,18 @@ class HaMqttBridge:
                 self._on_mesh_command(did, siid, piid, cmd_val)
             return
 
-        # JSON Light topic: .../mesh/<node>/set
+        # JSON Light topic: .../mesh/<node>/set or .../mesh/<node>/light_s<siid>/set
+        siid_hint = None
+        if len(rest) == 2 and rest[1].startswith("light_s") and rest[1][7:].isdigit():
+            siid_hint = int(rest[1][7:])
+        ls = self._resolve_light_spec(light_specs_map.get(node) or [], siid_hint)
+        ls_siid = int(ls["siid"])
+        on_piid = int(ls["on_piid"]) if ls.get("on_piid") is not None else 1
+        bri_piid = ls.get("brightness_piid")
+        ct_piid = ls.get("color_temp_piid")
+        col_piid = ls.get("color_piid")
+        mode_piid = ls.get("mode_piid")
+
         if text.startswith("{"):
             try:
                 obj = json.loads(text)
@@ -1160,22 +1700,37 @@ class HaMqttBridge:
             if not isinstance(obj, dict):
                 return
             if "state" in obj:
-                self._on_mesh_command(did, 2, 1, str(obj["state"]).upper() == "ON")
-            if "brightness" in obj:
+                self._on_mesh_command(did, ls_siid, on_piid, str(obj["state"]).upper() == "ON")
+            if "brightness" in obj and bri_piid is not None:
                 try:
-                    self._on_mesh_command(did, 2, 2, int(round(float(obj["brightness"]))))
+                    self._on_mesh_command(did, ls_siid, int(bri_piid), int(round(float(obj["brightness"]))))
                 except (ValueError, TypeError):
                     pass
             ct_val = obj.get("color_temp_kelvin")
             if ct_val is None:
                 ct_val = obj.get("color_temp")
-            if ct_val is not None:
+            if ct_val is not None and ct_piid is not None:
                 try:
-                    self._on_mesh_command(did, 2, 3, int(round(float(ct_val))))
+                    self._on_mesh_command(did, ls_siid, int(ct_piid), int(round(float(ct_val))))
                 except (ValueError, TypeError):
                     pass
+            if isinstance(obj.get("color"), dict) and col_piid is not None:
+                cobj = obj["color"]
+                if all(k in cobj for k in ("r", "g", "b")):
+                    try:
+                        r_c = max(0, min(255, int(round(float(cobj["r"])))))
+                        g_c = max(0, min(255, int(round(float(cobj["g"])))))
+                        b_c = max(0, min(255, int(round(float(cobj["b"])))))
+                        rgb_u32 = ((r_c & 0xFF) << 16) | ((g_c & 0xFF) << 8) | (b_c & 0xFF)
+                        self._on_mesh_command(did, ls_siid, int(col_piid), rgb_u32)
+                    except (ValueError, TypeError):
+                        pass
+            if "effect" in obj and mode_piid is not None and ls.get("effects"):
+                eff_val = _lookup_val_for_label(ls["effects"], str(obj["effect"]))
+                if eff_val is not None:
+                    self._on_mesh_command(did, ls_siid, int(mode_piid), eff_val)
         else:
-            self._on_mesh_command(did, 2, 1, text.upper() in ("ON", "1", "TRUE"))
+            self._on_mesh_command(did, ls_siid, on_piid, text.upper() in ("ON", "1", "TRUE"))
 
     @staticmethod
     def _recv_nonblocking(sock: socket.socket) -> bytes | None:

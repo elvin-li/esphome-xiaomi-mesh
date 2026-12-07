@@ -38,6 +38,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+try:
+    from .mesh_crypto import normalize_mac, parse_mesh_address
+except ImportError:
+    from ..mesh._mesh_crypto import normalize_mac, parse_mesh_address
+
 CLOUD_REGIONS: tuple[str, ...] = ("cn", "de", "us", "ru", "sg", "in", "tw")
 SID = "xiaomiio"
 STS_CALLBACK = "https://sts.api.io.mi.com/sts"
@@ -52,8 +57,6 @@ _MAX_RESP_BYTES = 2 * 1024 * 1024
 _MAX_DEVICES_DETAIL = 64
 _SET_COOKIE_TOKEN_RE = re.compile(r"(?:^|[,;\s])(serviceToken|yetAnotherServiceToken)=([^;,\s]+)")
 
-_MAC_SEP_RE = re.compile(r"[:\-\.\s]")
-_HEX12_RE = re.compile(r"[0-9A-F]{12}")
 _HEX8_RE = re.compile(r"^[0-9a-fA-F]{8}$")
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _HEX24_OR_32_RE = re.compile(r"^[0-9a-fA-F]{24}$|^[0-9a-fA-F]{32}$")
@@ -105,16 +108,6 @@ class CloudRegionEndpoints:
         )
 
 
-def _norm_mac(mac: Any) -> str:
-    raw = str(mac or "").strip()
-    if not raw:
-        return ""
-    clean = _MAC_SEP_RE.sub("", raw).upper()
-    if not _HEX12_RE.fullmatch(clean):
-        return ""
-    return bytes.fromhex(clean).hex(":").upper()
-
-
 def _parse_hex_key(raw: Any, pat: re.Pattern[str]) -> str:
     s = str(raw or "").strip().lower()
     return s if pat.fullmatch(s) else ""
@@ -133,18 +126,7 @@ def _parse_iv_index(raw: Any) -> int:
 
 
 def _parse_unicast(raw: Any) -> int:
-    if raw is None or isinstance(raw, bool):
-        return 0
-    if isinstance(raw, int):
-        val = raw
-    elif isinstance(raw, str):
-        s = raw.strip().lower()
-        if not s:
-            return 0
-        val = int(s, 16) if s.startswith("0x") else int(s, 10)
-    else:
-        return 0
-    return val if 1 <= val <= 0x7FFF else 0
+    return parse_mesh_address(raw, allow_group=False)
 
 
 # ---------------------------------------------------------------------------
@@ -280,6 +262,20 @@ def _infer_mesh_category(model: str, urn: str) -> str:
         or ":motor-controller" in ul
     ):
         return "curtain"
+    if (
+        "air-conditioner" in ml
+        or "aircondition" in ml
+        or "thermostat" in ml
+        or "bath-heater" in ml
+        or "ptc-bath-heater" in ml
+        or "heater" in ml
+        or ":air-conditioner" in ul
+        or ":thermostat" in ul
+        or ":bath-heater" in ul
+        or ":ptc-bath-heater" in ul
+        or ":heater" in ul
+    ):
+        return "climate"
     if "plug" in ml or "socket" in ml or "outlet" in ml or ":outlet" in ul:
         return "plug"
     if "light" in ml or "lamp" in ml or "bulb" in ml or "ceiling" in ml or "downlight" in ml or ":light" in ul:
@@ -883,7 +879,7 @@ class MiCloudQrManager:
                 mibeacon_work: list[tuple[int, dict[str, Any], str, str]] = []
                 for idx, r in enumerate(real_rows):
                     did = str(r.get("did") or "").strip()
-                    mac = _norm_mac(r.get("mac"))
+                    mac = normalize_mac(str(r.get("mac") or ""))
                     if _is_mesh_device(r) and len(mesh_work) < _MAX_DEVICES_DETAIL:
                         mesh_work.append((idx, r, did))
                     elif _is_mibeacon_device(r) and mac and len(mibeacon_work) < _MAX_DEVICES_DETAIL:
@@ -949,13 +945,13 @@ class MiCloudQrManager:
                     model = str(r.get("model") or "").strip()
                     name = str(r.get("name") or "").strip()
                     urn = str(r.get("spec_type") or r.get("urn") or "").strip()
-                    mac = _norm_mac(r.get("mac"))
+                    mac = normalize_mac(str(r.get("mac") or ""))
                     pdid = int(r.get("pdid") or 0) if str(r.get("pdid") or "").isdigit() else 0
 
                     if idx in mesh_idx_set:
                         qdev = qdev_results.get(idx, {})
                         if not mac:
-                            mac = _norm_mac(qdev.get("mac"))
+                            mac = normalize_mac(str(qdev.get("mac") or ""))
                         if pdid <= 0 and isinstance(qdev.get("pdid"), int):
                             pdid = int(qdev["pdid"])
 

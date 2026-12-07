@@ -1,4 +1,4 @@
-"""Cover entities for Xiaomi BLE Mesh curtains, window openers, and motor controllers."""
+"""Cover entities for Xiaomi BLE Mesh curtains, window openers, and multi-channel panels."""
 from __future__ import annotations
 
 import math
@@ -34,32 +34,51 @@ def _is_group_device(dev: MeshDevice) -> bool:
     return bool(getattr(dev, "is_group", False) or (0xC000 <= int(dev.pri_address or 0) <= 0xFEFF))
 
 
-def _resolve_curtain_spec(dev: MeshDevice) -> MiotCurtainSpec:
-    if dev.spec is not None:
-        cspec = dev.spec.curtain_spec()
-        if cspec is not None:
-            return cspec
-    return _DEFAULT_CURTAIN_SPEC
-
-
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: XiaomiMeshConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     coordinator = entry.runtime_data
-    created: set[str] = set()
+    created: set[tuple[str, int]] = set()
 
     def _collect_covers() -> list[XiaomiMeshCover]:
-        prune_unexposed_keys(coordinator, created, lambda did: did)
+        prune_unexposed_keys(coordinator, created, lambda k: k[0])
         new_entities: list[XiaomiMeshCover] = []
         for dev in list(coordinator.mesh.devices_by_did.values()):
-            if not coordinator.is_device_exposed(dev) or dev.category != "curtain":
+            if not coordinator.is_device_exposed(dev):
                 continue
-            if dev.did in created:
-                continue
-            created.add(dev.did)
-            new_entities.append(XiaomiMeshCover(coordinator, dev))
+            cspecs = list(dev.spec.curtain_specs()) if dev.spec is not None else []
+            if cspecs:
+                force_named = dev.category != "curtain"
+                for idx, cspec in enumerate(cspecs):
+                    key = (dev.did, cspec.siid)
+                    if key in created:
+                        continue
+                    created.add(key)
+                    new_entities.append(
+                        XiaomiMeshCover(
+                            coordinator,
+                            dev,
+                            cspec=cspec,
+                            channel_idx=idx,
+                            force_named=force_named,
+                        )
+                    )
+            elif dev.category == "curtain":
+                key = (dev.did, _DEFAULT_CURTAIN_SPEC.siid)
+                if key in created:
+                    continue
+                created.add(key)
+                new_entities.append(
+                    XiaomiMeshCover(
+                        coordinator,
+                        dev,
+                        cspec=_DEFAULT_CURTAIN_SPEC,
+                        channel_idx=0,
+                        force_named=False,
+                    )
+                )
         return new_entities
 
     async_setup_mesh_platform(entry, async_add_entities, _collect_covers)
@@ -68,31 +87,53 @@ async def async_setup_entry(
 class XiaomiMeshCover(XiaomiMeshEntityMixin, RestoreEntity, CoverEntity):
     """Xiaomi BLE Mesh curtain / window-opener / motor-controller cover entity."""
 
-    _attr_name = None
-
-    def __init__(self, coordinator: XiaomiMeshCoordinator, dev: MeshDevice) -> None:
+    def __init__(
+        self,
+        coordinator: XiaomiMeshCoordinator,
+        dev: MeshDevice,
+        *,
+        cspec: MiotCurtainSpec | None = None,
+        channel_idx: int = 0,
+        force_named: bool = False,
+    ) -> None:
         self._coordinator = coordinator
         self._did = dev.did
-        self._label = dev.name or dev.did
+        self._cspec = cspec if cspec is not None else _DEFAULT_CURTAIN_SPEC
+        self._siid = self._cspec.siid
         self._restored_position: int | None = None
-        self._attr_unique_id = f"{DOMAIN}_{dev.did}_cover"
+        self._attr_unique_id = (
+            f"{DOMAIN}_{dev.did}_cover"
+            if channel_idx == 0
+            else f"{DOMAIN}_{dev.did}_cover_s{self._cspec.siid}"
+        )
+        if channel_idx == 0 and not force_named:
+            self._attr_name = None
+            self._label = dev.name or dev.did
+        else:
+            kind_lbl = "Window" if self._cspec.device_class == "window" else "Curtain"
+            ch_name = f"{kind_lbl} {self._cspec.siid}"
+            self._attr_name = ch_name
+            self._label = f"{dev.name or dev.did} {ch_name}"
 
-        cspec = _resolve_curtain_spec(dev)
         self._attr_device_class = (
-            CoverDeviceClass.WINDOW if cspec.device_class == "window" else CoverDeviceClass.CURTAIN
+            CoverDeviceClass.WINDOW if self._cspec.device_class == "window" else CoverDeviceClass.CURTAIN
         )
         features = CoverEntityFeature(0)
-        if cspec.motor_control_piid is not None:
+        if self._cspec.motor_control_piid is not None:
             features |= CoverEntityFeature.OPEN | CoverEntityFeature.CLOSE | CoverEntityFeature.STOP
-        if cspec.target_position_piid is not None:
+        if self._cspec.target_position_piid is not None:
             features |= CoverEntityFeature.SET_POSITION | CoverEntityFeature.OPEN | CoverEntityFeature.CLOSE
         self._attr_supported_features = features
         if _is_group_device(dev):
             self._attr_assumed_state = True
         self._attr_device_info = mesh_device_info(dev, default_model="BLE Mesh Curtain")
 
-    def _curtain_spec(self, dev: MeshDevice) -> MiotCurtainSpec:
-        return _resolve_curtain_spec(dev)
+    def _curtain_spec(self, dev: MeshDevice | None) -> MiotCurtainSpec:
+        if dev is not None and dev.spec is not None:
+            for item in dev.spec.curtain_specs():
+                if item.siid == self._siid:
+                    return item
+        return self._cspec
 
     @property
     def current_cover_position(self) -> int | None:
@@ -175,8 +216,7 @@ class XiaomiMeshCover(XiaomiMeshEntityMixin, RestoreEntity, CoverEntity):
             raise HomeAssistantError(f"Failed to {action} {self._label}: {reason}")
 
     async def async_open_cover(self, **kwargs: Any) -> None:
-        dev = self._dev
-        cspec = self._curtain_spec(dev) if dev is not None else _DEFAULT_CURTAIN_SPEC
+        cspec = self._curtain_spec(self._dev)
         if cspec.motor_control_piid is not None:
             await self._async_send_curtain_prop(cspec.siid, cspec.motor_control_piid, cspec.open_val, "open")
         elif cspec.target_position_piid is not None:
@@ -185,8 +225,7 @@ class XiaomiMeshCover(XiaomiMeshEntityMixin, RestoreEntity, CoverEntity):
             raise HomeAssistantError(f"{self._label} has no open control property")
 
     async def async_close_cover(self, **kwargs: Any) -> None:
-        dev = self._dev
-        cspec = self._curtain_spec(dev) if dev is not None else _DEFAULT_CURTAIN_SPEC
+        cspec = self._curtain_spec(self._dev)
         if cspec.motor_control_piid is not None:
             await self._async_send_curtain_prop(cspec.siid, cspec.motor_control_piid, cspec.close_val, "close")
         elif cspec.target_position_piid is not None:
@@ -195,15 +234,13 @@ class XiaomiMeshCover(XiaomiMeshEntityMixin, RestoreEntity, CoverEntity):
             raise HomeAssistantError(f"{self._label} has no close control property")
 
     async def async_stop_cover(self, **kwargs: Any) -> None:
-        dev = self._dev
-        cspec = self._curtain_spec(dev) if dev is not None else _DEFAULT_CURTAIN_SPEC
+        cspec = self._curtain_spec(self._dev)
         if cspec.motor_control_piid is None:
             raise HomeAssistantError(f"{self._label} does not support stop")
         await self._async_send_curtain_prop(cspec.siid, cspec.motor_control_piid, cspec.stop_val, "stop")
 
     async def async_set_cover_position(self, **kwargs: Any) -> None:
-        dev = self._dev
-        cspec = self._curtain_spec(dev) if dev is not None else _DEFAULT_CURTAIN_SPEC
+        cspec = self._curtain_spec(self._dev)
         if cspec.target_position_piid is None:
             raise HomeAssistantError(f"{self._label} does not support target position")
         raw_pos = kwargs.get(ATTR_POSITION)

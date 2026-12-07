@@ -15,20 +15,27 @@ from ..const import (
     CONF_PROXIES,
     CONF_UNICAST_ADDRESS,
 )
+from ..mesh._mesh_crypto import (
+    is_group_address,
+    normalize_mac as _mc_normalize_mac,
+    parse_mesh_address as _mc_parse_mesh_address,
+)
 
-MAC_SEP_RE = re.compile(r"[:\-\.\s]")
-HEX12_RE = re.compile(r"[0-9A-F]{12}")
 HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 HEX24_OR_32_RE = re.compile(r"^[0-9a-fA-F]{24}$|^[0-9a-fA-F]{32}$")
-VALID_CATEGORIES: tuple[str, ...] = ("switch", "plug", "light", "dimmer", "cct_light", "sensor", "curtain")
+VALID_CATEGORIES: tuple[str, ...] = (
+    "switch",
+    "plug",
+    "light",
+    "dimmer",
+    "cct_light",
+    "sensor",
+    "curtain",
+    "climate",
+)
 VALID_PROTOS: tuple[str, ...] = ("auto", "miot", "sig")
 GROUP_ADDR_MIN = 0xC000
 GROUP_ADDR_MAX = 0xFEFF
-
-
-def is_group_address(addr: int) -> bool:
-    """Return True when `addr` is a valid SIG Mesh group address (`0xC000..0xFEFF`)."""
-    return GROUP_ADDR_MIN <= int(addr) <= GROUP_ADDR_MAX
 
 
 def parse_hex32(val: str) -> str:
@@ -39,31 +46,15 @@ def parse_hex32(val: str) -> str:
 
 
 def normalize_mac(mac: str) -> str:
-    raw = str(mac or "").strip()
-    if not raw:
+    res = _mc_normalize_mac(str(mac or ""))
+    if not res:
         raise ValueError("invalid MAC address")
-    clean = MAC_SEP_RE.sub("", raw).upper()
-    if not HEX12_RE.fullmatch(clean):
-        raise ValueError("invalid MAC address")
-    return ":".join(clean[i : i + 2] for i in range(0, 12, 2))
+    return res
 
 
 def parse_unicast(raw: object, *, allow_group: bool = False) -> int:
-    if isinstance(raw, int) and not isinstance(raw, bool):
-        val = raw
-    elif isinstance(raw, str):
-        s = raw.strip().lower()
-        if not s:
-            raise ValueError("empty mesh address")
-        if s.startswith("0x") or any(ch in s for ch in "abcdef"):
-            val = int(s, 16)
-        else:
-            val = int(s, 10)
-    else:
-        raise ValueError("invalid mesh address")
-    if 1 <= val <= 0x7FFF:
-        return val
-    if allow_group and is_group_address(val):
+    val = _mc_parse_mesh_address(raw, allow_group=allow_group)
+    if val > 0:
         return val
     if allow_group:
         raise ValueError("mesh address out of 0x0001..0x7FFF or group 0xC000..0xFEFF")

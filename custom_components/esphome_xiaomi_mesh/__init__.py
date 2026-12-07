@@ -75,6 +75,24 @@ def _parse_color_temp_k(raw: object) -> int:
     return _parse_int_range(raw, name="color_temp_k", lo=2000, hi=7000)
 
 
+def _parse_rgb_color(raw: object) -> tuple[int, int, int]:
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.startswith("#") and len(s) == 7:
+            try:
+                val = int(s[1:], 16)
+                return ((val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF)
+            except ValueError as exc:
+                raise _vol_invalid(f"Invalid rgb_color: {raw!r}") from exc
+    if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+        raise _vol_invalid(f"rgb_color must be a [r, g, b] list of 3 integers 0..255: {raw!r}")
+    return (
+        _parse_int_range(raw[0], name="rgb_color[0]", lo=0, hi=255),
+        _parse_int_range(raw[1], name="rgb_color[1]", lo=0, hi=255),
+        _parse_int_range(raw[2], name="rgb_color[2]", lo=0, hi=255),
+    )
+
+
 def _parse_optional_bool(raw: object) -> bool:
     if isinstance(raw, bool):
         return raw
@@ -98,6 +116,7 @@ _SEND_GROUP_COMMAND_SCHEMA = vol.Schema(
         vol.Optional("on"): _parse_optional_bool,
         vol.Optional("brightness_pct"): _parse_brightness_pct,
         vol.Optional("color_temp_k"): _parse_color_temp_k,
+        vol.Optional("rgb_color"): _parse_rgb_color,
         vol.Optional("entry_id"): str,
     }
 )
@@ -131,6 +150,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
         brightness_pct = _parse_brightness_pct(raw_bri) if raw_bri is not None else None
         raw_ct = data.get("color_temp_k")
         color_temp_k = _parse_color_temp_k(raw_ct) if raw_ct is not None else None
+        raw_rgb = data.get("rgb_color")
+        rgb_color = _parse_rgb_color(raw_rgb) if raw_rgb is not None else None
         entry_id_raw = str(data.get("entry_id") or "").strip() or None
         value: Any = (
             data["value"]
@@ -139,6 +160,9 @@ def _async_register_services(hass: HomeAssistant) -> None:
         )
 
         coordinator = _resolve_coordinator(hass, entry_id_raw)
+        extra_kwargs: dict[str, Any] = {}
+        if rgb_color is not None:
+            extra_kwargs["rgb_color"] = rgb_color
         ok = await coordinator.async_send_group_command(
             group_addr,
             siid=siid,
@@ -147,6 +171,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
             onoff=onoff,
             brightness_pct=brightness_pct,
             color_temp_k=color_temp_k,
+            **extra_kwargs,
         )
         if not ok:
             raise HomeAssistantError(f"Failed to send Mesh group command to 0x{group_addr:04X}")

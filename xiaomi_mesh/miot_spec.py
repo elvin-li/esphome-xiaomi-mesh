@@ -58,6 +58,11 @@ _INT_BOUNDS: dict[str, tuple[int, int]] = {
 
 _CURTAIN_SERVICE_TYPES = frozenset({"curtain", "window-opener", "motor-controller"})
 _CURTAIN_PRIMARY_PROPS = frozenset({"motor-control", "target-position", "current-position", "status"})
+_CLIMATE_SERVICE_TYPES = frozenset(
+    {"air-conditioner", "thermostat", "heater", "ptc-bath-heater", "bath-heater"}
+)
+_CLIMATE_PRIMARY_PROPS = frozenset({"on", "mode", "target-temperature", "fan-level", "soft-wind"})
+_LIGHT_PRIMARY_PROPS = frozenset({"on", "brightness", "color-temperature"})
 _SENSOR_DEVICE_TYPES = frozenset(
     {
         "occupancy-sensor",
@@ -494,7 +499,7 @@ def _user_agent() -> str:
                 return f"esphome-xiaomi-mesh/{ver}"
         except (OSError, ValueError):
             pass
-    return "esphome-xiaomi-mesh/0.8.0"
+    return "esphome-xiaomi-mesh/0.9.0"
 
 
 def clean_float(
@@ -1140,6 +1145,107 @@ class MiotCurtainSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class MiotLightSpec:
+    """Normalized MIoT-Spec light / dimmer / CCT / RGB / scene-effect mapping."""
+
+    siid: int = 2
+    on_piid: int | None = 1
+    brightness_piid: int | None = 2
+    color_temp_piid: int | None = None
+    color_piid: int | None = None
+    mode_piid: int | None = None
+    brightness_range: tuple[int, int] = (1, 100)
+    color_temp_range: tuple[int, int] = (2700, 6500)
+    effects: tuple[tuple[int, str], ...] = ()
+    description: str = ""
+
+    def to_ui_dict(self) -> dict[str, Any]:
+        return {
+            "siid": self.siid,
+            "on_piid": self.on_piid,
+            "brightness_piid": self.brightness_piid,
+            "color_temp_piid": self.color_temp_piid,
+            "color_piid": self.color_piid,
+            "mode_piid": self.mode_piid,
+            "brightness_range": list(self.brightness_range),
+            "color_temp_range": list(self.color_temp_range),
+            "effects": [{"value": v, "label": lbl} for v, lbl in self.effects],
+            "description": self.description,
+        }
+
+
+def _map_climate_hvac_mode(raw_label: str) -> str | None:
+    """Map MIoT-Spec climate mode label to Home Assistant `HVACMode` string."""
+    lbl = raw_label.strip().lower()
+    if not lbl:
+        return None
+    if any(k in lbl for k in ("cool", "制冷", "冷风", "cold")):
+        return "cool"
+    if any(k in lbl for k in ("heat", "制热", "暖风", "取暖", "warm")):
+        return "heat"
+    if any(k in lbl for k in ("dry", "dehumid", "除湿", "干燥")):
+        return "dry"
+    if any(k in lbl for k in ("fan", "wind", "送风", "吹风", "换气", "vent")):
+        return "fan_only"
+    if any(k in lbl for k in ("auto", "smart", "自动", "智能")):
+        return "auto"
+    return None
+
+
+def _map_climate_fan_mode(raw_label: str) -> str:
+    """Map MIoT-Spec fan level label to a clean Home Assistant fan mode string."""
+    lbl = raw_label.strip().lower()
+    if any(k in lbl for k in ("auto", "自动")):
+        return "auto"
+    if any(k in lbl for k in ("low", "低", "弱", "quiet", "静音", "sleep", "1档", "一档")):
+        return "low"
+    if any(k in lbl for k in ("med", "mid", "中", "2档", "二档")):
+        return "medium"
+    if any(k in lbl for k in ("high", "高", "强", "turbo", "3档", "三档")):
+        return "high"
+    return raw_label.strip() or "auto"
+
+
+@dataclass(frozen=True, slots=True)
+class MiotClimateSpec:
+    """Normalized MIoT-Spec air-conditioner / thermostat / heater / bath-heater mapping."""
+
+    siid: int = 2
+    on_piid: int | None = 1
+    mode_piid: int | None = 2
+    target_temp_piid: int | None = 4
+    current_temp_siid: int | None = None
+    current_temp_piid: int | None = None
+    fan_piid: int | None = None
+    temp_range: tuple[float, float, float] = (16.0, 32.0, 1.0)
+    hvac_modes: tuple[tuple[int, str], ...] = ()
+    fan_modes: tuple[tuple[int, str], ...] = ()
+    description: str = ""
+    fan_siid: int | None = None
+
+    def to_ui_dict(self) -> dict[str, Any]:
+        eff_fan_siid = (
+            self.fan_siid
+            if self.fan_siid is not None
+            else (self.siid if self.fan_piid is not None else None)
+        )
+        return {
+            "siid": self.siid,
+            "on_piid": self.on_piid,
+            "mode_piid": self.mode_piid,
+            "target_temp_piid": self.target_temp_piid,
+            "current_temp_siid": self.current_temp_siid,
+            "current_temp_piid": self.current_temp_piid,
+            "fan_siid": eff_fan_siid,
+            "fan_piid": self.fan_piid,
+            "temp_range": list(self.temp_range),
+            "hvac_modes": [{"value": v, "mode": m} for v, m in self.hvac_modes],
+            "fan_modes": [{"value": v, "mode": m} for v, m in self.fan_modes],
+            "description": self.description,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class MiotDeviceSpec:
     """Compiled MIoT-Spec definition for a single Xiaomi/Linptech BLE Mesh device."""
 
@@ -1176,23 +1282,12 @@ class MiotDeviceSpec:
             if siid == min_siid
         )
 
-    def curtain_spec(self) -> MiotCurtainSpec | None:
-        """Return normalized `MiotCurtainSpec` for the primary curtain/window-opener/motor service."""
-        by_siid: dict[int, list[MiotSpecProperty]] = {}
-        for prop in self.properties.values():
-            if prop.service_type in _CURTAIN_SERVICE_TYPES:
-                by_siid.setdefault(prop.siid, []).append(prop)
-        if not by_siid:
-            return None
-        with_primary = [
-            siid
-            for siid, plist in by_siid.items()
-            if any(p.prop_type in _CURTAIN_PRIMARY_PROPS for p in plist)
-        ]
-        target_siid = min(with_primary) if with_primary else min(by_siid)
-        svc_props = sorted(by_siid[target_siid], key=lambda p: p.piid)
+    def _build_curtain_spec(
+        self,
+        target_siid: int,
+        svc_props: list[MiotSpecProperty],
+    ) -> MiotCurtainSpec:
         svc_type = svc_props[0].service_type
-
         motor_prop: MiotSpecProperty | None = None
         target_prop: MiotSpecProperty | None = None
         current_prop: MiotSpecProperty | None = None
@@ -1237,8 +1332,201 @@ class MiotDeviceSpec:
             device_class=dev_class,
         )
 
+    def curtain_specs(self) -> tuple[MiotCurtainSpec, ...]:
+        """Return normalized `MiotCurtainSpec` entries sorted by ascending `siid`."""
+        by_siid: dict[int, list[MiotSpecProperty]] = {}
+        for prop in self.properties.values():
+            if prop.service_type in _CURTAIN_SERVICE_TYPES:
+                by_siid.setdefault(prop.siid, []).append(prop)
+        if not by_siid:
+            return ()
+        with_primary = [
+            siid
+            for siid, plist in by_siid.items()
+            if any(p.prop_type in _CURTAIN_PRIMARY_PROPS for p in plist)
+        ]
+        target_siids = sorted(with_primary) if with_primary else sorted(by_siid)
+        return tuple(
+            self._build_curtain_spec(siid, sorted(by_siid[siid], key=lambda p: p.piid))
+            for siid in target_siids
+        )
+
+    def curtain_spec(self) -> MiotCurtainSpec | None:
+        """Return normalized `MiotCurtainSpec` for the primary curtain/window-opener/motor service."""
+        specs = self.curtain_specs()
+        return specs[0] if specs else None
+
+    def light_specs(self) -> tuple[MiotLightSpec, ...]:
+        """Return normalized `MiotLightSpec` entries sorted by ascending `siid`."""
+        by_siid: dict[int, list[MiotSpecProperty]] = {}
+        for prop in self.properties.values():
+            if prop.service_type == "light":
+                by_siid.setdefault(prop.siid, []).append(prop)
+        if not by_siid:
+            return ()
+        multi = len(by_siid) > 1
+        out: list[MiotLightSpec] = []
+        for siid in sorted(by_siid):
+            svc_props = sorted(by_siid[siid], key=lambda p: p.piid)
+            on_prop: MiotSpecProperty | None = None
+            bri_prop: MiotSpecProperty | None = None
+            ct_prop: MiotSpecProperty | None = None
+            color_prop: MiotSpecProperty | None = None
+            mode_prop: MiotSpecProperty | None = None
+            for p in svc_props:
+                if p.prop_type == "on" and on_prop is None:
+                    on_prop = p
+                elif p.prop_type == "brightness" and bri_prop is None:
+                    bri_prop = p
+                elif p.prop_type == "color-temperature" and ct_prop is None:
+                    ct_prop = p
+                elif p.prop_type == "color" and p.entity_kind == "primary" and color_prop is None:
+                    color_prop = p
+                elif p.prop_type == "mode" and mode_prop is None:
+                    mode_prop = p
+            if on_prop is None and bri_prop is None and ct_prop is None and color_prop is None:
+                continue
+
+            bri_range = (1, 100)
+            if bri_prop is not None and bri_prop.value_range is not None:
+                lo, hi, _ = bri_prop.value_range
+                if math.isfinite(lo) and math.isfinite(hi):
+                    if lo > hi:
+                        lo, hi = hi, lo
+                    ilo, ihi = int(round(lo)), int(round(hi))
+                    if ihi > ilo and ihi >= 1:
+                        bri_range = (ilo, ihi)
+
+            ct_range = (2700, 6500)
+            if ct_prop is not None and ct_prop.value_range is not None:
+                lo, hi, _ = ct_prop.value_range
+                if math.isfinite(lo) and math.isfinite(hi):
+                    if lo > hi:
+                        lo, hi = hi, lo
+                    ilo, ihi = int(round(lo)), int(round(hi))
+                    if ihi > ilo:
+                        ct_range = (ilo, ihi)
+
+            effects = _disambiguate_value_list(mode_prop.value_list) if mode_prop is not None else ()
+            desc = _friendly_service_label("light", svc_props[0].service_desc, siid, multi)
+            out.append(
+                MiotLightSpec(
+                    siid=siid,
+                    on_piid=on_prop.piid if on_prop is not None else None,
+                    brightness_piid=bri_prop.piid if bri_prop is not None else None,
+                    color_temp_piid=ct_prop.piid if ct_prop is not None else None,
+                    color_piid=color_prop.piid if color_prop is not None else None,
+                    mode_piid=mode_prop.piid if mode_prop is not None else None,
+                    brightness_range=bri_range,
+                    color_temp_range=ct_range,
+                    effects=effects,
+                    description=desc,
+                )
+            )
+        return tuple(out)
+
+    def light_spec(self) -> MiotLightSpec | None:
+        """Return normalized `MiotLightSpec` for the primary light service."""
+        specs = self.light_specs()
+        return specs[0] if specs else None
+
+    def climate_specs(self) -> tuple[MiotClimateSpec, ...]:
+        """Return normalized `MiotClimateSpec` entries sorted by ascending `siid`."""
+        by_siid: dict[int, list[MiotSpecProperty]] = {}
+        env_temps: list[MiotSpecProperty] = []
+        fan_ctrls: list[MiotSpecProperty] = []
+        for prop in sorted(self.properties.values(), key=lambda p: (p.siid, p.piid)):
+            if prop.service_type in _CLIMATE_SERVICE_TYPES:
+                by_siid.setdefault(prop.siid, []).append(prop)
+            elif prop.service_type == "environment" and prop.prop_type == "temperature":
+                env_temps.append(prop)
+            elif prop.service_type == "fan-control" and prop.prop_type in ("fan-level", "soft-wind"):
+                fan_ctrls.append(prop)
+        if not by_siid:
+            return ()
+
+        multi = len(by_siid) > 1
+        env_temp = env_temps[0] if env_temps else None
+        fallback_fan = fan_ctrls[0] if (fan_ctrls and not multi) else None
+        out: list[MiotClimateSpec] = []
+        for siid in sorted(by_siid):
+            svc_props = by_siid[siid]
+            on_prop: MiotSpecProperty | None = None
+            mode_prop: MiotSpecProperty | None = None
+            target_prop: MiotSpecProperty | None = None
+            temp_prop: MiotSpecProperty | None = None
+            fan_prop: MiotSpecProperty | None = None
+            for p in svc_props:
+                if p.prop_type == "on" and on_prop is None:
+                    on_prop = p
+                elif p.prop_type == "mode" and mode_prop is None:
+                    mode_prop = p
+                elif p.prop_type == "target-temperature" and target_prop is None:
+                    target_prop = p
+                elif p.prop_type == "temperature" and temp_prop is None:
+                    temp_prop = p
+                elif p.prop_type in ("fan-level", "soft-wind") and fan_prop is None:
+                    fan_prop = p
+            if on_prop is None and mode_prop is None and target_prop is None:
+                continue
+
+            cur_temp = temp_prop or env_temp
+            eff_fan = fan_prop or fallback_fan
+            eff_fan_siid = eff_fan.siid if eff_fan is not None else None
+
+            t_range: tuple[float, float, float] = (16.0, 32.0, 1.0)
+            if target_prop is not None and target_prop.value_range is not None:
+                lo, hi, step = target_prop.value_range
+                if math.isfinite(lo) and math.isfinite(hi):
+                    if lo > hi:
+                        lo, hi = hi, lo
+                    eff_step = step if (math.isfinite(step) and step > 0) else 1.0
+                    t_range = (float(lo), float(hi), float(eff_step))
+
+            hvac_modes_list: list[tuple[int, str]] = []
+            seen_hvac: set[str] = set()
+            if mode_prop is not None and mode_prop.value_list:
+                for val, raw_lbl in mode_prop.value_list:
+                    mapped = _map_climate_hvac_mode(raw_lbl)
+                    if mapped is not None and mapped not in seen_hvac:
+                        seen_hvac.add(mapped)
+                        hvac_modes_list.append((val, mapped))
+
+            fan_modes_list: list[tuple[int, str]] = []
+            seen_fan: set[str] = set()
+            if eff_fan is not None and eff_fan.value_list:
+                for val, raw_lbl in eff_fan.value_list:
+                    mapped_f = _map_climate_fan_mode(raw_lbl)
+                    if mapped_f not in seen_fan:
+                        seen_fan.add(mapped_f)
+                        fan_modes_list.append((val, mapped_f))
+
+            desc = _friendly_service_label(svc_props[0].service_type, svc_props[0].service_desc, siid, multi)
+            out.append(
+                MiotClimateSpec(
+                    siid=siid,
+                    on_piid=on_prop.piid if on_prop is not None else None,
+                    mode_piid=mode_prop.piid if mode_prop is not None else None,
+                    target_temp_piid=target_prop.piid if target_prop is not None else None,
+                    current_temp_siid=cur_temp.siid if cur_temp is not None else None,
+                    current_temp_piid=cur_temp.piid if cur_temp is not None else None,
+                    fan_piid=eff_fan.piid if eff_fan is not None else None,
+                    temp_range=t_range,
+                    hvac_modes=tuple(hvac_modes_list),
+                    fan_modes=tuple(fan_modes_list),
+                    description=desc,
+                    fan_siid=eff_fan_siid,
+                )
+            )
+        return tuple(out)
+
+    def climate_spec(self) -> MiotClimateSpec | None:
+        """Return normalized `MiotClimateSpec` for the primary climate service."""
+        specs = self.climate_specs()
+        return specs[0] if specs else None
+
     def infer_category(self) -> str:
-        """Infer high-level BLE Mesh category (`switch`/`plug`/`light`/`cct_light`/`sensor`/`curtain`)."""
+        """Infer high-level BLE Mesh category (`switch`/`plug`/`light`/`cct_light`/`sensor`/`curtain`/`climate`)."""
         return infer_category(model=self.model, urn=self.urn, spec=self)
 
     @property
@@ -1253,6 +1541,9 @@ class MiotDeviceSpec:
         return self.events.get((siid, eiid))
 
     def light_brightness_range(self) -> tuple[int, int]:
+        lspec = self.light_spec()
+        if lspec is not None:
+            return lspec.brightness_range
         prop = self.get_property(2, 2)
         if prop is not None and prop.value_range is not None:
             lo, hi, _ = prop.value_range
@@ -1265,6 +1556,9 @@ class MiotDeviceSpec:
         return (1, 100)
 
     def light_color_temp_range(self) -> tuple[int, int]:
+        lspec = self.light_spec()
+        if lspec is not None:
+            return lspec.color_temp_range
         prop = self.get_property(2, 3)
         if prop is not None and prop.value_range is not None:
             lo, hi, _ = prop.value_range
@@ -1286,15 +1580,27 @@ class MiotDeviceSpec:
                 for g in self.event_groups
             ],
         }
+        lspecs = self.light_specs()
+        if lspecs:
+            out["lights"] = [ls.to_ui_dict() for ls in lspecs]
         bri_prop = self.get_property(2, 2)
-        if bri_prop is not None and bri_prop.service_type == "light":
+        if (bri_prop is not None and bri_prop.service_type == "light") or (
+            lspecs and lspecs[0].brightness_piid is not None
+        ):
             out["brightness_range"] = list(self.light_brightness_range())
         ct_prop = self.get_property(2, 3)
-        if ct_prop is not None and ct_prop.service_type == "light":
+        if (ct_prop is not None and ct_prop.service_type == "light") or (
+            lspecs and lspecs[0].color_temp_piid is not None
+        ):
             out["color_temp_range"] = list(self.light_color_temp_range())
-        cspec = self.curtain_spec()
-        if cspec is not None and (self.device_type in _CURTAIN_SERVICE_TYPES or not self.switch_siids):
-            out["curtain"] = cspec.to_ui_dict()
+        cspecs = self.curtain_specs()
+        if cspecs:
+            out["curtains"] = [cs.to_ui_dict() for cs in cspecs]
+            if self.device_type in _CURTAIN_SERVICE_TYPES or not self.switch_siids:
+                out["curtain"] = cspecs[0].to_ui_dict()
+        clspecs = self.climate_specs()
+        if clspecs:
+            out["climates"] = [cl.to_ui_dict() for cl in clspecs]
         return out
 
 
@@ -1311,6 +1617,10 @@ def infer_category(
 
     if dt in _CURTAIN_SERVICE_TYPES or "curtain" in ml or "wopener" in ml or ".motor." in ml:
         return "curtain"
+    if dt in _CLIMATE_SERVICE_TYPES or any(
+        tok in ml for tok in (".airc.", ".aircondition.", ".airrtc.", ".heater.", ".bhf_light.")
+    ):
+        return "climate"
     if dt == "outlet" or ".plug." in ml or ".outlet." in ml or "socket" in ml:
         return "plug"
     if (
@@ -1324,6 +1634,9 @@ def infer_category(
         return "sensor"
     if dt == "light" or any(tok in ml for tok in (".light.", ".lamp.", ".bulb.", ".ceiling.", ".downlight.")):
         if spec is not None:
+            ls = spec.light_spec()
+            if ls is not None:
+                return "cct_light" if ls.color_temp_piid is not None else "light"
             ct_p = spec.get_property(2, 3)
             if ct_p is not None and ct_p.service_type == "light" and ct_p.prop_type == "color-temperature":
                 return "cct_light"
@@ -1337,16 +1650,57 @@ def infer_category(
         if spec.is_outlet:
             return "plug"
         if not spec.switch_siids:
-            if spec.curtain_spec() is not None:
+            if spec.curtain_specs():
                 return "curtain"
-            light_props = [p for p in spec.properties.values() if p.service_type == "light"]
-            if light_props:
-                if any(p.prop_type == "color-temperature" for p in light_props):
+            lspecs = spec.light_specs()
+            if lspecs:
+                if any(ls.color_temp_piid is not None for ls in lspecs):
                     return "cct_light"
                 return "light"
+            if spec.climate_specs():
+                return "climate"
             if any(p.service_type in ("occupancy-sensor", "motion-sensor") for p in spec.properties.values()):
                 return "sensor"
     return "switch"
+
+
+def _spec_light_query_props(spec: MiotDeviceSpec) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    for ls in spec.light_specs():
+        out.extend(
+            (ls.siid, piid)
+            for piid in (ls.on_piid, ls.brightness_piid, ls.color_temp_piid, ls.color_piid)
+            if piid is not None
+        )
+    return out
+
+
+def _spec_curtain_query_props(spec: MiotDeviceSpec) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    for cs in spec.curtain_specs():
+        added = False
+        for piid in (cs.current_position_piid, cs.target_position_piid, cs.status_piid):
+            if piid is not None:
+                out.append((cs.siid, piid))
+                added = True
+        if not added:
+            out.extend([(cs.siid, 3), (cs.siid, 2)])
+    return out
+
+
+def _spec_climate_query_props(spec: MiotDeviceSpec) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    for cl in spec.climate_specs():
+        out.extend(
+            (cl.siid, piid)
+            for piid in (cl.on_piid, cl.mode_piid, cl.target_temp_piid)
+            if piid is not None
+        )
+        if cl.fan_piid is not None:
+            out.append((cl.fan_siid if cl.fan_siid is not None else cl.siid, cl.fan_piid))
+        if cl.current_temp_piid is not None:
+            out.append((cl.current_temp_siid if cl.current_temp_siid is not None else cl.siid, cl.current_temp_piid))
+    return out
 
 
 def default_query_props(
@@ -1356,35 +1710,44 @@ def default_query_props(
 ) -> list[tuple[int, int]]:
     """Return ordered `(siid, piid)` properties to query for a device category and optional spec."""
     cat = str(category or "").strip().lower()
-    if cat in ("light", "dimmer"):
-        props: list[tuple[int, int]] = [(2, 1), (2, 2)]
-    elif cat == "cct_light":
-        props = [(2, 1), (2, 2), (2, 3)]
+    props: list[tuple[int, int]] = []
+    if cat in ("light", "dimmer", "cct_light"):
+        if spec is not None and spec.light_specs():
+            props.extend(_spec_light_query_props(spec))
+        if not props:
+            props = [(2, 1), (2, 2)] if cat in ("light", "dimmer") else [(2, 1), (2, 2), (2, 3)]
     elif cat == "sensor":
         props = [(2, 1)]
     elif cat == "curtain":
-        cspec = spec.curtain_spec() if spec is not None else None
-        if cspec is not None:
-            props = []
-            if cspec.current_position_piid is not None:
-                props.append((cspec.siid, cspec.current_position_piid))
-            if cspec.target_position_piid is not None:
-                props.append((cspec.siid, cspec.target_position_piid))
-            if cspec.status_piid is not None:
-                props.append((cspec.siid, cspec.status_piid))
-            if not props:
-                props = [(cspec.siid, 3), (cspec.siid, 2)]
-        else:
+        if spec is not None and spec.curtain_specs():
+            props.extend(_spec_curtain_query_props(spec))
+        if not props:
             props = [(2, 3), (2, 2)]
+    elif cat == "climate":
+        if spec is not None and spec.climate_specs():
+            props.extend(_spec_climate_query_props(spec))
+        if not props:
+            props = [(2, 1), (2, 2), (2, 4)]
     else:
         if spec is not None and spec.switch_siids:
             props = [(siid, 1) for siid in spec.switch_siids]
         else:
             count = max(1, min(16, int(channels or 1)))
             props = [(2 + i, 1) for i in range(count)]
-    if spec is not None and spec.queryable_extended_props:
+
+    if spec is not None:
         seen = set(props)
-        props.extend(p for p in spec.queryable_extended_props if p not in seen)
+        extra_groups = [
+            _spec_light_query_props(spec) if cat not in ("light", "dimmer", "cct_light") else (),
+            _spec_curtain_query_props(spec) if cat != "curtain" else (),
+            _spec_climate_query_props(spec) if cat != "climate" else (),
+            spec.queryable_extended_props,
+        ]
+        for group in extra_groups:
+            for item in group:
+                if item not in seen:
+                    seen.add(item)
+                    props.append(item)
     return props
 
 
@@ -1400,20 +1763,21 @@ def _classify_property(
     notifiable: bool,
     value_list: tuple[tuple[int, str], ...],
     value_range: tuple[float, float, float] | None,
-    is_primary_curtain_svc: bool = False,
+    raw_unit: str = "",
 ) -> str:
-    # Primary entities handled directly by core switch/light/cover/binary_sensor platforms
+    # Primary entities handled directly by core switch/light/cover/climate/binary_sensor platforms
     if stype in ("switch", "outlet") and ptype == "on" and piid == 1:
         return "primary"
     if stype == "light" and (
-        (ptype == "on" and piid == 1)
-        or (ptype == "brightness" and piid == 2)
-        or (ptype == "color-temperature" and piid == 3)
+        ptype in _LIGHT_PRIMARY_PROPS
+        or (ptype == "color" and raw_unit.strip().lower() == "rgb")
     ):
         return "primary"
     if stype in ("occupancy-sensor", "motion-sensor") and piid == 1 and "status" in ptype:
         return "primary"
-    if is_primary_curtain_svc and stype in _CURTAIN_SERVICE_TYPES and ptype in _CURTAIN_PRIMARY_PROPS:
+    if stype in _CURTAIN_SERVICE_TYPES and ptype in _CURTAIN_PRIMARY_PROPS:
+        return "primary"
+    if stype in _CLIMATE_SERVICE_TYPES and ptype in _CLIMATE_PRIMARY_PROPS:
         return "primary"
 
     if stype in _SKIP_SERVICE_TYPES or ptype in _SKIP_PROP_TYPES or ptype.startswith("remoteadr"):
@@ -1457,22 +1821,9 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
 
     raw_svcs = compact.get("s") or []
     type_counts: dict[str, int] = {}
-    curtain_siids: list[int] = []
-    has_non_curtain_primary = False
     for s in raw_svcs:
         st = str(s.get("t") or "").strip().lower()
         type_counts[st] = type_counts.get(st, 0) + 1
-        siid_cand = int(s.get("i") or 0)
-        if st in _CURTAIN_SERVICE_TYPES and siid_cand > 0:
-            curtain_siids.append(siid_cand)
-        elif st in ("switch", "outlet", "light"):
-            has_non_curtain_primary = True
-    dev_type = _short_urn_type(urn) if urn else ""
-    primary_curtain_siid: int | None = (
-        min(curtain_siids)
-        if curtain_siids and (dev_type in _CURTAIN_SERVICE_TYPES or not has_non_curtain_primary)
-        else None
-    )
 
     switch_siids: list[int] = []
     props_map: dict[tuple[int, int], MiotSpecProperty] = {}
@@ -1531,7 +1882,7 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
                 notifiable=notifiable,
                 value_list=vl,
                 value_range=vr,
-                is_primary_curtain_svc=(primary_curtain_siid is not None and siid == primary_curtain_siid),
+                raw_unit=str(p.get("u") or ""),
             )
 
             mapped_unit, dc = _map_unit_and_class(p.get("u"), ptype, kind, bool(vl))

@@ -66,9 +66,17 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     ha_const.EntityCategory = SimpleNamespace(CONFIG="config", DIAGNOSTIC="diagnostic")  # type: ignore[attr-defined]
     ha_const.UnitOfLength = SimpleNamespace(METERS="m", CENTIMETERS="cm", MILLIMETERS="mm")  # type: ignore[attr-defined]
     ha_const.UnitOfRatio = SimpleNamespace(PARTS_PER_MILLION="ppm")  # type: ignore[attr-defined]
+    ha_const.UnitOfTemperature = SimpleNamespace(CELSIUS="°C", FAHRENHEIT="°F", KELVIN="K")  # type: ignore[attr-defined]
+    ha_const.ATTR_TEMPERATURE = "temperature"  # type: ignore[attr-defined]
+    ha_const.CONF_DEVICE_ID = "device_id"  # type: ignore[attr-defined]
+    ha_const.CONF_DOMAIN = "domain"  # type: ignore[attr-defined]
+    ha_const.CONF_ENTITY_ID = "entity_id"  # type: ignore[attr-defined]
+    ha_const.CONF_PLATFORM = "platform"  # type: ignore[attr-defined]
+    ha_const.CONF_TYPE = "type"  # type: ignore[attr-defined]
 
     class Platform(StrEnum):
         BINARY_SENSOR = "binary_sensor"
+        CLIMATE = "climate"
         COVER = "cover"
         EVENT = "event"
         LIGHT = "light"
@@ -89,6 +97,15 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     ha_core = _reg("homeassistant.core", types.ModuleType("homeassistant.core"))
     ha_core.HomeAssistant = object  # type: ignore[attr-defined]
     ha_core.Event = object  # type: ignore[attr-defined]
+    ha_core.CALLBACK_TYPE = Any  # type: ignore[attr-defined]
+    ha_core.EventStateChangedData = dict  # type: ignore[attr-defined]
+
+    class HassJob:
+        def __init__(self, target: Any, name: str = "") -> None:
+            self.target = target
+            self.name = name
+
+    ha_core.HassJob = HassJob  # type: ignore[attr-defined]
 
     class ServiceCall:
         def __init__(self, domain: str, service: str, data: dict[str, Any] | None = None) -> None:
@@ -127,6 +144,23 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
 
         def async_create_entry(self, *, title: str, data: dict[str, Any]) -> dict[str, Any]:
             return {"type": "create_entry", "title": title, "data": data}
+
+        def async_update_reload_and_abort(
+            self,
+            entry: Any,
+            *,
+            data_updates: dict[str, Any] | None = None,
+            options: dict[str, Any] | None = None,
+            reason: str = "reconfigure_successful",
+        ) -> dict[str, Any]:
+            if data_updates:
+                entry.data = {**entry.data, **data_updates}
+            if options is not None:
+                entry.options = dict(options)
+            return {"type": "abort", "reason": reason, "entry": entry}
+
+        def _get_reconfigure_entry(self) -> Any:
+            return self.hass.config_entries.async_get_known_entry(getattr(self, "_reconfigure_entry_id", ""))
 
         def async_show_form(
             self,
@@ -173,6 +207,23 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
 
         def async_create_entry(self, *, title: str, data: dict[str, Any]) -> dict[str, Any]:
             return {"type": "create_entry", "title": title, "data": data}
+
+        def async_update_reload_and_abort(
+            self,
+            entry: Any,
+            *,
+            data_updates: dict[str, Any] | None = None,
+            options: dict[str, Any] | None = None,
+            reason: str = "reconfigure_successful",
+        ) -> dict[str, Any]:
+            if data_updates:
+                entry.data = {**entry.data, **data_updates}
+            if options is not None:
+                entry.options = dict(options)
+            return {"type": "abort", "reason": reason, "entry": entry}
+
+        def _get_reconfigure_entry(self) -> Any:
+            return self.hass.config_entries.async_get_known_entry(getattr(self, "_reconfigure_entry_id", ""))
 
         def async_abort(self, *, reason: str) -> dict[str, Any]:
             return {"type": "abort", "reason": reason}
@@ -268,12 +319,82 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     ha_selector.SelectSelectorConfig = lambda **kw: SimpleNamespace(**kw)  # type: ignore[attr-defined]
     ha_selector.SelectSelectorMode = SimpleNamespace(DROPDOWN="dropdown", LIST="list")  # type: ignore[attr-defined]
     ha_selector.SelectOptionDict = lambda **kw: dict(kw)  # type: ignore[attr-defined]
+    ha_selector.ColorRGBSelector = _StubSelector  # type: ignore[attr-defined]
     ha_helpers.selector = ha_selector  # type: ignore[attr-defined]
+
+    ha_ir = _reg("homeassistant.helpers.issue_registry", types.ModuleType("homeassistant.helpers.issue_registry"))
+    ir_issues: dict[tuple[str, str], dict[str, Any]] = {}
+    ha_ir.IssueSeverity = SimpleNamespace(WARNING="warning", ERROR="error", CRITICAL="critical")  # type: ignore[attr-defined]
+
+    def _ir_create(_hass: Any, domain: str, issue_id: str, **kwargs: Any) -> None:
+        ir_issues[(domain, issue_id)] = dict(kwargs)
+
+    def _ir_delete(_hass: Any, domain: str, issue_id: str) -> None:
+        ir_issues.pop((domain, issue_id), None)
+
+    ha_ir.async_create_issue = _ir_create  # type: ignore[attr-defined]
+    ha_ir.async_delete_issue = _ir_delete  # type: ignore[attr-defined]
+    ha_ir._issues = ir_issues  # type: ignore[attr-defined]
+    ha_helpers.issue_registry = ha_ir  # type: ignore[attr-defined]
+
+    ha_cv_helper = _reg("homeassistant.helpers.config_validation", types.ModuleType("homeassistant.helpers.config_validation"))
+    ha_cv_helper.entity_id_or_uuid = lambda v: str(v)  # type: ignore[attr-defined]
+    ha_cv_helper.entity_ids_or_uuids = lambda v: [str(x) for x in (v if isinstance(v, (list, tuple)) else [v])]  # type: ignore[attr-defined]
+    ha_helpers.config_validation = ha_cv_helper  # type: ignore[attr-defined]
+
+    ha_er = _reg("homeassistant.helpers.entity_registry", types.ModuleType("homeassistant.helpers.entity_registry"))
+
+    class _FakeEntityRegistry:
+        def __init__(self) -> None:
+            self.entries: list[Any] = []
+
+        def async_entries_for_device(self, device_id: str) -> list[Any]:
+            return [e for e in self.entries if getattr(e, "device_id", "") == device_id]
+
+        def async_validate_entity_ids(self, val: Any) -> list[str]:
+            items = val if isinstance(val, (list, tuple)) else [val]
+            by_id = {e.id: e.entity_id for e in self.entries if getattr(e, "id", None)}
+            return [by_id.get(str(x), str(x)) for x in items]
+
+    _fake_er = _FakeEntityRegistry()
+    ha_er.RegistryEntry = object  # type: ignore[attr-defined]
+    ha_er.async_get = lambda _hass: _fake_er  # type: ignore[attr-defined]
+    ha_er.async_entries_for_device = lambda reg, dev_id: reg.async_entries_for_device(dev_id)  # type: ignore[attr-defined]
+    ha_er.async_validate_entity_ids = lambda reg, val: reg.async_validate_entity_ids(val)  # type: ignore[attr-defined]
+    ha_helpers.entity_registry = ha_er  # type: ignore[attr-defined]
+
+    ha_hev = _reg("homeassistant.helpers.event", types.ModuleType("homeassistant.helpers.event"))
+    state_listeners: dict[str, list[Any]] = {}
+
+    def _track_state_change(_hass: Any, entity_ids: list[str], action_cb: Any) -> Any:
+        for eid in entity_ids:
+            state_listeners.setdefault(eid, []).append(action_cb)
+
+        def _unsub() -> None:
+            for eid in entity_ids:
+                cbs = state_listeners.get(eid, [])
+                if action_cb in cbs:
+                    cbs.remove(action_cb)
+
+        return _unsub
+
+    ha_hev.async_track_state_change_event = _track_state_change  # type: ignore[attr-defined]
+    ha_hev._listeners = state_listeners  # type: ignore[attr-defined]
+    ha_helpers.event = ha_hev  # type: ignore[attr-defined]
+
+    ha_trig = _reg("homeassistant.helpers.trigger", types.ModuleType("homeassistant.helpers.trigger"))
+    ha_trig.TriggerActionType = Any  # type: ignore[attr-defined]
+    ha_trig.TriggerInfo = dict  # type: ignore[attr-defined]
+    ha_helpers.trigger = ha_trig  # type: ignore[attr-defined]
+
+    ha_typ = _reg("homeassistant.helpers.typing", types.ModuleType("homeassistant.helpers.typing"))
+    ha_typ.ConfigType = dict  # type: ignore[attr-defined]
+    ha_helpers.typing = ha_typ  # type: ignore[attr-defined]
 
     ha_loader = _reg("homeassistant.loader", types.ModuleType("homeassistant.loader"))
 
     async def _async_get_integration(_hass: Any, _domain: str) -> Any:
-        return SimpleNamespace(version="0.8.0")
+        return SimpleNamespace(version="0.9.0")
 
     ha_loader.async_get_integration = _async_get_integration  # type: ignore[attr-defined]
 
@@ -318,8 +439,64 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     ha_lt = _reg("homeassistant.components.light", types.ModuleType("homeassistant.components.light"))
     ha_lt.ATTR_BRIGHTNESS = "brightness"  # type: ignore[attr-defined]
     ha_lt.ATTR_COLOR_TEMP_KELVIN = "color_temp_kelvin"  # type: ignore[attr-defined]
-    ha_lt.ColorMode = SimpleNamespace(COLOR_TEMP="color_temp", BRIGHTNESS="brightness")  # type: ignore[attr-defined]
+    ha_lt.ATTR_COLOR_MODE = "color_mode"  # type: ignore[attr-defined]
+    ha_lt.ATTR_EFFECT = "effect"  # type: ignore[attr-defined]
+    ha_lt.ATTR_RGB_COLOR = "rgb_color"  # type: ignore[attr-defined]
+
+    class LightEntityFeature(IntFlag):
+        EFFECT = 4
+        FLASH = 8
+        TRANSITION = 32
+
+    class ColorMode(StrEnum):
+        UNKNOWN = "unknown"
+        ONOFF = "onoff"
+        BRIGHTNESS = "brightness"
+        COLOR_TEMP = "color_temp"
+        RGB = "rgb"
+
+    ha_lt.LightEntityFeature = LightEntityFeature  # type: ignore[attr-defined]
+    ha_lt.ColorMode = ColorMode  # type: ignore[attr-defined]
     ha_lt.LightEntity = _BaseEntity  # type: ignore[attr-defined]
+
+    ha_cl = _reg("homeassistant.components.climate", types.ModuleType("homeassistant.components.climate"))
+    ha_cl.ATTR_CURRENT_TEMPERATURE = "current_temperature"  # type: ignore[attr-defined]
+    ha_cl.ATTR_FAN_MODE = "fan_mode"  # type: ignore[attr-defined]
+    ha_cl.ATTR_HVAC_MODE = "hvac_mode"  # type: ignore[attr-defined]
+
+    class ClimateEntityFeature(IntFlag):
+        TARGET_TEMPERATURE = 1
+        FAN_MODE = 8
+        TURN_OFF = 128
+        TURN_ON = 256
+
+    class HVACMode(StrEnum):
+        OFF = "off"
+        HEAT = "heat"
+        COOL = "cool"
+        HEAT_COOL = "heat_cool"
+        AUTO = "auto"
+        DRY = "dry"
+        FAN_ONLY = "fan_only"
+
+    ha_cl.ClimateEntityFeature = ClimateEntityFeature  # type: ignore[attr-defined]
+    ha_cl.HVACMode = HVACMode  # type: ignore[attr-defined]
+    ha_cl.ClimateEntity = _BaseEntity  # type: ignore[attr-defined]
+
+    ha_da = _reg("homeassistant.components.device_automation", types.ModuleType("homeassistant.components.device_automation"))
+
+    class _TriggerSchemaBase:
+        def __init__(self, schema: dict[str, Any] | None = None) -> None:
+            self.schema = dict(schema or {})
+
+        def extend(self, extra: dict[Any, Any]) -> Any:
+            return sys.modules["voluptuous"].Schema({**self.schema, **extra})
+
+        def __call__(self, data: Any) -> Any:
+            return data
+
+    ha_da.DEVICE_TRIGGER_BASE_SCHEMA = _TriggerSchemaBase()  # type: ignore[attr-defined]
+    ha_comp.device_automation = ha_da  # type: ignore[attr-defined]
 
     ha_cv = _reg("homeassistant.components.cover", types.ModuleType("homeassistant.components.cover"))
     ha_cv.ATTR_CURRENT_POSITION = "current_position"  # type: ignore[attr-defined]
@@ -441,6 +618,8 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
                 self.triggered_events = triggered
             triggered.append((event_type, dict(event_attributes or {})))
 
+    ha_ev.ATTR_EVENT_TYPE = "event_type"  # type: ignore[attr-defined]
+    ha_ev.ATTR_EVENT_TYPES = "event_types"  # type: ignore[attr-defined]
     ha_ev.EventDeviceClass = SimpleNamespace(
         BUTTON="button",
         DOORBELL="doorbell",
@@ -548,6 +727,11 @@ class _FakeHass:
         self.forwarded: list[str] = []
         self.reloaded: list[str] = []
         self.executor_jobs: list[Any] = []
+        self._states: dict[str, Any] = {}
+        self.states = SimpleNamespace(
+            get=lambda eid: self._states.get(eid),
+            set=lambda eid, st: self._states.__setitem__(eid, st),
+        )
 
     def register_entry(self, entry: Any) -> None:
         self._entries[entry.entry_id] = entry
@@ -591,6 +775,12 @@ class _FakeHass:
     def async_create_task(self, coro: Any) -> asyncio.Task:
         return self.loop.create_task(coro)
 
+    def async_run_hass_job(self, job: Any, *args: Any) -> Any:
+        res = job.target(*args)
+        if asyncio.iscoroutine(res):
+            return self.loop.create_task(res)
+        return res
+
 
 class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
@@ -615,11 +805,13 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
             "custom_components.esphome_xiaomi_mesh.switch",
             "custom_components.esphome_xiaomi_mesh.light",
             "custom_components.esphome_xiaomi_mesh.cover",
+            "custom_components.esphome_xiaomi_mesh.climate",
             "custom_components.esphome_xiaomi_mesh.sensor",
             "custom_components.esphome_xiaomi_mesh.binary_sensor",
             "custom_components.esphome_xiaomi_mesh.select",
             "custom_components.esphome_xiaomi_mesh.number",
             "custom_components.esphome_xiaomi_mesh.event",
+            "custom_components.esphome_xiaomi_mesh.device_trigger",
         ):
             importlib.import_module(mod_name)
 
@@ -792,12 +984,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "0.8.0")
+        self.assertEqual(manifest["version"], "0.9.0")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.8.0"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.8.0"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.8.0"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.9.0"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.9.0"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.9.0"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         web_ui_mod = importlib.import_module("xiaomi_mesh.web_ui")
         self.assertIn(f"v{manifest['version']}", web_ui_mod._INDEX_HTML)
         self.assertIn(f"const APP_VER = '{manifest['version']}';", web_ui_mod._INDEX_HTML)
@@ -1266,7 +1458,7 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         sh_mod.async_register(hass, SimpleNamespace(async_register_info=registered.append))
         self.assertEqual(registered, [sh_mod.system_health_info])
         sh = await sh_mod.system_health_info(hass)
-        self.assertEqual(sh["version"], "0.8.0")
+        self.assertEqual(sh["version"], "0.9.0")
         self.assertEqual(sh["proxies_online"], 2)
         self.assertEqual(sh["gatt_link"], "esphome_pool")
         self.assertEqual(sh["mesh_devices"], 1)
@@ -1641,6 +1833,233 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(hass.services.has_service(const.DOMAIN, const.SERVICE_SEND_GROUP_COMMAND))
         await cc.async_unload_entry(hass, entry2)
         self.assertFalse(hass.services.has_service(const.DOMAIN, const.SERVICE_SEND_GROUP_COMMAND))
+
+    async def test_r3_climate_rgb_multichannel_repairs_flows_triggers_and_seeds(self) -> None:
+        cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
+        cf_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.config_flow")
+        const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+        lt_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.light")
+        cv_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.cover")
+        cl_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.climate")
+        dt_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.device_trigger")
+        diag_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.diagnostics")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+        ha_cl = sys.modules["homeassistant.components.climate"]
+        ha_lt = sys.modules["homeassistant.components.light"]
+        ha_ir = sys.modules["homeassistant.helpers.issue_registry"]
+        ha_er = sys.modules["homeassistant.helpers.entity_registry"]
+        ha_hev = sys.modules["homeassistant.helpers.event"]
+
+        net_key = "00112233445566778899aabbccddeeff"
+        app_key = "ffeeddccbbaa99887766554433221100"
+        hass = _FakeHass(asyncio.get_running_loop())
+        entry = ha_ce.ConfigEntry(
+            "entry_r3",
+            {
+                const.CONF_NET_KEY: net_key,
+                const.CONF_APP_KEY: app_key,
+                const.CONF_IV_INDEX: 0,
+                const.CONF_UNICAST_ADDRESS: 0x7E40,
+                const.CONF_PROXIES: [{"host": "198.51.100.30", "port": 6053, "noise_psk": "", "name": "p1", "enabled": True}],
+                const.CONF_DEVICES: [
+                    {"did": "panel_68", "name": "Panel 68", "mac": "AA:BB:CC:00:68:01", "pri_address": 0x0010, "ele_num": 3, "model": "090615.switch.akstft", "category": "switch"},
+                    {"did": "panel_168", "name": "Panel 168", "mac": "AA:BB:CC:00:68:02", "pri_address": 0x0020, "ele_num": 3, "model": "lemesh.switch.sw2d02", "category": "switch"},
+                    {"did": "ac_fb", "name": "Fallback AC", "mac": "AA:BB:CC:00:68:03", "pri_address": 0x0030, "ele_num": 1, "category": "climate"},
+                    {"did": "grp_rgb", "name": "RGB Group", "mac": "", "pri_address": 0xC006, "ele_num": 1, "category": "light"},
+                ],
+                const.CONF_MIBEACON_DEVICES: [],
+            },
+        )
+        hass.register_entry(entry)
+        self.assertTrue(await cc.async_setup_entry(hass, entry))
+        coord = entry.runtime_data
+
+        # 1. Light platform: Template 68 (siid=10 RGB+Effect), Template 168 (3 RGB+CCT lights), ColorMode exclusivity
+        lights: list[Any] = []
+        await lt_mod.async_setup_entry(hass, entry, lights.extend)
+        l68 = [x for x in lights if x._did == "panel_68"]
+        l168 = [x for x in lights if x._did == "panel_168"]
+        self.assertEqual([x._siid for x in l68], [8, 9, 10])
+        self.assertEqual([x._siid for x in l168], [11, 12, 13])
+
+        # Verify ColorMode exclusivity across all created lights
+        for lt in lights:
+            modes = lt._attr_supported_color_modes
+            if ha_lt.ColorMode.RGB in modes or ha_lt.ColorMode.COLOR_TEMP in modes:
+                self.assertNotIn(ha_lt.ColorMode.BRIGHTNESS, modes)
+                self.assertNotIn(ha_lt.ColorMode.ONOFF, modes)
+
+        rgb_68 = next(x for x in l68 if x._siid == 10)
+        self.assertEqual(rgb_68._attr_supported_color_modes, {ha_lt.ColorMode.RGB})
+        self.assertTrue(bool(rgb_68._attr_supported_features & ha_lt.LightEntityFeature.EFFECT))
+
+        rgb_cct_168 = l168[0]
+        self.assertEqual(rgb_cct_168._attr_supported_color_modes, {ha_lt.ColorMode.RGB, ha_lt.ColorMode.COLOR_TEMP})
+
+        sent_props: list[tuple[str, int, int, object]] = []
+
+        async def _mock_set_prop(did: str, siid: int, piid: int, val: object) -> tuple[bool, str]:
+            sent_props.append((did, siid, piid, val))
+            coord.mesh.devices_by_did[did].last_values[(siid, piid)] = val
+            return True, "mock"
+
+        coord.async_set_property_detailed = _mock_set_prop  # type: ignore[method-assign]
+        coord.async_send_miot_set = _mock_set_prop  # type: ignore[method-assign]
+
+        await rgb_68.async_turn_on(rgb_color=(0x12, 0x34, 0x56), effect="温馨篝火")
+        self.assertEqual(rgb_68.rgb_color, (0x12, 0x34, 0x56))
+        self.assertEqual(rgb_68.effect, "温馨篝火")
+        self.assertIn(("panel_68", 10, 4, 0x123456), sent_props)
+        self.assertIn(("panel_68", 10, 2, 2), sent_props)
+
+        # 2. Multi-channel Cover discovery (_cover + _cover_s{siid})
+        covers: list[Any] = []
+        await cv_mod.async_setup_entry(hass, entry, covers.extend)
+        c168 = [c for c in covers if c._did == "panel_168"]
+        self.assertEqual([c._siid for c in c168], [14, 15])
+        self.assertTrue(c168[0]._attr_unique_id.endswith("_cover"))
+        self.assertTrue(c168[1]._attr_unique_id.endswith("_cover_s15"))
+
+        # 3. Climate platform (Template 168 + fallback without spec + RestoreEntity + controls)
+        climates: list[Any] = []
+        await cl_mod.async_setup_entry(hass, entry, climates.extend)
+        cl_168 = next(c for c in climates if c._did == "panel_168")
+        cl_fb = next(c for c in climates if c._did == "ac_fb")
+        self.assertEqual(cl_168._siid, 16)
+        self.assertIn(ha_cl.HVACMode.COOL, cl_168._attr_hvac_modes)
+        self.assertIn(ha_cl.HVACMode.OFF, cl_168._attr_hvac_modes)
+        self.assertTrue(bool(cl_168._attr_supported_features & ha_cl.ClimateEntityFeature.TARGET_TEMPERATURE))
+        self.assertTrue(bool(cl_168._attr_supported_features & ha_cl.ClimateEntityFeature.FAN_MODE))
+
+        cl_fb._mock_last_state = SimpleNamespace(
+            state="cool",
+            attributes={"temperature": 23.0, "current_temperature": 25.5, "fan_mode": "low"},
+        )
+        await cl_fb.async_added_to_hass()
+        self.assertEqual(cl_fb.hvac_mode, ha_cl.HVACMode.COOL)
+        self.assertEqual(cl_fb.native_target_temperature, 23.0)
+
+        sent_props.clear()
+        await cl_168.async_set_hvac_mode(ha_cl.HVACMode.COOL)
+        await cl_168.async_set_temperature(temperature=24)
+        await cl_168.async_set_fan_mode("high")
+        await cl_168.async_set_hvac_mode(ha_cl.HVACMode.OFF)
+        self.assertIn(("panel_168", 16, 1, True), sent_props)
+        self.assertIn(("panel_168", 16, 2, 1), sent_props)
+        self.assertIn(("panel_168", 16, 4, 24), sent_props)
+        self.assertIn(("panel_168", 17, 1, 4), sent_props)
+        self.assertIn(("panel_168", 16, 1, False), sent_props)
+
+        # 4. Repairs issue_registry lifecycle + proxy_seeds persistence + async_update_mesh_device
+        coord.pool._clients["198.51.100.30:6053"] = SimpleNamespace(subscription_conflict=True, rtt_ms=12.0)  # type: ignore[assignment]
+        coord.pool._health_seeds["198.51.100.30:6053"] = {"rtt_ms": 12.0, "ema_rssi": -55.0, "success_rate": 0.95}
+        coord._sync_repair_issues()
+        self.assertIn((const.DOMAIN, "subscription_conflict_198.51.100.30:6053"), ha_ir._issues)
+        coord.pool._clients["198.51.100.30:6053"].subscription_conflict = False
+        coord._sync_repair_issues()
+        self.assertNotIn((const.DOMAIN, "subscription_conflict_198.51.100.30:6053"), ha_ir._issues)
+
+        await coord._store.async_save(coord._serialize_runtime_state())
+        stored_rt = await coord._store.async_load()
+        self.assertIn("proxy_seeds", stored_rt)
+        self.assertEqual(stored_rt["proxy_seeds"]["198.51.100.30:6053"]["rtt_ms"], 12.0)
+
+        self.assertTrue(
+            await coord.async_update_mesh_device("ac_fb", {"name": "Living AC", "pri_address": "0x0035", "proto": "miot"})
+        )
+        self.assertEqual(coord.mesh.devices_by_did["ac_fb"].name, "Living AC")
+        self.assertEqual(coord.mesh.devices_by_did["ac_fb"].pri_address, 0x0035)
+
+        # 5. ConfigFlow reconfigure + OptionsFlow edit_mesh_device
+        flow = cf_mod.EspHomeXiaomiMeshConfigFlow()
+        flow.hass = hass
+        flow._reconfigure_entry_id = entry.entry_id
+        reconf_res = await flow.async_step_reconfigure(
+            {const.CONF_AUTO_DISCOVER: False, "esphome_proxy": "198.51.100.31:6053", "noise_psk": "", "remove_proxy": ""}
+        )
+        self.assertEqual(reconf_res["type"], "abort")
+        self.assertFalse(entry.data[const.CONF_AUTO_DISCOVER])
+        self.assertEqual(len(entry.data[const.CONF_PROXIES]), 2)
+
+        opt = cf_mod.EspHomeXiaomiMeshConfigFlow.async_get_options_flow(entry)
+        opt.hass = hass
+        opt.handler = entry.entry_id
+        sel_form = await opt.async_step_edit_mesh_device(None)
+        self.assertEqual(sel_form["step_id"], "edit_mesh_device")
+        edit_res = await opt.async_step_edit_mesh_device(
+            {"did": "ac_fb", "device_name": "Master AC", "category": "climate", "ele_num": 1, "pri_address": "0x0036", "proto": "miot"}
+        )
+        self.assertEqual(edit_res["type"], "create_entry")
+        self.assertEqual(coord.mesh.devices_by_did["ac_fb"].name, "Master AC")
+
+        # 6. device_trigger.py (async_get_triggers & async_attach_trigger)
+        ev_reg = ha_er.async_get(hass)
+        ev_reg.entries.append(
+            SimpleNamespace(
+                id="ent_uuid_1",
+                entity_id="event.panel_68_btn1",
+                device_id="ha_dev_1",
+                domain="event",
+                platform=const.DOMAIN,
+                device_class="button",
+                original_device_class="button",
+                capabilities={"event_types": ["click", "double_click", "long_press"]},
+            )
+        )
+        triggers = await dt_mod.async_get_triggers(hass, "ha_dev_1")
+        self.assertEqual([t["type"] for t in triggers], ["event_triggered", "click", "double_click", "long_press"])
+        fired: list[dict[str, Any]] = []
+        unsub = await dt_mod.async_attach_trigger(
+            hass,
+            {"platform": "device", "domain": const.DOMAIN, "device_id": "ha_dev_1", "entity_id": "ent_uuid_1", "type": "click"},
+            lambda data, _ctx=None: fired.append(data),
+            {"trigger_data": {"id": "t0"}},
+        )
+        cb = ha_hev._listeners["event.panel_68_btn1"][0]
+        cb(
+            SimpleNamespace(
+                data={
+                    "entity_id": "event.panel_68_btn1",
+                    "old_state": SimpleNamespace(state="2026-01-01T00:00:00", attributes={}),
+                    "new_state": SimpleNamespace(state="2026-01-01T00:00:01", attributes={"event_type": "click"}),
+                },
+                context=None,
+            )
+        )
+        self.assertEqual(len(fired), 1)
+        self.assertEqual(fired[0]["trigger"]["event_type"], "click")
+        unsub()
+
+        # 7. Group rgb_color service & diagnostics counts
+        grp_sent: list[dict[str, Any]] = []
+
+        async def _mock_grp(group_addr: int, **kwargs: Any) -> bool:
+            grp_sent.append({"group_addr": group_addr, **kwargs})
+            return True
+
+        coord.async_send_group_command = _mock_grp  # type: ignore[method-assign]
+        await hass.services.async_call(
+            const.DOMAIN,
+            const.SERVICE_SEND_GROUP_COMMAND,
+            {"group_address": "0xC006", "siid": 10, "rgb_color": [255, 160, 64]},
+            blocking=True,
+        )
+        self.assertEqual(grp_sent[0]["rgb_color"], (255, 160, 64))
+        svc_yaml = (
+            Path(__file__).resolve().parent.parent / "custom_components" / "esphome_xiaomi_mesh" / "services.yaml"
+        ).read_text(encoding="utf-8")
+        self.assertIn("rgb_color:", svc_yaml)
+
+        d_diag = await diag_mod.async_get_device_diagnostics(
+            hass,
+            entry,
+            SimpleNamespace(id="d168", name="Panel 168", manufacturer="Xiaomi", model="lemesh.switch.sw2d02", identifiers={(const.DOMAIN, "panel_168")}),
+        )
+        self.assertEqual(d_diag["mesh_device"]["spec"]["light_count"], 3)
+        self.assertEqual(d_diag["mesh_device"]["spec"]["curtain_count"], 2)
+        self.assertEqual(d_diag["mesh_device"]["spec"]["climate_count"], 1)
+
+        await cc.async_unload_entry(hass, entry)
 
 
 if __name__ == "__main__":

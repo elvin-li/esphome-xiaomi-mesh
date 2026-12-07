@@ -391,6 +391,140 @@ class TestHaMqttBridge(unittest.TestCase):
         cr_doc = json.loads(bridge._discovery_docs[f"homeassistant/binary_sensor/{mb_node}/close_range/config"])
         self.assertEqual(cr_doc["device_class"], "occupancy")
 
+    def test_r3_mqtt_rgb_effect_multichannels_and_climate(self) -> None:
+        cmds: list[tuple[str, int, int, object]] = []
+        bridge = HaMqttBridge(
+            {
+                "enabled": True,
+                "host": "192.0.2.22",
+                "port": 1883,
+                "discovery_prefix": "homeassistant",
+                "topic_prefix": "exm",
+            },
+            on_mesh_command=lambda did, s, p, v: cmds.append((did, s, p, v)),
+        )
+
+        # 1. RGB + CCT + Effect light (valid HA schema:json discovery without invalid *_command_topic)
+        rgb_spec = build_device_spec(
+            {
+                "s": [
+                    {
+                        "i": 10,
+                        "t": "light",
+                        "p": [
+                            {"i": 1, "t": "on", "f": "bool", "a": "rwn"},
+                            {"i": 3, "t": "brightness", "f": "uint8", "a": "rwn", "vr": [1, 100, 1]},
+                            {"i": 4, "t": "color", "f": "uint32", "a": "rwn", "u": "rgb"},
+                            {"i": 2, "t": "mode", "f": "uint8", "a": "rwn", "vl": [[1, "Warm"], [2, "Neon"]]},
+                        ],
+                    }
+                ]
+            },
+            urn="urn:miot-spec-v2:device:light:0000A001:demo-rgb:1",
+            model="demo.light.rgb",
+        )
+        rgb_dev = MeshDevice(did="rgb_1", name="RGB Strip", pri_address=0x0051, category="light", spec=rgb_spec)
+        bridge.register_mesh_device(rgb_dev, force=True)
+        rnode = node_id_for_did("rgb_1")
+        rdoc = json.loads(bridge._discovery_docs[f"homeassistant/light/{rnode}/light/config"].decode("utf-8"))
+        self.assertEqual(rdoc["schema"], "json")
+        self.assertEqual(rdoc["supported_color_modes"], ["rgb"])
+        self.assertTrue(rdoc["effect"])
+        self.assertEqual(rdoc["effect_list"], ["Warm", "Neon"])
+        self.assertNotIn("rgb_command_topic", rdoc)
+        self.assertNotIn("effect_command_topic", rdoc)
+
+        bridge._handle_incoming_publish(
+            f"exm/mesh/{rnode}/set",
+            json.dumps({"state": "ON", "brightness": 80, "color": {"r": 18, "g": 52, "b": 86}, "effect": "Neon"}).encode(),
+        )
+        self.assertIn(("rgb_1", 10, 1, True), cmds)
+        self.assertIn(("rgb_1", 10, 3, 80), cmds)
+        self.assertIn(("rgb_1", 10, 4, (18 << 16) | (52 << 8) | 86), cmds)
+        self.assertIn(("rgb_1", 10, 2, 2), cmds)
+
+        # 2. Multi-channel curtain discovery & commands
+        cmds.clear()
+        mc_spec = build_device_spec(
+            {
+                "s": [
+                    {
+                        "i": 14,
+                        "t": "curtain",
+                        "p": [
+                            {"i": 1, "t": "motor-control", "f": "uint8", "a": "w", "vl": [[0, "Pause"], [1, "Open"], [2, "Close"]]},
+                            {"i": 4, "t": "target-position", "f": "uint8", "a": "rwn", "vr": [0, 100, 1]},
+                        ],
+                    },
+                    {
+                        "i": 15,
+                        "t": "curtain",
+                        "p": [
+                            {"i": 1, "t": "motor-control", "f": "uint8", "a": "w", "vl": [[0, "Pause"], [1, "Open"], [2, "Close"]]},
+                            {"i": 4, "t": "target-position", "f": "uint8", "a": "rwn", "vr": [0, 100, 1]},
+                        ],
+                    },
+                ]
+            },
+            urn="urn:miot-spec-v2:device:curtain:0000A00C:demo-mc:1",
+            model="demo.curtain.mc",
+        )
+        mc_dev = MeshDevice(did="curt_mc", name="Dual Curtain", pri_address=0x0052, category="curtain", spec=mc_spec)
+        bridge.register_mesh_device(mc_dev, force=True)
+        mc_node = node_id_for_did("curt_mc")
+        self.assertIn(f"homeassistant/cover/{mc_node}/mesh_cover/config", bridge._discovery_docs)
+        self.assertIn(f"homeassistant/cover/{mc_node}/mesh_cover_s15/config", bridge._discovery_docs)
+        bridge._handle_incoming_publish(f"exm/mesh/{mc_node}/cover_pos_s15/set", b"72")
+        self.assertEqual(cmds, [("curt_mc", 15, 4, 72)])
+
+        # 3. Climate discovery (with separate fan_siid & current_temp_siid), commands, state publish, and force=True purge
+        cmds.clear()
+        cl_spec = build_device_spec(
+            {
+                "s": [
+                    {
+                        "i": 16,
+                        "t": "air-conditioner",
+                        "p": [
+                            {"i": 1, "t": "on", "f": "bool", "a": "rwn"},
+                            {"i": 2, "t": "mode", "f": "uint8", "a": "rwn", "vl": [[1, "Cool"], [4, "Heat"]]},
+                            {"i": 4, "t": "target-temperature", "f": "uint8", "a": "rwn", "vr": [16, 32, 1]},
+                        ],
+                    },
+                    {"i": 17, "t": "fan-control", "p": [{"i": 1, "t": "fan-level", "f": "uint8", "a": "rwn", "vl": [[1, "Auto"], [2, "Low"]]}]},
+                    {"i": 18, "t": "environment", "p": [{"i": 2, "t": "temperature", "f": "int8", "a": "rn"}]},
+                ]
+            },
+            urn="urn:miot-spec-v2:device:air-conditioner:0000A004:demo-ac:1",
+            model="demo.airc.ac1",
+        )
+        cl_dev = MeshDevice(did="ac_1", name="AC Unit", pri_address=0x0053, category="climate", spec=cl_spec)
+        bridge.register_mesh_device(cl_dev, force=True)
+        cl_node = node_id_for_did("ac_1")
+        cl_topic = f"homeassistant/climate/{cl_node}/mesh_climate/config"
+        cl_doc = json.loads(bridge._discovery_docs[cl_topic].decode("utf-8"))
+        self.assertEqual(cl_doc["modes"], ["off", "cool", "heat"])
+        self.assertEqual(cl_doc["fan_modes"], ["auto", "low"])
+        self.assertEqual(cl_doc["temperature_unit"], "C")
+
+        bridge._handle_incoming_publish(f"exm/mesh/{cl_node}/climate_mode/set", b"heat")
+        bridge._handle_incoming_publish(f"exm/mesh/{cl_node}/climate_temp/set", b"25")
+        bridge._handle_incoming_publish(f"exm/mesh/{cl_node}/climate_fan/set", b"low")
+        self.assertEqual(
+            cmds,
+            [
+                ("ac_1", 16, 1, True),
+                ("ac_1", 16, 2, 4),
+                ("ac_1", 16, 4, 25),
+                ("ac_1", 17, 1, 2),
+            ],
+        )
+
+        cl_dev.category = "switch"
+        bridge.register_mesh_device(cl_dev, force=True)
+        self.assertEqual(bridge._pending_discovery.get(cl_topic), b"")
+        self.assertNotIn(cl_topic, bridge._discovery_docs)
+
 
 if __name__ == "__main__":
     unittest.main()

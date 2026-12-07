@@ -121,7 +121,12 @@ OP_CTL_TEMP_STATUS = b"\x82\x66"
 _MAX_SAR_BYTES = 1024
 _MAX_SEG_SESSIONS = 64
 _MAX_REPLAY_CACHE = 1024
-_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
+_SEG_TIMEOUT_S = 15.0
+_SEG_PARTIAL_ACK_AFTER_S = 1.2
+_TX_SEG_CACHE_MAX = 16
+_TX_SEG_TTL_S = 5.0
+_MAC_SEP_RE = re.compile(r"[:\-\.\s]")
+_HEX12_RE = re.compile(r"[0-9A-F]{12}")
 _ST_U8 = struct.Struct("<B")
 _ST_I8 = struct.Struct("<b")
 _ST_U16_LE = struct.Struct("<H")
@@ -578,6 +583,40 @@ def is_group_address(addr: int) -> bool:
     except (TypeError, ValueError):
         return False
     return MESH_GROUP_ADDR_MIN <= val <= MESH_GROUP_ADDR_MAX
+
+
+def normalize_mac(raw: str) -> str:
+    """Normalize a BLE MAC address to `AA:BB:CC:DD:EE:FF`, or return `""` if invalid."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    clean = _MAC_SEP_RE.sub("", text).upper()
+    if not _HEX12_RE.fullmatch(clean):
+        return ""
+    return ":".join(clean[i : i + 2] for i in range(0, 12, 2))
+
+
+def parse_mesh_address(raw: object, *, allow_group: bool = False) -> int:
+    """Parse a Mesh unicast (`0x0001..0x7FFF`) or group (`0xC000..0xFEFF`) address; return `0` if invalid."""
+    if raw is None or isinstance(raw, bool):
+        return 0
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        s = raw.strip().lower()
+        if not s:
+            return 0
+        try:
+            val = int(s, 16) if (s.startswith("0x") or any(ch in s for ch in "abcdef")) else int(s, 10)
+        except ValueError:
+            return 0
+    else:
+        return 0
+    if 1 <= val <= 0x7FFF:
+        return val
+    if allow_group and is_group_address(val):
+        return val
+    return 0
 
 
 @dataclass(slots=True)
@@ -1124,6 +1163,14 @@ class _SegBuffer:
     is_dev_key: bool = False
     created_at: float = field(default_factory=time.monotonic)
     parts: dict[int, bytes] = field(default_factory=dict)
+    partial_ack_sent: bool = False
+
+
+@dataclass(slots=True)
+class _TxSegSession:
+    segments: tuple[bytes, ...]
+    created_at: float = field(default_factory=time.monotonic)
+    retries: int = 0
 
 
 class MeshEngine:
@@ -1170,7 +1217,8 @@ class MeshEngine:
         self.last_error: str = ""
         self._sar = ProxySarAssembler()
         self._segs: dict[tuple[int, int], _SegBuffer] = {}
-        self._pending_seg_acks: collections.deque[bytes] = collections.deque(maxlen=16)
+        self._tx_segs: collections.OrderedDict[tuple[int, int], _TxSegSession] = collections.OrderedDict()
+        self._pending_seg_acks: collections.deque[bytes] = collections.deque(maxlen=64)
         self._net_dedup: collections.OrderedDict[tuple[int, int, int, bytes], None] = collections.OrderedDict()
         self._replay: collections.OrderedDict[int, tuple[int, int]] = collections.OrderedDict()  # src -> (iv_index, max_seq_auth)
         self._registered_spans: dict[str, tuple[int, int, str]] = {}  # did -> (pri_address, ele_num, mac)
@@ -1248,6 +1296,7 @@ class MeshEngine:
         self._replay.clear()
         self._net_dedup.clear()
         self._segs.clear()
+        self._tx_segs.clear()
         self._pending_seg_acks.clear()
         self._sar.reset()
         self.keys_ready = True
@@ -1312,12 +1361,13 @@ class MeshEngine:
         prev_span = self._registered_spans.pop(dev.did, None)
         if prev is not None:
             self._unlink_device_indexes(prev, prev_span)
-        dev.mac = dev.mac.strip().upper()
+        norm_mac = normalize_mac(dev.mac)
+        dev.mac = norm_mac if norm_mac else dev.mac.strip().upper()
         self.devices_by_did[dev.did] = dev
-        if dev.mac and _MAC_RE.fullmatch(dev.mac):
-            existing_mac = self.devices_by_mac.get(dev.mac)
+        if norm_mac:
+            existing_mac = self.devices_by_mac.get(norm_mac)
             if existing_mac is None or existing_mac.did == dev.did or dev.saved or not existing_mac.saved:
-                self.devices_by_mac[dev.mac] = dev
+                self.devices_by_mac[norm_mac] = dev
         eff_ele = max(1, min(16, dev.ele_num))
         if 1 <= dev.pri_address <= 0x7FFF:
             for off in range(eff_ele):
@@ -1350,18 +1400,31 @@ class MeshEngine:
         rule = self.rules_by_pdid.get(dev.pdid, {}).get((siid, piid))
         if rule is not None:
             return rule
-        # Extended MIoT-Spec properties (indicator light, switch mode, power-on state, etc.)
-        # and curtain/window-opener/motor services always use Xiaomi 0x038F (C5) with their exact wire format.
-        if dev.spec is not None:
-            sp = dev.spec.get_property(siid, piid)
-            if sp is not None and (
-                sp.entity_kind != "primary"
-                or dev.category == "curtain"
-                or sp.service_type in ("curtain", "window-opener", "motor-controller")
-            ):
-                return MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
+        sp = dev.spec.get_property(siid, piid) if dev.spec is not None else None
+        # Extended MIoT-Spec properties, climate/curtain/RGB color, and non-siid=2 lights
+        # use Xiaomi 0x038F (C5) with their exact MIoT-Spec wire format.
+        if sp is not None and (
+            sp.entity_kind != "primary"
+            or dev.category in ("curtain", "climate")
+            or sp.service_type
+            in (
+                "curtain",
+                "window-opener",
+                "motor-controller",
+                "air-conditioner",
+                "thermostat",
+                "heater",
+                "ptc-bath-heater",
+                "bath-heater",
+            )
+            or sp.prop_type == "color"
+            or (sp.service_type == "light" and siid != 2)
+        ):
+            return MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
         # Explicit user override takes priority over auto-learning
         if dev.proto == "miot":
+            if sp is not None and sp.fmt:
+                return MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
             lrule = dev.learned_rules.get((siid, piid))
             if lrule is not None and lrule.notify.upper() == "C5":
                 return lrule
@@ -1378,8 +1441,19 @@ class MeshEngine:
             # auto mode: per-property learned rule wins first (supports hybrid SIG + MIoT multi-gang switches)
             lrule = dev.learned_rules.get((siid, piid))
             if lrule is not None:
+                if lrule.notify.upper() == "C5" and sp is not None and sp.fmt and lrule.fmt != sp.fmt:
+                    return MeshSpecRule(
+                        siid=siid,
+                        piid=piid,
+                        fmt=sp.fmt,
+                        index=lrule.index,
+                        notify="C5",
+                        name=sp.name or lrule.name,
+                    )
                 return lrule
             if dev.learned_proto == "miot":
+                if sp is not None and sp.fmt:
+                    return MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
                 if dev.category == "curtain":
                     fmt = "uint8"
                 else:
@@ -1391,13 +1465,15 @@ class MeshEngine:
         for r in CATEGORY_DEFAULT_RULES.get(dev.category, ()):
             if r.siid == siid and r.piid == piid:
                 return r
+        if sp is not None and sp.fmt:
+            return MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
         return None
 
     def bind_node_identity_mac(self, matched_addr: int | None, mac: str) -> bool:
         """Bind `mac` to the registered device owning `matched_addr` when its MAC is empty."""
         if matched_addr is None or not mac:
             return False
-        norm = mac.strip().upper()
+        norm = normalize_mac(mac)
         if not norm or norm in self.devices_by_mac:
             return False
         entry = self.addr_to_dev.get(matched_addr)
@@ -1494,7 +1570,9 @@ class MeshEngine:
         return net_pdu
 
     def pop_pending_segment_acks(self) -> list[bytes]:
-        """Drain queued inbound unicast Segment Acknowledgment Network PDUs."""
+        """Drain queued inbound Segment Acks and any selective TX segment retransmits."""
+        if self._segs:
+            self._prune_stale_segments(time.monotonic())
         if not self._pending_seg_acks:
             return []
         out = list(self._pending_seg_acks)
@@ -1581,6 +1659,15 @@ class MeshEngine:
             )
             self.tx_pdus += 1
             pdus.append(net_pdu)
+        if len(pdus) > 1 and 1 <= dst <= 0x7FFF:
+            now = time.monotonic()
+            for tk in [k for k, sess in self._tx_segs.items() if (now - sess.created_at) > _TX_SEG_TTL_S]:
+                self._tx_segs.pop(tk, None)
+            tx_key = (dst, seq_zero)
+            self._tx_segs[tx_key] = _TxSegSession(segments=tuple(pdus), created_at=now)
+            self._tx_segs.move_to_end(tx_key)
+            while len(self._tx_segs) > _TX_SEG_CACHE_MAX:
+                self._tx_segs.popitem(last=False)
         return pdus
 
     def build_mesh_access_tx(
@@ -1627,12 +1714,17 @@ class MeshEngine:
         ):
             return None
         if rule.notify.upper() != "C5":
+            sp_fb = dev.spec.get_property(siid, piid) if dev.spec is not None else None
+            miot_fmt = (sp_fb.fmt if sp_fb is not None and sp_fb.fmt else "") or rule.fmt or (
+                "bool" if piid == 1 else "uint8"
+            )
             miot_rule = MeshSpecRule(
                 siid=siid,
                 piid=piid,
-                fmt=rule.fmt or ("bool" if piid == 1 else "uint8"),
+                fmt=miot_fmt,
                 index=0,
                 notify="C5",
+                name=sp_fb.name if sp_fb is not None else rule.name,
             )
             return miot_rule, dev.pri_address
         if dev.category in ("switch", "plug") and piid == 1 and 2 <= siid < 2 + max(1, dev.ele_num):
@@ -1699,6 +1791,8 @@ class MeshEngine:
         onoff: bool | None = None,
         brightness_pct: int | None = None,
         color_temp_k: int | None = None,
+        rgb_u32: int | None = None,
+        color_piid: int | None = None,
         ttl: int = 7,
     ) -> list[bytes]:
         """Build unacknowledged AppKey-encrypted Mesh Network PDUs for a group address (`0xC000..0xFEFF`)."""
@@ -1726,6 +1820,19 @@ class MeshEngine:
             kelvin = max(800, min(20000, int(color_temp_k)))
             access = OP_CTL_TEMP_SET_UNACK + _ST_HhB_LE.pack(kelvin, 0, self.next_tid())
             pdus.extend(self.build_network_pdus_for_access(group_addr, access, ttl=ttl))
+        if rgb_u32 is not None:
+            used_explicit = True
+            if not isinstance(rgb_u32, bool):
+                try:
+                    rgb_val = int(rgb_u32)
+                except (TypeError, ValueError):
+                    rgb_val = -1
+                if 0 <= rgb_val <= 0xFFFFFF:
+                    c_piid = int(color_piid or 4)
+                    rgb_rule = MeshSpecRule(siid=int(siid), piid=c_piid, fmt="uint32", index=0, notify="C5")
+                    access = encode_property_set(rgb_rule, int(siid), c_piid, rgb_val, self.next_tid(), ack=False)
+                    if access:
+                        pdus.extend(self.build_network_pdus_for_access(group_addr, access, ttl=ttl))
         if props is not None:
             used_explicit = True
             for p_siid, p_piid, p_val in props:
@@ -1789,10 +1896,44 @@ class MeshEngine:
     def _prune_stale_segments(self, now: float) -> None:
         if not self._segs:
             return
-        # SIG Mesh 3.5.3.3 Incomplete Timer >= 10s
-        expired = [k for k, b in self._segs.items() if (now - b.created_at) > 15.0]
+        # SIG Mesh 3.5.3.3 Incomplete Timer >= 10s; emit one partial ack after 1.2s for incomplete unicast RX
+        expired: list[tuple[int, int]] = []
+        for k, b in self._segs.items():
+            age = now - b.created_at
+            if age > _SEG_TIMEOUT_S:
+                expired.append(k)
+            elif (
+                _SEG_PARTIAL_ACK_AFTER_S <= age < _SEG_TIMEOUT_S
+                and b.dst == self.unicast_address
+                and not is_group_address(b.dst)
+                and 1 <= b.src <= 0x7FFF
+                and not b.partial_ack_sent
+            ):
+                b.partial_ack_sent = True
+                mask = sum(1 << i for i in b.parts)
+                ack_pdu = self.build_segment_ack_pdu(b.src, b.seq_auth & 0x1FFF, mask)
+                if ack_pdu:
+                    self._pending_seg_acks.append(ack_pdu)
         for k in expired:
             self._segs.pop(k, None)
+
+    def _handle_inbound_segment_ack(self, src: int, seq_zero: int, block_ack: int) -> None:
+        now = time.monotonic()
+        for tk in [k for k, sess in self._tx_segs.items() if (now - sess.created_at) > _TX_SEG_TTL_S]:
+            self._tx_segs.pop(tk, None)
+        tx_key = (src, seq_zero)
+        tx_sess = self._tx_segs.get(tx_key)
+        if tx_sess is None:
+            return
+        full_mask = (1 << len(tx_sess.segments)) - 1
+        if block_ack == full_mask:
+            self._tx_segs.pop(tx_key, None)
+            return
+        if 0 <= block_ack < full_mask and tx_sess.retries < 2:
+            tx_sess.retries += 1
+            for i, seg_pdu in enumerate(tx_sess.segments):
+                if not (block_ack & (1 << i)):
+                    self._pending_seg_acks.append(seg_pdu)
 
     def _process_network_pdu(self, payload: bytes, *, source_bearer: str) -> list[dict]:
         dec = decrypt_network_pdu(
@@ -1809,9 +1950,18 @@ class MeshEngine:
             if source_bearer in ("adv_0x2a", "adv_0x2b"):
                 self.rx_adv_unmatched += 1
             return []
-        if dec.ctl or not dec.transport_pdu:
+        if not dec.transport_pdu or dec.src == self.unicast_address:
             return []
-        if dec.src == self.unicast_address:
+        if dec.ctl:
+            if (
+                dec.dst == self.unicast_address
+                and len(dec.transport_pdu) >= 7
+                and (dec.transport_pdu[0] & 0x7F) == 0x00
+                and self._check_net_dedup(dec.src, dec.iv_index, dec.seq, dec.transport_pdu)
+            ):
+                seq_zero = (_ST_U16_BE.unpack_from(dec.transport_pdu, 1)[0] >> 2) & 0x1FFF
+                block_ack = _ST_U32_BE.unpack_from(dec.transport_pdu, 3)[0]
+                self._handle_inbound_segment_ack(dec.src, seq_zero, block_ack)
             return []
         if not self._check_net_dedup(dec.src, dec.iv_index, dec.seq, dec.transport_pdu):
             return []
@@ -2043,9 +2193,7 @@ class MeshEngine:
         src = evt.get("src")
         if not isinstance(src, int):
             return None, [], None, False, ()
-        adv_mac = str(evt.get("adv_mac") or "").strip().upper()
-        if adv_mac and not _MAC_RE.fullmatch(adv_mac):
-            adv_mac = ""
+        adv_mac = normalize_mac(str(evt.get("adv_mac") or ""))
         meta_changed = False
         removed_orphans: list[str] = []
         entry = self.addr_to_dev.get(src)

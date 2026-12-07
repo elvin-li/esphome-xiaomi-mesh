@@ -20,12 +20,14 @@ import collections
 import contextlib
 import enum
 import logging
+import math
 import random
 import socket
 import struct
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
 try:
     from .esphome_api import (
@@ -531,6 +533,7 @@ class EspHomeProxyPool:
         self._bg_tasks: set[asyncio.Task] = set()
         self._breakers: dict[str, ProxyCircuitBreaker] = {}
         self._proxy_health: dict[str, ProxyHealth] = {}
+        self._health_seeds: dict[str, dict[str, float]] = {}
         self._gatt_handle_cache: collections.OrderedDict[str, tuple[int, int, int]] = collections.OrderedDict()
         self._candidates: dict[tuple[str, str], ProxyCandidate] = {}  # (proxy_key, ble_mac) -> candidate
         self._cand_backoff: dict[tuple[str, str], tuple[int, float]] = {}  # (proxy_key, ble_mac) -> (fails, retry_at)
@@ -643,6 +646,78 @@ class EspHomeProxyPool:
             self._proxy_health[proxy_key] = h
         return h
 
+    def _effective_rtt(self, proxy_key: str, client: EspHomeProxyClient | None) -> float | None:
+        rtt = getattr(client, "rtt_ms", None) if client is not None else None
+        if isinstance(rtt, (int, float)) and not isinstance(rtt, bool) and math.isfinite(float(rtt)):
+            return float(rtt)
+        seed_rtt = self._health_seeds.get(proxy_key, {}).get("rtt_ms")
+        if isinstance(seed_rtt, (int, float)) and math.isfinite(float(seed_rtt)):
+            return float(seed_rtt)
+        return None
+
+    def _snapshot_client_rtt(self, proxy_key: str, client: EspHomeProxyClient | None) -> None:
+        rtt = getattr(client, "rtt_ms", None) if client is not None else None
+        if isinstance(rtt, (int, float)) and not isinstance(rtt, bool) and math.isfinite(float(rtt)):
+            clamped = round(max(1.0, min(2000.0, float(rtt))), 2)
+            self._health_seeds.setdefault(proxy_key, {})["rtt_ms"] = clamped
+
+    def export_health_seeds(self) -> dict[str, dict[str, float]]:
+        """Export bounded per-proxy RTT, RSSI, and success-rate hints for fast restart warm-up."""
+        out: dict[str, dict[str, float]] = {}
+        for key in set(self._proxy_health) | set(self._clients) | set(self._health_seeds):
+            entry: dict[str, float] = {}
+            seed = self._health_seeds.get(key, {})
+            rtt = self._effective_rtt(key, self._clients.get(key))
+            if rtt is not None:
+                entry["rtt_ms"] = round(max(1.0, min(2000.0, rtt)), 2)
+            h = self._proxy_health.get(key)
+            ema_rssi = h.ema_rssi if (h is not None and h.ema_rssi is not None) else seed.get("ema_rssi")
+            if isinstance(ema_rssi, (int, float)) and math.isfinite(float(ema_rssi)):
+                entry["ema_rssi"] = round(max(-127.0, min(0.0, float(ema_rssi))), 2)
+            if h is not None and (h.successes > 0.0 or h.failures > 0.0):
+                entry["success_rate"] = round(max(0.0, min(1.0, h.success_rate)), 4)
+            elif isinstance(seed.get("success_rate"), (int, float)) and math.isfinite(float(seed["success_rate"])):
+                entry["success_rate"] = round(max(0.0, min(1.0, float(seed["success_rate"]))), 4)
+            if entry:
+                out[key] = entry
+        return out
+
+    def import_health_seeds(self, seeds: Mapping[str, Any]) -> None:
+        """Restore persisted per-proxy RTT, RSSI, and success-rate hints before ranking."""
+        if not isinstance(seeds, Mapping):
+            return
+        for raw_key, raw_vals in seeds.items():
+            key = str(raw_key or "").strip()
+            if not key or not isinstance(raw_vals, Mapping):
+                continue
+            if len(self._health_seeds) >= 64 and key not in self._health_seeds:
+                break
+            cleaned: dict[str, float] = {}
+            raw_rtt = raw_vals.get("rtt_ms")
+            if isinstance(raw_rtt, (int, float)) and not isinstance(raw_rtt, bool) and math.isfinite(float(raw_rtt)):
+                rtt = round(max(1.0, min(2000.0, float(raw_rtt))), 2)
+                cleaned["rtt_ms"] = rtt
+                cl = self._clients.get(key)
+                if cl is not None and getattr(cl, "rtt_ms", None) is None:
+                    cl.rtt_ms = rtt
+            raw_rssi = raw_vals.get("ema_rssi")
+            if isinstance(raw_rssi, (int, float)) and not isinstance(raw_rssi, bool) and math.isfinite(float(raw_rssi)):
+                rssi = round(max(-127.0, min(0.0, float(raw_rssi))), 2)
+                cleaned["ema_rssi"] = rssi
+                h = self._health_for(key)
+                if h.ema_rssi is None:
+                    h.ema_rssi = rssi
+            raw_sr = raw_vals.get("success_rate")
+            if isinstance(raw_sr, (int, float)) and not isinstance(raw_sr, bool) and math.isfinite(float(raw_sr)):
+                sr = round(max(0.0, min(1.0, float(raw_sr))), 4)
+                cleaned["success_rate"] = sr
+                h = self._health_for(key)
+                if h.successes == 0.0 and h.failures == 0.0:
+                    h.successes = sr * 6.0
+                    h.failures = (1.0 - sr) * 6.0
+            if cleaned:
+                self._health_seeds[key] = cleaned
+
     def _spawn_bg(self, coro: Awaitable[object], *, name: str = "") -> None:
         try:
             loop = asyncio.get_running_loop()
@@ -739,6 +814,8 @@ class EspHomeProxyPool:
         self._bg_tasks.clear()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        for k, cl in self._clients.items():
+            self._snapshot_client_rtt(k, cl)
         clients = list(self._clients.values())
         self._clients.clear()
         if clients:
@@ -770,6 +847,9 @@ class EspHomeProxyPool:
                 on_gatt_notify=lambda _pname, addr, handle, data, k=cfg.key: self._handle_gatt_notify(k, addr, handle, data),
                 on_disconnect=lambda _pname, reason, k=cfg.key, ev=disc_ev: self._handle_proxy_disconnect(k, reason, ev),
             )
+            seed_rtt = self._health_seeds.get(cfg.key, {}).get("rtt_ms")
+            if isinstance(seed_rtt, (int, float)):
+                client.rtt_ms = float(seed_rtt)
             self._clients[cfg.key] = client
             try:
                 await client.connect(timeout=10.0)
@@ -786,6 +866,7 @@ class EspHomeProxyPool:
                 breaker.record_failure()
                 _LOGGER.warning("ESPHome proxy %s error: %s", cfg.key, exc)
             finally:
+                self._snapshot_client_rtt(cfg.key, client)
                 if self._clients.get(cfg.key) is client:
                     self._clients.pop(cfg.key, None)
                 self._clear_session(proxy_key=cfg.key, notify=True)
@@ -1198,7 +1279,7 @@ class EspHomeProxyPool:
         free = max(0, int(getattr(client, "connections_free", 0) or 0))
         health = self._proxy_health.get(cand.proxy_key)
         sr = health.success_rate if health is not None else 0.75
-        rtt = getattr(client, "rtt_ms", None)
+        rtt = self._effective_rtt(cand.proxy_key, client)
         rtt_penalty = min(float(rtt), 200.0) * 0.05 if isinstance(rtt, (int, float)) else 0.0
         score = eff_rssi + min(free, 3) * 4.0 + (sr - 0.5) * 16.0 - rtt_penalty
         return (br_tier, slot_tier, score)
@@ -1653,17 +1734,19 @@ class EspHomeProxyPool:
                 return False
 
     async def _write_gatt_pdus_locked(self, sess: ActiveGattSession, client: EspHomeProxyClient, net_pdus: list[bytes]) -> None:
-        for net_pdu in net_pdus:
-            for chunk in sar_encode(PROXY_MSG_NETWORK, net_pdu, mtu=sess.mtu):
-                await asyncio.wait_for(
-                    client.ble_write_gatt(
-                        sess.ble_addr_int,
-                        sess.handle_data_in,
-                        chunk,
-                        response=False,
-                    ),
-                    timeout=5.0,
-                )
+        chunks = [chunk for net_pdu in net_pdus for chunk in sar_encode(PROXY_MSG_NETWORK, net_pdu, mtu=sess.mtu)]
+        for idx, chunk in enumerate(chunks):
+            if idx > 0:
+                await asyncio.sleep(0.012)
+            await asyncio.wait_for(
+                client.ble_write_gatt(
+                    sess.ble_addr_int,
+                    sess.handle_data_in,
+                    chunk,
+                    response=False,
+                ),
+                timeout=5.0,
+            )
 
     def _select_adv_tx_clients(self) -> list[tuple[str, EspHomeProxyClient]]:
         """Select up to `_MAX_CONCURRENT_ADV_PROXIES` healthiest ADV-capable connected proxies."""
@@ -1675,7 +1758,7 @@ class EspHomeProxyPool:
             br_tier = 2 if (br is None or br.healthy) else (1 if br.state is BreakerState.HALF_OPEN else 0)
             health = self._proxy_health.get(k)
             sr = health.success_rate if health is not None else 0.75
-            rtt = getattr(cl, "rtt_ms", None)
+            rtt = self._effective_rtt(k, cl)
             rtt_pen = min(float(rtt), 200.0) * 0.05 if isinstance(rtt, (int, float)) else 0.0
             ranked.append((br_tier, sr * 20.0 - rtt_pen, k, cl))
         ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)

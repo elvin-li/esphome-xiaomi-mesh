@@ -230,7 +230,10 @@ class LocalBleakBackend:
                 )
                 mtu = int(getattr(client, "mtu_size", 23) or 23)
                 async with self._tx_lock:
-                    for chunk in self.mesh.build_proxy_set_filter_blacklist(mtu=mtu):
+                    filter_chunks = self.mesh.build_proxy_set_filter_blacklist(mtu=mtu)
+                    for idx, chunk in enumerate(filter_chunks):
+                        if idx > 0:
+                            await asyncio.sleep(0.012)
                         await asyncio.wait_for(
                             client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False),
                             timeout=_GATT_WRITE_TIMEOUT_S,
@@ -259,12 +262,14 @@ class LocalBleakBackend:
                 return False
             try:
                 mtu = int(getattr(client, "mtu_size", 23) or 23)
-                for net_pdu in net_pdus:
-                    for chunk in sar_encode(PROXY_MSG_NETWORK, net_pdu, mtu=mtu):
-                        await asyncio.wait_for(
-                            client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False),
-                            timeout=_GATT_WRITE_TIMEOUT_S,
-                        )
+                chunks = [chunk for net_pdu in net_pdus for chunk in sar_encode(PROXY_MSG_NETWORK, net_pdu, mtu=mtu)]
+                for idx, chunk in enumerate(chunks):
+                    if idx > 0:
+                        await asyncio.sleep(0.012)
+                    await asyncio.wait_for(
+                        client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False),
+                        timeout=_GATT_WRITE_TIMEOUT_S,
+                    )
                 return True
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.warning("Local BLE GATT write failed: %s", exc)

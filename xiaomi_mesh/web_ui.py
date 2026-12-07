@@ -101,7 +101,7 @@ input,select,textarea{
   padding:8px 10px;font:inherit;width:100%;min-height:38px;
 }
 input:focus-visible,select:focus-visible,textarea:focus-visible,button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
-input:user-invalid,select:user-invalid,textarea:user-invalid{border-color:var(--err)}
+input:not([type="range"]):not([type="color"]):user-invalid,select:user-invalid,textarea:user-invalid{border-color:var(--err)}
 input[type="checkbox"]{width:18px;height:18px;min-height:18px;accent-color:var(--acc)}
 button,.btn{
   background:#21262d;color:var(--fg);border:1px solid var(--border);border-radius:6px;
@@ -124,6 +124,9 @@ button:disabled{opacity:.55;cursor:not-allowed}
 .ctrl-box,.ctrl-primary{display:flex;flex-direction:column;gap:6px}
 .ctrl-row{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
 .curtain-pos-inp{width:68px;min-height:28px;padding:2px 6px;font-size:12px}
+.climate-temp-inp{width:64px;min-height:28px;padding:2px 6px;font-size:12px}
+.rgb-picker{width:42px;min-height:28px;height:28px;padding:2px;cursor:pointer;forced-color-adjust:none}
+.compact-sel{width:auto;min-height:28px;padding:2px 6px;font-size:12px}
 .tip-btn{min-width:24px;min-height:24px;padding:0 6px;border-radius:999px;font-size:11px;line-height:1}
 .tip-pop{
   background:var(--card);color:var(--fg);border:1px solid var(--warn);border-radius:8px;
@@ -641,6 +644,7 @@ const DEVICE_CATEGORIES = [
   ['dimmer', '调光器 (dimmer)'],
   ['sensor', '传感器 / 人在传感器 (sensor)'],
   ['curtain', '窗帘 (curtain)'],
+  ['climate', '空调/温控 (climate)'],
 ];
 const state = {
   status: null,
@@ -742,22 +746,71 @@ function parseAddrClient(raw, allowGroup=false){
   return null;
 }
 
-function curtainSpec(d){
-  const c = (d && d.spec && d.spec.curtain) || (d && d.curtain) || {};
+function normalizeCurtainObj(c){
+  const src = c || {};
   const intOr = (v, def) => (v === null ? null : (Number.isInteger(Number(v)) && v !== undefined && v !== '' ? Number(v) : def));
   return {
-    siid: Number.isInteger(Number(c.siid)) && c.siid ? Number(c.siid) : 2,
-    motorPiid: intOr(c.motor_control_piid, 1),
-    targetPiid: intOr(c.target_position_piid, 2),
-    currentPiid: intOr(c.current_position_piid, 3),
-    statusPiid: c.status_piid === null || c.status_piid === undefined ? null : Number(c.status_piid),
-    openVal: Number.isInteger(Number(c.open_val)) && c.open_val !== undefined ? Number(c.open_val) : 1,
-    closeVal: Number.isInteger(Number(c.close_val)) && c.close_val !== undefined ? Number(c.close_val) : 2,
-    stopVal: Number.isInteger(Number(c.stop_val)) && c.stop_val !== undefined ? Number(c.stop_val) : 0,
-    openingVal: Number.isInteger(Number(c.opening_val)) && c.opening_val !== undefined ? Number(c.opening_val) : 1,
-    closingVal: Number.isInteger(Number(c.closing_val)) && c.closing_val !== undefined ? Number(c.closing_val) : 2,
-    stoppedVal: Number.isInteger(Number(c.stopped_val)) && c.stopped_val !== undefined ? Number(c.stopped_val) : 0,
+    siid: Number.isInteger(Number(src.siid)) && src.siid ? Number(src.siid) : 2,
+    motorPiid: intOr(src.motor_control_piid, 1),
+    targetPiid: intOr(src.target_position_piid, 2),
+    currentPiid: intOr(src.current_position_piid, 3),
+    statusPiid: src.status_piid === null || src.status_piid === undefined ? null : Number(src.status_piid),
+    openVal: Number.isInteger(Number(src.open_val)) && src.open_val !== undefined ? Number(src.open_val) : 1,
+    closeVal: Number.isInteger(Number(src.close_val)) && src.close_val !== undefined ? Number(src.close_val) : 2,
+    stopVal: Number.isInteger(Number(src.stop_val)) && src.stop_val !== undefined ? Number(src.stop_val) : 0,
+    openingVal: Number.isInteger(Number(src.opening_val)) && src.opening_val !== undefined ? Number(src.opening_val) : 1,
+    closingVal: Number.isInteger(Number(src.closing_val)) && src.closing_val !== undefined ? Number(src.closing_val) : 2,
+    stoppedVal: Number.isInteger(Number(src.stopped_val)) && src.stopped_val !== undefined ? Number(src.stopped_val) : 0,
   };
+}
+
+function curtainSpec(d){
+  return normalizeCurtainObj((d && d.spec && d.spec.curtain) || (d && d.curtain) || {});
+}
+
+function curtainSpecsFor(d){
+  if(d && d.spec && Array.isArray(d.spec.curtains) && d.spec.curtains.length){
+    return d.spec.curtains.map(normalizeCurtainObj);
+  }
+  if(d && d.category === 'curtain'){
+    return [curtainSpec(d)];
+  }
+  return [];
+}
+
+function normalizePairs(raw){
+  const out = [];
+  const seen = new Set();
+  const pushPair = (v, lbl) => {
+    const n = Number(v);
+    const s = String(lbl ?? '').trim();
+    if(Number.isInteger(n) && s && !seen.has(n)){
+      seen.add(n);
+      out.push({ value: n, label: s });
+    }
+  };
+  if(Array.isArray(raw)){
+    for(const item of raw){
+      if(item && typeof item === 'object' && !Array.isArray(item) && 'value' in item && ('label' in item || 'mode' in item)){
+        pushPair(item.value, 'label' in item ? item.label : item.mode);
+      }else if(Array.isArray(item) && item.length >= 2){
+        if(Number.isInteger(Number(item[0]))) pushPair(item[0], item[1]);
+        else pushPair(item[1], item[0]);
+      }
+    }
+  }else if(raw && typeof raw === 'object'){
+    for(const [k, v] of Object.entries(raw)){
+      if(/^-?\d+$/.test(k)) pushPair(k, v);
+      else pushPair(v, k);
+    }
+  }
+  return out;
+}
+
+function u32ToHexColor(val){
+  const n = Number(val);
+  if(!Number.isFinite(n)) return '#ffffff';
+  return '#' + (Math.round(n) & 0xffffff).toString(16).padStart(6, '0');
 }
 
 function fmtAddrSpan(pri, ele){
@@ -779,6 +832,97 @@ function lightRanges(d){
   return { briMin, briMax, ctMin, ctMax };
 }
 
+function lightSpecsFor(d){
+  if(d && d.spec && Array.isArray(d.spec.lights) && d.spec.lights.length){
+    return d.spec.lights.map(ls => {
+      const br = Array.isArray(ls.brightness_range) && ls.brightness_range.length >= 2 ? ls.brightness_range : null;
+      const cr = Array.isArray(ls.color_temp_range) && ls.color_temp_range.length >= 2 ? ls.color_temp_range : null;
+      return {
+        siid: Number(ls.siid) || 2,
+        onPiid: ls.on_piid === null || ls.on_piid === undefined ? null : Number(ls.on_piid),
+        briPiid: ls.brightness_piid === null || ls.brightness_piid === undefined ? null : Number(ls.brightness_piid),
+        ctPiid: ls.color_temp_piid === null || ls.color_temp_piid === undefined ? null : Number(ls.color_temp_piid),
+        colorPiid: ls.color_piid === null || ls.color_piid === undefined ? null : Number(ls.color_piid),
+        modePiid: ls.mode_piid === null || ls.mode_piid === undefined ? null : Number(ls.mode_piid),
+        briMin: br && Number(br[0]) >= 0 ? Number(br[0]) : 1,
+        briMax: br && Number(br[1]) >= 1 ? Number(br[1]) : 100,
+        ctMin: cr && Number(cr[0]) >= 1000 && Number(cr[1]) > Number(cr[0]) ? Number(cr[0]) : 2700,
+        ctMax: cr && Number(cr[0]) >= 1000 && Number(cr[1]) > Number(cr[0]) ? Number(cr[1]) : 6500,
+        effects: normalizePairs(ls.effects),
+      };
+    });
+  }
+  if(d && (d.category.includes('light') || d.category === 'dimmer')){
+    const { briMin, briMax, ctMin, ctMax } = lightRanges(d);
+    return [{
+      siid: 2,
+      onPiid: 1,
+      briPiid: 2,
+      ctPiid: d.category === 'cct_light' ? 3 : null,
+      colorPiid: null,
+      modePiid: null,
+      briMin,
+      briMax,
+      ctMin,
+      ctMax,
+      effects: [],
+    }];
+  }
+  return [];
+}
+
+function climateSpecsFor(d){
+  if(d && d.spec && Array.isArray(d.spec.climates) && d.spec.climates.length){
+    return d.spec.climates.map(cl => {
+      const siid = Number(cl.siid) || 2;
+      const tr = Array.isArray(cl.temp_range) && cl.temp_range.length >= 2 ? cl.temp_range : [16, 30, 1];
+      const curPiid = cl.current_temp_piid === null || cl.current_temp_piid === undefined ? null : Number(cl.current_temp_piid);
+      const curSiid = cl.current_temp_siid === null || cl.current_temp_siid === undefined ? (curPiid !== null ? siid : null) : Number(cl.current_temp_siid);
+      const fanPiid = cl.fan_piid === null || cl.fan_piid === undefined ? null : Number(cl.fan_piid);
+      const fanSiid = cl.fan_siid === null || cl.fan_siid === undefined ? (fanPiid !== null ? siid : null) : Number(cl.fan_siid);
+      return {
+        siid,
+        onPiid: cl.on_piid === null || cl.on_piid === undefined ? null : Number(cl.on_piid),
+        modePiid: cl.mode_piid === null || cl.mode_piid === undefined ? null : Number(cl.mode_piid),
+        targetTempPiid: cl.target_temp_piid === null || cl.target_temp_piid === undefined ? null : Number(cl.target_temp_piid),
+        currentTempSiid: curSiid,
+        currentTempPiid: curPiid,
+        fanSiid,
+        fanPiid,
+        tMin: Number(tr[0]) || 16,
+        tMax: Number(tr[1]) || 32,
+        tStep: Number(tr[2]) > 0 ? Number(tr[2]) : 1,
+        hvacModes: normalizePairs(cl.hvac_modes),
+        fanModes: normalizePairs(cl.fan_modes),
+      };
+    });
+  }
+  if(d && d.category === 'climate'){
+    return [{
+      siid: 2,
+      onPiid: 1,
+      modePiid: 2,
+      targetTempPiid: 4,
+      currentTempSiid: null,
+      currentTempPiid: null,
+      fanSiid: null,
+      fanPiid: null,
+      tMin: 16,
+      tMax: 32,
+      tStep: 1,
+      hvacModes: [
+        { value: 0, label: 'auto' },
+        { value: 1, label: 'cool' },
+        { value: 2, label: 'dry' },
+        { value: 3, label: 'heat' },
+        { value: 4, label: 'fan_only' },
+      ],
+      fanModes: [],
+    }];
+  }
+  return [];
+}
+
 function fmtValues(d){
   const vals = d.values || {};
   const keys = Object.keys(vals);
@@ -797,33 +941,72 @@ function fmtValues(d){
     return `<div class="btn-group">${pills.join('')}</div>`;
   }
   const parts = [];
-  if(d.category === 'curtain'){
-    const c = curtainSpec(d);
-    const curKey = c.currentPiid !== null ? `${c.siid}:${c.currentPiid}` : '';
-    const tgtKey = c.targetPiid !== null ? `${c.siid}:${c.targetPiid}` : '';
-    const posRaw = (curKey && curKey in vals) ? vals[curKey] : ((tgtKey && tgtKey in vals) ? vals[tgtKey] : null);
-    if(posRaw !== null && posRaw !== undefined){
-      parts.push(`位置 ${posRaw}%`);
-    }
-    if(c.statusPiid !== null){
-      const stKey = `${c.siid}:${c.statusPiid}`;
-      if(stKey in vals){
-        const sv = Number(vals[stKey]);
-        if(sv === c.openingVal) parts.push('打开中');
-        else if(sv === c.closingVal) parts.push('关闭中');
-        else if(sv === c.stoppedVal) parts.push('已停止');
+  const curtains = curtainSpecsFor(d);
+  const lights = lightSpecsFor(d);
+  const climates = climateSpecsFor(d);
+  if(climates.length){
+    climates.forEach((cl, i) => {
+      const tag = climates.length > 1 ? `温控${i+1}:` : '';
+      if(cl.onPiid !== null && `${cl.siid}:${cl.onPiid}` in vals){
+        parts.push(tag + (vals[`${cl.siid}:${cl.onPiid}`] ? '开' : '关'));
       }
-    }
-  }else if(d.category.includes('light') || d.category === 'dimmer'){
-    const { briMax } = lightRanges(d);
-    if('2:1' in vals) parts.push(vals['2:1'] ? '开' : '关');
-    if('2:2' in vals){
-      const rawBri = Number(vals['2:2']);
-      const pct = Number.isFinite(rawBri) ? Math.round(rawBri * 100 / briMax) : vals['2:2'];
-      parts.push(`亮度 ${pct}%`);
-    }
-    if('2:3' in vals) parts.push(`色温 ${vals['2:3']}K`);
-  }else{
+      if(cl.modePiid !== null && `${cl.siid}:${cl.modePiid}` in vals){
+        const mv = Number(vals[`${cl.siid}:${cl.modePiid}`]);
+        const found = cl.hvacModes.find(m => m.value === mv);
+        parts.push(`模式 ${found ? found.label : mv}`);
+      }
+      if(cl.targetTempPiid !== null && `${cl.siid}:${cl.targetTempPiid}` in vals){
+        parts.push(`目标 ${vals[`${cl.siid}:${cl.targetTempPiid}`]}°C`);
+      }
+      if(cl.currentTempPiid !== null && `${cl.currentTempSiid}:${cl.currentTempPiid}` in vals){
+        parts.push(`室温 ${vals[`${cl.currentTempSiid}:${cl.currentTempPiid}`]}°C`);
+      }
+    });
+  }
+  if(curtains.length){
+    curtains.forEach((c, i) => {
+      const tag = curtains.length > 1 ? `窗帘${i+1}:` : '';
+      const curKey = c.currentPiid !== null ? `${c.siid}:${c.currentPiid}` : '';
+      const tgtKey = c.targetPiid !== null ? `${c.siid}:${c.targetPiid}` : '';
+      const posRaw = (curKey && curKey in vals) ? vals[curKey] : ((tgtKey && tgtKey in vals) ? vals[tgtKey] : null);
+      if(posRaw !== null && posRaw !== undefined){
+        parts.push(`${tag}位置 ${posRaw}%`);
+      }
+      if(c.statusPiid !== null){
+        const stKey = `${c.siid}:${c.statusPiid}`;
+        if(stKey in vals){
+          const sv = Number(vals[stKey]);
+          if(sv === c.openingVal) parts.push(`${tag}打开中`);
+          else if(sv === c.closingVal) parts.push(`${tag}关闭中`);
+          else if(sv === c.stoppedVal) parts.push(`${tag}已停止`);
+        }
+      }
+    });
+  }
+  if(lights.length){
+    lights.forEach((ls, i) => {
+      const tag = lights.length > 1 ? `灯${i+1}:` : '';
+      const onKey = ls.onPiid !== null ? `${ls.siid}:${ls.onPiid}` : '';
+      const briKey = ls.briPiid !== null ? `${ls.siid}:${ls.briPiid}` : '';
+      const ctKey = ls.ctPiid !== null ? `${ls.siid}:${ls.ctPiid}` : '';
+      const colKey = ls.colorPiid !== null ? `${ls.siid}:${ls.colorPiid}` : '';
+      const modeKey = ls.modePiid !== null ? `${ls.siid}:${ls.modePiid}` : '';
+      if(onKey && onKey in vals) parts.push(tag + (vals[onKey] ? '开' : '关'));
+      if(briKey && briKey in vals){
+        const rawBri = Number(vals[briKey]);
+        const pct = Number.isFinite(rawBri) ? Math.round(rawBri * 100 / ls.briMax) : vals[briKey];
+        parts.push(`${tag}亮度 ${pct}%`);
+      }
+      if(ctKey && ctKey in vals) parts.push(`色温 ${vals[ctKey]}K`);
+      if(colKey && colKey in vals) parts.push(`RGB ${u32ToHexColor(vals[colKey])}`);
+      if(modeKey && modeKey in vals && ls.effects.length){
+        const mv = Number(vals[modeKey]);
+        const eff = ls.effects.find(e => e.value === mv);
+        parts.push(`灯效 ${eff ? eff.label : mv}`);
+      }
+    });
+  }
+  if(!climates.length && !curtains.length && !lights.length){
     const channels = Array.isArray(d.channels) && d.channels.length
       ? d.channels
       : Array.from({length: Math.max(1, d.ele_num || 1)}, (_, i) => 2 + i);
@@ -844,62 +1027,124 @@ function renderPrimaryControls(d){
     return '<span class="muted">传感器（自动同步到 HA binary_sensor / sensor）</span>';
   }
   const did = esc(d.did);
+  const dName = esc(d.name || d.did);
+  const vals = d.values || {};
   const rows = [];
-  if(d.category === 'curtain'){
-    const c = curtainSpec(d);
-    const vals = d.values || {};
-    const curKey = c.currentPiid !== null ? `${c.siid}:${c.currentPiid}` : '';
-    const tgtKey = c.targetPiid !== null ? `${c.siid}:${c.targetPiid}` : '';
-    const posRaw = (curKey && curKey in vals) ? Number(vals[curKey]) : ((tgtKey && tgtKey in vals) ? Number(vals[tgtKey]) : 50);
-    const posClamped = Number.isFinite(posRaw) ? Math.max(0, Math.min(100, Math.round(posRaw))) : 50;
-    const dName = esc(d.name || d.did);
-    if(c.motorPiid !== null){
-      rows.push(`<div class="ctrl-row">
-        <button type="button" class="sm ok" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.motorPiid}" data-val="${c.openVal}" aria-label="打开 ${dName}">打开</button>
-        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.motorPiid}" data-val="${c.stopVal}" aria-label="暂停 ${dName}">暂停</button>
-        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.motorPiid}" data-val="${c.closeVal}" aria-label="关闭 ${dName}">关闭</button>
-      </div>`);
-    }else if(c.targetPiid !== null){
-      rows.push(`<div class="ctrl-row">
-        <button type="button" class="sm ok" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.targetPiid}" data-val="100" aria-label="打开 ${dName}">打开</button>
-        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.targetPiid}" data-val="0" aria-label="关闭 ${dName}">关闭</button>
-      </div>`);
-    }
-    if(c.targetPiid !== null){
-      rows.push(`<div class="ctrl-row">
-        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.targetPiid}" data-val="0" aria-label="${dName} 位置 0%">0%</button>
-        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.targetPiid}" data-val="50" aria-label="${dName} 位置 50%">50%</button>
-        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.targetPiid}" data-val="100" aria-label="${dName} 位置 100%">100%</button>
-        <input type="number" class="curtain-pos-inp" min="0" max="100" step="1" inputmode="numeric" value="${posClamped}" aria-label="${dName} 目标位置百分比" data-num-for="${did}_${c.siid}_${c.targetPiid}">
-        <span class="muted">%</span>
-        <button type="button" class="sm" data-act="ctrl-num" data-did="${did}" data-siid="${c.siid}" data-piid="${c.targetPiid}" aria-label="设置 ${dName} 目标位置">设</button>
-      </div>`);
-    }
-    return rows.join('');
+  const curtains = curtainSpecsFor(d);
+  const lights = lightSpecsFor(d);
+  const climates = climateSpecsFor(d);
+
+  if(climates.length){
+    climates.forEach((cl, i) => {
+      const pfx = climates.length > 1 ? `温控${i+1} ` : '';
+      const row1 = [];
+      if(cl.onPiid !== null){
+        row1.push(`<button type="button" class="sm ok" data-act="ctrl" data-did="${did}" data-siid="${cl.siid}" data-piid="${cl.onPiid}" data-val="true" aria-label="开启 ${dName} ${pfx}">${pfx}开</button>`);
+        row1.push(`<button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${cl.siid}" data-piid="${cl.onPiid}" data-val="false" aria-label="关闭 ${dName} ${pfx}">${pfx}关</button>`);
+      }
+      if(cl.modePiid !== null && cl.hvacModes.length){
+        const curMode = vals[`${cl.siid}:${cl.modePiid}`];
+        const opts = cl.hvacModes.map(m => `<option value="${m.value}"${Number(curMode) === m.value ? ' selected' : ''}>${esc(m.label)}</option>`).join('');
+        row1.push(`<select class="compact-sel" data-act="ctrl-select" data-did="${did}" data-siid="${cl.siid}" data-piid="${cl.modePiid}" aria-label="${dName} ${pfx}模式">${opts}</select>`);
+      }
+      if(cl.fanPiid !== null && cl.fanModes.length){
+        const curFan = vals[`${cl.fanSiid}:${cl.fanPiid}`];
+        const fOpts = cl.fanModes.map(f => `<option value="${f.value}"${Number(curFan) === f.value ? ' selected' : ''}>${esc(f.label)}</option>`).join('');
+        row1.push(`<select class="compact-sel" data-act="ctrl-select" data-did="${did}" data-siid="${cl.fanSiid}" data-piid="${cl.fanPiid}" aria-label="${dName} ${pfx}风速">${fOpts}</select>`);
+      }
+      if(row1.length) rows.push(`<div class="ctrl-row">${row1.join('')}</div>`);
+      if(cl.targetTempPiid !== null){
+        const rawT = vals[`${cl.siid}:${cl.targetTempPiid}`];
+        const curT = Number.isFinite(Number(rawT)) ? Math.max(cl.tMin, Math.min(cl.tMax, Number(rawT))) : Math.round((cl.tMin + cl.tMax) / 2);
+        const keyT = `${did}_${cl.siid}_${cl.targetTempPiid}`;
+        rows.push(`<div class="ctrl-row">
+          <button type="button" class="sm" data-act="ctrl-step" data-did="${did}" data-siid="${cl.siid}" data-piid="${cl.targetTempPiid}" data-delta="-${cl.tStep}" data-target="${keyT}" aria-label="降低 ${dName} ${pfx}温度">-</button>
+          <input type="number" class="climate-temp-inp" min="${cl.tMin}" max="${cl.tMax}" step="${cl.tStep}" inputmode="decimal" value="${curT}" aria-label="${dName} ${pfx}目标温度" data-num-for="${keyT}">
+          <span class="muted">°C</span>
+          <button type="button" class="sm" data-act="ctrl-step" data-did="${did}" data-siid="${cl.siid}" data-piid="${cl.targetTempPiid}" data-delta="${cl.tStep}" data-target="${keyT}" aria-label="升高 ${dName} ${pfx}温度">+</button>
+          <button type="button" class="sm" data-act="ctrl-num" data-did="${did}" data-siid="${cl.siid}" data-piid="${cl.targetTempPiid}" aria-label="设置 ${dName} ${pfx}目标温度">设</button>
+        </div>`);
+      }
+    });
   }
-  if(d.category.includes('light') || d.category === 'dimmer'){
-    const { briMin, briMax, ctMin, ctMax } = lightRanges(d);
-    const rawBri = Number((d.values && d.values['2:2']) ?? Math.round(briMax * 0.5));
-    const briPct = Math.max(0, Math.min(100, Math.round(rawBri * 100 / briMax)));
-    const b20 = Math.max(briMin, Math.round(briMax * 0.2));
-    const b60 = Math.max(briMin, Math.round(briMax * 0.6));
-    rows.push(`<div class="ctrl-row">
-      <button type="button" class="sm ok" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="1" data-val="true">开</button>
-      <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="1" data-val="false">关</button>
-      <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="2" data-val="${b20}">20%</button>
-      <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="2" data-val="${b60}">60%</button>
-      <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="2" data-val="${briMax}">100%</button>
-      <span class="muted">${briPct}%</span>
-    </div>`);
-    if(d.category === 'cct_light'){
-      const ctMid = (ctMin === 2700 && ctMax === 6500) ? 4000 : Math.round((ctMin + ctMax) / 200) * 100;
-      rows.push(`<div class="ctrl-row">
-        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="3" data-val="${ctMin}">暖光 ${ctMin}K</button>
-        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="3" data-val="${ctMid}">自然 ${ctMid}K</button>
-        <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="2" data-piid="3" data-val="${ctMax}">白光 ${ctMax}K</button>
-      </div>`);
-    }
-  }else{
+
+  if(curtains.length){
+    curtains.forEach((c, i) => {
+      const pfx = curtains.length > 1 ? `窗帘${i+1} ` : '';
+      const curKey = c.currentPiid !== null ? `${c.siid}:${c.currentPiid}` : '';
+      const tgtKey = c.targetPiid !== null ? `${c.siid}:${c.targetPiid}` : '';
+      const posRaw = (curKey && curKey in vals) ? Number(vals[curKey]) : ((tgtKey && tgtKey in vals) ? Number(vals[tgtKey]) : 50);
+      const posClamped = Number.isFinite(posRaw) ? Math.max(0, Math.min(100, Math.round(posRaw))) : 50;
+      if(c.motorPiid !== null){
+        rows.push(`<div class="ctrl-row">
+          <button type="button" class="sm ok" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.motorPiid}" data-val="${c.openVal}" aria-label="打开 ${dName} ${pfx}">${pfx}打开</button>
+          <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.motorPiid}" data-val="${c.stopVal}" aria-label="暂停 ${dName} ${pfx}">暂停</button>
+          <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.motorPiid}" data-val="${c.closeVal}" aria-label="关闭 ${dName} ${pfx}">关闭</button>
+        </div>`);
+      }else if(c.targetPiid !== null){
+        rows.push(`<div class="ctrl-row">
+          <button type="button" class="sm ok" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.targetPiid}" data-val="100" aria-label="打开 ${dName} ${pfx}">${pfx}打开</button>
+          <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.targetPiid}" data-val="0" aria-label="关闭 ${dName} ${pfx}">关闭</button>
+        </div>`);
+      }
+      if(c.targetPiid !== null){
+        rows.push(`<div class="ctrl-row">
+          <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.targetPiid}" data-val="0" aria-label="${dName} ${pfx}位置 0%">0%</button>
+          <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.targetPiid}" data-val="50" aria-label="${dName} ${pfx}位置 50%">50%</button>
+          <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${c.siid}" data-piid="${c.targetPiid}" data-val="100" aria-label="${dName} ${pfx}位置 100%">100%</button>
+          <input type="number" class="curtain-pos-inp" min="0" max="100" step="1" inputmode="numeric" value="${posClamped}" aria-label="${dName} ${pfx}目标位置百分比" data-num-for="${did}_${c.siid}_${c.targetPiid}">
+          <span class="muted">%</span>
+          <button type="button" class="sm" data-act="ctrl-num" data-did="${did}" data-siid="${c.siid}" data-piid="${c.targetPiid}" aria-label="设置 ${dName} ${pfx}目标位置">设</button>
+        </div>`);
+      }
+    });
+  }
+
+  if(lights.length){
+    lights.forEach((ls, i) => {
+      const pfx = lights.length > 1 ? `灯${i+1} ` : '';
+      const row1 = [];
+      if(ls.onPiid !== null){
+        row1.push(`<button type="button" class="sm ok" data-act="ctrl" data-did="${did}" data-siid="${ls.siid}" data-piid="${ls.onPiid}" data-val="true">${pfx}开</button>`);
+        row1.push(`<button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${ls.siid}" data-piid="${ls.onPiid}" data-val="false">${pfx}关</button>`);
+      }
+      if(ls.briPiid !== null){
+        const rawBri = Number((vals[`${ls.siid}:${ls.briPiid}`]) ?? Math.round(ls.briMax * 0.5));
+        const briPct = Math.max(0, Math.min(100, Math.round(rawBri * 100 / ls.briMax)));
+        const b20 = Math.max(ls.briMin, Math.round(ls.briMax * 0.2));
+        const b60 = Math.max(ls.briMin, Math.round(ls.briMax * 0.6));
+        row1.push(`<button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${ls.siid}" data-piid="${ls.briPiid}" data-val="${b20}">20%</button>`);
+        row1.push(`<button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${ls.siid}" data-piid="${ls.briPiid}" data-val="${b60}">60%</button>`);
+        row1.push(`<button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${ls.siid}" data-piid="${ls.briPiid}" data-val="${ls.briMax}">100%</button>`);
+        row1.push(`<span class="muted">${briPct}%</span>`);
+      }
+      if(row1.length) rows.push(`<div class="ctrl-row">${row1.join('')}</div>`);
+      if(ls.ctPiid !== null){
+        const ctMid = (ls.ctMin === 2700 && ls.ctMax === 6500) ? 4000 : Math.round((ls.ctMin + ls.ctMax) / 200) * 100;
+        rows.push(`<div class="ctrl-row">
+          <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${ls.siid}" data-piid="${ls.ctPiid}" data-val="${ls.ctMin}">暖光 ${ls.ctMin}K</button>
+          <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${ls.siid}" data-piid="${ls.ctPiid}" data-val="${ctMid}">自然 ${ctMid}K</button>
+          <button type="button" class="sm" data-act="ctrl" data-did="${did}" data-siid="${ls.siid}" data-piid="${ls.ctPiid}" data-val="${ls.ctMax}">白光 ${ls.ctMax}K</button>
+        </div>`);
+      }
+      if(ls.colorPiid !== null || (ls.modePiid !== null && ls.effects.length)){
+        const rowExtra = [];
+        if(ls.colorPiid !== null){
+          const hexCol = u32ToHexColor(vals[`${ls.siid}:${ls.colorPiid}`]);
+          rowExtra.push(`<input type="color" class="rgb-picker" value="${hexCol}" data-act="ctrl-color" data-did="${did}" data-siid="${ls.siid}" data-piid="${ls.colorPiid}" aria-label="${dName} ${pfx}RGB 颜色">`);
+          rowExtra.push(`<span class="mono muted">${hexCol}</span>`);
+        }
+        if(ls.modePiid !== null && ls.effects.length){
+          const curEff = vals[`${ls.siid}:${ls.modePiid}`];
+          const effOpts = ls.effects.map(ef => `<option value="${ef.value}"${Number(curEff) === ef.value ? ' selected' : ''}>${esc(ef.label)}</option>`).join('');
+          rowExtra.push(`<select class="compact-sel" data-act="ctrl-select" data-did="${did}" data-siid="${ls.siid}" data-piid="${ls.modePiid}" aria-label="${dName} ${pfx}灯效/场景">${effOpts}</select>`);
+        }
+        rows.push(`<div class="ctrl-row">${rowExtra.join('')}</div>`);
+      }
+    });
+  }
+
+  if(!climates.length && !curtains.length && !lights.length){
     const channels = Array.isArray(d.channels) && d.channels.length
       ? d.channels.slice(0, 8)
       : Array.from({length: Math.max(1, Math.min(8, Number(d.ele_num) || 1))}, (_, i) => 2 + i);
@@ -1102,7 +1347,8 @@ function patchMeshDevices(devices){
         ctrlCell._ctrlBox = box;
       }
       const primHtml = renderPrimaryControls(d);
-      const primFocused = box._prim.contains(document.activeElement) && document.activeElement.tagName === 'INPUT';
+      const actEl = document.activeElement;
+      const primFocused = !!(actEl && box._prim.contains(actEl) && (actEl.tagName === 'INPUT' || actEl.tagName === 'SELECT'));
       if(!primFocused && box._prim._h !== primHtml){
         box._prim.innerHTML = primHtml;
         box._prim._h = primHtml;
@@ -1989,6 +2235,22 @@ document.addEventListener('click', async e => {
         body: JSON.stringify({ did: btn.dataset.did, siid: +btn.dataset.siid, piid: +btn.dataset.piid, value }),
       });
       setMsg('devMsg', r.sent ? `已设置 ${btn.dataset.did} (${btn.dataset.siid}:${btn.dataset.piid}=${value})` : `下发失败: ${r.detail || ''}`, !r.sent);
+    }else if(act === 'ctrl-step'){
+      const inp = document.querySelector(`input[data-num-for="${CSS.escape(btn.dataset.target || '')}"]`);
+      if(!inp) return;
+      const delta = Number(btn.dataset.delta || 0);
+      const lo = inp.min !== '' ? Number(inp.min) : -Infinity;
+      const hi = inp.max !== '' ? Number(inp.max) : Infinity;
+      const step = Number(inp.step) > 0 ? Number(inp.step) : 1;
+      const cur = Number.isFinite(Number(inp.value)) ? Number(inp.value) : (Number.isFinite(lo) ? lo : 24);
+      const next = Math.max(lo, Math.min(hi, Math.round((cur + delta) / step) * step));
+      const clean = Number.isInteger(step) ? Math.round(next) : Number(next.toFixed(1));
+      inp.value = String(clean);
+      const r = await api('api/mesh/control', {
+        method: 'POST',
+        body: JSON.stringify({ did: btn.dataset.did, siid: +btn.dataset.siid, piid: +btn.dataset.piid, value: clean }),
+      });
+      setMsg('devMsg', r.sent ? `已设置 ${btn.dataset.did} (${btn.dataset.siid}:${btn.dataset.piid}=${clean})` : `下发失败: ${r.detail || ''}`, !r.sent);
     }else if(act === 'save-disc'){
       const d = state.devicesByDid[btn.dataset.did];
       if(!d) return;
@@ -2059,6 +2321,21 @@ document.addEventListener('click', async e => {
 });
 
 document.addEventListener('change', async e => {
+  const colInp = e.target.closest('input[data-act="ctrl-color"]');
+  if(colInp){
+    try{
+      const hex = String(colInp.value || '#ffffff').trim();
+      const rgbVal = parseInt(hex.slice(1), 16) & 0xffffff;
+      const r = await api('api/mesh/control', {
+        method: 'POST',
+        body: JSON.stringify({ did: colInp.dataset.did, siid: +colInp.dataset.siid, piid: +colInp.dataset.piid, value: rgbVal }),
+      });
+      setMsg('devMsg', r.sent ? `已设置 ${colInp.dataset.did} RGB ${hex}` : `下发失败: ${r.detail || ''}`, !r.sent);
+    }catch(err){
+      setMsg('devMsg', '操作失败: ' + err.message, true);
+    }
+    return;
+  }
   const sel = e.target.closest('select[data-act="ctrl-select"]');
   if(!sel) return;
   try{
@@ -2512,6 +2789,26 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                             onoff = bool(onoff_raw)
                     bri_pct = int(body["brightness_pct"]) if body.get("brightness_pct") is not None else None
                     ct_k = int(body["color_temp_k"]) if body.get("color_temp_k") is not None else None
+                    raw_rgb = body.get("rgb_color")
+                    rgb_color: tuple[int, int, int] | None = None
+                    if raw_rgb is not None:
+                        if isinstance(raw_rgb, str):
+                            hex_s = raw_rgb.strip().lstrip("#")
+                            if len(hex_s) != 6:
+                                raise ValueError("rgb_color hex string must be #RRGGBB")
+                            rgb_color = (int(hex_s[0:2], 16), int(hex_s[2:4], 16), int(hex_s[4:6], 16))
+                        elif isinstance(raw_rgb, (list, tuple)) and len(raw_rgb) == 3:
+                            vals = []
+                            for ch in raw_rgb:
+                                if isinstance(ch, bool):
+                                    raise ValueError("rgb_color channels must be integers 0..255")
+                                iv = int(ch)
+                                if not (0 <= iv <= 255):
+                                    raise ValueError("rgb_color channels must be in 0..255")
+                                vals.append(iv)
+                            rgb_color = (vals[0], vals[1], vals[2])
+                        else:
+                            raise ValueError("rgb_color must be [r, g, b] or #RRGGBB")
                     res = _run_coro_sync(
                         loop,
                         app.async_send_group_command(
@@ -2523,6 +2820,7 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                             onoff=onoff,
                             brightness_pct=bri_pct,
                             color_temp_k=ct_k,
+                            rgb_color=rgb_color,
                         ),
                     )
                     self._send_json(200, {"ok": True, **res})

@@ -26,6 +26,10 @@ send_group_command:
           step: 100
           unit_of_measurement: "K"
           mode: slider
+    rgb_color:
+      example: [255, 160, 64]
+      selector:
+        color_rgb:
     siid:
       default: 2
       example: 2

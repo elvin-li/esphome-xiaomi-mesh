@@ -14,8 +14,15 @@ from pathlib import Path
 from . import __version__
 from .ble_bleak import LocalBleakBackend
 from .esphome_pool import ActiveGattSession, EspHomeProxyPool, ProxyConfig, discover_esphome_mdns
-from .ha_mqtt import HaMqttBridge, _curtain_spec_for_dev, _light_ranges
-from .key_store import KeyStore, normalize_mac, parse_address
+from .ha_mqtt import (
+    HaMqttBridge,
+    _climate_specs_for_dev,
+    _curtain_spec_for_dev,
+    _curtain_specs_for_dev,
+    _light_ranges,
+    _light_specs_for_dev,
+)
+from .key_store import KeyStore, atomic_write_json, normalize_mac, parse_address
 from .mesh_crypto import MeshDevice, MeshEngine, is_group_address
 from .mesh_provisioner import ProvisioningError, configure_provisioned_node
 from .mi_cloud import MiCloudQrManager
@@ -39,12 +46,46 @@ _SEQ_STARTUP_STRIDE = 64
 def _query_props_for_device(dev: MeshDevice) -> list[tuple[int, int]]:
     """Return ordered `(siid, piid)` properties to poll for a Mesh device."""
     props = default_query_props(dev.category, dev.ele_num, dev.spec)
+    seen = set(props)
     if dev.category in ("switch", "plug"):
-        seen = set(props)
         for siid in dev.switch_siids():
             if (siid, 1) not in seen:
                 props.append((siid, 1))
                 seen.add((siid, 1))
+    elif dev.category == "climate" and dev.spec is None:
+        for pair in ((2, 1), (2, 2), (2, 4)):
+            if pair not in seen:
+                props.append(pair)
+                seen.add(pair)
+    elif dev.spec is not None:
+        if dev.category in ("light", "dimmer", "cct_light") and callable(getattr(dev.spec, "light_specs", None)):
+            for ls in dev.spec.light_specs():
+                for p in (ls.on_piid, ls.brightness_piid, ls.color_temp_piid, ls.color_piid, ls.mode_piid):
+                    if p is not None and (ls.siid, p) not in seen:
+                        props.append((ls.siid, p))
+                        seen.add((ls.siid, p))
+        elif dev.category == "curtain" and callable(getattr(dev.spec, "curtain_specs", None)):
+            for cs in dev.spec.curtain_specs():
+                for p in (cs.current_position_piid, cs.target_position_piid, cs.status_piid):
+                    if p is not None and (cs.siid, p) not in seen:
+                        props.append((cs.siid, p))
+                        seen.add((cs.siid, p))
+        elif dev.category == "climate" and callable(getattr(dev.spec, "climate_specs", None)):
+            for cl in dev.spec.climate_specs():
+                for p in (cl.on_piid, cl.mode_piid, cl.target_temp_piid):
+                    if p is not None and (cl.siid, p) not in seen:
+                        props.append((cl.siid, p))
+                        seen.add((cl.siid, p))
+                if cl.fan_piid is not None:
+                    fan_s = cl.fan_siid if getattr(cl, "fan_siid", None) is not None else cl.siid
+                    if (fan_s, cl.fan_piid) not in seen:
+                        props.append((fan_s, cl.fan_piid))
+                        seen.add((fan_s, cl.fan_piid))
+                if cl.current_temp_piid is not None:
+                    cur_s = cl.current_temp_siid if cl.current_temp_siid is not None else cl.siid
+                    if (cur_s, cl.current_temp_piid) not in seen:
+                        props.append((cur_s, cl.current_temp_piid))
+                        seen.add((cur_s, cl.current_temp_piid))
     return props
 
 
@@ -67,6 +108,7 @@ class BridgeApp:
         self.mesh = MeshEngine()
         self.spec_registry = MiotSpecRegistry()
         self._spec_cache_path = Path(config_path).with_name("miot_specs_cache.json")
+        self._mesh_state_path = Path(config_path).with_name("mesh_state.json")
         self.spec_registry.load_cache_file(self._spec_cache_path)
         self._loop: asyncio.AbstractEventLoop | None = None
         self.pool = EspHomeProxyPool(
@@ -75,6 +117,7 @@ class BridgeApp:
             on_mibeacon_adv=self._on_mibeacon_adv,
             on_gatt_connected=self._on_gatt_connected,
         )
+        self._load_mesh_state()
         self.local_ble: LocalBleakBackend | None = None
         self.cloud_qr = MiCloudQrManager()
         self.mqtt = HaMqttBridge(
@@ -115,7 +158,41 @@ class BridgeApp:
         self._recent_events.append({"id": self._event_seq, "ts": ts, "kind": kind, "summary": summary})
         self.bump_rev()
 
+    def _load_mesh_state(self) -> None:
+        if not self._mesh_state_path.is_file() or self._mesh_state_path.is_symlink():
+            return
+        try:
+            raw = self._mesh_state_path.read_bytes()
+            if not raw or len(raw) > 256 * 1024:
+                return
+            data = json.loads(raw.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return
+        if not isinstance(data, dict):
+            return
+        seeds = data.get("proxy_seeds")
+        if isinstance(seeds, dict):
+            imp_fn = getattr(self.pool, "import_health_seeds", None)
+            if callable(imp_fn):
+                with contextlib.suppress(Exception):
+                    imp_fn(seeds)
+
+    def _save_mesh_state(self) -> None:
+        exp_fn = getattr(self.pool, "export_health_seeds", None)
+        if not callable(exp_fn):
+            return
+        try:
+            seeds = exp_fn()
+        except Exception:  # noqa: BLE001
+            return
+        if not isinstance(seeds, dict) or not seeds:
+            return
+        with contextlib.suppress(OSError):
+            atomic_write_json(self._mesh_state_path, {"proxy_seeds": seeds}, mode=0o600)
+
     def _maybe_persist_mesh_state(self, *, force: bool = False) -> None:
+        if force:
+            self._save_mesh_state()
         if not self.mesh.keys_ready:
             return
         seq_delta = (self.mesh.seq - self._persisted_seq) & 0xFFFFFF
@@ -128,6 +205,8 @@ class BridgeApp:
             self.store.save()
             self._persisted_seq = self.mesh.seq
             self._persisted_iv = self.mesh.iv_index
+        if not force:
+            self._save_mesh_state()
 
     def _republish_all_mqtt(self) -> None:
         for dev in list(self.mesh.devices_by_did.values()):
@@ -627,11 +706,18 @@ class BridgeApp:
         onoff: bool | None = None,
         brightness_pct: int | None = None,
         color_temp_k: int | None = None,
+        rgb_color: tuple[int, int, int] | list[int] | None = None,
     ) -> dict:
         """Send an unacknowledged `AppKey` Mesh group multicast command (`0xC000..0xFEFF`)."""
         addr = parse_address(group_addr)
         if not is_group_address(addr):
             raise ValueError(f"group_addr must be in 0xC000..0xFEFF, got 0x{addr:04X}")
+        rgb_u32: int | None = None
+        if rgb_color is not None:
+            if not isinstance(rgb_color, (tuple, list)) or len(rgb_color) != 3:
+                raise ValueError("rgb_color must be a 3-element [r, g, b] sequence")
+            r_c, g_c, b_c = (max(0, min(255, int(c))) for c in rgb_color)
+            rgb_u32 = ((r_c & 0xFF) << 16) | ((g_c & 0xFF) << 8) | (b_c & 0xFF)
         if not self.mesh.keys_ready:
             return {
                 "sent": False,
@@ -641,16 +727,27 @@ class BridgeApp:
                 "group_address": addr,
                 "pdu_count": 0,
             }
-        pdus = self.mesh.build_group_command_pdus(
-            addr,
-            siid=siid,
-            piid=piid,
-            value=value,
-            props=props,
-            onoff=onoff,
-            brightness_pct=brightness_pct,
-            color_temp_k=color_temp_k,
-        )
+        grp_kwargs: dict[str, object] = {
+            "siid": siid,
+            "piid": piid,
+            "value": value,
+            "props": props,
+            "onoff": onoff,
+            "brightness_pct": brightness_pct,
+            "color_temp_k": color_temp_k,
+        }
+        if rgb_u32 is not None:
+            grp_kwargs["rgb_u32"] = rgb_u32
+        try:
+            pdus = self.mesh.build_group_command_pdus(addr, **grp_kwargs)  # type: ignore[arg-type]
+        except TypeError:
+            if "rgb_u32" not in grp_kwargs:
+                raise
+            grp_kwargs.pop("rgb_u32", None)
+            extra_props = list(props or ())
+            extra_props.append((int(siid), 4, rgb_u32))
+            grp_kwargs["props"] = extra_props
+            pdus = self.mesh.build_group_command_pdus(addr, **grp_kwargs)  # type: ignore[arg-type]
         if not pdus:
             return {
                 "sent": False,
@@ -678,6 +775,8 @@ class BridgeApp:
                 updates.append((2, 2, int(brightness_pct)))
             if color_temp_k is not None:
                 updates.append((2, 3, int(color_temp_k)))
+            if rgb_u32 is not None:
+                updates.append((int(siid), 4, rgb_u32))
             if not updates:
                 updates.append((int(siid), int(piid), value))
             for dev in list(self.mesh.devices_by_did.values()):
@@ -1233,17 +1332,59 @@ class BridgeApp:
         ):
             d_dict = dev.to_dict()
             d_dict.setdefault("is_group", dev.is_group)
-            if dev.spec is not None and dev.category in ("light", "dimmer", "cct_light") and isinstance(d_dict.get("spec"), dict):
+            spec_obj = d_dict.get("spec") if isinstance(d_dict.get("spec"), dict) else None
+            if dev.category in ("light", "dimmer", "cct_light"):
                 bri_lo, bri_hi, ct_lo, ct_hi = _light_ranges(dev)
-                d_dict["spec"].setdefault("brightness_range", [bri_lo, bri_hi])
-                d_dict["spec"].setdefault("color_temp_range", [ct_lo, ct_hi])
+                if spec_obj is None:
+                    spec_obj = {}
+                    d_dict["spec"] = spec_obj
+                spec_obj.setdefault("brightness_range", [bri_lo, bri_hi])
+                spec_obj.setdefault("color_temp_range", [ct_lo, ct_hi])
+                if "lights" not in spec_obj:
+                    spec_obj["lights"] = [
+                        {
+                            "siid": ls["siid"],
+                            "on_piid": ls["on_piid"],
+                            "brightness_piid": ls["brightness_piid"],
+                            "color_temp_piid": ls["color_temp_piid"],
+                            "color_piid": ls["color_piid"],
+                            "mode_piid": ls["mode_piid"],
+                            "brightness_range": list(ls["brightness_range"]),
+                            "color_temp_range": list(ls["color_temp_range"]),
+                            "effects": [{"value": v, "label": lbl} for v, lbl in ls["effects"]],
+                        }
+                        for ls in _light_specs_for_dev(dev)
+                    ]
             if dev.category == "curtain":
                 curtain_summary = _curtain_spec_for_dev(dev)
-                if isinstance(d_dict.get("spec"), dict):
-                    d_dict["spec"].setdefault("curtain", curtain_summary)
-                else:
-                    d_dict["spec"] = {"curtain": curtain_summary}
+                curtains_summary = _curtain_specs_for_dev(dev)
+                if spec_obj is None:
+                    spec_obj = {}
+                    d_dict["spec"] = spec_obj
+                spec_obj.setdefault("curtain", curtain_summary)
+                spec_obj.setdefault("curtains", curtains_summary)
                 d_dict.setdefault("curtain", curtain_summary)
+            if dev.category == "climate":
+                if spec_obj is None:
+                    spec_obj = {}
+                    d_dict["spec"] = spec_obj
+                if "climates" not in spec_obj:
+                    spec_obj["climates"] = [
+                        {
+                            "siid": cl["siid"],
+                            "on_piid": cl["on_piid"],
+                            "mode_piid": cl["mode_piid"],
+                            "target_temp_piid": cl["target_temp_piid"],
+                            "current_temp_siid": cl["current_temp_siid"],
+                            "current_temp_piid": cl["current_temp_piid"],
+                            "fan_siid": cl["fan_siid"],
+                            "fan_piid": cl["fan_piid"],
+                            "temp_range": list(cl["temp_range"]),
+                            "hvac_modes": [{"value": v, "mode": lbl} for v, lbl in cl["hvac_modes"]],
+                            "fan_modes": [{"value": v, "mode": lbl} for v, lbl in cl["fan_modes"]],
+                        }
+                        for cl in _climate_specs_for_dev(dev)
+                    ]
             mesh_devs_out.append(d_dict)
 
         next_addr = self.store.next_free_unicast_address(extra_used=set(self.mesh.addr_to_dev.keys()))

@@ -23,10 +23,21 @@
         "data": {
           "rescan": "二维码无法识别？勾选后点提交刷新二维码"
         }
+      },
+      "reconfigure": {
+        "title": "重新配置 ESPHome 蓝牙代理",
+        "description": "修改自动发现开关或直连 `:6053` ESPHome 蓝牙代理列表（不会影响已有 Mesh 密钥与设备）。\n\n已配置直连代理：{configured_proxies}\nmDNS 扫描到的局域网代理：{mdns_proxies}",
+        "data": {
+          "auto_discover": "开启 Mesh 设备自动发现并生成实体",
+          "esphome_proxy": "新增 / 更新直连 ESPHome 代理（IP 或 IP:6053）",
+          "noise_psk": "ESPHome API 加密密钥 Noise PSK（可选）",
+          "remove_proxy": "删除已保存的直连代理（选 — 则不删除）"
+        }
       }
     },
     "error": {
       "invalid_keys": "NetKey/AppKey、单播地址格式错误或导入 JSON 无法解析。",
+      "invalid_proxy": "ESPHome 代理地址或端口格式无效。",
       "qr_pending": "尚未检测到手机/浏览器确认登录；请先点击确认登录（或点击上方确认链接）后再点提交。",
       "qr_expired": "二维码已过期，已为你重新生成新二维码，请重新扫码或点链接确认。",
       "cloud_sync_failed": "米家扫码提取失败（详见上方提示信息）。请检查账号区域、网络连通性或确认该账号下已绑定设备。"
@@ -38,7 +49,8 @@
         "title": "管理 ESPHome 小米蓝牙 Mesh",
         "menu_options": {
           "cloud_qr_sync": "米家扫码一键提取密钥与蓝牙设备（免网关）",
-          "add_mesh_device": "添加 / 编辑 Mesh 设备",
+          "add_mesh_device": "添加 Mesh 设备",
+          "edit_mesh_device": "编辑 Mesh 设备",
           "provision_sig_device": "离线配网标准 SIG Mesh 设备 (0x1827 PB-GATT)",
           "remove_mesh_device": "删除 Mesh 设备",
           "manage_proxies": "ESPHome 蓝牙代理与自动发现设置",
@@ -60,6 +72,24 @@
           "ele_num": "开关路数 / 按键数（如双键开关填 2）",
           "pri_address": "高级：底层单播或组播地址（可留空自动识别，支持单播 0x0010 或组控 0xC001–0xFEFF）",
           "proto": "高级：控制协议（推荐 auto 自动识别/双协议）"
+        }
+      },
+      "edit_mesh_device": {
+        "title": "编辑 Mesh 设备",
+        "description": "选择需要修改的 Mesh 设备，可更新名称、设备类型、路数、单播/组播地址或控制协议。",
+        "data": {
+          "did": "选择要编辑的设备"
+        }
+      },
+      "edit_mesh_device_detail": {
+        "title": "编辑 {device_name} ({did})",
+        "description": "更新设备名称、设备类型、开关路数、单播/组播地址（0xC000–0xFEFF）或控制协议。",
+        "data": {
+          "device_name": "设备名称",
+          "category": "设备类型",
+          "ele_num": "开关路数 / 按键数",
+          "pri_address": "底层单播或组播地址（如 0x0010 或 0xC001）",
+          "proto": "控制协议"
         }
       },
       "provision_sig_device": {
@@ -156,7 +186,8 @@
         "dimmer": "调光灯",
         "cct_light": "色温灯",
         "sensor": "传感器",
-        "curtain": "窗帘"
+        "curtain": "窗帘",
+        "climate": "空调 / 温控"
       }
     },
     "proto": {
@@ -209,6 +240,10 @@
           "name": "色温",
           "description": "可选的目标色温（2000–7000 K）。"
         },
+        "rgb_color": {
+          "name": "RGB 颜色",
+          "description": "可选的目标 RGB 颜色（[R, G, B]，范围 0–255）。"
+        },
         "siid": {
           "name": "服务 ID (siid)",
           "description": "MIoT-Spec 服务 ID（默认 2）。"
@@ -254,6 +289,21 @@
     },
     "switch": {
       "channel": { "name": "第 {channel} 路" }
+    }
+  },
+  "issues": {
+    "proxy_subscription_conflict": {
+      "title": "ESPHome 蓝牙代理 {proxy} 订阅冲突",
+      "description": "直连 ESPHome 代理 {proxy} 当前正被其他客户端（通常是 Home Assistant 内置的 ESPHome 集成）占用蓝牙广播订阅槽位。请仅在其中一处保留 {proxy}，以确保蓝牙 Mesh 广播接收与 GATT 代理控制稳定可靠。"
+    }
+  },
+  "device_automation": {
+    "trigger_type": {
+      "event_triggered": "{entity_name} 触发事件",
+      "click": "{entity_name} 单击",
+      "double_click": "{entity_name} 双击",
+      "long_press": "{entity_name} 长按",
+      "motion": "{entity_name} 检测到移动"
     }
   }
 }

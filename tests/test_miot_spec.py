@@ -546,7 +546,7 @@ class TestMiotSpecHacsEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await cc.async_setup_entry(hass, entry))
         self.assertEqual(
             hass.forwarded,
-            ["light", "switch", "cover", "sensor", "binary_sensor", "select", "number", "event"],
+            ["light", "switch", "cover", "climate", "sensor", "binary_sensor", "select", "number", "event"],
         )
         coord = entry.runtime_data
         # Bundled MIoT catalog must be preloaded via HA executor thread, never blocking __init__
@@ -819,6 +819,39 @@ class TestMiotSpecMqttAndWebUi(unittest.IsolatedAsyncioTestCase):
         self.assertIn("USE_XIAOMI_MESH_ADV_STATIC_GAP_CB", adv_h)
         self.assertIn("PRIu32", adv_cpp)
         self.assertNotIn('"%u ms"', adv_cpp)
+
+    def test_r3_light_curtain_climate_specs_templates_68_168_and_query_props(self) -> None:
+        from xiaomi_mesh.miot_spec import default_query_props
+
+        reg = MiotSpecRegistry()
+        spec68 = reg.get_cached_spec(model="090615.switch.akstft")
+        spec168 = reg.get_cached_spec(model="lemesh.switch.sw2d02")
+        assert spec68 is not None and spec168 is not None
+
+        # Template 68: siid=10 has on=1, mode=2, brightness=3, color=4
+        ls68 = spec68.light_specs()
+        self.assertEqual([x.siid for x in ls68], [8, 9, 10])
+        self.assertEqual((ls68[2].on_piid, ls68[2].mode_piid, ls68[2].brightness_piid, ls68[2].color_piid), (1, 2, 3, 4))
+        self.assertEqual([c.siid for c in spec68.curtain_specs()], [11, 12])
+        self.assertEqual([cl.siid for cl in spec68.climate_specs()], [13])
+
+        # Template 168: 3 RGB+CCT lights [11,12,13], 2 curtains [14,15], climate siid=16 + fan siid=17 + env temp siid=18
+        ls168 = spec168.light_specs()
+        self.assertEqual([x.siid for x in ls168], [11, 12, 13])
+        self.assertTrue(all(x.color_piid == 4 and x.color_temp_piid == 3 for x in ls168))
+        self.assertEqual([c.siid for c in spec168.curtain_specs()], [14, 15])
+        cl168 = spec168.climate_specs()
+        self.assertEqual(len(cl168), 1)
+        self.assertEqual((cl168[0].siid, cl168[0].fan_siid, cl168[0].fan_piid), (16, 17, 1))
+        self.assertEqual((cl168[0].current_temp_siid, cl168[0].current_temp_piid), (18, 2))
+
+        q168 = default_query_props("switch", 3, spec=spec168)
+        self.assertIn((11, 4), q168)
+        self.assertIn((14, 5), q168)
+        self.assertIn((16, 4), q168)
+        self.assertIn((17, 1), q168)
+        self.assertIn((18, 2), q168)
+        self.assertEqual(default_query_props("climate", 1, spec=None), [(2, 1), (2, 2), (2, 4)])
 
 
 if __name__ == "__main__":

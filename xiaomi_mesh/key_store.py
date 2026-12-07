@@ -30,16 +30,19 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from . import mesh_crypto as _mesh_crypto
 from .mesh_crypto import MeshDevice, generate_local_mesh_keys, is_group_address
 
 _LOGGER = logging.getLogger(__name__)
 _MAX_CONFIG_BYTES = 256 * 1024
-_MAC_SEP_RE = re.compile(r"[:\-\.\s]")
-_HEX12_RE = re.compile(r"[0-9A-F]{12}")
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _HEX24_OR_32_RE = re.compile(r"^[0-9a-fA-F]{24}$|^[0-9a-fA-F]{32}$")
-_VALID_CATEGORIES = frozenset({"switch", "plug", "light", "dimmer", "cct_light", "sensor", "curtain"})
+VALID_CATEGORIES = frozenset({"switch", "plug", "light", "dimmer", "cct_light", "sensor", "curtain", "climate"})
+_VALID_CATEGORIES = VALID_CATEGORIES
 _VALID_PROTOS = frozenset({"auto", "sig", "miot"})
+
+_mc_normalize_mac = getattr(_mesh_crypto, "normalize_mac", None)
+_mc_parse_mesh_address = getattr(_mesh_crypto, "parse_mesh_address", None)
 
 
 def _is_valid_device_address(addr: int) -> bool:
@@ -202,14 +205,39 @@ def _find_mesh_dev(
     return None
 
 
-def normalize_mac(mac: str) -> str:
+def _fallback_normalize_mac(mac: str) -> str:
     raw = str(mac or "").strip()
     if not raw:
         return ""
-    clean = _MAC_SEP_RE.sub("", raw).upper()
-    if not _HEX12_RE.fullmatch(clean):
+    clean = re.sub(r"[:\-\.\s]", "", raw).upper()
+    if len(clean) != 12 or any(c not in "0123456789ABCDEF" for c in clean):
         return ""
     return ":".join(clean[i : i + 2] for i in range(0, 12, 2))
+
+
+def _fallback_parse_mesh_address(val: object, *, allow_group: bool = True) -> int:
+    if isinstance(val, int) and not isinstance(val, bool):
+        addr = val
+    elif isinstance(val, str):
+        s = val.strip().lower()
+        if not s:
+            raise ValueError("empty mesh address")
+        addr = int(s, 16) if s.startswith("0x") else int(s, 10)
+    else:
+        raise ValueError(f"invalid mesh address: {val!r}")
+    if (1 <= addr <= 0x7FFF) or (allow_group and is_group_address(addr)):
+        return addr
+    raise ValueError(f"mesh address out of range: 0x{addr:04X}")
+
+
+normalize_mac = _mc_normalize_mac if callable(_mc_normalize_mac) else _fallback_normalize_mac
+
+
+def parse_address(val: object, *, allow_group: bool = True) -> int:
+    """Parse hex or decimal SIG Mesh unicast (and optional group) address."""
+    if callable(_mc_parse_mesh_address):
+        return _mc_parse_mesh_address(val, allow_group=allow_group)
+    return _fallback_parse_mesh_address(val, allow_group=allow_group)
 
 
 def _extract_bundle_key(src: dict, obj_key: str, str_keys: tuple[str, ...], list_key: str) -> str:
@@ -228,17 +256,6 @@ def _extract_bundle_key(src: dict, obj_key: str, str_keys: tuple[str, ...], list
         if isinstance(first, str):
             return first.strip()
     return ""
-
-
-def parse_address(val: object) -> int:
-    if isinstance(val, int) and not isinstance(val, bool):
-        return val
-    if isinstance(val, str):
-        s = val.strip().lower()
-        if s.startswith("0x"):
-            return int(s, 16)
-        return int(s, 10)
-    raise ValueError(f"invalid mesh address: {val!r}")
 
 
 def parse_import_bundle(payload: dict) -> dict:
@@ -283,7 +300,7 @@ def parse_import_bundle(payload: dict) -> dict:
 
     for uni_key in ("unicast_address", "uni_address"):
         if uni_key in src_mesh and src_mesh[uni_key] is not None:
-            uni = parse_address(src_mesh[uni_key])
+            uni = parse_address(src_mesh[uni_key], allow_group=False)
             if not (1 <= uni <= 0x7FFF):
                 raise ValueError("unicast_address must be in 0x0001..0x7FFF")
             mesh_out["unicast_address"] = uni
@@ -303,10 +320,15 @@ def parse_import_bundle(payload: dict) -> dict:
                 break
         pri = 0
         if addr_raw is not None and not (isinstance(addr_raw, str) and not addr_raw.strip()):
-            try:
-                pri = parse_address(addr_raw)
-            except ValueError:
-                continue
+            if addr_raw == 0 or (
+                isinstance(addr_raw, str) and addr_raw.strip().lower() in ("0", "0x0", "0x00", "0x000", "0x0000")
+            ):
+                pri = 0
+            else:
+                try:
+                    pri = parse_address(addr_raw, allow_group=True)
+                except ValueError:
+                    continue
         if pri != 0 and not _is_valid_device_address(pri):
             continue
         if pri == 0 and not mac:
@@ -584,7 +606,7 @@ class KeyStore:
             cur_addr = int(self.config["mesh"].get("unicast_address") or 1)
 
             if addr is not None:
-                chosen = parse_address(addr)
+                chosen = parse_address(addr, allow_group=False)
                 if not (1 <= chosen <= 0x7FFF):
                     raise ValueError("unicast_address must be in 0x0001..0x7FFF")
                 if chosen in used:

@@ -309,6 +309,85 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
                 server.server_close()
                 await app.stop()
 
+    async def test_r3_group_rgb_color_climate_and_proxy_seeds_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "cfg.json"
+            app = BridgeApp(cfg_path)
+            app.store.generate_offline_mesh()
+            app.store.upsert_mesh_device(
+                {"did": "grp_rgb", "name": "RGB Group", "pri_address": 0xC005, "category": "light"}
+            )
+            app.store.upsert_mesh_device(
+                {"did": "cl_demo", "name": "AC", "pri_address": 0x0041, "category": "climate"}
+            )
+            app.reload_mesh_config()
+
+            sent_batches: list[list[bytes]] = []
+
+            async def _fake_send(pdus: list[bytes], **_kwargs):
+                sent_batches.append(list(pdus))
+                return True, "gatt_proxy", "mock-gatt"
+
+            app.pool.send_mesh_pdus_detailed = _fake_send  # type: ignore[method-assign]
+            app.pool._health_seeds["198.51.100.88:6053"] = {"rtt_ms": 11.5, "ema_rssi": -54.0, "success_rate": 0.98}
+
+            loop = asyncio.get_running_loop()
+            server = create_web_server(app, loop, "127.0.0.1", 0)
+            port = server.server_address[1]
+            start_web_thread(server)
+            base = f"http://127.0.0.1:{port}"
+
+            def req(method: str, path: str, body: dict | None = None) -> tuple[int, str]:
+                data = json.dumps(body).encode() if body is not None else None
+                headers = {"Origin": base}
+                if data is not None:
+                    headers["Content-Type"] = "application/json"
+                r = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+                with urllib.request.urlopen(r, timeout=5.0) as resp:
+                    return resp.status, resp.read().decode("utf-8")
+
+            try:
+                code, txt = await asyncio.to_thread(
+                    req,
+                    "POST",
+                    "/api/mesh/group",
+                    {"group_address": "0xC005", "siid": 10, "rgb_color": [255, 128, 32]},
+                )
+                self.assertEqual(code, 200)
+                res = json.loads(txt)
+                self.assertTrue(res["sent"])
+                self.assertEqual(app.mesh.devices_by_did["grp_rgb"].last_values[(10, 4)], 0xFF8020)
+
+                code2, txt2 = await asyncio.to_thread(
+                    req,
+                    "POST",
+                    "/api/mesh/group",
+                    {"group_address": "0xC005", "rgb_color": "#112233"},
+                )
+                self.assertEqual(code2, 200)
+                self.assertTrue(json.loads(txt2)["sent"])
+                self.assertEqual(app.mesh.devices_by_did["grp_rgb"].last_values[(2, 4)], 0x112233)
+
+                code_s, st_txt = await asyncio.to_thread(req, "GET", "/api/status")
+                self.assertEqual(code_s, 200)
+                st = json.loads(st_txt)
+                cl_row = next(d for d in st["mesh"]["devices"] if d["did"] == "cl_demo")
+                self.assertIn("climates", cl_row["spec"])
+                self.assertIn("climate-temp-inp", web_ui_mod._INDEX_HTML)
+                self.assertIn("rgb-picker", web_ui_mod._INDEX_HTML)
+            finally:
+                server.shutdown()
+                server.server_close()
+                await app.stop()
+
+            # proxy_seeds persisted in mesh_state.json and restored on next BridgeApp startup
+            app2 = BridgeApp(cfg_path)
+            try:
+                seeds2 = app2.pool.export_health_seeds()
+                self.assertEqual(seeds2["198.51.100.88:6053"]["rtt_ms"], 11.5)
+            finally:
+                await app2.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

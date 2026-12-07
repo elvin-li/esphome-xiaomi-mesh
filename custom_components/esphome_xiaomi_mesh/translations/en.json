@@ -23,10 +23,21 @@
         "data": {
           "rescan": "QR not scanning? Check to refresh QR code"
         }
+      },
+      "reconfigure": {
+        "title": "Reconfigure ESPHome Bluetooth Proxies",
+        "description": "Update Auto-Discovery or manage direct `:6053` ESPHome Bluetooth Proxies without removing your Mesh keys or devices.\n\nConfigured direct proxies: {configured_proxies}\nmDNS discovered proxies: {mdns_proxies}",
+        "data": {
+          "auto_discover": "Auto-Discover Mesh Devices & Create Entities",
+          "esphome_proxy": "Add / Update Direct ESPHome Proxy (host or host:6053)",
+          "noise_psk": "ESPHome API Noise Encryption PSK (optional)",
+          "remove_proxy": "Remove Direct ESPHome Proxy (leave — to keep all)"
+        }
       }
     },
     "error": {
       "invalid_keys": "Invalid NetKey/AppKey, unicast address, or malformed JSON bundle.",
+      "invalid_proxy": "Invalid ESPHome proxy host or port.",
       "qr_pending": "Login confirmation not detected yet — approve on your phone or via the browser confirmation link, then click Submit.",
       "qr_expired": "QR code expired; a fresh QR code has been generated.",
       "cloud_sync_failed": "Mi Home cloud extraction failed (see detail above). Verify account region, network connectivity, and paired devices."
@@ -38,7 +49,8 @@
         "title": "Manage ESPHome Xiaomi BLE Mesh",
         "menu_options": {
           "cloud_qr_sync": "Sync Keys & Devices via Mi Home QR (Zero Gateway)",
-          "add_mesh_device": "Add / Edit Mesh Device",
+          "add_mesh_device": "Add Mesh Device",
+          "edit_mesh_device": "Edit Mesh Device",
           "provision_sig_device": "Offline Provision Standard SIG Mesh Device (0x1827 PB-GATT)",
           "remove_mesh_device": "Remove Mesh Device",
           "manage_proxies": "ESPHome Proxies & Auto-Discovery",
@@ -60,6 +72,24 @@
           "ele_num": "Switch Channels / Element Count (e.g. 2 for 2-gang)",
           "pri_address": "Advanced: Primary Unicast or Group Address (optional, e.g. 0x0010 or group 0xC001)",
           "proto": "Advanced: Control Protocol (auto recommended)"
+        }
+      },
+      "edit_mesh_device": {
+        "title": "Edit Mesh Device",
+        "description": "Select an existing Mesh device to update its name, category, channel count, unicast/group address, or control protocol.",
+        "data": {
+          "did": "Select Device to Edit"
+        }
+      },
+      "edit_mesh_device_detail": {
+        "title": "Edit {device_name} ({did})",
+        "description": "Update device name, category, channel/element count, unicast or group address (0xC000–0xFEFF), or control protocol.",
+        "data": {
+          "device_name": "Device Name",
+          "category": "Device Category",
+          "ele_num": "Switch Channels / Element Count",
+          "pri_address": "Primary Unicast or Group Address (e.g. 0x0010 or 0xC001)",
+          "proto": "Control Protocol"
         }
       },
       "provision_sig_device": {
@@ -156,7 +186,8 @@
         "dimmer": "Dimmer",
         "cct_light": "CCT Light",
         "sensor": "Sensor",
-        "curtain": "Curtain"
+        "curtain": "Curtain",
+        "climate": "Climate / Thermostat"
       }
     },
     "proto": {
@@ -209,6 +240,10 @@
           "name": "Color temperature",
           "description": "Optional target color temperature in Kelvin (2000–7000 K)."
         },
+        "rgb_color": {
+          "name": "RGB color",
+          "description": "Optional target RGB color as [R, G, B] (0–255)."
+        },
         "siid": {
           "name": "Service ID (siid)",
           "description": "MIoT-Spec service ID (default 2)."
@@ -254,6 +289,21 @@
     },
     "switch": {
       "channel": { "name": "Channel {channel}" }
+    }
+  },
+  "issues": {
+    "proxy_subscription_conflict": {
+      "title": "ESPHome Bluetooth Proxy slot conflict on {proxy}",
+      "description": "Direct ESPHome proxy {proxy} is already holding an active Bluetooth advertisement subscription from another client (typically Home Assistant's built-in ESPHome integration). Remove {proxy} from one side so BLE Mesh advertisements and GATT proxy control remain reliable."
+    }
+  },
+  "device_automation": {
+    "trigger_type": {
+      "event_triggered": "{entity_name} triggered an event",
+      "click": "{entity_name} single clicked",
+      "double_click": "{entity_name} double clicked",
+      "long_press": "{entity_name} long pressed",
+      "motion": "{entity_name} detected motion"
     }
   }
 }

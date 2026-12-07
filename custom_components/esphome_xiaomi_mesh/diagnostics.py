@@ -144,6 +144,9 @@ def _build_mesh_device_diag(coordinator: XiaomiMeshCoordinator, did: str) -> dic
             {
                 "urn": dev.spec.urn,
                 "switch_siids": list(dev.spec.switch_siids),
+                "light_count": len(dev.spec.light_specs()),
+                "curtain_count": len(dev.spec.curtain_specs()),
+                "climate_count": len(dev.spec.climate_specs()),
                 "extended_prop_count": len(dev.spec.extended_properties),
                 "event_group_count": len(dev.spec.event_groups),
             }
@@ -179,6 +182,7 @@ def _fallback_runtime_snapshot(coordinator: XiaomiMeshCoordinator) -> dict[str, 
             "nearby_mibeacon_count": len(coordinator.all_nearby_mibeacon),
         },
         "subscription_conflicts": coordinator.pool.subscription_conflicts,
+        "repair_issues": sorted(getattr(coordinator, "_active_repair_issues", ())),
         "catalog": {
             "loaded": getattr(reg, "_catalog_loaded", False),
             "models": reg.catalog_model_count if getattr(reg, "_catalog_loaded", False) else None,

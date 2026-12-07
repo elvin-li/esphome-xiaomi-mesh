@@ -520,6 +520,98 @@ class TestMeshEngineRoundtrip(unittest.TestCase):
         close_ns = self.gw.build_set_property_pdus("curt_ns", 2, 1, 2)
         self.assertTrue(_decrypt_app_access(close_ns[0])[2].startswith(OP_MIOT_SET + bytes([2, 1, 2])))
 
+    def test_r3_sar_selective_retransmit_partial_rx_ack_and_rgb_group_rules(self) -> None:
+        from xiaomi_mesh.mesh_crypto import (
+            OP_MIOT_GET,
+            OP_MIOT_STATUS,
+            decrypt_access_payload,
+            decrypt_network_pdu,
+            normalize_mac,
+            parse_mesh_address,
+        )
+        from xiaomi_mesh.miot_spec import MiotSpecRegistry
+
+        # 1. normalize_mac & parse_mesh_address
+        self.assertEqual(normalize_mac("aa-bb.cc dd:ee:ff"), "AA:BB:CC:DD:EE:FF")
+        self.assertEqual(normalize_mac("not-a-mac"), "")
+        self.assertEqual(parse_mesh_address("0x0015"), 0x0015)
+        self.assertEqual(parse_mesh_address("0xC001", allow_group=False), 0)
+        self.assertEqual(parse_mesh_address("0xC001", allow_group=True), 0xC001)
+
+        # 2. Outbound _tx_segs + inbound CTL=1 Segment Ack selective retransmit
+        long_access = OP_MIOT_SET + bytes([2, 10]) + bytes(range(14))
+        tx_pdus = self.gw.build_network_pdus_for_access(0x0010, long_access)
+        self.assertEqual(len(tx_pdus), 2)
+        dec0 = decrypt_network_pdu(
+            tx_pdus[0], nid=self.gw.nid, enc_key=self.gw.enc_key, priv_key=self.gw.priv_key, iv_index=0x12345678
+        )
+        assert dec0 is not None
+        seq_zero = ((dec0.transport_pdu[1] << 8 | dec0.transport_pdu[2]) >> 2) & 0x1FFF
+        self.assertIn((0x0010, seq_zero), self.gw._tx_segs)
+
+        # Peer sends CTL=1 Segment Ack with bit 0 set (1) and bit 1 missing -> retransmit seg 1 only
+        peer = MeshEngine()
+        peer.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0010, seq=10)
+        partial_ack = peer.build_segment_ack_pdu(0x0001, seq_zero, 0b01)
+        self.assertEqual(self.gw.ingest_adv_mesh_pdu(partial_ack), [])
+        retrans = self.gw.pop_pending_segment_acks()
+        self.assertEqual(retrans, [tx_pdus[1]])
+
+        # Full ack clears _tx_segs entry
+        full_ack = peer.build_segment_ack_pdu(0x0001, seq_zero, 0b11)
+        self.gw.ingest_adv_mesh_pdu(full_ack)
+        self.assertNotIn((0x0010, seq_zero), self.gw._tx_segs)
+
+        # 3. Incomplete inbound unicast segmented RX emits one partial Segment Ack after 1.2s
+        in_long = OP_MIOT_STATUS + bytes([2, 10]) + bytes(range(14))
+        in_pdus = peer.build_network_pdus_for_access(0x0001, in_long)
+        self.assertEqual(len(in_pdus), 2)
+        self.assertEqual(self.gw.ingest_adv_mesh_pdu(in_pdus[0]), [])
+        self.assertEqual(self.gw.pop_pending_segment_acks(), [])
+        for buf in self.gw._segs.values():
+            buf.created_at -= 1.3
+        partial_rx_acks = self.gw.pop_pending_segment_acks()
+        self.assertEqual(len(partial_rx_acks), 1)
+        dec_rack = decrypt_network_pdu(
+            partial_rx_acks[0], nid=self.gw.nid, enc_key=self.gw.enc_key, priv_key=self.gw.priv_key, iv_index=0x12345678
+        )
+        assert dec_rack is not None and dec_rack.ctl
+        self.assertEqual(struct.unpack_from(">I", dec_rack.transport_pdu, 3)[0], 0b01)
+        # Subsequent poll does not duplicate partial ack
+        self.assertEqual(self.gw.pop_pending_segment_acks(), [])
+
+        # 4. Template 68 / Template 168 get_rule + group rgb_u32
+        reg = MiotSpecRegistry()
+        spec68 = reg.get_cached_spec(model="090615.switch.akstft")
+        spec168 = reg.get_cached_spec(model="lemesh.switch.sw2d02")
+        assert spec68 is not None and spec168 is not None
+        d68 = MeshDevice(did="d68", pri_address=0x0050, category=spec68.category, model="090615.switch.akstft", spec=spec68)
+        d168 = MeshDevice(did="d168", pri_address=0x0060, category=spec168.category, model="lemesh.switch.sw2d02", spec=spec168)
+        self.gw.register_device(d68)
+        self.gw.register_device(d168)
+        r68_col = self.gw.get_rule(d68, 10, 4)
+        self.assertIsNotNone(r68_col)
+        assert r68_col is not None
+        self.assertEqual((r68_col.fmt, r68_col.notify), ("uint32", "C5"))
+        r168_fan = self.gw.get_rule(d168, 17, 1)
+        self.assertIsNotNone(r168_fan)
+        assert r168_fan is not None
+        self.assertEqual((r168_fan.fmt, r168_fan.notify), ("uint8", "C5"))
+
+        grp_rgb_pdus = self.gw.build_group_command_pdus(0xC001, siid=10, rgb_u32=0xFF8040, color_piid=4)
+        self.assertEqual(len(grp_rgb_pdus), 1)
+        d_rgb = decrypt_network_pdu(
+            grp_rgb_pdus[0], nid=self.gw.nid, enc_key=self.gw.enc_key, priv_key=self.gw.priv_key, iv_index=0x12345678
+        )
+        assert d_rgb is not None
+        acc_rgb = decrypt_access_payload(
+            app_key=self.gw.app_key, iv_index=0x12345678, seq=d_rgb.seq, src=d_rgb.src, dst=d_rgb.dst, enc_access=d_rgb.transport_pdu[1:]
+        )
+        assert acc_rgb is not None
+        self.assertTrue(acc_rgb.startswith(OP_MIOT_SET_UNACK + bytes([10, 4]) + struct.pack("<I", 0xFF8040)))
+        self.assertTrue(self.gw.build_get_property_pdus("d168", 16, 4)[0] != b"")
+        del OP_MIOT_GET
+
 
 if __name__ == "__main__":
     unittest.main()
