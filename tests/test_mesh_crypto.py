@@ -7,6 +7,9 @@ import unittest
 from pathlib import Path
 
 from xiaomi_mesh.mesh_crypto import (
+    MIOT_TYPE_BOOL,
+    MIOT_TYPE_FLOAT,
+    MIOT_TYPE_NUMBER,
     OP_CTL_SET_UNACK,
     OP_CTL_TEMP_SET_UNACK,
     OP_GEN_ONOFF_SET,
@@ -15,6 +18,8 @@ from xiaomi_mesh.mesh_crypto import (
     OP_LIGHTNESS_SET_UNACK,
     OP_LIGHTNESS_STATUS,
     OP_MIOT_EVENT,
+    OP_MIOT_INDICATION,
+    OP_MIOT_INDICATION_ACK,
     OP_MIOT_SET,
     OP_MIOT_SET_UNACK,
     OP_MIOT_STATUS,
@@ -30,6 +35,7 @@ from xiaomi_mesh.mesh_crypto import (
     decrypt_access_payload,
     decrypt_network_pdu,
     derive_beacon_key,
+    encode_property_set,
     is_group_address,
     k1,
     k2,
@@ -675,6 +681,93 @@ class TestMeshEngineRoundtrip(unittest.TestCase):
         self.assertNotIn("mesh_0001", engine.devices_by_did)
         self.assertEqual(stale_0041.mac, "")
         self.assertIs(engine.devices_by_mac["AA:BB:CC:55:66:77"], saved_new)
+
+    def test_miot_vendor_set_uses_fixed_11b_wire_format_and_type(self) -> None:
+        """0x038F C3/C4 must encode [siid, piid, value[4] LE, tid, type] as an 11-byte unsegmented Access PDU."""
+        cases = [
+            ("bool", True, b"\x01\x00\x00\x00", MIOT_TYPE_BOOL),
+            ("bool", False, b"\x00\x00\x00\x00", MIOT_TYPE_BOOL),
+            ("uint8", 7, struct.pack("<I", 7), MIOT_TYPE_NUMBER),
+            ("int8", -5, struct.pack("<i", -5), MIOT_TYPE_NUMBER),
+            ("uint16", 4000, struct.pack("<I", 4000), MIOT_TYPE_NUMBER),
+            ("uint32", 0x12345678, struct.pack("<I", 0x12345678), MIOT_TYPE_NUMBER),
+            ("float", 225.5, struct.pack("<f", 225.5), MIOT_TYPE_FLOAT),
+        ]
+        for fmt, val, expected_val4, expected_type in cases:
+            rule = MeshSpecRule(siid=2, piid=1, fmt=fmt, index=0, notify="C5")
+            access = encode_property_set(rule, 2, 1, val, tid=0x2A, ack=True)
+            assert access is not None
+            self.assertEqual(len(access), 11, f"{fmt} expected 11B Access PDU")
+            self.assertEqual(access[:3], OP_MIOT_SET)
+            self.assertEqual(access[3:5], bytes([2, 1]))
+            self.assertEqual(access[5:9], expected_val4)
+            self.assertEqual(access[9], 0x2A)
+            self.assertEqual(access[10], expected_type)
+
+        # Fits in one unsegmented 29B Mesh Network PDU on the wire
+        engine = MeshEngine()
+        self.assertTrue(engine.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x7E5E))
+        engine.register_device(
+            MeshDevice(did="plug1", name="Plug", mac="EC:4D:3E:CE:81:BF", pri_address=0x000A, category="plug", saved=True)
+        )
+        engine.add_rule(0, MeshSpecRule(siid=2, piid=1, fmt="bool", index=0, notify="C5"))
+        net_pdus = engine.build_set_property_pdus("plug1", 2, 1, False, ack=True, dual_fallback=False)
+        self.assertEqual(len(net_pdus), 1)
+        self.assertLessEqual(len(net_pdus[0]), 29)
+
+    def test_pure_miot_plug_status_indication_and_strict_firmware_validation(self) -> None:
+        """Simulate a real 0x038F plug reporting 8-byte C5/CE payloads and enforcing miot_payload_t on TX."""
+        ctrl = MeshEngine()
+        plug = MeshEngine()
+        self.assertTrue(ctrl.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x7E5E))
+        self.assertTrue(plug.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x000A))
+
+        dev = MeshDevice(
+            did="rice_plug",
+            name="Rice Cooker Plug",
+            mac="EC:4D:3E:CE:81:BF",
+            pri_address=0x000A,
+            category="plug",
+            proto="auto",
+            saved=True,
+        )
+        ctrl.register_device(dev)
+
+        # 1. Plug emits 8-byte C5 payloads ([siid, piid, value[4], tid, type]) and CE Indication
+        raw_reports = [
+            OP_MIOT_STATUS + bytes([2, 1]) + b"\x00\x00\x00\x00" + bytes([11, MIOT_TYPE_BOOL]),
+            OP_MIOT_STATUS + bytes([3, 1]) + struct.pack("<I", 241) + bytes([12, MIOT_TYPE_NUMBER]),
+            OP_MIOT_INDICATION + bytes([4, 1]) + b"\x01\x00\x00\x00" + bytes([13, MIOT_TYPE_BOOL]),
+        ]
+        for acc in raw_reports:
+            npdu = plug.build_network_pdus_for_access(0x7E5E, acc)[0]
+            for dec in ctrl.ingest_adv_mesh_pdu(npdu):
+                ctrl.resolve_decoded_event(dec, 200.0)
+
+        self.assertEqual(dev.last_values[(2, 1)], False)
+        self.assertEqual(dev.last_values[(3, 1)], 241)
+        self.assertEqual(dev.last_values[(4, 1)], True)
+        self.assertEqual(dev.learned_proto, "miot")
+        self.assertEqual(dev.learned_rules[(2, 1)].fmt, "bool")
+        self.assertEqual(dev.learned_rules[(3, 1)].fmt, "uint32")
+
+        # 0xCE Indication queues 0xCF Indication Ack back to plug
+        acks = ctrl.pop_pending_segment_acks()
+        self.assertEqual(len(acks), 1)
+        ack_dec = plug.ingest_adv_mesh_pdu(acks[0])[0]
+        self.assertEqual(ack_dec["opcode"], OP_MIOT_INDICATION_ACK.hex())
+        self.assertEqual(bytes.fromhex(ack_dec["data_hex"]), bytes([4, 1]) + b"\x01\x00\x00\x00" + bytes([13, MIOT_TYPE_BOOL]))
+
+        # 2. Strict firmware validator requires param_len in (6, 8) and type == MIOT_TYPE_BOOL for 2:1
+        tx_pdus = ctrl.build_set_property_pdus("rice_plug", 2, 1, True, ack=True, dual_fallback=True)
+        self.assertEqual(len(tx_pdus), 1)  # learned_proto='miot' skips SIG fallback
+        fw_dec = plug.ingest_adv_mesh_pdu(tx_pdus[0])[0]
+        self.assertEqual(fw_dec["opcode"], OP_MIOT_SET.hex())
+        params = bytes.fromhex(fw_dec["data_hex"])
+        self.assertEqual(len(params), 8)
+        self.assertEqual(params[0:2], bytes([2, 1]))
+        self.assertEqual(params[2:6], b"\x01\x00\x00\x00")
+        self.assertEqual(params[7], MIOT_TYPE_BOOL)
 
 
 if __name__ == "__main__":
