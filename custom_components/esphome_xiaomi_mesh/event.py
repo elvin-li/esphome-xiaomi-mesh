@@ -54,18 +54,20 @@ async def async_setup_entry(
         for mac, meta in list(coordinator.mibeacon_keys.items()):
             if mac in created_mb_buttons:
                 continue
-            mb_state = coordinator.mibeacon_states.get(mac)
-            if not mb_state or not mb_state.get("action"):
+            if not coordinator.mibeacon_has_key(mac, "action"):
                 continue
             created_mb_buttons.add(mac)
             dev_name = str(meta.get("name") or f"MiBeacon {mac[-5:]}")
-            init_act = str(mb_state.get("action") or "")
+            dev_model = str(meta.get("model") or "")
+            mb_state = coordinator.mibeacon_states.get(mac)
+            init_act = str(mb_state.get("action") or "") if mb_state else ""
             new_entities.append(
                 XiaomiMiBeaconButtonEventEntity(
                     coordinator,
                     mac,
                     dev_name,
                     initial_action=init_act,
+                    model=dev_model,
                 )
             )
         return new_entities
@@ -153,13 +155,14 @@ class XiaomiMiBeaconButtonEventEntity(XiaomiMiBeaconEntityMixin, EventEntity):
         dev_name: str,
         *,
         initial_action: str = "",
+        model: str = "",
     ) -> None:
         self._coordinator = coordinator
         self._mac = mac
         self._initial_action = initial_action
         mac_flat = mac.replace(":", "").lower()
         self._attr_unique_id = f"{DOMAIN}_mb_{mac_flat}_button"
-        self._attr_device_info = mibeacon_device_info(mac, dev_name)
+        self._attr_device_info = mibeacon_device_info(mac, dev_name, model=model)
         ev_types = list(_BASE_MIBEACON_BUTTON_EVENTS)
         if initial_action and initial_action not in ev_types:
             ev_types.append(initial_action)

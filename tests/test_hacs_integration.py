@@ -278,7 +278,12 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         def async_write_ha_state(self) -> None:
             return None
 
+    _stored_states: dict[str, Any] = {}
     ha_rs.RestoreEntity = RestoreEntity  # type: ignore[attr-defined]
+    ha_rs._stored_states = _stored_states  # type: ignore[attr-defined]
+    ha_rs.async_get = lambda _hass: SimpleNamespace(  # type: ignore[attr-defined]
+        async_get_stored_state=lambda eid: _stored_states.get(eid)
+    )
 
     ha_storage = _reg("homeassistant.helpers.storage", types.ModuleType("homeassistant.helpers.storage"))
 
@@ -352,6 +357,12 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         def async_entries_for_device(self, device_id: str) -> list[Any]:
             return [e for e in self.entries if getattr(e, "device_id", "") == device_id]
 
+        def async_entries_for_config_entry(self, config_entry_id: str) -> list[Any]:
+            return [e for e in self.entries if getattr(e, "config_entry_id", "") == config_entry_id]
+
+        def async_remove(self, entity_id: str) -> None:
+            self.entries = [e for e in self.entries if getattr(e, "entity_id", "") != entity_id]
+
         def async_validate_entity_ids(self, val: Any) -> list[str]:
             items = val if isinstance(val, (list, tuple)) else [val]
             by_id = {e.id: e.entity_id for e in self.entries if getattr(e, "id", None)}
@@ -361,6 +372,7 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     ha_er.RegistryEntry = object  # type: ignore[attr-defined]
     ha_er.async_get = lambda _hass: _fake_er  # type: ignore[attr-defined]
     ha_er.async_entries_for_device = lambda reg, dev_id: reg.async_entries_for_device(dev_id)  # type: ignore[attr-defined]
+    ha_er.async_entries_for_config_entry = lambda reg, ce_id: reg.async_entries_for_config_entry(ce_id)  # type: ignore[attr-defined]
     ha_er.async_validate_entity_ids = lambda reg, val: reg.async_validate_entity_ids(val)  # type: ignore[attr-defined]
     ha_helpers.entity_registry = ha_er  # type: ignore[attr-defined]
 
@@ -985,12 +997,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "0.9.6")
+        self.assertEqual(manifest["version"], "0.9.7")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.9.6"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.9.6"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.9.6"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.9.7"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.9.7"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.9.7"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         web_ui_mod = importlib.import_module("xiaomi_mesh.web_ui")
         self.assertIn(f"v{manifest['version']}", web_ui_mod._INDEX_HTML)
         self.assertIn(f"const APP_VER = '{manifest['version']}';", web_ui_mod._INDEX_HTML)
@@ -2402,6 +2414,131 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         self.assertTrue({"locked", "armed", "door_left_open"}.issubset(b_keys))
         armed_ent = next(e for e in dyn_bins if getattr(getattr(e, "entity_description", None), "key", "") == "armed")
         self.assertTrue(armed_ent.is_on)
+
+    async def test_v097_on_demand_mibeacon_entities_persistence_and_migration(self) -> None:
+        cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
+        const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+        sn_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.sensor")
+        bs_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.binary_sensor")
+        ev_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.event")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+        ha_er = sys.modules["homeassistant.helpers.entity_registry"]
+        ha_rs = sys.modules["homeassistant.helpers.restore_state"]
+
+        hass = _FakeHass(asyncio.get_running_loop())
+        mac = "A4:C1:38:11:22:33"
+        mac_flat = mac.replace(":", "").lower()
+
+        # 1. Fresh MiBeacon HT sensor creates 0 MiBeacon entities before any packet arrives
+        entry_fresh = ha_ce.ConfigEntry(
+            "entry_ht_fresh",
+            {
+                const.CONF_MIBEACON_DEVICES: [
+                    {"mac": mac, "name": "温湿度计", "model": "miaomiaoce.sensor_ht.t2", "beaconkey": ""}
+                ]
+            },
+            options={},
+        )
+        self.assertTrue(await cc.async_setup_entry(hass, entry_fresh))
+        sensors: list[Any] = []
+        bins: list[Any] = []
+        events: list[Any] = []
+        await sn_mod.async_setup_entry(hass, entry_fresh, sensors.extend)
+        await bs_mod.async_setup_entry(hass, entry_fresh, bins.extend)
+        await ev_mod.async_setup_entry(hass, entry_fresh, events.extend)
+        self.assertEqual([e for e in sensors if getattr(e, "_mac", None) == mac], [])
+        self.assertEqual(bins, [])
+        self.assertEqual(events, [])
+
+        # 2. Receiving plaintext 0x100D (temp+hum) creates ONLY temperature & humidity with legacy UIDs & model
+        mac_le = bytes(int(x, 16) for x in mac.split(":"))[::-1]
+        plain_ht = struct.pack("<HBhH", 0x100D, 4, 157, 557)
+        raw_ht = struct.pack("<HHB", 0x5050, 0x055B, 1) + mac_le + plain_ht
+        entry_fresh.runtime_data._handle_mibeacon(mac, -48, raw_ht, time.monotonic())
+
+        ht_sensors = [e for e in sensors if getattr(e, "_mac", None) == mac]
+        self.assertEqual(
+            {e._attr_unique_id for e in ht_sensors},
+            {f"{const.DOMAIN}_{mac_flat}_temperature", f"{const.DOMAIN}_{mac_flat}_humidity"},
+        )
+        self.assertEqual(ht_sensors[0]._attr_device_info["model"], "miaomiaoce.sensor_ht.t2")
+        self.assertEqual(bins, [])
+        self.assertEqual(events, [])
+
+        # 3. Unload + reload recreates temperature & humidity from Store mibeacon_seen_keys without waiting for frames
+        await cc.async_unload_entry(hass, entry_fresh)
+        hass_reloaded = _FakeHass(asyncio.get_running_loop())
+        entry_reloaded = ha_ce.ConfigEntry("entry_ht_fresh", entry_fresh.data, options=entry_fresh.options)
+        self.assertTrue(await cc.async_setup_entry(hass_reloaded, entry_reloaded))
+        sensors_rel: list[Any] = []
+        bins_rel: list[Any] = []
+        await sn_mod.async_setup_entry(hass_reloaded, entry_reloaded, sensors_rel.extend)
+        await bs_mod.async_setup_entry(hass_reloaded, entry_reloaded, bins_rel.extend)
+        self.assertEqual(
+            {e._attr_unique_id for e in sensors_rel if getattr(e, "_mac", None) == mac},
+            {f"{const.DOMAIN}_{mac_flat}_temperature", f"{const.DOMAIN}_{mac_flat}_humidity"},
+        )
+        self.assertEqual(bins_rel, [])
+
+        # 4. One-time upgrade migration prunes unused legacy "unknown" entities while keeping real & customized ones
+        ent_reg = ha_er.async_get(hass)
+        ent_reg.entries.clear()
+        ha_rs._stored_states.clear()
+        mac2 = "A4:C1:38:44:55:66"
+        mac2_flat = mac2.replace(":", "").lower()
+        eid_legacy = "entry_ht_legacy"
+        hass_mig = _FakeHass(asyncio.get_running_loop())
+        hass_mig.states.set("sensor.ht_humidity", SimpleNamespace(state="55.7"))
+        ha_rs._stored_states["sensor.ht_temperature"] = SimpleNamespace(state=SimpleNamespace(state="15.7"))
+
+        for eid, key in (
+            ("sensor.ht_temperature", "temperature"),
+            ("sensor.ht_humidity", "humidity"),
+            ("sensor.ht_battery", "battery"),
+            ("binary_sensor.ht_gas", "gas"),
+            ("binary_sensor.ht_smoke", "smoke"),
+            ("sensor.ht_action", "action"),
+        ):
+            ent_reg.entries.append(
+                SimpleNamespace(
+                    entity_id=eid,
+                    unique_id=f"{const.DOMAIN}_{mac2_flat}_{key}",
+                    config_entry_id=eid_legacy,
+                    name=None,
+                    icon=None,
+                )
+            )
+        ent_reg.entries.append(
+            SimpleNamespace(
+                entity_id="binary_sensor.ht_occ_custom",
+                unique_id=f"{const.DOMAIN}_{mac2_flat}_occupancy",
+                config_entry_id=eid_legacy,
+                name="Custom Occ",
+                icon=None,
+            )
+        )
+
+        entry_mig = ha_ce.ConfigEntry(
+            eid_legacy,
+            {
+                const.CONF_MIBEACON_DEVICES: [
+                    {"mac": mac2, "name": "客厅温湿度", "model": "miaomiaoce.sensor_ht.t2", "beaconkey": ""}
+                ]
+            },
+            options={},
+        )
+        self.assertTrue(await cc.async_setup_entry(hass_mig, entry_mig))
+        remaining_eids = {e.entity_id for e in ent_reg.entries}
+        self.assertEqual(remaining_eids, {"sensor.ht_temperature", "sensor.ht_humidity", "binary_sensor.ht_occ_custom"})
+        self.assertEqual(entry_mig.runtime_data.mibeacon_seen_keys[mac2], {"temperature", "humidity", "occupancy"})
+
+        # Newly arriving battery packet after upgrade dynamically creates battery entity with legacy UID
+        mig_sensors: list[Any] = []
+        await sn_mod.async_setup_entry(hass_mig, entry_mig, mig_sensors.extend)
+        mac2_le = bytes(int(x, 16) for x in mac2.split(":"))[::-1]
+        raw_bat = struct.pack("<HHB", 0x5050, 0x055B, 2) + mac2_le + struct.pack("<HBB", 0x100A, 1, 88)
+        entry_mig.runtime_data._handle_mibeacon(mac2, -51, raw_bat, time.monotonic())
+        self.assertIn(f"{const.DOMAIN}_{mac2_flat}_battery", {e._attr_unique_id for e in mig_sensors})
 
 
 if __name__ == "__main__":

@@ -3,10 +3,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import Event, HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import (
+    device_registry as dr,
+    entity_registry as er,
+    restore_state,
+)
 from homeassistant.helpers.storage import Store
 import voluptuous as vol
 
@@ -19,6 +23,97 @@ from .core import (
     strip_device_identifiers_from_config,
     update_config_entry_data,
 )
+
+_LEGACY_UNCONDITIONAL_MIBEACON_KEYS: frozenset[str] = frozenset(
+    {
+        "temperature",
+        "humidity",
+        "battery",
+        "illuminance",
+        "no_motion_seconds",
+        "action",
+        "occupancy",
+        "opening",
+        "light",
+        "moisture",
+        "smoke",
+        "gas",
+    }
+)
+
+
+async def _async_migrate_legacy_mibeacon_entities(
+    hass: HomeAssistant,
+    entry: XiaomiMeshConfigEntry,
+    coordinator: XiaomiMeshCoordinator,
+) -> None:
+    """Seed observed MiBeacon keys and prune unused legacy `unknown` entities once."""
+    if coordinator._mibeacon_dynamic_migrated:
+        return
+    entries_fn = getattr(er, "async_entries_for_config_entry", None)
+    if not callable(entries_fn):
+        return
+    try:
+        ent_reg = er.async_get(hass)
+    except Exception:  # noqa: BLE001
+        return
+    flat_to_mac = {mac.replace(":", "").lower(): mac for mac in coordinator.mibeacon_keys}
+    if not flat_to_mac:
+        coordinator._mibeacon_dynamic_migrated = True
+        coordinator._runtime_dirty = True
+        await coordinator.async_save_runtime_state()
+        return
+
+    rs_data = None
+    rs_get = getattr(restore_state, "async_get", None)
+    if callable(rs_get):
+        try:
+            rs_data = rs_get(hass)
+        except Exception:  # noqa: BLE001
+            rs_data = None
+
+    states_obj = getattr(hass, "states", None)
+    uid_prefix = f"{DOMAIN}_"
+    remove_fn = getattr(ent_reg, "async_remove", None)
+    for ent_entry in list(entries_fn(ent_reg, entry.entry_id)):
+        uid = str(getattr(ent_entry, "unique_id", "") or "")
+        if not uid.startswith(uid_prefix):
+            continue
+        rest = uid[len(uid_prefix) :]
+        if len(rest) <= 13 or rest[12] != "_":
+            continue
+        mac_flat = rest[:12].lower()
+        key = rest[13:]
+        if mac_flat not in flat_to_mac or key not in _LEGACY_UNCONDITIONAL_MIBEACON_KEYS:
+            continue
+        mac = flat_to_mac[mac_flat]
+        has_real = coordinator.mibeacon_has_key(mac, key)
+        if not has_real and states_obj is not None and callable(getattr(states_obj, "get", None)):
+            st = states_obj.get(ent_entry.entity_id)
+            if st is not None and str(getattr(st, "state", "")) not in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
+                has_real = True
+        if not has_real and rs_data is not None and callable(getattr(rs_data, "async_get_stored_state", None)):
+            stored_st = rs_data.async_get_stored_state(ent_entry.entity_id)
+            st_obj = getattr(stored_st, "state", None) if stored_st is not None else None
+            if st_obj is not None and str(getattr(st_obj, "state", "")) not in (
+                STATE_UNKNOWN,
+                STATE_UNAVAILABLE,
+                "",
+            ):
+                has_real = True
+        if not has_real and (
+            getattr(ent_entry, "name", None) is not None
+            or getattr(ent_entry, "icon", None) is not None
+        ):
+            has_real = True
+        if has_real:
+            coordinator.mibeacon_seen_keys.setdefault(mac, set()).add(key)
+        elif callable(remove_fn):
+            remove_fn(ent_entry.entity_id)
+
+    coordinator._mibeacon_dynamic_migrated = True
+    coordinator._runtime_dirty = True
+    await coordinator.async_save_runtime_state()
 
 
 def _vol_invalid(msg: str) -> Exception:
@@ -188,6 +283,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: XiaomiMeshConfigEntry) -
     """Set up ESPHome Xiaomi BLE Mesh from a config entry."""
     coordinator = XiaomiMeshCoordinator(hass, entry)
     await coordinator.async_start()
+    await _async_migrate_legacy_mibeacon_entities(hass, entry, coordinator)
     entry.runtime_data = coordinator
 
     async def _on_ha_stop(_event: Event) -> None:

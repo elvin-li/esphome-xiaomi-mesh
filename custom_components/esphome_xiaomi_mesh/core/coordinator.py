@@ -119,23 +119,6 @@ _MAX_PROXY_CANDIDATES = 256
 _MAX_BACKOFF_ENTRIES = 256
 _PROXY_CAND_TTL_S = 60.0
 _GATT_WRITE_TIMEOUT_S = 6.0
-_DYNAMIC_MIBEACON_DISCOVERY_KEYS: frozenset[str] = frozenset(
-    {
-        "action",
-        "co2",
-        "occupancy_distance_m",
-        "tamper",
-        "locked",
-        "occupancy_close_range",
-        "door_left_open",
-        "door_stuck",
-        "knock",
-        "lock_action",
-        "lock_method",
-        "lock_key_id",
-        "armed",
-    }
-)
 _DISCONNECT_TIMEOUT_S = 4.0
 RUNTIME_STORE_VERSION = 1
 
@@ -317,6 +300,8 @@ class XiaomiMeshCoordinator:
         self.mibeacon_states: collections.OrderedDict[str, dict[str, object]] = (
             collections.OrderedDict()
         )
+        self.mibeacon_seen_keys: dict[str, set[str]] = {}
+        self._mibeacon_dynamic_migrated: bool = False
 
         self._scope_fingerprint: str = ""
         self._persisted_seq: int = 1
@@ -574,6 +559,7 @@ class XiaomiMeshCoordinator:
                 "placeholder_beaconkey": norm in self._mibeacon_placeholder_macs,
                 "last_cnt": self._mibeacon_last_cnt.get(norm),
                 "state": dict(self.mibeacon_states.get(norm, {})),
+                "seen_keys": sorted(self.mibeacon_seen_keys.get(norm, ())),
             }
         else:
             snapshot["devices"] = [
@@ -603,6 +589,7 @@ class XiaomiMeshCoordinator:
                     "has_beaconkey": mac in self._mibeacon_key_bytes,
                     "placeholder_beaconkey": mac in self._mibeacon_placeholder_macs,
                     "state_keys": sorted(self.mibeacon_states.get(mac, {}).keys()),
+                    "seen_keys": sorted(self.mibeacon_seen_keys.get(mac, ())),
                 }
                 for mac, meta in sorted(self._mibeacon_keys.items())
             ]
@@ -649,6 +636,13 @@ class XiaomiMeshCoordinator:
             self._schedule_runtime_save()
             self._notify_listeners()
 
+    def mibeacon_has_key(self, mac: str, key: str) -> bool:
+        """Whether MiBeacon entity `key` has live or persisted observations for `mac`."""
+        mb_state = self.mibeacon_states.get(mac)
+        if mb_state is not None and mb_state.get(key) is not None:
+            return True
+        return key in self.mibeacon_seen_keys.get(mac, ())
+
     def _serialize_runtime_state(self) -> dict[str, Any]:
         self._pending_store_flush = False
         self._persisted_seq = self.mesh.seq
@@ -690,7 +684,21 @@ class XiaomiMeshCoordinator:
             "suppressed_dids": sorted(self.suppressed_dids),
             "miot_spec_cache": self.spec_registry.export_cache_dict(),
             "proxy_seeds": export_seeds() if callable(export_seeds) else {},
+            "mibeacon_seen_keys": {
+                mac: sorted(keys)
+                for mac, keys in self.mibeacon_seen_keys.items()
+                if keys and mac in self._mibeacon_keys
+            },
+            "mibeacon_dynamic_v1": bool(self._mibeacon_dynamic_migrated),
         }
+
+    async def async_save_runtime_state(self) -> None:
+        """Persist current runtime state (Mesh seq/devices and seen MiBeacon keys) to HA Store."""
+        self._persisted_seq = self.mesh.seq
+        self._persisted_iv = self.mesh.iv_index
+        self._runtime_dirty = False
+        self._pending_store_flush = False
+        await self._store.async_save(self._serialize_runtime_state())
 
     def _apply_saved_dev_meta(self, dev: MeshDevice, meta: dict[str, Any]) -> None:
         changed_dev = False
@@ -721,6 +729,15 @@ class XiaomiMeshCoordinator:
                 import_seeds = getattr(self.pool, "import_health_seeds", None)
                 if callable(import_seeds):
                     import_seeds(raw_seeds)
+            raw_mb_seen = stored.get("mibeacon_seen_keys")
+            if isinstance(raw_mb_seen, dict):
+                self.mibeacon_seen_keys = {
+                    str(mac).strip().upper(): {str(k) for k in keys if str(k)}
+                    for mac, keys in raw_mb_seen.items()
+                    if isinstance(keys, list) and str(mac).strip().upper() in self._mibeacon_keys
+                }
+            if stored.get("mibeacon_dynamic_v1"):
+                self._mibeacon_dynamic_migrated = True
         data = self._merged_entry_config()
         nk = str(data.get(CONF_NET_KEY) or "").strip()
         ak = str(data.get(CONF_APP_KEY) or "").strip()
@@ -815,7 +832,7 @@ class XiaomiMeshCoordinator:
 
     @callback
     def _schedule_runtime_save(self, *, force: bool = False) -> None:
-        if not self.mesh.keys_ready:
+        if not self.mesh.keys_ready and not self._runtime_dirty and not force:
             return
         delta = (self.mesh.seq - self._persisted_seq) & 0xFFFFFF
         iv_changed = self.mesh.iv_index != self._persisted_iv
@@ -1259,13 +1276,15 @@ class XiaomiMeshCoordinator:
         self._last_watched_info.clear()
         self._gatt_wake = None
 
-        if self.mesh.keys_ready:
+        if (
+            self.mesh.keys_ready
+            or self._runtime_dirty
+            or self._pending_store_flush
+            or self.mibeacon_seen_keys
+            or self._mibeacon_dynamic_migrated
+        ):
             with contextlib.suppress(Exception):
-                await self._store.async_save(self._serialize_runtime_state())
-                self._persisted_seq = self.mesh.seq
-                self._persisted_iv = self.mesh.iv_index
-                self._runtime_dirty = False
-                self._pending_store_flush = False
+                await self.async_save_runtime_state()
 
     def _record_cand_failure(self, mac: str) -> None:
         now = time.monotonic()
@@ -1622,18 +1641,28 @@ class XiaomiMeshCoordinator:
             bucket = {}
         put_lru(self.mibeacon_states, frame.mac, bucket, 512)
 
-        prev_dyn = bucket.keys() & _DYNAMIC_MIBEACON_DISCOVERY_KEYS
+        prev_bucket_keys = set(bucket.keys())
+        prev_seen = self.mibeacon_seen_keys.get(frame.mac)
         changed = False
         actions: list[str] = []
+        new_keys: set[str] = set()
         for obj in parse_mibeacon_objects(plaintext):
             for key, val, _comp, _m in decode_mibeacon_eid(obj.eid, obj.edata):
                 bucket[key] = val
                 changed = True
+                if key not in prev_bucket_keys or not prev_seen or key not in prev_seen:
+                    new_keys.add(key)
                 if key == "action" and isinstance(val, str) and val:
                     actions.append(val)
         if changed:
-            need_disc = bool((bucket.keys() & _DYNAMIC_MIBEACON_DISCOVERY_KEYS) - prev_dyn)
-            self._notify_listeners(mac=frame.mac, discover=need_disc)
+            if new_keys and frame.mac in self._mibeacon_keys:
+                mac_seen = self.mibeacon_seen_keys.setdefault(frame.mac, set())
+                before_len = len(mac_seen)
+                mac_seen.update(new_keys)
+                if len(mac_seen) != before_len:
+                    self._runtime_dirty = True
+                    self._schedule_runtime_save()
+            self._notify_listeners(mac=frame.mac, discover=bool(new_keys))
             if actions:
                 for cb in list(self._mibeacon_action_listeners.get(frame.mac, ())):
                     for act in actions:
@@ -2429,6 +2458,7 @@ class XiaomiMeshCoordinator:
             self._mibeacon_placeholder_macs.discard(mac)
             self._mibeacon_counters.discard(mac)
             self.mibeacon_states.pop(mac, None)
+            self.mibeacon_seen_keys.pop(mac, None)
             self._mibeacon_last_cnt.pop(mac, None)
             self._mac_listeners.pop(mac, None)
             self._mibeacon_action_listeners.pop(mac, None)
@@ -2442,11 +2472,8 @@ class XiaomiMeshCoordinator:
         finally:
             self._suppress_reload = False
 
-        if self.mesh.keys_ready:
-            self._persisted_seq = self.mesh.seq
-            self._persisted_iv = self.mesh.iv_index
-            self._runtime_dirty = False
-            await self._store.async_save(self._serialize_runtime_state())
+        if self.mesh.keys_ready or removed_macs:
+            await self.async_save_runtime_state()
         self._notify_listeners()
 
     async def async_update_mesh_device(self, did: str, updates: Mapping[str, Any]) -> bool:

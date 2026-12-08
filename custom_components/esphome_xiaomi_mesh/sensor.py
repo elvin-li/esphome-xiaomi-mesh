@@ -157,9 +157,6 @@ async def async_setup_entry(
     created_dyn_mibeacon: set[tuple[str, str]] = set()
 
     initial: list[SensorEntity] = [XiaomiMeshProxyStatusSensor(coordinator, entry.entry_id)]
-    for mac, meta in coordinator.mibeacon_keys.items():
-        name = str(meta.get("name") or f"MiBeacon {mac[-5:]}")
-        initial.extend(XiaomiMiBeaconSensor(coordinator, mac, name, desc) for desc in _MIBEACON_SENSOR_DESCRIPTIONS)
 
     def _collect_mesh_sensors() -> list[SensorEntity]:
         prune_unexposed_keys(coordinator, created_mesh_events, lambda did: did)
@@ -201,13 +198,27 @@ async def async_setup_entry(
             if key[0] not in coordinator.mibeacon_keys:
                 created_dyn_mibeacon.discard(key)
         for mac, meta in list(coordinator.mibeacon_keys.items()):
-            mb_state = coordinator.mibeacon_states.get(mac)
-            if not mb_state:
-                continue
             dev_name = str(meta.get("name") or f"MiBeacon {mac[-5:]}")
+            dev_model = str(meta.get("model") or "")
             mac_flat = mac.replace(":", "").lower()
+            for desc in _MIBEACON_SENSOR_DESCRIPTIONS:
+                if not coordinator.mibeacon_has_key(mac, desc.key):
+                    continue
+                dkey = (mac, desc.key)
+                if dkey in created_dyn_mibeacon:
+                    continue
+                created_dyn_mibeacon.add(dkey)
+                target.append(
+                    XiaomiMiBeaconSensor(
+                        coordinator,
+                        mac,
+                        dev_name,
+                        desc,
+                        model=dev_model,
+                    )
+                )
             for desc, uid_suffix in _DYNAMIC_MIBEACON_SENSOR_DESCRIPTIONS:
-                if desc.key not in mb_state or mb_state[desc.key] is None:
+                if not coordinator.mibeacon_has_key(mac, desc.key):
                     continue
                 dkey = (mac, desc.key)
                 if dkey in created_dyn_mibeacon:
@@ -220,6 +231,7 @@ async def async_setup_entry(
                         dev_name,
                         desc,
                         unique_id=f"{DOMAIN}_mb_{mac_flat}_{uid_suffix}",
+                        model=dev_model,
                     )
                 )
         return target
@@ -529,6 +541,7 @@ class XiaomiMiBeaconSensor(XiaomiMiBeaconEntityMixin, RestoreEntity, SensorEntit
         description: SensorEntityDescription,
         *,
         unique_id: str | None = None,
+        model: str = "",
     ) -> None:
         self._coordinator = coordinator
         self._mac = mac
@@ -537,7 +550,7 @@ class XiaomiMiBeaconSensor(XiaomiMiBeaconEntityMixin, RestoreEntity, SensorEntit
         if description.key == "action":
             self._attr_force_update = True
         self._attr_unique_id = unique_id or f"{DOMAIN}_{mac.replace(':', '').lower()}_{description.key}"
-        self._attr_device_info = mibeacon_device_info(mac, dev_name)
+        self._attr_device_info = mibeacon_device_info(mac, dev_name, model=model)
 
     def _raw_value(self) -> Any:
         val = self._coordinator.mibeacon_states.get(self._mac, {}).get(self.entity_description.key)

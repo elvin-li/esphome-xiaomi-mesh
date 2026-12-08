@@ -40,13 +40,13 @@ def mesh_device_info(dev: MeshDevice, *, default_model: str | None = None) -> De
     )
 
 
-def mibeacon_device_info(mac: str, dev_name: str) -> DeviceInfo:
+def mibeacon_device_info(mac: str, dev_name: str, *, model: str = "") -> DeviceInfo:
     """Build Home Assistant `DeviceInfo` for a passive MiBeacon (`0xFE95`) device."""
     return DeviceInfo(
         identifiers={(DOMAIN, f"ble_{mac.replace(':', '').lower()}")},
         name=dev_name,
         manufacturer="Xiaomi",
-        model="MiBeacon BLE",
+        model=model or "MiBeacon BLE",
     )
 
 
