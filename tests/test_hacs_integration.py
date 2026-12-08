@@ -68,6 +68,16 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     ha_const.UnitOfLength = SimpleNamespace(METERS="m", CENTIMETERS="cm", MILLIMETERS="mm")  # type: ignore[attr-defined]
     ha_const.UnitOfRatio = SimpleNamespace(PARTS_PER_MILLION="ppm")  # type: ignore[attr-defined]
     ha_const.UnitOfTemperature = SimpleNamespace(CELSIUS="°C", FAHRENHEIT="°F", KELVIN="K")  # type: ignore[attr-defined]
+    ha_const.UnitOfPressure = SimpleNamespace(HPA="hPa", PA="Pa", KPA="kPa", BAR="bar")  # type: ignore[attr-defined]
+    ha_const.UnitOfElectricPotential = SimpleNamespace(VOLT="V", MILLIVOLT="mV")  # type: ignore[attr-defined]
+    ha_const.UnitOfElectricCurrent = SimpleNamespace(AMPERE="A", MILLIAMPERE="mA")  # type: ignore[attr-defined]
+    ha_const.UnitOfPower = SimpleNamespace(WATT="W", KILOWATT="kW")  # type: ignore[attr-defined]
+    ha_const.UnitOfEnergy = SimpleNamespace(WATT_HOUR="Wh", KILOWATT_HOUR="kWh")  # type: ignore[attr-defined]
+    ha_const.UnitOfTime = SimpleNamespace(SECONDS="s", MINUTES="min", HOURS="h")  # type: ignore[attr-defined]
+    ha_const.PERCENTAGE = "%"  # type: ignore[attr-defined]
+    ha_const.LIGHT_LUX = "lx"  # type: ignore[attr-defined]
+    ha_const.CONCENTRATION_MICROGRAMS_PER_CUBIC_METER = "μg/m³"  # type: ignore[attr-defined]
+    ha_const.CONCENTRATION_PARTS_PER_MILLION = "ppm"  # type: ignore[attr-defined]
     ha_const.ATTR_TEMPERATURE = "temperature"  # type: ignore[attr-defined]
     ha_const.CONF_DEVICE_ID = "device_id"  # type: ignore[attr-defined]
     ha_const.CONF_DOMAIN = "domain"  # type: ignore[attr-defined]
@@ -232,6 +242,7 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     ha_ce.ConfigEntry = ConfigEntry  # type: ignore[attr-defined]
     ha_ce.ConfigFlow = ConfigFlow  # type: ignore[attr-defined]
     ha_ce.OptionsFlow = OptionsFlow  # type: ignore[attr-defined]
+    ha_ce.ConfigFlowResult = dict  # type: ignore[attr-defined]
     ha.config_entries = ha_ce  # type: ignore[attr-defined]
 
     # homeassistant.helpers.*
@@ -260,6 +271,8 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
 
     ha_ep = _reg("homeassistant.helpers.entity_platform", types.ModuleType("homeassistant.helpers.entity_platform"))
     ha_ep.AddEntitiesCallback = Any  # type: ignore[attr-defined]
+    ha_ep.AddConfigEntryEntitiesCallback = Any  # type: ignore[attr-defined]
+    ha_helpers.entity_platform = ha_ep  # type: ignore[attr-defined]
 
     ha_rs = _reg("homeassistant.helpers.restore_state", types.ModuleType("homeassistant.helpers.restore_state"))
 
@@ -284,6 +297,7 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     ha_rs.async_get = lambda _hass: SimpleNamespace(  # type: ignore[attr-defined]
         async_get_stored_state=lambda eid: _stored_states.get(eid)
     )
+    ha_helpers.restore_state = ha_rs  # type: ignore[attr-defined]
 
     ha_storage = _reg("homeassistant.helpers.storage", types.ModuleType("homeassistant.helpers.storage"))
 
@@ -308,6 +322,7 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
             store_backend.pop(self.key, None)
 
     ha_storage.Store = Store  # type: ignore[attr-defined]
+    ha_helpers.storage = ha_storage  # type: ignore[attr-defined]
 
     ha_selector = _reg("homeassistant.helpers.selector", types.ModuleType("homeassistant.helpers.selector"))
 
@@ -437,6 +452,7 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         raise RuntimeError(f"no stub BLE connection configured for {ble_dev}")
 
     brc_mod.establish_connection = _default_establish_connection  # type: ignore[attr-defined]
+    brc_mod.BleakClientWithServiceCache = _FakeBleakClient  # type: ignore[attr-defined]
 
     class _BaseEntity:
         def async_on_remove(self, _fn: Any) -> None:
@@ -454,6 +470,7 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     ha_lt.ATTR_COLOR_TEMP_KELVIN = "color_temp_kelvin"  # type: ignore[attr-defined]
     ha_lt.ATTR_COLOR_MODE = "color_mode"  # type: ignore[attr-defined]
     ha_lt.ATTR_EFFECT = "effect"  # type: ignore[attr-defined]
+    ha_lt.ATTR_HS_COLOR = "hs_color"  # type: ignore[attr-defined]
     ha_lt.ATTR_RGB_COLOR = "rgb_color"  # type: ignore[attr-defined]
 
     class LightEntityFeature(IntFlag):
@@ -466,6 +483,7 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         ONOFF = "onoff"
         BRIGHTNESS = "brightness"
         COLOR_TEMP = "color_temp"
+        HS = "hs"
         RGB = "rgb"
 
     ha_lt.LightEntityFeature = LightEntityFeature  # type: ignore[attr-defined]
@@ -534,12 +552,33 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         DURATION="duration",
         DISTANCE="distance",
         CO2="carbon_dioxide",
+        PM25="pm25",
+        PM10="pm10",
+        ATMOSPHERIC_PRESSURE="atmospheric_pressure",
+        PRESSURE="pressure",
         POWER="power",
         VOLTAGE="voltage",
         ENERGY="energy",
         CURRENT="current",
         ENUM="enum",
     )  # type: ignore[attr-defined]
+    ha_sn.DEVICE_CLASS_UNITS = {  # type: ignore[attr-defined]
+        "temperature": {"°C", "°F", "K"},
+        "humidity": {"%"},
+        "battery": {"%"},
+        "illuminance": {"lx"},
+        "duration": {"s", "min", "h"},
+        "distance": {"m", "cm", "mm"},
+        "carbon_dioxide": {"ppm"},
+        "pm25": {"μg/m³"},
+        "pm10": {"μg/m³"},
+        "atmospheric_pressure": {"hPa", "Pa", "kPa", "bar"},
+        "pressure": {"hPa", "Pa", "kPa", "bar"},
+        "power": {"W", "kW"},
+        "voltage": {"V", "mV"},
+        "energy": {"Wh", "kWh"},
+        "current": {"A", "mA"},
+    }
     ha_sn.SensorStateClass = SimpleNamespace(
         MEASUREMENT="measurement",
         TOTAL_INCREASING="total_increasing",
@@ -997,12 +1036,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "0.10.2")
+        self.assertEqual(manifest["version"], "0.11.0")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.10.2"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.10.2"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.10.2"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.11.0"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.11.0"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.11.0"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         web_ui_mod = importlib.import_module("xiaomi_mesh.web_ui")
         self.assertIn(f"v{manifest['version']}", web_ui_mod._INDEX_HTML)
         self.assertIn(f"const APP_VER = '{manifest['version']}';", web_ui_mod._INDEX_HTML)
@@ -1200,18 +1239,21 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         written_descs: list[tuple[int, bytes]] = []
 
         class _FakeGattClient:
-            is_connected = True
-            mtu_size = 69
-            services = [
-                SimpleNamespace(
-                    characteristics=[
-                        SimpleNamespace(
-                            uuid=crypto.GATT_PROXY_DATA_OUT_UUID,
-                            descriptors=[SimpleNamespace(uuid="00002902-0000-1000-8000-00805f9b34fb", handle=42)],
-                        )
-                    ]
-                )
-            ]
+            def __init__(self) -> None:
+                self.is_connected = True
+                self.mtu_size = 69
+                self.services = [
+                    SimpleNamespace(
+                        characteristics=[
+                            SimpleNamespace(
+                                uuid=crypto.GATT_PROXY_DATA_OUT_UUID,
+                                descriptors=[
+                                    SimpleNamespace(uuid="00002902-0000-1000-8000-00805f9b34fb", handle=42)
+                                ],
+                            )
+                        ]
+                    )
+                ]
 
             async def start_notify(self, _uuid: str, _cb: Any) -> None:
                 return None
@@ -2699,10 +2741,7 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
                     target = bool(acc[2])
                     sent_ops.append(("SET", target))
                     set_call_num += 1
-                    if scenario == "immediate_ack":
-                        physical_state = target
-                        _emit_status(physical_state)
-                    elif scenario == "recover_on_retry" and set_call_num >= 2:
+                    if scenario == "immediate_ack" or (scenario == "recover_on_retry" and set_call_num >= 2):
                         physical_state = target
                         _emit_status(physical_state)
                 elif acc[:2] == crypto.OP_GEN_ONOFF_GET:
@@ -2789,6 +2828,132 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         snap = coord.get_diagnostics_snapshot()
         self.assertTrue(snap["mesh_stats"]["command_verify"])
         self.assertIn("mismatches", snap["mesh_stats"]["command_verify_stats"])
+        await cc.async_unload_entry(hass, entry)
+
+    async def test_rgb_light_sig_hsl_and_multi_brand_passive_ble_sensors(self) -> None:
+        cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
+        const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+        crypto = importlib.import_module("custom_components.esphome_xiaomi_mesh.mesh._mesh_crypto")
+        lt_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.light")
+        sen_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.sensor")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+        ha_lt = sys.modules["homeassistant.components.light"]
+        hass = _FakeHass(asyncio.get_running_loop())
+
+        nk = "00112233445566778899aabbccddeeff"
+        ak = "ffeeddccbbaa99887766554433221100"
+        qp_mac = "58:2D:34:AA:BB:CC"
+        pvvx_mac = "A4:C1:38:DD:EE:FF"
+        entry = ha_ce.ConfigEntry(
+            "entry_multibrand",
+            {
+                const.CONF_NET_KEY: nk,
+                const.CONF_APP_KEY: ak,
+                const.CONF_UNICAST_ADDRESS: 1,
+                const.CONF_COMMAND_VERIFY: False,
+                const.CONF_DEVICES: [
+                    {
+                        "did": "yeelight_rgb",
+                        "name": "Yeelight Strip",
+                        "model": "yeelink.light.strip6",
+                        "pri_address": 0x0041,
+                        "ele_num": 1,
+                        "category": "rgb_light",
+                        "proto": "sig",
+                    },
+                    {
+                        "did": "rgb_grp",
+                        "name": "RGB Group",
+                        "pri_address": 0xC003,
+                        "ele_num": 1,
+                        "category": "rgb_light",
+                        "proto": "sig",
+                    },
+                ],
+                const.CONF_MIBEACON_DEVICES: [
+                    {"mac": qp_mac, "did": "ble_qp", "name": "Qingping Air", "model": "CGDN1", "beaconkey": ""},
+                    {"mac": pvvx_mac, "did": "ble_pvvx", "name": "PVVX TH", "model": "LYWSD03MMC", "beaconkey": ""},
+                ],
+            },
+            options={},
+        )
+        self.assertTrue(await cc.async_setup_entry(hass, entry))
+        coord = entry.runtime_data
+        lights: list[Any] = []
+        sensors: list[Any] = []
+        await lt_mod.async_setup_entry(hass, entry, lights.extend)
+        await sen_mod.async_setup_entry(hass, entry, sensors.extend)
+
+        rgb_ent = next(e for e in lights if e._did == "yeelight_rgb")
+        self.assertIn(ha_lt.ColorMode.RGB, rgb_ent._attr_supported_color_modes)
+        self.assertEqual(rgb_ent._attr_device_info["manufacturer"], "Yeelight")
+
+        node = crypto.MeshEngine()
+        node.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x0041)
+        seen_opcodes: list[str] = []
+
+        async def _mock_send(pdus: list[bytes], **_kw: Any) -> tuple[bool, str]:
+            for pdu in pdus:
+                dec = node.ingest_adv_mesh_pdu(pdu)
+                if dec:
+                    seen_opcodes.append(dec[0]["opcode"])
+            return True, "mock"
+
+        coord._send_any_mesh_pdus = _mock_send  # type: ignore[method-assign]
+        await rgb_ent.async_turn_on(**{ha_lt.ATTR_RGB_COLOR: (255, 128, 0)})
+        self.assertIn(crypto.OP_LIGHT_HSL_SET.hex(), seen_opcodes)
+
+        seen_opcodes.clear()
+        await coord.async_send_group_command_detailed(0xC003, rgb_color=(0, 255, 128))
+        self.assertIn(crypto.OP_LIGHT_HSL_SET_UNACK.hex(), seen_opcodes)
+
+        # Multi-brand passive BLE (Qingping 0xFDCD + PVVX 0x181A) creates dynamic pressure/pm25/pm10/voltage sensors
+        qp_raw = (
+            bytes([0x00, 0x0E])
+            + bytes.fromhex(qp_mac.replace(":", ""))[::-1]
+            + bytes([0x01, 4])
+            + struct.pack("<hH", 224, 480)
+            + bytes([0x07, 2])
+            + struct.pack("<H", 10125)
+            + bytes([0x12, 4])
+            + struct.pack("<HH", 14, 21)
+        )
+        coord._ingest_ha_service_info(
+            SimpleNamespace(
+                address=qp_mac,
+                rssi=-58,
+                connectable=False,
+                device=None,
+                service_data={"0000fdcd-0000-1000-8000-00805f9b34fb": qp_raw},
+                service_uuids=[],
+                manufacturer_data={},
+                name="Qingping",
+                raw=b"",
+            ),
+            include_raw=False,
+        )
+        pvvx_raw = bytes.fromhex(pvvx_mac.replace(":", ""))[::-1] + struct.pack("<hHHBBB", 2400, 5000, 2950, 88, 1, 0x04)
+        coord._ingest_ha_service_info(
+            SimpleNamespace(
+                address=pvvx_mac,
+                rssi=-60,
+                connectable=False,
+                device=None,
+                service_data={"0000181a-0000-1000-8000-00805f9b34fb": pvvx_raw},
+                service_uuids=[],
+                manufacturer_data={},
+                name="ATC",
+                raw=b"",
+            ),
+            include_raw=False,
+        )
+        by_uid = {s._attr_unique_id: s for s in sensors}
+        qp_id = f"mb_{qp_mac.replace(':', '').lower()}"
+        pvvx_id = f"mb_{pvvx_mac.replace(':', '').lower()}"
+        self.assertEqual(by_uid[f"{const.DOMAIN}_{qp_id}_pressure"].native_value, 1012.5)
+        self.assertEqual(by_uid[f"{const.DOMAIN}_{qp_id}_pm25"].native_value, 14)
+        self.assertEqual(by_uid[f"{const.DOMAIN}_{qp_id}_pm10"].native_value, 21)
+        self.assertEqual(by_uid[f"{const.DOMAIN}_{pvvx_id}_voltage"].native_value, 2.95)
         await cc.async_unload_entry(hass, entry)
 
 

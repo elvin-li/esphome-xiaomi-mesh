@@ -472,6 +472,18 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
         # Respects env var default flag helper without hitting hardware
         self.assertIsNone(os.environ.get("_EXM_NONEXISTENT_ENV"))
 
+    def test_ingress_path_normalization_and_ui_rendering_markers(self) -> None:
+        from xiaomi_mesh import web_ui as web_ui_mod
+
+        self.assertEqual(web_ui_mod._normalize_req_path("/"), "/")
+        self.assertEqual(web_ui_mod._normalize_req_path("/api/hassio_ingress/tok123"), "/")
+        self.assertEqual(web_ui_mod._normalize_req_path("/api/hassio_ingress/tok123/"), "/")
+        self.assertEqual(web_ui_mod._normalize_req_path("/api/hassio_ingress/tok123/api/status?x=1"), "/api/status")
+        self.assertEqual(web_ui_mod._normalize_req_path("/api/mesh/group"), "/api/mesh/group")
+        self.assertIn("contain-intrinsic-size:auto 300px", web_ui_mod._INDEX_HTML)
+        self.assertIn("['rgb_light', '彩光灯 (rgb_light)']", web_ui_mod._INDEX_HTML)
+        self.assertIn("function patchKeyedRows(", web_ui_mod._INDEX_HTML)
+
 
 if __name__ == "__main__":
     unittest.main()

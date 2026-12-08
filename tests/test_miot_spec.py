@@ -738,7 +738,7 @@ class TestMiotSpecMqttAndWebUi(unittest.IsolatedAsyncioTestCase):
 
         # Verify incoming MQTT commands translate cleanly to wire types
         bridge._handle_incoming_publish(f"xiaomi_mesh/mesh/{node}/p_5_1/set", b"OFF")
-        bridge._handle_incoming_publish(f"xiaomi_mesh/mesh/{node}/p_2_3/set", "无线开关".encode("utf-8"))
+        bridge._handle_incoming_publish(f"xiaomi_mesh/mesh/{node}/p_2_3/set", "无线开关".encode())
         bridge._handle_incoming_publish(f"xiaomi_mesh/mesh/{node}/p_7_7/set", b"35")
         self.assertEqual(
             received_cmds,
@@ -755,7 +755,7 @@ class TestMiotSpecMqttAndWebUi(unittest.IsolatedAsyncioTestCase):
         bridge.publish_mesh_state(dev, 5, 1, True)
         bridge.publish_mesh_event(dev, 9, 1, "", label="First Switch Sensor: click", event_slug="click")
         queued = {topic: payload for topic, payload, _ret in bridge._queue}
-        self.assertEqual(queued[f"xiaomi_mesh/mesh/{node}/p_2_3/state"], "无线开关".encode("utf-8"))
+        self.assertEqual(queued[f"xiaomi_mesh/mesh/{node}/p_2_3/state"], "无线开关".encode())
         self.assertEqual(queued[f"xiaomi_mesh/mesh/{node}/p_5_1/state"], b"ON")
         ev_payload = json.loads(queued[f"xiaomi_mesh/mesh/{node}/ev_9"].decode("utf-8"))
         self.assertEqual(ev_payload["event_type"], "click")

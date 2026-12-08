@@ -30,6 +30,7 @@ VALID_CATEGORIES: tuple[str, ...] = (
     "light",
     "dimmer",
     "cct_light",
+    "rgb_light",
     "sensor",
     "curtain",
     "climate",

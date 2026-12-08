@@ -6,7 +6,7 @@ from typing import Any
 
 from homeassistant.components.event import EventDeviceClass, EventEntity
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import DOMAIN
 from .core import (
@@ -30,7 +30,7 @@ _BASE_MIBEACON_BUTTON_EVENTS = ("single", "double", "long", "triple", "hold", "r
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: XiaomiMeshConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     coordinator = entry.runtime_data
     created: set[tuple[str, int]] = set()

@@ -67,13 +67,13 @@ from .esphome_api import (
     NoiseNNpsk0Handshake,
     configure_tcp_socket,
     decode_noise_psk,
-    pb_decode_varint,
     pb_encode_varint,
     pb_field_bytes,
     pb_field_fixed32,
     pb_field_sint32,
     pb_field_str,
     pb_field_varint,
+    pb_iter_views,
 )
 from .mibeacon import mac_int_to_str, mac_str_to_int
 
@@ -306,12 +306,14 @@ def build_raw_ad_from_bleak(adv_data: object, *, include_empty: bool = False) ->
 
     sd = getattr(adv_data, "service_data", None)
     if isinstance(sd, dict):
-        # Prioritize Xiaomi 0xFE95 & SIG Mesh 0x1828/0x1827 before other UUIDs
+        # Prioritize passive telemetry & SIG Mesh service UUIDs before auxiliary data
         ordered = sorted(
             sd.items(),
             key=lambda kv: (
                 0
-                if str(kv[0]).lower().startswith(("0000fe95", "00001828", "00001827"))
+                if str(kv[0]).lower().startswith(
+                    ("0000fe95", "0000fcd2", "0000fdcd", "0000181a", "0000fd3d", "00001828", "00001827")
+                )
                 else 1
             ),
         )
@@ -329,18 +331,25 @@ def build_raw_ad_from_bleak(adv_data: object, *, include_empty: bool = False) ->
     su = getattr(adv_data, "service_uuids", None)
     if su:
         u16_list: list[int] = []
+        u128_list: list[bytes] = []
         for u_str in su:
             u = str(u_str).strip().lower()
             if len(u) == 4 or (len(u) == 36 and u.endswith(_BT_BASE_SUFFIX) and u.startswith("0000")):
                 with contextlib.suppress(ValueError):
                     u16_list.append(int(u[:4], 16) if len(u) == 4 else int(u[4:8], 16))
+            else:
+                with contextlib.suppress(ValueError):
+                    u128_list.append(_uuid_mod.UUID(u).bytes[::-1])
         if u16_list:
-            payload = b"".join(struct.pack("<H", x) for x in u16_list[:8])
-            _append_ltv(0x03, payload)
+            _append_ltv(0x03, b"".join(struct.pack("<H", x) for x in u16_list[:8]))
+        if u128_list:
+            _append_ltv(0x07, b"".join(u128_list[:2]))
 
     md = getattr(adv_data, "manufacturer_data", None)
     if isinstance(md, dict):
-        for cid, mbytes in md.items():
+        # Prioritize SwitchBot (0x0969) before other manufacturer frames
+        md_ordered = sorted(md.items(), key=lambda kv: (0 if (int(kv[0]) & 0xFFFF) == 0x0969 else 1))
+        for cid, mbytes in md_ordered:
             with contextlib.suppress(ValueError, TypeError):
                 _append_ltv(0xFF, struct.pack("<H", int(cid) & 0xFFFF) + bytes(mbytes or b""))
 
@@ -458,7 +467,7 @@ class LinuxRawHciMeshTransport:
             flt = struct.pack("<IIIH", type_mask, ev_lo, ev_hi, 0)
             sock.setsockopt(_SOL_HCI, _HCI_FILTER_OPT, flt)
             sock.setblocking(False)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _LOGGER.info(
                 "Raw HCI Mesh socket on hci%d unavailable (%s); continuing with standard Bleak proxy (GATT/MiBeacon). "
                 "Add CAP_NET_RAW/CAP_NET_ADMIN for direct 0x2A RX/TX.",
@@ -510,7 +519,7 @@ class LinuxRawHciMeshTransport:
                 await asyncio.sleep(self.tx_duration_ms / 1000.0)
                 await self._loop.sock_sendall(sock, cmds[3])
                 return True
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 _LOGGER.debug("Raw HCI 0x2A send failed on hci%d: %s", self.hci_index, exc)
                 with contextlib.suppress(Exception):
                     await self._loop.sock_sendall(sock, cmds[3])
@@ -612,7 +621,8 @@ class BleakProxyBackend:
                     self._ble_devices.popitem(last=False)
                 raw_ad = build_raw_ad_from_bleak(adv_data)
                 if raw_ad:
-                    rssi = int(getattr(adv_data, "rssi", -75) or -75)
+                    raw_rssi = getattr(adv_data, "rssi", None)
+                    rssi = -75 if raw_rssi is None else int(raw_rssi)
                     on_raw_adv(addr_int, 0, rssi, raw_ad)
 
         kwargs = {"adapter": self.adapter} if self.adapter else {}
@@ -665,12 +675,9 @@ class BleakProxyBackend:
 
     def _clear_addr_state(self, address: int) -> None:
         self._services_cache.pop(address, None)
-        for k in [key for key in self._notify_callbacks if key[0] == address]:
-            self._notify_callbacks.pop(k, None)
-        for k in [key for key in self._char_uuids if key[0] == address]:
-            self._char_uuids.pop(k, None)
-        for k in [key for key in self._desc_uuids if key[0] == address]:
-            self._desc_uuids.pop(k, None)
+        for mapping in (self._notify_callbacks, self._char_uuids, self._desc_uuids):
+            for k in [key for key in mapping if key[0] == address]:
+                mapping.pop(k, None)
         for k in [key for key in self._cccd_handles if key[0] == address]:
             self._cccd_handles.discard(k)
 
@@ -704,7 +711,7 @@ class BleakProxyBackend:
         try:
             client = BleakClient(target, disconnected_callback=_on_disc, **kwargs)
             await client.connect(timeout=10.0)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             if client is not None:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(client.disconnect(), timeout=3.0)
@@ -887,8 +894,11 @@ class EspHomeMdnsAdvertiser:
         self.host_ip = host_ip or _detect_local_ipv4()
         self._sock: socket.socket | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._cached_ann: bytes | None = None
 
     def build_announcement_packet(self, *, ttl: int = 120) -> bytes:
+        if ttl == 120 and self._cached_ann is not None:
+            return self._cached_ann
         hdr = struct.pack(">HHHHHH", 0, 0x8400, 0, 4, 0, 0)
         ptr_rdata = _dns_encode_name(self.instance_name)
         ptr_rr = _dns_encode_name(self._SVC_TYPE) + struct.pack(">HHIH", 12, 1, ttl, len(ptr_rdata)) + ptr_rdata
@@ -908,7 +918,10 @@ class EspHomeMdnsAdvertiser:
 
         a_rdata = socket.inet_aton(self.host_ip)
         a_rr = _dns_encode_name(self.host_fqdn) + struct.pack(">HHIH", 1, 0x8001, ttl, len(a_rdata)) + a_rdata
-        return hdr + ptr_rr + srv_rr + txt_rr + a_rr
+        pkt = hdr + ptr_rr + srv_rr + txt_rr + a_rr
+        if ttl == 120:
+            self._cached_ann = pkt
+        return pkt
 
     def start(self, loop: asyncio.AbstractEventLoop) -> bool:
         try:
@@ -983,7 +996,7 @@ class _ProxyClientSession:
 
     def __init__(
         self,
-        server: "EspHomeProxyServer",
+        server: EspHomeProxyServer,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
@@ -1045,7 +1058,7 @@ class _ProxyClientSession:
                 else:
                     self.writer.writelines((b"\x00", pb_encode_varint(len(payload)), pb_encode_varint(msg_type), payload))
                 await asyncio.wait_for(self.writer.drain(), timeout=5.0)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 self.closing = True
 
     async def _handshake_if_needed(self) -> bool:
@@ -1069,7 +1082,7 @@ class _ProxyClientSession:
         hs = NoiseNNpsk0Handshake(psk, initiator=False)
         try:
             hs.read_message_1(frame[1:])
-        except Exception:  # noqa: BLE001
+        except Exception:
             err_msg = b"\x01Handshake MAC failure"
             self.writer.write(bytes((0x01, (len(err_msg) >> 8) & 0xFF, len(err_msg) & 0xFF)) + err_msg)
             await self.writer.drain()
@@ -1236,45 +1249,13 @@ class _ProxyClientSession:
     async def _handle_execute_service(self, payload: bytes) -> None:
         skey = 0
         pdu_hex = ""
-        mv = memoryview(payload)
-        pos = 0
-        n = len(mv)
-        while pos < n:
-            tag, pos = pb_decode_varint(mv, pos)
-            fnum, wtype = tag >> 3, tag & 0x07
-            if fnum == 1 and wtype == 5 and pos + 4 <= n:
-                skey = struct.unpack_from("<I", mv, pos)[0]
-                pos += 4
-            elif wtype == 2:
-                ln, pos = pb_decode_varint(mv, pos)
-                val_mv = mv[pos : pos + ln]
-                pos += ln
-                if fnum == 2:
-                    p2 = 0
-                    while p2 < len(val_mv):
-                        t2, p2 = pb_decode_varint(val_mv, p2)
-                        af, aw = t2 >> 3, t2 & 0x07
-                        if aw == 2:
-                            aln, p2 = pb_decode_varint(val_mv, p2)
-                            if af == 4:
-                                pdu_hex = bytes(val_mv[p2 : p2 + aln]).decode("utf-8", errors="ignore").strip()
-                            p2 += aln
-                        elif aw == 0:
-                            _, p2 = pb_decode_varint(val_mv, p2)
-                        elif aw == 1:
-                            p2 += 8
-                        elif aw == 5:
-                            p2 += 4
-                        else:
-                            break
-            elif wtype == 0:
-                _, pos = pb_decode_varint(mv, pos)
-            elif wtype == 1:
-                pos += 8
-            elif wtype == 5:
-                pos += 4
-            else:
-                break
+        for fnum, wtype, val in pb_iter_views(payload):
+            if fnum == 1 and wtype == 5:
+                skey = struct.unpack_from("<I", val, 0)[0]  # type: ignore[arg-type]
+            elif fnum == 2 and wtype == 2:
+                for af, aw, aval in pb_iter_views(val):  # type: ignore[arg-type]
+                    if af == 4 and aw == 2:
+                        pdu_hex = bytes(aval).decode("utf-8", errors="ignore").strip()  # type: ignore[arg-type]
         if skey != SEND_MESH_PDU_SERVICE_KEY or not pdu_hex:
             return
         with contextlib.suppress(ValueError):
@@ -1312,12 +1293,19 @@ class _ProxyClientSession:
                     MSG_BLE_DEVICE_CONN_RESP,
                     pb_field_varint(1, addr) + pb_field_varint(2, 0) + pb_field_varint(3, 23) + pb_field_varint(4, exc.error_code),
                 )
-            except Exception:  # noqa: BLE001
+            except Exception:
                 await self.send_packet(
                     MSG_BLE_DEVICE_CONN_RESP,
                     pb_field_varint(1, addr) + pb_field_varint(2, 0) + pb_field_varint(3, 23) + pb_field_varint(4, 0x3E),
                 )
             await self.server.broadcast_connections_free()
+
+    async def _send_gatt_error(self, addr: int, handle: int, exc: Exception) -> None:
+        code = exc.error_code if isinstance(exc, BleProxyError) else -1
+        await self.send_packet(
+            MSG_BLE_GATT_ERROR_RESP,
+            pb_field_varint(1, addr) + pb_field_varint(2, handle) + pb_field_varint(3, code),
+        )
 
     async def _handle_gatt_services(self, addr: int) -> None:
         try:
@@ -1326,16 +1314,8 @@ class _ProxyClientSession:
                 svc_pb = _encode_gatt_service(svc)
                 await self.send_packet(MSG_BLE_GATT_SERVICES_RESP, pb_field_varint(1, addr) + pb_field_bytes(2, svc_pb))
             await self.send_packet(MSG_BLE_GATT_SERVICES_DONE, pb_field_varint(1, addr))
-        except BleProxyError as exc:
-            await self.send_packet(
-                MSG_BLE_GATT_ERROR_RESP,
-                pb_field_varint(1, addr) + pb_field_varint(2, 0) + pb_field_varint(3, exc.error_code),
-            )
-        except Exception:  # noqa: BLE001
-            await self.send_packet(
-                MSG_BLE_GATT_ERROR_RESP,
-                pb_field_varint(1, addr) + pb_field_varint(2, 0) + pb_field_varint(3, -1),
-            )
+        except Exception as exc:
+            await self._send_gatt_error(addr, 0, exc)
 
     async def _handle_gatt_read(self, addr: int, handle: int, *, is_desc: bool) -> None:
         try:
@@ -1348,16 +1328,8 @@ class _ProxyClientSession:
                 MSG_BLE_GATT_READ_RESP,
                 pb_field_varint(1, addr) + pb_field_varint(2, handle) + pb_field_bytes(3, data, force=True),
             )
-        except BleProxyError as exc:
-            await self.send_packet(
-                MSG_BLE_GATT_ERROR_RESP,
-                pb_field_varint(1, addr) + pb_field_varint(2, handle) + pb_field_varint(3, exc.error_code),
-            )
-        except Exception:  # noqa: BLE001
-            await self.send_packet(
-                MSG_BLE_GATT_ERROR_RESP,
-                pb_field_varint(1, addr) + pb_field_varint(2, handle) + pb_field_varint(3, -1),
-            )
+        except Exception as exc:
+            await self._send_gatt_error(addr, handle, exc)
 
     async def _handle_gatt_write(self, payload: bytes) -> None:
         addr, handle, resp_req, data = _parse_gatt_write_req(payload)
@@ -1365,50 +1337,25 @@ class _ProxyClientSession:
             await self.server.backend.write_gatt(addr, handle, data, response=resp_req)
             if resp_req:
                 await self.send_packet(MSG_BLE_GATT_WRITE_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle))
-        except BleProxyError as exc:
+        except Exception as exc:
             if resp_req:
-                await self.send_packet(
-                    MSG_BLE_GATT_ERROR_RESP,
-                    pb_field_varint(1, addr) + pb_field_varint(2, handle) + pb_field_varint(3, exc.error_code),
-                )
-        except Exception:  # noqa: BLE001
-            if resp_req:
-                await self.send_packet(
-                    MSG_BLE_GATT_ERROR_RESP,
-                    pb_field_varint(1, addr) + pb_field_varint(2, handle) + pb_field_varint(3, -1),
-                )
+                await self._send_gatt_error(addr, handle, exc)
 
     async def _handle_desc_write(self, payload: bytes) -> None:
         addr, handle, data = _parse_desc_write_req(payload)
         try:
             await self.server.backend.write_descriptor(addr, handle, data)
             await self.send_packet(MSG_BLE_GATT_WRITE_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle))
-        except BleProxyError as exc:
-            await self.send_packet(
-                MSG_BLE_GATT_ERROR_RESP,
-                pb_field_varint(1, addr) + pb_field_varint(2, handle) + pb_field_varint(3, exc.error_code),
-            )
-        except Exception:  # noqa: BLE001
-            await self.send_packet(
-                MSG_BLE_GATT_ERROR_RESP,
-                pb_field_varint(1, addr) + pb_field_varint(2, handle) + pb_field_varint(3, -1),
-            )
+        except Exception as exc:
+            await self._send_gatt_error(addr, handle, exc)
 
     async def _handle_gatt_notify(self, payload: bytes) -> None:
         addr, handle, enable = _parse_gatt_notify_req(payload)
         try:
             await self.server.backend.set_notify(addr, handle, enable=enable)
             await self.send_packet(MSG_BLE_GATT_NOTIFY_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle))
-        except BleProxyError as exc:
-            await self.send_packet(
-                MSG_BLE_GATT_ERROR_RESP,
-                pb_field_varint(1, addr) + pb_field_varint(2, handle) + pb_field_varint(3, exc.error_code),
-            )
-        except Exception:  # noqa: BLE001
-            await self.send_packet(
-                MSG_BLE_GATT_ERROR_RESP,
-                pb_field_varint(1, addr) + pb_field_varint(2, handle) + pb_field_varint(3, -1),
-            )
+        except Exception as exc:
+            await self._send_gatt_error(addr, handle, exc)
 
     async def close(self) -> None:
         if self.closing and self._flush_task is None and not self.owned_addrs:
@@ -1427,11 +1374,9 @@ class _ProxyClientSession:
             self.owned_addrs.discard(addr)
             await self.server.backend.disconnect(addr)
         await self.server.broadcast_connections_free()
-        try:
+        with contextlib.suppress(Exception):
             self.writer.close()
             await asyncio.wait_for(self.writer.wait_closed(), timeout=1.5)
-        except Exception:  # noqa: BLE001
-            pass
 
 
 def _encode_scanner_state(state: int, mode: int, cfg_mode: int) -> bytes:
@@ -1461,165 +1406,74 @@ def _encode_gatt_service(svc: ProxyGattService) -> bytes:
 
 
 def _first_varint_field(payload: bytes, target_field: int, *, default: int = 0) -> int:
-    mv = memoryview(payload)
-    pos = 0
-    n = len(mv)
-    while pos < n:
-        tag, pos = pb_decode_varint(mv, pos)
-        fnum, wtype = tag >> 3, tag & 0x07
-        if wtype == 0:
-            val, pos = pb_decode_varint(mv, pos)
-            if fnum == target_field:
-                return val
-        elif wtype == 2:
-            ln, pos = pb_decode_varint(mv, pos)
-            pos += ln
-        elif wtype == 1:
-            pos += 8
-        elif wtype == 5:
-            pos += 4
-        else:
-            break
+    for fnum, wtype, val in pb_iter_views(payload):
+        if wtype == 0 and fnum == target_field:
+            return int(val)
     return default
 
 
 def _two_varint_fields(payload: bytes, f1: int, f2: int) -> tuple[int, int]:
     v1, v2 = 0, 0
-    mv = memoryview(payload)
-    pos = 0
-    n = len(mv)
-    while pos < n:
-        tag, pos = pb_decode_varint(mv, pos)
-        fnum, wtype = tag >> 3, tag & 0x07
+    for fnum, wtype, val in pb_iter_views(payload):
         if wtype == 0:
-            val, pos = pb_decode_varint(mv, pos)
             if fnum == f1:
-                v1 = val
+                v1 = int(val)
             elif fnum == f2:
-                v2 = val
-        elif wtype == 2:
-            ln, pos = pb_decode_varint(mv, pos)
-            pos += ln
-        elif wtype == 1:
-            pos += 8
-        elif wtype == 5:
-            pos += 4
-        else:
-            break
+                v2 = int(val)
     return v1, v2
 
 
 def _parse_ble_device_req(payload: bytes) -> tuple[int, int, int]:
     addr, rtype, addr_type = 0, 0, 0
-    mv = memoryview(payload)
-    pos = 0
-    n = len(mv)
-    while pos < n:
-        tag, pos = pb_decode_varint(mv, pos)
-        fnum, wtype = tag >> 3, tag & 0x07
+    for fnum, wtype, val in pb_iter_views(payload):
         if wtype == 0:
-            val, pos = pb_decode_varint(mv, pos)
             if fnum == 1:
-                addr = val
+                addr = int(val)
             elif fnum == 2:
-                rtype = val
+                rtype = int(val)
             elif fnum == 4:
-                addr_type = val
-        elif wtype == 2:
-            ln, pos = pb_decode_varint(mv, pos)
-            pos += ln
-        elif wtype == 1:
-            pos += 8
-        elif wtype == 5:
-            pos += 4
-        else:
-            break
+                addr_type = int(val)
     return addr, rtype, addr_type
 
 
 def _parse_gatt_write_req(payload: bytes) -> tuple[int, int, bool, bytes]:
     addr, handle, resp, data = 0, 0, False, b""
-    mv = memoryview(payload)
-    pos = 0
-    n = len(mv)
-    while pos < n:
-        tag, pos = pb_decode_varint(mv, pos)
-        fnum, wtype = tag >> 3, tag & 0x07
+    for fnum, wtype, val in pb_iter_views(payload):
         if wtype == 0:
-            val, pos = pb_decode_varint(mv, pos)
             if fnum == 1:
-                addr = val
+                addr = int(val)
             elif fnum == 2:
-                handle = val
+                handle = int(val)
             elif fnum == 3:
                 resp = bool(val)
-        elif wtype == 2:
-            ln, pos = pb_decode_varint(mv, pos)
-            if fnum == 4:
-                data = bytes(mv[pos : pos + ln])
-            pos += ln
-        elif wtype == 1:
-            pos += 8
-        elif wtype == 5:
-            pos += 4
-        else:
-            break
+        elif wtype == 2 and fnum == 4:
+            data = bytes(val)  # type: ignore[arg-type]
     return addr, handle, resp, data
 
 
 def _parse_desc_write_req(payload: bytes) -> tuple[int, int, bytes]:
     addr, handle, data = 0, 0, b""
-    mv = memoryview(payload)
-    pos = 0
-    n = len(mv)
-    while pos < n:
-        tag, pos = pb_decode_varint(mv, pos)
-        fnum, wtype = tag >> 3, tag & 0x07
+    for fnum, wtype, val in pb_iter_views(payload):
         if wtype == 0:
-            val, pos = pb_decode_varint(mv, pos)
             if fnum == 1:
-                addr = val
+                addr = int(val)
             elif fnum == 2:
-                handle = val
-        elif wtype == 2:
-            ln, pos = pb_decode_varint(mv, pos)
-            if fnum == 3:
-                data = bytes(mv[pos : pos + ln])
-            pos += ln
-        elif wtype == 1:
-            pos += 8
-        elif wtype == 5:
-            pos += 4
-        else:
-            break
+                handle = int(val)
+        elif wtype == 2 and fnum == 3:
+            data = bytes(val)  # type: ignore[arg-type]
     return addr, handle, data
 
 
 def _parse_gatt_notify_req(payload: bytes) -> tuple[int, int, bool]:
     addr, handle, enable = 0, 0, True
-    mv = memoryview(payload)
-    pos = 0
-    n = len(mv)
-    while pos < n:
-        tag, pos = pb_decode_varint(mv, pos)
-        fnum, wtype = tag >> 3, tag & 0x07
+    for fnum, wtype, val in pb_iter_views(payload):
         if wtype == 0:
-            val, pos = pb_decode_varint(mv, pos)
             if fnum == 1:
-                addr = val
+                addr = int(val)
             elif fnum == 2:
-                handle = val
+                handle = int(val)
             elif fnum == 3:
                 enable = bool(val)
-        elif wtype == 2:
-            ln, pos = pb_decode_varint(mv, pos)
-            pos += ln
-        elif wtype == 1:
-            pos += 8
-        elif wtype == 5:
-            pos += 4
-        else:
-            break
     return addr, handle, enable
 
 

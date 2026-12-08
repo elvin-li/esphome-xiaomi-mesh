@@ -55,7 +55,7 @@ async def _async_migrate_legacy_mibeacon_entities(
         return
     try:
         ent_reg = er.async_get(hass)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return
     flat_to_mac = {mac.replace(":", "").lower(): mac for mac in coordinator.mibeacon_keys}
     if not flat_to_mac:
@@ -69,7 +69,7 @@ async def _async_migrate_legacy_mibeacon_entities(
     if callable(rs_get):
         try:
             rs_data = rs_get(hass)
-        except Exception:  # noqa: BLE001
+        except Exception:
             rs_data = None
 
     states_obj = getattr(hass, "states", None)

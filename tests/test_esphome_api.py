@@ -151,7 +151,7 @@ class FakeEspHomeServer:
                 hs = NoiseNNpsk0Handshake(self.noise_psk, initiator=False)
                 try:
                     hs.read_message_1(hs1[1:])
-                except Exception:  # noqa: BLE001
+                except Exception:
                     err = b"\x01Handshake MAC failure"
                     writer.write(bytes((0x01, 0, len(err))) + err)
                     await writer.drain()
@@ -185,6 +185,9 @@ class FakeEspHomeServer:
                     if pre != b"\x00":
                         return
                     # varint len + varint type
+                    bg_tasks_attr = getattr(self, "_bg_tasks", None)
+                    if bg_tasks_attr is None:
+                        self._bg_tasks: set[asyncio.Task[object]] = set()
                     buf = bytearray()
                     for _ in range(2):
                         while True:
@@ -307,7 +310,9 @@ class FakeEspHomeServer:
                     if self.on_gatt_write is not None:
                         res = self.on_gatt_write(addr, handle, data)
                         if asyncio.iscoroutine(res):
-                            asyncio.create_task(res)
+                            t = asyncio.create_task(res)
+                            self._bg_tasks.add(t)
+                            t.add_done_callback(self._bg_tasks.discard)
                 elif mtype == MSG_EXECUTE_SERVICE_REQ:
                     skey, sarg = 0, ""
                     for f, w, v in pb_iter_fields(payload):

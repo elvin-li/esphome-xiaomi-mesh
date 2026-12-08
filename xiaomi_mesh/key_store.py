@@ -30,20 +30,24 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from . import mesh_crypto as _mesh_crypto
-from .mesh_crypto import MeshDevice, generate_local_mesh_keys, is_group_address
+from .mesh_crypto import (
+    MeshDevice,
+    generate_local_mesh_keys,
+    is_group_address,
+    normalize_mac,
+    parse_mesh_address,
+)
 from .mibeacon import is_placeholder_beaconkey
 
 _LOGGER = logging.getLogger(__name__)
 _MAX_CONFIG_BYTES = 256 * 1024
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _HEX24_OR_32_RE = re.compile(r"^[0-9a-fA-F]{24}$|^[0-9a-fA-F]{32}$")
-VALID_CATEGORIES = frozenset({"switch", "plug", "light", "dimmer", "cct_light", "sensor", "curtain", "climate"})
+VALID_CATEGORIES = frozenset(
+    {"switch", "plug", "light", "dimmer", "cct_light", "rgb_light", "sensor", "curtain", "climate"}
+)
 _VALID_CATEGORIES = VALID_CATEGORIES
 _VALID_PROTOS = frozenset({"auto", "sig", "miot"})
-
-_mc_normalize_mac = getattr(_mesh_crypto, "normalize_mac", None)
-_mc_parse_mesh_address = getattr(_mesh_crypto, "parse_mesh_address", None)
 
 
 def _is_valid_device_address(addr: int) -> bool:
@@ -206,39 +210,9 @@ def _find_mesh_dev(
     return None
 
 
-def _fallback_normalize_mac(mac: str) -> str:
-    raw = str(mac or "").strip()
-    if not raw:
-        return ""
-    clean = re.sub(r"[:\-\.\s]", "", raw).upper()
-    if len(clean) != 12 or any(c not in "0123456789ABCDEF" for c in clean):
-        return ""
-    return ":".join(clean[i : i + 2] for i in range(0, 12, 2))
-
-
-def _fallback_parse_mesh_address(val: object, *, allow_group: bool = True) -> int:
-    if isinstance(val, int) and not isinstance(val, bool):
-        addr = val
-    elif isinstance(val, str):
-        s = val.strip().lower()
-        if not s:
-            raise ValueError("empty mesh address")
-        addr = int(s, 16) if s.startswith("0x") else int(s, 10)
-    else:
-        raise ValueError(f"invalid mesh address: {val!r}")
-    if (1 <= addr <= 0x7FFF) or (allow_group and is_group_address(addr)):
-        return addr
-    raise ValueError(f"mesh address out of range: 0x{addr:04X}")
-
-
-normalize_mac = _mc_normalize_mac if callable(_mc_normalize_mac) else _fallback_normalize_mac
-
-
 def parse_address(val: object, *, allow_group: bool = True) -> int:
     """Parse hex or decimal SIG Mesh unicast (and optional group) address."""
-    if callable(_mc_parse_mesh_address):
-        return _mc_parse_mesh_address(val, allow_group=allow_group)
-    return _fallback_parse_mesh_address(val, allow_group=allow_group)
+    return parse_mesh_address(val, allow_group=allow_group)
 
 
 def _extract_bundle_key(src: dict, obj_key: str, str_keys: tuple[str, ...], list_key: str) -> str:
@@ -957,6 +931,9 @@ class KeyStore:
 
     def mibeacon_entry_for_mac(self, mac: str) -> tuple[dict, bytes] | None:
         """Fast cached lookup returning `(device_dict, decoded_beaconkey_bytes)` for normalized MAC."""
+        cache = self._mb_cache
+        if cache is not None:
+            return cache.get(mac)
         with self._lock:
             return self._ensure_mb_cache_locked().get(mac)
 

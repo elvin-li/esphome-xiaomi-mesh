@@ -162,7 +162,7 @@ dialog h1{margin:0;font-size:16px}
 .local-ble-bar input[type="checkbox"][switch]{accent-color:var(--acc);cursor:pointer}
 .local-ble-inp{max-width:190px;min-height:32px;padding:4px 8px;font-size:12px}
 .nearby-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
-.defer-card{content-visibility:auto;contain-intrinsic-size:auto none auto 300px}
+.defer-card{content-visibility:auto;contain-intrinsic-size:auto 300px}
 @supports not (content-visibility:auto){.defer-card{contain:layout style paint}}
 </style>
 </head>
@@ -519,7 +519,7 @@ dialog h1{margin:0;font-size:16px}
   </section>
 
   <section class="card wide defer-card">
-    <h2>实时解密事件流 (GATT 0x1828 + 被动 0x2A + PB-GATT + MiBeacon 0xFE95)</h2>
+    <h2>实时解密事件流 (GATT 0x1828 + 被动 0x2A + PB-GATT + 多品牌 BLE 广播)</h2>
     <div class="log" id="evtLog">等待 BLE 广播或 Mesh 事件...</div>
   </section>
 </main>
@@ -656,6 +656,7 @@ const DEVICE_CATEGORIES = [
   ['switch', '开关 (switch)'],
   ['light', '调光灯 (light)'],
   ['cct_light', '色温吸顶灯 (cct_light)'],
+  ['rgb_light', '彩光灯 (rgb_light)'],
   ['plug', '插座 (plug)'],
   ['dimmer', '调光器 (dimmer)'],
   ['sensor', '传感器 / 人在传感器 (sensor)'],
@@ -1290,6 +1291,48 @@ function patchCellHtml(td, html){
   td._h = html;
 }
 
+function patchKeyedRows(tbodyId, items, getKey, colSpan, emptyText, renderCells, skipCellFn){
+  const tbody = $(tbodyId);
+  if(!tbody) return;
+  if(!items || !items.length){
+    if(!tbody.querySelector('tr[data-empty="1"]')){
+      tbody.innerHTML = `<tr data-empty="1"><td colspan="${colSpan}" class="muted">${esc(emptyText)}</td></tr>`;
+    }
+    return;
+  }
+  const emptyRow = tbody.querySelector('tr[data-empty="1"]');
+  if(emptyRow) emptyRow.remove();
+
+  const existing = new Map();
+  for(const tr of tbody.children){
+    if(tr.dataset && tr.dataset.rowKey !== undefined) existing.set(tr.dataset.rowKey, tr);
+  }
+  const nextKeys = new Set();
+  items.forEach((item, idx) => {
+    const key = String(getKey(item, idx));
+    nextKeys.add(key);
+  });
+  for(const [k, tr] of existing){
+    if(!nextKeys.has(k)) tr.remove();
+  }
+  items.forEach((item, idx) => {
+    const key = String(getKey(item, idx));
+    let tr = existing.get(key);
+    if(!tr){
+      tr = document.createElement('tr');
+      tr.dataset.rowKey = key;
+      for(let i = 0; i < colSpan; i++) tr.appendChild(document.createElement('td'));
+    }
+    if(tbody.children[idx] !== tr) tbody.insertBefore(tr, tbody.children[idx] || null);
+    const cellsHtml = renderCells(item, idx);
+    for(let i = 0; i < colSpan; i++){
+      const td = tr.cells[i];
+      if(skipCellFn && skipCellFn(td, i)) continue;
+      patchCellHtml(td, cellsHtml[i] ?? '');
+    }
+  });
+}
+
 function patchMeshDevices(devices){
   const tbody = $('meshDevs');
   if(!tbody) return;
@@ -1536,23 +1579,30 @@ async function refresh(){
       `<div class="banner ${esc(d.level)}">${esc(d.message)}</div>`
     ).join(''));
 
-    // Proxies table
+    // Proxies table (keyed patching preserves open popover tooltips and focused buttons)
     const conflictTip = 'ESPHome 蓝牙代理同一时间仅允许单个原始广播订阅者（如 HA 内置 ESPHome / Xiaomi BLE 正在使用）。建议在 HA 中安装本项目的 HACS 集成以零冲突共享 HA 蓝牙管线。';
-    setHtmlIfChanged('proxyList', (s.pool.proxies || []).map((p, idx) => {
-      const tipId = `proxyConflictTip_${idx}`;
-      const conflictBadge = p.subscription_conflict
-        ? ` <span class="pill warn" title="${esc(conflictTip)}">订阅冲突</span>`
-          + `<button type="button" class="sm tip-btn" interestfor="${tipId}" popovertarget="${tipId}" popovertargetaction="show" aria-expanded="false" aria-label="查看 ${esc(p.name)} 订阅冲突说明">?</button>`
-          + `<div id="${tipId}" popover="hint" role="tooltip" class="tip-pop">${esc(conflictTip)}</div>`
-        : '';
-      return `
-      <tr>
-        <td>${esc(p.name)}${p.supports_adv_tx ? ' <span class="pill ok">0x2A TX</span>' : ''}</td>
-        <td class="mono">${esc(p.host)}:${p.port}</td>
-        <td><div class="btn-group"><span class="pill ${p.connected ? 'ok' : 'warn'}">${p.connected ? `在线 · 广播 ${p.adv_count} · 槽 ${p.connections_free}/${p.connections_limit}` : esc(p.last_error || '连接中')}</span>${conflictBadge}</div></td>
-        <td><button type="button" class="sm danger" data-act="del-proxy" data-host="${esc(p.host)}" data-port="${p.port}">删</button></td>
-      </tr>`;
-    }).join('') || '<tr><td colspan="4" class="muted">尚未添加 ESPHome 代理</td></tr>');
+    patchKeyedRows(
+      'proxyList',
+      s.pool.proxies || [],
+      p => `${p.host}:${p.port}`,
+      4,
+      '尚未添加 ESPHome 代理',
+      (p, idx) => {
+        const tipId = `proxyConflictTip_${idx}`;
+        const conflictBadge = p.subscription_conflict
+          ? ` <span class="pill warn" title="${esc(conflictTip)}">订阅冲突</span>`
+            + `<button type="button" class="sm tip-btn" interestfor="${tipId}" popovertarget="${tipId}" popovertargetaction="show" aria-expanded="false" aria-label="查看 ${esc(p.name)} 订阅冲突说明">?</button>`
+            + `<div id="${tipId}" popover="hint" role="tooltip" class="tip-pop">${esc(conflictTip)}</div>`
+          : '';
+        return [
+          `${esc(p.name)}${p.supports_adv_tx ? ' <span class="pill ok">0x2A TX</span>' : ''}`,
+          `<span class="mono">${esc(p.host)}:${p.port}</span>`,
+          `<div class="btn-group"><span class="pill ${p.connected ? 'ok' : 'warn'}">${p.connected ? `在线 · 广播 ${p.adv_count} · 槽 ${p.connections_free}/${p.connections_limit}` : esc(p.last_error || '连接中')}</span>${conflictBadge}</div>`,
+          `<button type="button" class="sm danger" data-act="del-proxy" data-host="${esc(p.host)}" data-port="${p.port}">删</button>`,
+        ];
+      },
+      (td, colIdx) => colIdx === 2 && !!(td.querySelector(':popover-open') || (document.activeElement && td.contains(document.activeElement))),
+    );
 
     // Mesh key summary
     const m = s.mesh;
@@ -1566,46 +1616,70 @@ async function refresh(){
       if(document.activeElement !== $('uniAddr')) $('uniAddr').value = m.unicast_address > 1 ? ctlHex : String(m.unicast_address);
     }
 
-    // Nearby discovery tables
+    // Nearby discovery tables (keyed patching prevents scrollbar/focus loss)
     const nb = s.pool.nearby || {};
     setTextIfChanged(
       'nearbyStats',
-      `累计广播 ${st.adv_total || 0} · 0x1828:${(nb.mesh_proxies||[]).length} · 0x1827:${(nb.unprov_sig||[]).length} · MiBeacon:${(nb.mibeacon||[]).length}`
+      `累计广播 ${st.adv_total || 0} · 0x1828:${(nb.mesh_proxies||[]).length} · 0x1827:${(nb.unprov_sig||[]).length} · 被动传感器:${(nb.mibeacon||[]).length}`
     );
 
-    setHtmlIfChanged('unprovSigList', (nb.unprov_sig || []).map(u => `
-      <tr>
-        <td><div class="mono">${esc(u.mac)}</div><div class="muted">${esc(u.local_name || (u.uuid ? 'UUID:' + u.uuid.slice(0,12) + '…' : 'SIG PB-GATT'))}</div></td>
-        <td class="mono">${u.rssi} dBm</td>
-        <td class="muted">${esc(u.proxy)}</td>
-        <td><button type="button" class="sm primary" data-act="open-prov" data-mac="${esc(u.mac)}" data-proxy="${esc(u.proxy)}" data-name="${esc(u.local_name || '')}">一键离线配网</button></td>
-      </tr>`).join('') || '<tr><td colspan="4" class="muted">暂未扫到待配网 0x1827 标准 SIG Mesh 设备</td></tr>');
+    patchKeyedRows(
+      'unprovSigList',
+      nb.unprov_sig || [],
+      u => u.mac,
+      4,
+      '暂未扫到待配网 0x1827 标准 SIG Mesh 设备',
+      u => [
+        `<div class="mono">${esc(u.mac)}</div><div class="muted">${esc(u.local_name || (u.uuid ? 'UUID:' + u.uuid.slice(0,12) + '…' : 'SIG PB-GATT'))}</div>`,
+        `<span class="mono">${u.rssi} dBm</span>`,
+        `<span class="muted">${esc(u.proxy)}</span>`,
+        `<button type="button" class="sm primary" data-act="open-prov" data-mac="${esc(u.mac)}" data-proxy="${esc(u.proxy)}" data-name="${esc(u.local_name || '')}">一键离线配网</button>`,
+      ],
+    );
 
-    setHtmlIfChanged('nearbyProxyList', (nb.mesh_proxies || []).map(p => `
-      <tr>
-        <td><div class="mono">${esc(p.mac)}</div>${p.saved_name ? `<div class="muted">${esc(p.saved_name)}</div>` : ''}</td>
-        <td class="mono">${esc(p.network_id || (p.id_type === 1 ? 'NodeIdentity' : '--'))}</td>
-        <td class="mono">${p.rssi} dBm</td>
-        <td><div class="btn-group">${p.matches_network
+    patchKeyedRows(
+      'nearbyProxyList',
+      nb.mesh_proxies || [],
+      p => p.mac,
+      4,
+      '暂未扫到 0x1828 Mesh Proxy 节点',
+      p => [
+        `<div class="mono">${esc(p.mac)}</div>${p.saved_name ? `<div class="muted">${esc(p.saved_name)}</div>` : ''}`,
+        `<span class="mono">${esc(p.network_id || (p.id_type === 1 ? 'NodeIdentity' : '--'))}</span>`,
+        `<span class="mono">${p.rssi} dBm</span>`,
+        `<div class="btn-group">${p.matches_network
           ? `<span class="pill ok">已匹配</span><button type="button" class="sm" data-act="fill-mesh-mac" data-mac="${esc(p.mac)}">按 MAC 添加</button>`
-          : (m.keys_ready ? (p.is_saved_device ? '<span class="pill err">自家设备·密钥不匹配</span>' : '<span class="pill warn">其他网络/邻居</span>') : '<span class="pill warn">未配密钥</span>')}</div></td>
-      </tr>`).join('') || '<tr><td colspan="4" class="muted">暂未扫到 0x1828 Mesh Proxy 节点</td></tr>');
+          : (m.keys_ready ? (p.is_saved_device ? '<span class="pill err">自家设备·密钥不匹配</span>' : '<span class="pill warn">其他网络/邻居</span>') : '<span class="pill warn">未配密钥</span>')}</div>`,
+      ],
+    );
 
-    setHtmlIfChanged('unprovMiList', (nb.unprov_xiaomi || []).map(u => `
-      <tr>
-        <td class="mono">${esc(u.mac)}</td>
-        <td class="mono">${u.pdid}</td>
-        <td class="mono">${u.rssi} dBm</td>
-        <td class="muted">小米原厂待入网（需先在米家/XiaomiHub 入网）</td>
-      </tr>`).join('') || '<tr><td colspan="4" class="muted">暂未扫到小米待入网设备</td></tr>');
+    patchKeyedRows(
+      'unprovMiList',
+      nb.unprov_xiaomi || [],
+      u => u.mac,
+      4,
+      '暂未扫到小米待入网设备',
+      u => [
+        `<span class="mono">${esc(u.mac)}</span>`,
+        `<span class="mono">${u.pdid}</span>`,
+        `<span class="mono">${u.rssi} dBm</span>`,
+        '<span class="muted">小米原厂待入网（需先在米家/XiaomiHub 入网）</span>',
+      ],
+    );
 
-    setHtmlIfChanged('nearbyMbList', (nb.mibeacon || []).map(b => `
-      <tr>
-        <td><div class="mono">${esc(b.mac)}</div><div class="muted">PDID ${b.pdid} · v${b.version}</div></td>
-        <td class="mono">${b.rssi} dBm</td>
-        <td>${b.saved ? '<span class="pill ok">已添加</span>' : (b.encrypted ? '<span class="pill warn">加密·缺Key</span>' : '<span class="pill info">明文</span>')}</td>
-        <td><button type="button" class="sm" data-act="fill-mb" data-mac="${esc(b.mac)}" data-name="${esc(b.saved_name || b.local_name || ('MiBeacon ' + b.mac.slice(-5)))}">填入表单</button></td>
-      </tr>`).join('') || '<tr><td colspan="4" class="muted">暂未扫到 MiBeacon 传感器</td></tr>');
+    patchKeyedRows(
+      'nearbyMbList',
+      nb.mibeacon || [],
+      b => b.mac,
+      4,
+      '暂未扫到被动 BLE / MiBeacon 传感器',
+      b => [
+        `<div class="mono">${esc(b.mac)}</div><div class="muted">${b.pdid ? `PDID ${b.pdid} · v${b.version}` : esc(b.local_name || '多品牌被动 BLE')}</div>`,
+        `<span class="mono">${b.rssi} dBm</span>`,
+        b.saved ? '<span class="pill ok">已添加</span>' : (b.encrypted ? '<span class="pill warn">加密·缺Key</span>' : '<span class="pill info">明文</span>'),
+        `<button type="button" class="sm" data-act="fill-mb" data-mac="${esc(b.mac)}" data-name="${esc(b.saved_name || b.local_name || ('BLE ' + b.mac.slice(-5)))}">填入表单</button>`,
+      ],
+    );
 
     // Mesh devices table (keyed incremental patching preserves open <details> & active inputs)
     patchMeshDevices(s.mesh.devices || []);
@@ -1614,14 +1688,20 @@ async function refresh(){
     renderLearnState(s.mesh.learn);
 
     // Saved MiBeacon table
-    setHtmlIfChanged('mbDevs', (s.mibeacon || []).map(b => `
-      <tr>
-        <td>${esc(b.name)}</td>
-        <td class="mono">${esc(b.mac)}</td>
-        <td>${b.has_beaconkey ? '<span class="pill ok">已配Key</span>' : '<span class="pill">明文</span>'}</td>
-        <td class="mono">${esc(JSON.stringify(b.readings || {}))}</td>
-        <td><button type="button" class="sm danger" data-act="del-mb" data-mac="${esc(b.mac)}">删</button></td>
-      </tr>`).join('') || '<tr><td colspan="5" class="muted">暂无已保存的 MiBeacon 传感器</td></tr>');
+    patchKeyedRows(
+      'mbDevs',
+      s.mibeacon || [],
+      b => b.mac,
+      5,
+      '暂无已保存的被动 BLE / MiBeacon 传感器',
+      b => [
+        esc(b.name),
+        `<span class="mono">${esc(b.mac)}</span>`,
+        b.has_beaconkey ? '<span class="pill ok">已配Key</span>' : '<span class="pill">明文</span>',
+        `<span class="mono">${esc(JSON.stringify(b.readings || {}))}</span>`,
+        `<button type="button" class="sm danger" data-act="del-mb" data-mac="${esc(b.mac)}">删</button>`,
+      ],
+    );
 
     // Sync MQTT fields only when form is not dirty
     const mq = s.config.mqtt;
@@ -1970,7 +2050,7 @@ async function startCloudQrFlow(){
 }
 
 async function pollCloudQrOnce(){
-  if(!cloudQrDialog.open || !qrFlowId || qrPolling) return;
+  if(document.visibilityState === 'hidden' || !cloudQrDialog.open || !qrFlowId || qrPolling) return;
   qrPolling = true;
   try{
     const r = await api('api/cloud/qr/poll', { method: 'POST', body: JSON.stringify({ flow_id: qrFlowId }) });
@@ -2421,7 +2501,10 @@ document.addEventListener('change', async e => {
 
 document.addEventListener('visibilitychange', () => {
   if(document.visibilityState === 'hidden') clearPollTimer();
-  else refresh();
+  else{
+    refresh();
+    if(cloudQrDialog.open && qrFlowId) pollCloudQrOnce();
+  }
 });
 refresh();
 </script>
@@ -2491,7 +2574,7 @@ def _call_in_loop(loop: asyncio.AbstractEventLoop, fn: Callable[[], Any], timeou
             return
         try:
             fut.set_result(fn())
-        except BaseException as exc:  # noqa: BLE001
+        except BaseException as exc:
             fut.set_exception(exc)
 
     loop.call_soon_threadsafe(_runner)
@@ -2502,10 +2585,12 @@ def _normalize_req_path(raw_path: str) -> str:
     path = raw_path.split("?", 1)[0]
     while "//" in path:
         path = path.replace("//", "/")
-    if "/api/" in path:
-        # Handle reverse-proxy / HAOS Ingress prefixes that do not strip the mount path
-        idx = path.rfind("/api/")
-        path = path[idx:]
+    if path.startswith("/api/hassio_ingress/"):
+        parts = path.split("/", 4)
+        path = "/" + parts[4] if len(parts) > 4 else "/"
+    elif "/api/" in path:
+        # Handle reverse-proxy prefixes that do not strip the mount path
+        path = path[path.rfind("/api/") :]
     return path or "/"
 
 
@@ -2520,11 +2605,9 @@ def _origin_matches_host(origin: str, host_header: str) -> bool:
     if orig_host == req_host:
         return True
     # Also tolerate default port elision (e.g. :80 / :443)
-    if (parsed.scheme == "http" and f"{orig_host}:80" == req_host) or (
+    return (parsed.scheme == "http" and f"{orig_host}:80" == req_host) or (
         parsed.scheme == "https" and f"{orig_host}:443" == req_host
-    ):
-        return True
-    return False
+    )
 
 
 def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str, port: int) -> ThreadingHTTPServer:
@@ -2721,7 +2804,7 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     self._send_json(200, {"devices": devices})
                     return
                 self._send_json(404, {"error": "not found"})
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 _LOGGER.debug("GET %s error: %s", path, exc)
                 self._send_json(500, {"error": str(exc)})
 
@@ -3017,7 +3100,7 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     self._send_json(200, {"ok": True})
                     return
                 self._send_json(404, {"error": "not found"})
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 self._send_json(400, {"error": str(exc)})
 
         def do_DELETE(self) -> None:
@@ -3063,7 +3146,7 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     self._send_json(200, {"ok": True})
                     return
                 self._send_json(404, {"error": "not found"})
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 self._send_json(400, {"error": str(exc)})
 
     server = ThreadingHTTPServer((host, port), Handler)

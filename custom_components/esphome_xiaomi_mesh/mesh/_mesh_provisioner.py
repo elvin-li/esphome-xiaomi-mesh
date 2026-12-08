@@ -1,38 +1,22 @@
-"""Bluetooth SIG Mesh Profile v1.0.1 PB-GATT (`0x1827`) Provisioner & Config Client.
+"""SIG Mesh v1.0.1 PB-GATT (`0x1827`) Provisioner and Foundation Config Client.
 
-Enables true zero-cloud, pure-local provisioning of standard Bluetooth SIG Mesh
-devices (and open-firmware Mesh nodes) directly through any stock ESPHome
-`bluetooth_proxy` — with zero extra hardware or cloud services:
-
-  1. PB-GATT (`0x1827` / `0x2ADB` / `0x2ADC`, SAR `PROXY_MSG_PROV = 0x03`):
-     - Invite (`0x00`) -> Capabilities (`0x01`, reads `num_elements`)
-     - Start (`0x02`, FIPS P-256 + No OOB) -> Public Key (`0x03`) ECDH exchange
-     - Confirmation (`0x05`) -> Random (`0x06`) with strict CMAC verification
-     - Provisioning Data (`0x07`, AES-CCM encrypted `NetKey`/`IV`/`UnicastAddr`)
-     - Complete (`0x08`) -> derives 16-byte `DeviceKey`
-  2. Post-provisioning Foundation Configuration Client (over `0x1828` GATT Proxy,
-     encrypted with `DeviceKey`, `akf=0, aid=0`):
-     - `Config Composition Data Get` (`0x8008`) -> discovers elements & models
-     - `Config AppKey Add` (`0x00`) -> installs local `AppKey`
-     - `Config Model App Bind` (`0x803D`) -> binds `AppKey` to lighting/switch/vendor models
-
-Note on factory Xiaomi Mesh 1.0/2.0 devices (`0xFE95` Secure Auth):
-  Factory Xiaomi retail devices enforce Xiaomi Cloud certificate authentication
-  during initial pairing and do NOT expose standard SIG `0x1827` PB-GATT. Those
-  devices must be paired once with Mi Home / XiaomiHub and then imported via
-  their `NetKey` + `AppKey` for 100% local offline runtime control.
+Executes PB-GATT ECDH/No-OOB provisioning and Foundation Configuration
+(`Composition Data Get`, `AppKey Add`, `Model App Bind`) over GATT Proxy (`0x1828`)
+through any ESPHome `bluetooth_proxy`.
 """
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import hmac
-import logging
 import os
 import struct
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 
 try:
     from .mesh_crypto import (
@@ -41,6 +25,7 @@ try:
         SIG_MODEL_GEN_ONOFF_SERVER,
         SIG_MODEL_LIGHT_CTL_SERVER,
         SIG_MODEL_LIGHT_CTL_TEMP_SERVER,
+        SIG_MODEL_LIGHT_HSL_SERVER,
         SIG_MODEL_LIGHT_LIGHTNESS_SERVER,
         MeshEngine,
         ProxySarAssembler,
@@ -60,6 +45,7 @@ except ImportError:  # pragma: no cover - HACS bundled copy uses `_mesh_crypto`
         SIG_MODEL_GEN_ONOFF_SERVER,
         SIG_MODEL_LIGHT_CTL_SERVER,
         SIG_MODEL_LIGHT_CTL_TEMP_SERVER,
+        SIG_MODEL_LIGHT_HSL_SERVER,
         SIG_MODEL_LIGHT_LIGHTNESS_SERVER,
         MeshEngine,
         ProxySarAssembler,
@@ -72,8 +58,6 @@ except ImportError:  # pragma: no cover - HACS bundled copy uses `_mesh_crypto`
         s1,
         sar_encode,
     )
-
-_LOGGER = logging.getLogger(__name__)
 
 # Provisioning PDU types (SIG Mesh Profile v1.0.1 Section 5.4.1)
 PROV_INVITE = 0x00
@@ -101,6 +85,10 @@ PROV_ERROR_NAMES = {
 
 _ST_CAPS = struct.Struct(">BHBBBHBH")
 _ST_PROV_DATA = struct.Struct(">HBIH")
+_SECP256R1 = ec.SECP256R1()
+_ECDH = ec.ECDH()
+_PROV_START_NO_OOB = b"\x00\x00\x00\x00\x00"
+_ZERO_AUTH = b"\x00" * 16
 
 
 class ProvisioningError(Exception):
@@ -134,45 +122,39 @@ class ProvisioningResult:
     steps: list[str] = field(default_factory=list)
 
 
-def _generate_p256_keypair():
-    from cryptography.hazmat.primitives.asymmetric import ec
-
-    priv = ec.generate_private_key(ec.SECP256R1())
+def _p256_pub_xy(priv: ec.EllipticCurvePrivateKey) -> bytes:
     nums = priv.public_key().public_numbers()
-    pub_xy = nums.x.to_bytes(32, "big") + nums.y.to_bytes(32, "big")
-    return priv, pub_xy
+    return nums.x.to_bytes(32, "big") + nums.y.to_bytes(32, "big")
 
 
-def _p256_ecdh(priv, peer_pub_xy: bytes) -> bytes:
-    from cryptography.hazmat.primitives.asymmetric import ec
+def _generate_p256_keypair() -> tuple[ec.EllipticCurvePrivateKey, bytes]:
+    priv = ec.generate_private_key(_SECP256R1)
+    return priv, _p256_pub_xy(priv)
 
+
+def _p256_ecdh(priv: ec.EllipticCurvePrivateKey, peer_pub_xy: bytes) -> bytes:
     if len(peer_pub_xy) != 64:
         raise ProvisioningError(f"invalid P-256 public key length: {len(peer_pub_xy)}")
     x = int.from_bytes(peer_pub_xy[:32], "big")
     y = int.from_bytes(peer_pub_xy[32:64], "big")
     try:
-        peer_pub = ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1()).public_key()
-        return priv.exchange(ec.ECDH(), peer_pub)
+        peer_pub = ec.EllipticCurvePublicNumbers(x, y, _SECP256R1).public_key()
+        return priv.exchange(_ECDH, peer_pub)
     except ValueError as exc:
         raise ProvisioningError(f"invalid P-256 peer public key: {exc}") from exc
 
 
 def _aes_ccm_encrypt_8(key: bytes, nonce13: bytes, plaintext: bytes) -> bytes:
-    from cryptography.hazmat.primitives.ciphers.aead import AESCCM
-
     return AESCCM(key, tag_length=8).encrypt(nonce13, plaintext, b"")
 
 
 def _aes_ccm_decrypt_8(key: bytes, nonce13: bytes, ciphertext: bytes) -> bytes:
-    from cryptography.hazmat.primitives.ciphers.aead import AESCCM
-
     return AESCCM(key, tag_length=8).decrypt(nonce13, ciphertext, b"")
 
 
 def parse_capabilities(params: bytes) -> ProvisioningCapabilities:
     if len(params) != 11:
         raise ProvisioningError(f"invalid Provisioning Capabilities length: {len(params)}")
-    # 1 + 2 + 1 + 1 + 1 + 2 + 1 + 2 = 11 bytes (SIG Mesh Profile v1.0.1 Section 5.4.1.2)
     num_ele, algos, pk_type, soob, out_sz, out_act, in_sz, in_act = _ST_CAPS.unpack(params)
     if num_ele == 0:
         raise ProvisioningError("device reported prohibited num_elements=0 in Provisioning Capabilities")
@@ -189,6 +171,26 @@ def parse_capabilities(params: bytes) -> ProvisioningCapabilities:
     )
 
 
+def _derive_conf_key(conf_inputs: bytes, ecdh_secret: bytes) -> tuple[bytes, bytes]:
+    if len(conf_inputs) != 145:
+        raise ProvisioningError(f"ConfirmationInputs must be 145 bytes (got {len(conf_inputs)})")
+    conf_salt = s1(conf_inputs)
+    return conf_salt, k1(ecdh_secret, conf_salt, b"prck")
+
+
+def _derive_session_keys(
+    conf_salt: bytes,
+    ecdh_secret: bytes,
+    rand_provisioner: bytes,
+    rand_device: bytes,
+) -> tuple[bytes, bytes, bytes, bytes]:
+    prov_salt = s1(conf_salt + rand_provisioner + rand_device)
+    session_key = k1(ecdh_secret, prov_salt, b"prsk")
+    session_nonce = k1(ecdh_secret, prov_salt, b"prsn")[-13:]
+    device_key = k1(ecdh_secret, prov_salt, b"prdk")
+    return prov_salt, session_key, session_nonce, device_key
+
+
 def derive_provisioning_crypto(
     *,
     invite_params: bytes,
@@ -199,20 +201,16 @@ def derive_provisioning_crypto(
     ecdh_secret: bytes,
     rand_provisioner: bytes,
     rand_device: bytes,
-    auth_value: bytes = b"\x00" * 16,
+    auth_value: bytes = _ZERO_AUTH,
 ) -> dict[str, bytes]:
     """Compute all SIG Mesh v1.0.1 Section 5.4.2.4 / 5.4.2.5 provisioning secrets."""
     conf_inputs = invite_params + cap_params + start_params + pub_provisioner + pub_device
-    if len(conf_inputs) != 145:
-        raise ProvisioningError(f"ConfirmationInputs must be 145 bytes (got {len(conf_inputs)})")
-    conf_salt = s1(conf_inputs)
-    conf_key = k1(ecdh_secret, conf_salt, b"prck")
+    conf_salt, conf_key = _derive_conf_key(conf_inputs, ecdh_secret)
     conf_p = aes_cmac(conf_key, rand_provisioner + auth_value)
     conf_d = aes_cmac(conf_key, rand_device + auth_value)
-    prov_salt = s1(conf_salt + rand_provisioner + rand_device)
-    session_key = k1(ecdh_secret, prov_salt, b"prsk")
-    session_nonce = k1(ecdh_secret, prov_salt, b"prsn")[-13:]
-    device_key = k1(ecdh_secret, prov_salt, b"prdk")
+    prov_salt, session_key, session_nonce, device_key = _derive_session_keys(
+        conf_salt, ecdh_secret, rand_provisioner, rand_device
+    )
     return {
         "confirmation_inputs": conf_inputs,
         "confirmation_salt": conf_salt,
@@ -246,7 +244,7 @@ def encrypt_provisioning_data(
 
 
 def decrypt_provisioning_data(session_key: bytes, session_nonce: bytes, enc_data: bytes) -> dict:
-    """Decrypt 33-byte Provisioning Data (used by simulated device tests & verification)."""
+    """Decrypt 33-byte Provisioning Data payload into fields."""
     plain = _aes_ccm_decrypt_8(session_key, session_nonce, enc_data)
     if len(plain) != 25:
         raise ProvisioningError(f"unexpected decrypted provisioning data length: {len(plain)}")
@@ -331,14 +329,13 @@ class PbGattProvisioner:
         steps.append(f"Capabilities OK ({caps.num_elements} element(s))")
 
         # 2. Start (FIPS P-256, No OOB Public Key, No OOB Auth)
-        start_params = bytes([0x00, 0x00, 0x00, 0x00, 0x00])
+        start_params = _PROV_START_NO_OOB
         await write_pdu(bytes([PROV_START]) + start_params)
 
         # 3. Public Key exchange
         if self._ephemeral_priv is not None:
             priv = self._ephemeral_priv
-            nums = priv.public_key().public_numbers()
-            pub_p = nums.x.to_bytes(32, "big") + nums.y.to_bytes(32, "big")
+            pub_p = _p256_pub_xy(priv)
         else:
             priv, pub_p = _generate_p256_keypair()
 
@@ -351,10 +348,9 @@ class PbGattProvisioner:
 
         # 4. Confirmation & Random exchange
         rand_p = self._rand_p if (self._rand_p is not None and len(self._rand_p) == 16) else os.urandom(16)
-        auth_val = b"\x00" * 16
+        auth_val = _ZERO_AUTH
         conf_inputs = invite_params + cap_params + start_params + pub_p + pub_d
-        conf_salt = s1(conf_inputs)
-        conf_key = k1(ecdh_secret, conf_salt, b"prck")
+        conf_salt, conf_key = _derive_conf_key(conf_inputs, ecdh_secret)
         conf_p = aes_cmac(conf_key, rand_p + auth_val)
 
         await write_pdu(bytes([PROV_CONFIRMATION]) + conf_p)
@@ -377,10 +373,9 @@ class PbGattProvisioner:
         steps.append("Confirmation verified")
 
         # 5. Derive SessionKey / SessionNonce / DeviceKey & send encrypted Provisioning Data
-        prov_salt = s1(conf_salt + rand_p + rand_d)
-        session_key = k1(ecdh_secret, prov_salt, b"prsk")
-        session_nonce = k1(ecdh_secret, prov_salt, b"prsn")[-13:]
-        device_key = k1(ecdh_secret, prov_salt, b"prdk")
+        _prov_salt, session_key, session_nonce, device_key = _derive_session_keys(
+            conf_salt, ecdh_secret, rand_p, rand_d
+        )
 
         enc_data = encrypt_provisioning_data(
             session_key=session_key,
@@ -411,11 +406,13 @@ def fallback_models_for_category(category: str, ele_num: int) -> list[tuple[int,
     out: list[tuple[int, int, int | None]] = []
     for off in range(max(1, min(16, ele_num))):
         out.append((off, SIG_MODEL_GEN_ONOFF_SERVER, None))
-        if off == 0 and category in ("light", "dimmer", "cct_light"):
+        if off == 0 and category in ("light", "dimmer", "cct_light", "rgb_light"):
             out.append((0, SIG_MODEL_LIGHT_LIGHTNESS_SERVER, None))
-        if off == 0 and category == "cct_light":
+        if off == 0 and category in ("cct_light", "rgb_light"):
             out.append((0, SIG_MODEL_LIGHT_CTL_SERVER, None))
             out.append((0, SIG_MODEL_LIGHT_CTL_TEMP_SERVER, None))
+        if off == 0 and category == "rgb_light":
+            out.append((0, SIG_MODEL_LIGHT_HSL_SERVER, None))
     return out
 
 
@@ -439,17 +436,29 @@ async def configure_provisioned_node(
     bind_targets: list[tuple[int, int, int | None]] = []
 
     async def _send_and_wait(
-        pdus: list[bytes],
+        access_payload: bytes,
         kind: str,
         match_fn: Callable[[dict], bool] | None = None,
     ) -> dict | None:
+        pdus = mesh.build_network_pdus_for_access(
+            pri_address,
+            access_payload,
+            is_dev_key=True,
+            dev_key=dev_key,
+        )
         if not pdus:
             return None
         deadline = time.monotonic() + step_timeout
-        # Arm waiter BEFORE sending so fast replies arriving during GATT write/drain are never missed
+        # Arm waiter before sending so replies arriving during write/drain are captured.
         wait_task = asyncio.create_task(wait_event(kind, pri_address, step_timeout))
         await asyncio.sleep(0)
-        ok = await send_pdus(pdus)
+        try:
+            ok = await send_pdus(pdus)
+        except Exception:
+            wait_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await wait_task
+            raise
         if not ok:
             wait_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -463,15 +472,9 @@ async def configure_provisioned_node(
             evt = await wait_event(kind, pri_address, rem)
         return evt
 
-    # 1. Config Composition Data Get (best-effort; some simple nodes omit or delay)
-    comp_pdus = mesh.build_network_pdus_for_access(
-        pri_address,
-        encode_config_composition_data_get(0),
-        is_dev_key=True,
-        dev_key=dev_key,
-    )
+    # 1. Config Composition Data Get (Page 0)
     comp_evt = await _send_and_wait(
-        comp_pdus,
+        encode_config_composition_data_get(0),
         "cfg_composition_data_status",
         lambda e: int(e.get("page", 0)) == 0,
     )
@@ -482,10 +485,12 @@ async def configure_provisioned_node(
         if elems:
             ele_num = len(elems)
         for off, el in enumerate(elems):
+            if pri_address + off > 0x7FFF:
+                break
             bind_targets.extend(
                 (off, int(sm), None)
                 for sm in el.get("sig_models", [])
-                if sm in BINDABLE_SIG_SERVER_MODELS
+                if int(sm) in BINDABLE_SIG_SERVER_MODELS
             )
             bind_targets.extend(
                 (off, int(vmid), int(vcid))
@@ -493,23 +498,19 @@ async def configure_provisioned_node(
             )
         if not bind_targets:
             bind_targets = fallback_models_for_category(inferred_category, ele_num)
+        bind_targets = list(dict.fromkeys(bind_targets))
         steps.append(f"Composition Data OK ({ele_num} element(s), inferred={inferred_category})")
     else:
         bind_targets = fallback_models_for_category(category, ele_num)
         steps.append("Composition Data skipped/timeout; using category default models")
 
-    # 2. Config AppKey Add (retry once if first segmented transfer missed)
+    # 2. Config AppKey Add
     expected_idx_hex = pack_two_key_indexes(net_key_idx, app_key_idx).hex()
+    appkey_access = encode_config_appkey_add(mesh.app_key, net_key_idx=net_key_idx, app_key_idx=app_key_idx)
     appkey_ok = False
     for attempt in range(2):
-        ak_pdus = mesh.build_network_pdus_for_access(
-            pri_address,
-            encode_config_appkey_add(mesh.app_key, net_key_idx=net_key_idx, app_key_idx=app_key_idx),
-            is_dev_key=True,
-            dev_key=dev_key,
-        )
         ak_evt = await _send_and_wait(
-            ak_pdus,
+            appkey_access,
             "cfg_appkey_status",
             lambda e: not e.get("indexes_hex") or str(e.get("indexes_hex")).lower() == expected_idx_hex,
         )
@@ -533,21 +534,19 @@ async def configure_provisioned_node(
             "steps": steps,
         }
 
-    # 3. Config Model App Bind for every discovered/default model (correlate by elem_addr/model_id/company_id)
+    # 3. Config Model App Bind
     models_bound: list[str] = []
     for off, model_id, company_id in bind_targets:
         elem_addr = pri_address + off
+        if elem_addr > 0x7FFF:
+            continue
         label = f"0x{elem_addr:04X}:0x{company_id:04X}:{model_id:04X}" if company_id is not None else f"0x{elem_addr:04X}:0x{model_id:04X}"
-        bound_this = False
+        bind_access = encode_config_model_app_bind(
+            elem_addr, model_id, app_key_idx=app_key_idx, company_id=company_id
+        )
         for attempt in range(2):
-            bind_pdus = mesh.build_network_pdus_for_access(
-                pri_address,
-                encode_config_model_app_bind(elem_addr, model_id, app_key_idx=app_key_idx, company_id=company_id),
-                is_dev_key=True,
-                dev_key=dev_key,
-            )
             b_evt = await _send_and_wait(
-                bind_pdus,
+                bind_access,
                 "cfg_model_app_status",
                 lambda e, ea=elem_addr, mid=model_id, cid=company_id: (
                     int(e.get("elem_addr", -1)) == ea
@@ -557,16 +556,16 @@ async def configure_provisioned_node(
                 ),
             )
             if b_evt is not None:
-                if int(b_evt.get("status", 0xFF)) in (0x00, 0x06):
+                st = int(b_evt.get("status", 0xFF))
+                if st in (0x00, 0x06):
                     models_bound.append(label)
                     steps.append(f"Bound {label}")
-                    bound_this = True
                 else:
-                    steps.append(f"Bind {label} status=0x{int(b_evt.get('status', 0xFF)):02X}")
+                    steps.append(f"Bind {label} status=0x{st:02X}")
                 break
             if attempt == 0:
                 await asyncio.sleep(0.25)
-        if not bound_this and not any(s.startswith(f"Bind {label}") for s in steps):
+        else:
             steps.append(f"Bind {label} unconfirmed")
 
     return {

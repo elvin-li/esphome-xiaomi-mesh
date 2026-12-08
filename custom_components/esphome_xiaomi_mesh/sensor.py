@@ -12,14 +12,20 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.const import (
+    CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+    PERCENTAGE,
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
     EntityCategory,
+    UnitOfElectricPotential,
     UnitOfLength,
+    UnitOfPressure,
     UnitOfRatio,
+    UnitOfTemperature,
+    UnitOfTime,
 )
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import DOMAIN
@@ -49,21 +55,21 @@ _MIBEACON_SENSOR_DESCRIPTIONS: tuple[SensorEntityDescription, ...] = (
         key="temperature",
         translation_key="temperature",
         device_class=SensorDeviceClass.TEMPERATURE,
-        native_unit_of_measurement="°C",
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
         state_class=SensorStateClass.MEASUREMENT,
     ),
     SensorEntityDescription(
         key="humidity",
         translation_key="humidity",
         device_class=SensorDeviceClass.HUMIDITY,
-        native_unit_of_measurement="%",
+        native_unit_of_measurement=PERCENTAGE,
         state_class=SensorStateClass.MEASUREMENT,
     ),
     SensorEntityDescription(
         key="battery",
         translation_key="battery",
         device_class=SensorDeviceClass.BATTERY,
-        native_unit_of_measurement="%",
+        native_unit_of_measurement=PERCENTAGE,
         state_class=SensorStateClass.MEASUREMENT,
     ),
     SensorEntityDescription(
@@ -77,7 +83,7 @@ _MIBEACON_SENSOR_DESCRIPTIONS: tuple[SensorEntityDescription, ...] = (
         key="no_motion_seconds",
         translation_key="no_motion_seconds",
         device_class=SensorDeviceClass.DURATION,
-        native_unit_of_measurement="s",
+        native_unit_of_measurement=UnitOfTime.SECONDS,
         state_class=SensorStateClass.MEASUREMENT,
     ),
     SensorEntityDescription(
@@ -96,6 +102,48 @@ _DYNAMIC_MIBEACON_SENSOR_DESCRIPTIONS: tuple[tuple[SensorEntityDescription, str]
             state_class=SensorStateClass.MEASUREMENT,
         ),
         "co2",
+    ),
+    (
+        SensorEntityDescription(
+            key="pressure",
+            translation_key="pressure",
+            device_class=SensorDeviceClass.ATMOSPHERIC_PRESSURE,
+            native_unit_of_measurement=UnitOfPressure.HPA,
+            state_class=SensorStateClass.MEASUREMENT,
+            suggested_display_precision=1,
+        ),
+        "pressure",
+    ),
+    (
+        SensorEntityDescription(
+            key="pm25",
+            translation_key="pm25",
+            device_class=SensorDeviceClass.PM25,
+            native_unit_of_measurement=CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+            state_class=SensorStateClass.MEASUREMENT,
+        ),
+        "pm25",
+    ),
+    (
+        SensorEntityDescription(
+            key="pm10",
+            translation_key="pm10",
+            device_class=SensorDeviceClass.PM10,
+            native_unit_of_measurement=CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+            state_class=SensorStateClass.MEASUREMENT,
+        ),
+        "pm10",
+    ),
+    (
+        SensorEntityDescription(
+            key="voltage",
+            translation_key="voltage",
+            device_class=SensorDeviceClass.VOLTAGE,
+            native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+            state_class=SensorStateClass.MEASUREMENT,
+            suggested_display_precision=3,
+        ),
+        "voltage",
     ),
     (
         SensorEntityDescription(
@@ -148,7 +196,7 @@ def _truncate_state(val: Any) -> Any:
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: XiaomiMeshConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     coordinator = entry.runtime_data
     created_mesh_events: set[str] = set()
@@ -366,18 +414,15 @@ class XiaomiMeshSpecSensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
             self._attr_icon = prop.icon
 
         if self._is_enum:
-            enum_dc = getattr(SensorDeviceClass, "ENUM", None)
-            if enum_dc is not None:
-                self._attr_device_class = enum_dc
+            self._attr_device_class = SensorDeviceClass.ENUM
             self._attr_options = prop.option_labels()
             self._attr_native_unit_of_measurement = None
             self._attr_state_class = None
         else:
             unit = prop.unit or None
             dc = getattr(SensorDeviceClass, prop.device_class.upper(), None) if prop.device_class else None
-            dc_units = getattr(ha_sensor, "DEVICE_CLASS_UNITS", None)
-            if dc is not None and dc_units and dc in dc_units:
-                allowed = {str(x) if x is not None else None for x in dc_units[dc]}
+            if dc is not None and dc in ha_sensor.DEVICE_CLASS_UNITS:
+                allowed = {str(x) if x is not None else None for x in ha_sensor.DEVICE_CLASS_UNITS[dc]}
                 if unit not in allowed:
                     dc = None
             self._attr_device_class = dc

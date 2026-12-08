@@ -26,15 +26,11 @@ import hashlib
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 from typing import Any, TypeAlias
 
 import bleak_retry_connector
 
-try:
-    from bleak_retry_connector import BleakClientWithServiceCache as _BleakClientCls
-except ImportError:  # minimal test stubs without BleakClientWithServiceCache
-    from bleak import BleakClient as _BleakClientCls  # type: ignore[assignment]
+from bleak_retry_connector import BleakClientWithServiceCache as _BleakClientCls
 
 try:
     from homeassistant.components import bluetooth
@@ -99,18 +95,22 @@ from ..mesh import (
 )
 from ..mesh._mesh_crypto import (
     PROXY_FILTER_BLACKLIST,
+    AsyncCommandVerifier,
+    PendingCommandVerify,
     is_group_address,
-    mesh_values_match,
     normalize_mac,
     parse_mesh_address,
 )
 from ..mesh._mibeacon import (
     MiBeaconCounterTracker,
+    ParsedBleAdv,
     _has_relevant_ble_ad,
+    decode_multi_brand_passive_adv,
     extract_mibeacon_frame_counter,
     parse_mesh_raw_ad,
 )
-from ..mesh._miot_spec import default_query_props
+from ..mesh._miot_spec import query_props_for_device
+from ._bundle import VALID_CATEGORIES
 from ._entity_base import strip_device_identifiers_from_config, update_config_entry_data
 
 XiaomiMeshConfigEntry: TypeAlias = ConfigEntry["XiaomiMeshCoordinator"]
@@ -129,6 +129,13 @@ RUNTIME_STORE_VERSION = 1
 _UUID_1828 = "00001828-0000-1000-8000-00805f9b34fb"
 _UUID_1827 = "00001827-0000-1000-8000-00805f9b34fb"
 _UUID_FE95 = "0000fe95-0000-1000-8000-00805f9b34fb"
+_PASSIVE_BLE_UUID16_MAP: tuple[tuple[str, str, int], ...] = (
+    ("0000fcd2-0000-1000-8000-00805f9b34fb", "fcd2", 0xFCD2),
+    ("0000fdcd-0000-1000-8000-00805f9b34fb", "fdcd", 0xFDCD),
+    ("0000181a-0000-1000-8000-00805f9b34fb", "181a", 0x181A),
+    ("0000fd3d-0000-1000-8000-00805f9b34fb", "fd3d", 0xFD3D),
+)
+_PASSIVE_BLE_SHORT_KEYS = ("fe95", "1828", "1827", "fcd2", "fdcd", "181a", "fd3d")
 
 
 def runtime_store_key(entry_id: str) -> str:
@@ -229,21 +236,6 @@ def _parse_proxy_configs(raw_list: Any) -> list[ProxyConfig]:
     return out
 
 
-@dataclass(slots=True)
-class _PendingCommandVerify:
-    token: int
-    did: str
-    siid: int
-    piid: int
-    target: Any
-    category: str
-    event: asyncio.Event
-    matched: bool = False
-    received_any: bool = False
-    last_reported: Any = None
-    task: asyncio.Task | None = None
-
-
 class XiaomiMeshCoordinator:
     """Bridges HA Bluetooth + optional direct ESPHome `:6053` proxies with `MeshEngine`."""
 
@@ -309,15 +301,9 @@ class XiaomiMeshCoordinator:
         self.command_retries: int = 2
         self._cmd_verify_wait_s: float = 1.2
         self._cmd_verify_get_wait_s: float = 1.2
-        self._cmd_verify_token: int = 0
-        self._pending_cmd_verify: dict[tuple[str, int, int], _PendingCommandVerify] = {}
-        self._cmd_verify_stats: dict[str, int] = {
-            "confirmed": 0,
-            "retries": 0,
-            "recovered": 0,
-            "queries": 0,
-            "mismatches": 0,
-        }
+        self._cmd_verifier = AsyncCommandVerifier()
+        self._pending_cmd_verify = self._cmd_verifier.pending
+        self._cmd_verify_stats = self._cmd_verifier.stats
 
         # Live nearby discovery & diagnostics (for sensor attributes + OptionsFlow UI)
         self.nearby_mismatched_network_ids: set[str] = set()
@@ -671,7 +657,7 @@ class XiaomiMeshCoordinator:
                 )
             except asyncio.CancelledError:
                 return
-            except Exception:  # noqa: BLE001
+            except Exception:
                 spec = None
             if spec is not None:
                 dev.spec = spec
@@ -1061,7 +1047,7 @@ class XiaomiMeshCoordinator:
             passive = int(bluetooth.async_scanner_count(self.hass, connectable=False))
             conn = int(bluetooth.async_scanner_count(self.hass, connectable=True))
             return max(passive, conn)
-        except Exception:  # noqa: BLE001
+        except Exception:
             return 0
 
     def _bt_ble_device_from_address(self, mac: str, *, connectable: bool = True) -> Any:
@@ -1069,7 +1055,7 @@ class XiaomiMeshCoordinator:
             return None
         try:
             return bluetooth.async_ble_device_from_address(self.hass, mac, connectable=connectable)
-        except Exception:  # noqa: BLE001
+        except Exception:
             return None
 
     @callback
@@ -1086,7 +1072,7 @@ class XiaomiMeshCoordinator:
             unsub = bluetooth.async_register_advertisement_callback(
                 self.hass, self._handle_raw_bt_adv, norm
             )
-        except Exception:  # noqa: BLE001
+        except Exception:
             return
         self._adv_mac_unsubs[norm] = unsub
         while len(self._adv_mac_unsubs) > _MAX_ADV_MAC_WATCHES:
@@ -1102,7 +1088,7 @@ class XiaomiMeshCoordinator:
         for conn_flag in (True, False):
             try:
                 infos = bluetooth.async_discovered_service_info(self.hass, connectable=conn_flag)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 continue
             for info in infos or ():
                 t_seen = getattr(info, "time", None)
@@ -1196,7 +1182,7 @@ class XiaomiMeshCoordinator:
                     bluetooth.BluetoothCallbackMatcher(connectable=False),
                     bluetooth.BluetoothScanningMode.PASSIVE,
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 _LOGGER.debug("HA Bluetooth callback unavailable (%s); direct ESPHome pool remains active", exc)
                 self._unsub_bt = None
 
@@ -1267,7 +1253,7 @@ class XiaomiMeshCoordinator:
             self._notify_listeners()
         except asyncio.CancelledError:
             return
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _LOGGER.debug("Auto mDNS ESPHome proxy discovery failed: %s", exc)
 
     @staticmethod
@@ -1287,12 +1273,8 @@ class XiaomiMeshCoordinator:
                 unsub()
         self._adv_mac_unsubs.clear()
 
-        to_cancel: list[asyncio.Task] = []
-        for pending in list(self._pending_cmd_verify.values()):
-            if pending.task is not None and not pending.task.done():
-                pending.task.cancel()
-                to_cancel.append(pending.task)
-        self._pending_cmd_verify.clear()
+        to_cancel: list[asyncio.Task] = [t for t in self._cmd_verifier.tasks if not t.done()]
+        self._cmd_verifier.clear()
         for task_attr in ("_spec_task", "_mdns_task", "_sync_task", "_gatt_task"):
             task = getattr(self, task_attr, None)
             if task is not None:
@@ -1363,8 +1345,11 @@ class XiaomiMeshCoordinator:
         if raw_sdata:
             for k in raw_sdata:
                 kl = str(k).lower()
-                if "fe95" in kl or "1828" in kl or "1827" in kl:
+                if any(tok in kl for tok in _PASSIVE_BLE_SHORT_KEYS):
                     return True
+        raw_mfr = getattr(service_info, "manufacturer_data", None)
+        if raw_mfr and 0x0969 in raw_mfr:
+            return True
         raw_uuids = getattr(service_info, "service_uuids", None)
         if raw_uuids:
             for u in raw_uuids:
@@ -1372,9 +1357,7 @@ class XiaomiMeshCoordinator:
                 if "1828" in ul or "1827" in ul:
                     return True
         raw_adv = getattr(service_info, "raw", None)
-        if isinstance(raw_adv, (bytes, bytearray)) and raw_adv and _has_relevant_ble_ad(memoryview(raw_adv)):
-            return True
-        return False
+        return bool(isinstance(raw_adv, (bytes, bytearray)) and raw_adv and _has_relevant_ble_ad(memoryview(raw_adv)))
 
     def _seen_watched_dispatch(self, mac: str, service_info: Any) -> bool:
         prev = self._last_watched_info.get(mac)
@@ -1419,7 +1402,8 @@ class XiaomiMeshCoordinator:
         mac = str(getattr(service_info, "address", "") or "").upper()
         if not mac:
             return
-        rssi = int(getattr(service_info, "rssi", None) or -75)
+        raw_rssi = getattr(service_info, "rssi", None)
+        rssi = int(raw_rssi) if raw_rssi is not None else -75
         svc_data = _normalize_svc_data(getattr(service_info, "service_data", None))
         svc_uuids = {str(u).lower() for u in (getattr(service_info, "service_uuids", None) or ())}
         now = time.monotonic()
@@ -1500,7 +1484,8 @@ class XiaomiMeshCoordinator:
                     64,
                 )
 
-        # 3. Check 0xFE95 Xiaomi MiBeacon Service Data
+        # 3. Check 0xFE95 Xiaomi MiBeacon & multi-brand passive BLE service/manufacturer data
+        local_name = str(getattr(service_info, "name", "") or "").strip()
         mb_bytes = _get_svc_bytes(svc_data, _UUID_FE95, "fe95")
         if mb_bytes:
             should_watch = True
@@ -1509,8 +1494,29 @@ class XiaomiMeshCoordinator:
                 rssi,
                 mb_bytes,
                 now,
-                local_name=str(getattr(service_info, "name", "") or "").strip(),
+                local_name=local_name,
             )
+        else:
+            svc_16 = {
+                uid16: raw_val
+                for uuid_full, uuid_short, uid16 in _PASSIVE_BLE_UUID16_MAP
+                if (raw_val := _get_svc_bytes(svc_data, uuid_full, uuid_short))
+            }
+            raw_mfr = getattr(service_info, "manufacturer_data", None)
+            mfr_val = raw_mfr.get(0x0969) if isinstance(raw_mfr, Mapping) else None
+            mfr_16 = {0x0969: bytes(mfr_val)} if isinstance(mfr_val, (bytes, bytearray, memoryview)) and mfr_val else {}
+            if svc_16 or mfr_16:
+                should_watch = True
+                self._handle_passive_ble_adv(
+                    ParsedBleAdv(
+                        mac=mac,
+                        rssi=rssi,
+                        local_name=local_name,
+                        service_data_16=svc_16,
+                        manufacturer_data=mfr_16,
+                    ),
+                    now,
+                )
 
         # 4. Passive raw AD Type 0x2A Mesh Message & 0x2B Secure Network Beacon (skip 0x16/0x08/0x09 re-parse)
         raw_adv = getattr(service_info, "raw", None) if include_raw else None
@@ -1551,7 +1557,7 @@ class XiaomiMeshCoordinator:
             return
         try:
             dev_reg = dr.async_get(self.hass)
-        except Exception:  # noqa: BLE001
+        except Exception:
             return
         for did in orphan_dids:
             with contextlib.suppress(Exception):
@@ -1584,22 +1590,7 @@ class XiaomiMeshCoordinator:
 
         if dev.did in self.suppressed_dids:
             return False, None, False
-        for p in props:
-            p_siid = p.get("siid")
-            p_piid = p.get("piid")
-            if isinstance(p_siid, int) and isinstance(p_piid, int):
-                pending = self._pending_cmd_verify.get((dev.did, p_siid, p_piid))
-                if pending is not None:
-                    pending.received_any = True
-                    pending.last_reported = p.get("value")
-                    if mesh_values_match(
-                        p.get("value"),
-                        pending.target,
-                        category=pending.category,
-                        piid=pending.piid,
-                    ):
-                        pending.matched = True
-                        pending.event.set()
+        self._cmd_verifier.observe_properties(dev.did, props)
         if ev_out is not None:
             self._notify_event_listeners(dev, ev_out)
         need_discover = (
@@ -1704,16 +1695,7 @@ class XiaomiMeshCoordinator:
             return
         put_lru(self._mibeacon_last_cnt, frame.mac, full_cnt, 512)
 
-        bucket = self.mibeacon_states.get(frame.mac)
-        if bucket is None:
-            bucket = {}
-        put_lru(self.mibeacon_states, frame.mac, bucket, 512)
-
-        prev_bucket_keys = set(bucket.keys())
-        prev_seen = self.mibeacon_seen_keys.get(frame.mac)
-        changed = False
-        actions: list[str] = []
-        new_keys: set[str] = set()
+        items: list[tuple[str, Any]] = []
         for obj in parse_mibeacon_objects(plaintext):
             decoded = decode_mibeacon_eid(obj.eid, obj.edata)
             if not decoded:
@@ -1734,28 +1716,87 @@ class XiaomiMeshCoordinator:
                     )
                 continue
             for key, val, _comp, _m in decoded:
-                bucket[key] = val
-                changed = True
-                if key not in prev_bucket_keys or not prev_seen or key not in prev_seen:
-                    new_keys.add(key)
-                if key == "action" and isinstance(val, str) and val:
-                    actions.append(val)
+                items.append((key, val))
+        if items:
+            self._record_passive_items(frame.mac, items)
+
+    def _record_passive_items(self, mac: str, items: Sequence[tuple[Any, ...]]) -> None:
+        """Persist decoded passive BLE key-value items and notify listeners."""
+        bucket = self.mibeacon_states.get(mac)
+        if bucket is None:
+            bucket = {}
+        put_lru(self.mibeacon_states, mac, bucket, 512)
+
+        prev_bucket_keys = set(bucket.keys())
+        prev_seen = self.mibeacon_seen_keys.get(mac)
+        changed = False
+        actions: list[str] = []
+        new_keys: set[str] = set()
+        for entry in items:
+            key, val = entry[0], entry[1]
+            bucket[key] = val
+            changed = True
+            if key not in prev_bucket_keys or not prev_seen or key not in prev_seen:
+                new_keys.add(key)
+            if key == "action" and isinstance(val, str) and val:
+                actions.append(val)
         if changed:
-            if new_keys and frame.mac in self._mibeacon_keys:
-                mac_seen = self.mibeacon_seen_keys.setdefault(frame.mac, set())
+            if new_keys and mac in self._mibeacon_keys:
+                mac_seen = self.mibeacon_seen_keys.setdefault(mac, set())
                 before_len = len(mac_seen)
                 mac_seen.update(new_keys)
                 if len(mac_seen) != before_len:
                     self._runtime_dirty = True
                     self._schedule_runtime_save()
-            self._notify_listeners(mac=frame.mac, discover=bool(new_keys))
+            self._notify_listeners(mac=mac, discover=bool(new_keys))
             if actions:
-                for cb in list(self._mibeacon_action_listeners.get(frame.mac, ())):
+                for cb in list(self._mibeacon_action_listeners.get(mac, ())):
                     for act in actions:
                         try:
                             cb(act)
                         except Exception:
                             _LOGGER.exception("Error notifying MiBeacon button listener")
+
+    def _handle_passive_ble_adv(
+        self,
+        adv: ParsedBleAdv,
+        now: float,
+        *,
+        update_nearby: bool = True,
+    ) -> None:
+        mac = adv.mac.upper()
+        if not mac:
+            return
+        bkey = self._mibeacon_key_bytes.get(mac, b"")
+        res = decode_multi_brand_passive_adv(
+            adv,
+            bindkey=bkey,
+            counter_tracker=self._mibeacon_counters,
+            now=now,
+        )
+        if res is None or not res.items:
+            return
+        if update_nearby:
+            prev_mb = self.nearby_mibeacon.get(mac)
+            if prev_mb is not None:
+                prev_mb["rssi"] = adv.rssi
+                prev_mb["encrypted"] = res.encrypted
+                prev_mb["last_seen"] = now
+                self.nearby_mibeacon.move_to_end(mac)
+            else:
+                put_lru(
+                    self.nearby_mibeacon,
+                    mac,
+                    {
+                        "mac": mac,
+                        "pdid": 0,
+                        "rssi": adv.rssi,
+                        "encrypted": res.encrypted,
+                        "last_seen": now,
+                    },
+                    64,
+                )
+        self._record_passive_items(res.mac, res.items)
 
     # ------------------------------------------------------------------
     # Direct ESPHome :6053 Pool Callbacks
@@ -1785,6 +1826,8 @@ class XiaomiMeshCoordinator:
                 time.monotonic(),
                 update_nearby=False,
             )
+        elif getattr(adv, "has_passive_ble", False) and isinstance(adv, ParsedBleAdv):
+            self._handle_passive_ble_adv(adv, time.monotonic(), update_nearby=False)
 
     @callback
     def _handle_pool_gatt_connected(self, sess: ActiveGattSession) -> None:
@@ -1918,7 +1961,7 @@ class XiaomiMeshCoordinator:
                                 client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, filter_pdu, response=False),
                                 timeout=_GATT_WRITE_TIMEOUT_S,
                             )
-                        except Exception as exc:  # noqa: BLE001
+                        except Exception as exc:
                             _LOGGER.debug(
                                 "Proxy Config Blacklist filter write ignored on %s: %s",
                                 mac,
@@ -1945,7 +1988,7 @@ class XiaomiMeshCoordinator:
                     with contextlib.suppress(BaseException):
                         await finish_cleanup(self._safe_disconnect_client(client), grace=_DISCONNECT_TIMEOUT_S)
                 raise
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 self.last_gatt_error = f"{mac}: {exc}"
                 _LOGGER.debug("Xiaomi Mesh GATT Proxy connect to %s failed: %s", mac, exc)
                 self._record_cand_failure(mac)
@@ -2105,7 +2148,7 @@ class XiaomiMeshCoordinator:
                             )
                         self._schedule_runtime_save()
                         return
-                    except Exception as exc:  # noqa: BLE001
+                    except Exception as exc:
                         _LOGGER.debug("Best-effort HA Bleak Segment Ack TX failed: %s", exc)
                         return
         if self.pool.running and self.pool.has_active_gatt:
@@ -2169,7 +2212,7 @@ class XiaomiMeshCoordinator:
                     )
                 self._schedule_runtime_save()
                 return True
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 self.last_gatt_error = f"GATT 写入失败: {exc}"
                 _LOGGER.warning("Failed writing Mesh GATT Proxy command: %s", exc)
                 if self._client is client:
@@ -2206,7 +2249,7 @@ class XiaomiMeshCoordinator:
                     )
                     ok_one = True
                 return ok_one
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 _LOGGER.debug("HA esphome.%s call failed: %s", svc_name, exc)
                 return False
 
@@ -2320,136 +2363,10 @@ class XiaomiMeshCoordinator:
         return True
 
     def _cancel_pending_verify(self, key: tuple[str, int, int]) -> None:
-        pending = self._pending_cmd_verify.pop(key, None)
-        if pending is not None and pending.task is not None and not pending.task.done():
-            pending.task.cancel()
+        self._cmd_verifier.cancel(*key)
 
     def _cancel_device_verifies(self, did: str) -> None:
-        for key in [k for k in self._pending_cmd_verify if k[0] == did]:
-            self._cancel_pending_verify(key)
-
-    async def _async_verify_command(self, pending: _PendingCommandVerify) -> None:
-        key = (pending.did, pending.siid, pending.piid)
-
-        def _still_active() -> bool:
-            return (
-                self._running
-                and self._pending_cmd_verify.get(key) is pending
-                and key not in self._coalesced_writes
-            )
-
-        try:
-            if not _still_active():
-                return
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(pending.event.wait(), timeout=self._cmd_verify_wait_s)
-            if pending.matched:
-                self._cmd_verify_stats["confirmed"] += 1
-                return
-            if not _still_active():
-                return
-
-            retried_any = False
-            for attempt in range(1, self.command_retries + 1):
-                if not _still_active() or pending.matched:
-                    break
-                lock = self._write_locks.setdefault(pending.did, asyncio.Lock())
-                async with lock:
-                    if not _still_active() or pending.matched:
-                        break
-                    dev = self.mesh.devices_by_did.get(pending.did)
-                    if dev is None or dev.pri_address <= 0 or dev.is_group:
-                        return
-                    pdus = self.mesh.build_set_property_pdus(
-                        pending.did, pending.siid, pending.piid, pending.target, ack=True, dual_fallback=True
-                    )
-                    if not pdus:
-                        break
-                    pending.received_any = False
-                    ok, detail = await self._send_any_mesh_pdus(
-                        pdus, prefer_mac=dev.mac, allow_on_demand=True
-                    )
-                    if ok:
-                        retried_any = True
-                        self._cmd_verify_stats["retries"] += 1
-                        _LOGGER.debug(
-                            "Mesh command verify retry %d/%d for %s (%d:%d=%r) via %s",
-                            attempt,
-                            self.command_retries,
-                            dev.name or pending.did,
-                            pending.siid,
-                            pending.piid,
-                            pending.target,
-                            detail,
-                        )
-                if pending.matched:
-                    self._cmd_verify_stats["confirmed"] += 1
-                    self._cmd_verify_stats["recovered"] += 1
-                    return
-                if not _still_active():
-                    return
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(pending.event.wait(), timeout=self._cmd_verify_wait_s)
-                if pending.matched:
-                    self._cmd_verify_stats["confirmed"] += 1
-                    self._cmd_verify_stats["recovered"] += 1
-                    return
-
-            if not _still_active() or pending.matched:
-                return
-
-            # Final fallback GET query to reconcile true device state
-            lock = self._write_locks.setdefault(pending.did, asyncio.Lock())
-            async with lock:
-                if not _still_active() or pending.matched:
-                    return
-                dev = self.mesh.devices_by_did.get(pending.did)
-                if dev is None or dev.pri_address <= 0 or dev.is_group:
-                    return
-                get_pdus = self.mesh.build_get_property_pdus(
-                    pending.did, pending.siid, pending.piid, dual_fallback=True
-                )
-                if get_pdus:
-                    pending.received_any = False
-                    q_ok, _q_detail = await self._send_any_mesh_pdus(
-                        get_pdus, prefer_mac=dev.mac, allow_on_demand=False
-                    )
-                    if q_ok:
-                        self._cmd_verify_stats["queries"] += 1
-
-            if pending.matched:
-                self._cmd_verify_stats["confirmed"] += 1
-                if retried_any:
-                    self._cmd_verify_stats["recovered"] += 1
-                return
-            if not _still_active():
-                return
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(pending.event.wait(), timeout=self._cmd_verify_get_wait_s)
-            if pending.matched:
-                self._cmd_verify_stats["confirmed"] += 1
-                if retried_any:
-                    self._cmd_verify_stats["recovered"] += 1
-            elif pending.received_any and _still_active():
-                self._cmd_verify_stats["mismatches"] += 1
-                dev = self.mesh.devices_by_did.get(pending.did)
-                if dev is not None:
-                    dev.last_values[(pending.siid, pending.piid)] = pending.last_reported
-                    self._notify_listeners(did=pending.did, discover=False)
-                _LOGGER.warning(
-                    "Mesh command %s (%d:%d=%r) unconfirmed after %d retries; device reported %r",
-                    dev.name if dev is not None else pending.did,
-                    pending.siid,
-                    pending.piid,
-                    pending.target,
-                    self.command_retries,
-                    pending.last_reported,
-                )
-        except asyncio.CancelledError:
-            return
-        finally:
-            if self._pending_cmd_verify.get(key) is pending:
-                self._pending_cmd_verify.pop(key, None)
+        self._cmd_verifier.cancel(did)
 
     async def _exec_set_property_detailed(
         self, did: str, siid: int, piid: int, value: object
@@ -2459,20 +2376,17 @@ class XiaomiMeshCoordinator:
             return False, f"device {did} not registered"
         is_grp = dev.is_group
         key = (did, siid, piid)
-        self._cancel_pending_verify(key)
-        pending: _PendingCommandVerify | None = None
+        self._cmd_verifier.cancel(did, siid, piid)
+        pending: PendingCommandVerify | None = None
         if self.command_verify and not is_grp and self._running:
-            self._cmd_verify_token += 1
-            pending = _PendingCommandVerify(
-                token=self._cmd_verify_token,
-                did=did,
-                siid=siid,
-                piid=piid,
-                target=value,
+            pending = self._cmd_verifier.prepare(
+                did,
+                siid,
+                piid,
                 category=dev.category,
-                event=asyncio.Event(),
+                target=value,
+                max_retries=self.command_retries,
             )
-            self._pending_cmd_verify[key] = pending
         pdus = self.mesh.build_set_property_pdus(
             did, siid, piid, value, ack=not is_grp, dual_fallback=True
         )
@@ -2480,23 +2394,109 @@ class XiaomiMeshCoordinator:
             pdus, prefer_mac="" if is_grp else dev.mac, allow_on_demand=True
         )
         if not ok:
-            if pending is not None and self._pending_cmd_verify.get(key) is pending:
-                self._pending_cmd_verify.pop(key, None)
+            self._cmd_verifier.discard(pending)
             return False, detail
         if pending is not None and pending.matched:
-            if self._pending_cmd_verify.get(key) is pending:
-                self._pending_cmd_verify.pop(key, None)
-            self._cmd_verify_stats["confirmed"] += 1
+            self._cmd_verifier.discard(pending)
+            self._cmd_verifier.stats["confirmed"] += 1
             return True, detail
         dev.last_values[(siid, piid)] = value
         self._notify_listeners(did=did, discover=False)
         if pending is not None and self._running:
-            pending.task = self._spawn_bg_task(
-                self._async_verify_command(pending),
-                name=f"esphome_xiaomi_mesh_verify_{did}_{siid}_{piid}",
+            async def _send_retry(entry: PendingCommandVerify, attempt: int) -> bool | None:
+                lock = self._write_locks.setdefault(entry.did, asyncio.Lock())
+                async with lock:
+                    if (
+                        not self._running
+                        or entry.key in self._coalesced_writes
+                        or entry.cancelled
+                        or self._cmd_verifier.pending.get(entry.key) is not entry
+                        or entry.matched
+                    ):
+                        return None
+                    d = self.mesh.devices_by_did.get(entry.did)
+                    if d is None or d.pri_address <= 0 or d.is_group:
+                        return None
+                    r_pdus = self.mesh.build_set_property_pdus(
+                        entry.did, entry.siid, entry.piid, entry.target, ack=True, dual_fallback=True
+                    )
+                    if not r_pdus:
+                        return None
+                    r_ok, r_detail = await self._send_any_mesh_pdus(
+                        r_pdus, prefer_mac=d.mac, allow_on_demand=True
+                    )
+                    if r_ok:
+                        _LOGGER.debug(
+                            "Mesh command verify retry %d/%d for %s (%d:%d=%r) via %s",
+                            attempt,
+                            entry.max_retries,
+                            d.name or entry.did,
+                            entry.siid,
+                            entry.piid,
+                            entry.target,
+                            r_detail,
+                        )
+                    return r_ok
+
+            async def _send_get(entry: PendingCommandVerify) -> bool:
+                lock = self._write_locks.setdefault(entry.did, asyncio.Lock())
+                async with lock:
+                    if (
+                        not self._running
+                        or entry.key in self._coalesced_writes
+                        or entry.cancelled
+                        or self._cmd_verifier.pending.get(entry.key) is not entry
+                        or entry.matched
+                    ):
+                        return False
+                    d = self.mesh.devices_by_did.get(entry.did)
+                    if d is None or d.pri_address <= 0 or d.is_group:
+                        return False
+                    g_pdus = self.mesh.build_get_property_pdus(
+                        entry.did, entry.siid, entry.piid, dual_fallback=True
+                    )
+                    if not g_pdus:
+                        return False
+                    q_ok, _ = await self._send_any_mesh_pdus(
+                        g_pdus, prefer_mac=d.mac, allow_on_demand=False
+                    )
+                    return q_ok
+
+            def _on_mismatch(entry: PendingCommandVerify) -> None:
+                d = self.mesh.devices_by_did.get(entry.did)
+                if d is not None:
+                    d.last_values[(entry.siid, entry.piid)] = entry.last_reported
+                    self._notify_listeners(did=entry.did, discover=False)
+                _LOGGER.warning(
+                    "Mesh command %s (%d:%d=%r) unconfirmed after %d retries; device reported %r",
+                    d.name if d is not None else entry.did,
+                    entry.siid,
+                    entry.piid,
+                    entry.target,
+                    entry.max_retries,
+                    entry.last_reported,
+                )
+
+            self._cmd_verifier.activate(
+                pending,
+                create_task=lambda coro: self._spawn_bg_task(
+                    coro, name=f"esphome_xiaomi_mesh_verify_{did}_{siid}_{piid}"
+                ),
+                ack_timeout_s=self._cmd_verify_wait_s,
+                get_wait_s=self._cmd_verify_get_wait_s,
+                send_retry=_send_retry,
+                send_get=_send_get,
+                is_device_active=lambda: (
+                    self._running
+                    and key not in self._coalesced_writes
+                    and (d := self.mesh.devices_by_did.get(did)) is not None
+                    and d.pri_address > 0
+                    and not d.is_group
+                ),
+                on_mismatch=_on_mismatch,
             )
-        elif pending is not None and self._pending_cmd_verify.get(key) is pending:
-            self._pending_cmd_verify.pop(key, None)
+        elif pending is not None:
+            self._cmd_verifier.discard(pending)
         return True, detail
 
     async def async_set_property_detailed(
@@ -2545,7 +2545,7 @@ class XiaomiMeshCoordinator:
                     for w in waiters:
                         if not w.done():
                             w.set_result(res)
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:
                 cur = self._coalesced_writes.pop(key, None)
                 waiters = cur[1] if cur is not None else pending[1]
                 for w in waiters:
@@ -2592,6 +2592,13 @@ class XiaomiMeshCoordinator:
             except (TypeError, ValueError):
                 return False, f"invalid rgb_color: {rgb_color!r}"
             rgb_u32 = (r << 16) | (g << 8) | b
+        sig_hsl = bool(
+            rgb_u32 is not None
+            and any(
+                d.pri_address == addr and d.category == "rgb_light" and d.proto != "miot"
+                for d in self.mesh.devices_by_did.values()
+            )
+        )
         pdus = self.mesh.build_group_command_pdus(
             addr,
             siid=siid,
@@ -2602,6 +2609,7 @@ class XiaomiMeshCoordinator:
             brightness_pct=brightness_pct,
             color_temp_k=color_temp_k,
             rgb_u32=rgb_u32,
+            sig_hsl=sig_hsl,
         )
         if not pdus:
             return False, f"unable to build Mesh group command for 0x{addr:04X}"
@@ -2658,17 +2666,7 @@ class XiaomiMeshCoordinator:
         dev = self.mesh.devices_by_did.get(did)
         if dev is None or not self.mesh.keys_ready or dev.pri_address <= 0 or dev.is_group:
             return False
-        props = list(default_query_props(dev.category, dev.ele_num, spec=dev.spec))
-        if dev.category == "climate" and dev.spec is None:
-            for fallback_prop in ((2, 1), (2, 2), (2, 4)):
-                if fallback_prop not in props:
-                    props.append(fallback_prop)
-        if dev.category in ("switch", "plug"):
-            seen_p = set(props)
-            for siid in dev.switch_siids():
-                if (siid, 1) not in seen_p:
-                    props.append((siid, 1))
-                    seen_p.add((siid, 1))
+        props = query_props_for_device(dev)
         sent_any = False
         for siid, piid in props:
             if not self._running:
@@ -2730,7 +2728,7 @@ class XiaomiMeshCoordinator:
         if dev is None or not isinstance(updates, Mapping):
             return False
 
-        valid_cats = {"switch", "plug", "light", "dimmer", "cct_light", "sensor", "curtain", "climate"}
+        valid_cats = VALID_CATEGORIES
         valid_protos = {"auto", "sig", "miot"}
 
         new_name = str(updates.get("name", dev.name)).strip() or dev.name

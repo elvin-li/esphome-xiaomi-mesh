@@ -813,6 +813,131 @@ class TestMeshEngineRoundtrip(unittest.TestCase):
         self.assertTrue(props_done[0]["value"])
         self.assertTrue(dev.last_values[(2, 1)])
 
+    def test_sig_light_hsl_encode_decode_and_group(self) -> None:
+        from xiaomi_mesh.mesh_crypto import (
+            OP_LIGHT_HSL_GET,
+            OP_LIGHT_HSL_SET,
+            OP_LIGHT_HSL_SET_UNACK,
+            OP_LIGHT_HSL_STATUS,
+            hsl16_to_rgb,
+            rgb_to_hsl16,
+        )
+
+        # Pure green roundtrips accurately through 16-bit HSL
+        h16, s16, l16 = rgb_to_hsl16(0, 255, 0)
+        r, g, b = hsl16_to_rgb(h16, s16, l16)
+        self.assertEqual((r, g, b), (0, 255, 0))
+
+        ctrl = MeshEngine()
+        node = MeshEngine()
+        ctrl.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0001)
+        node.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0030)
+        dev = MeshDevice(
+            did="sig_rgb",
+            name="SIG RGB Strip",
+            pri_address=0x0030,
+            ele_num=1,
+            category="rgb_light",
+            proto="sig",
+            saved=True,
+        )
+        ctrl.register_device(dev)
+
+        get_pdus = ctrl.build_get_property_pdus("sig_rgb", 2, 4, dual_fallback=False)
+        self.assertEqual(len(get_pdus), 1)
+        get_dec = node.ingest_adv_mesh_pdu(get_pdus[0])[0]
+        self.assertEqual(get_dec["opcode"], OP_LIGHT_HSL_GET.hex())
+
+        set_pdus = ctrl.build_set_property_pdus("sig_rgb", 2, 4, 0xFF0000, ack=True, dual_fallback=False)
+        self.assertEqual(len(set_pdus), 1)
+        set_dec = node.ingest_adv_mesh_pdu(set_pdus[0])[0]
+        self.assertEqual(set_dec["opcode"], OP_LIGHT_HSL_SET.hex())
+
+        # Inbound 0x8278 Light HSL Status updates (2, 1), (2, 2), and (2, 4)
+        status_params = struct.pack("<HHH", l16, h16, s16)
+        status_pdu = node.build_network_pdus_for_access(0xFFFF, OP_LIGHT_HSL_STATUS + status_params)[0]
+        evts = ctrl.ingest_adv_mesh_pdu(status_pdu)
+        self.assertEqual(len(evts), 1)
+        self.assertEqual(evts[0]["kind"], "light_hsl_status")
+        _, props, _ = ctrl.resolve_decoded_event(evts[0], 500.0)
+        by_piid = {p["piid"]: p["value"] for p in props}
+        self.assertEqual(by_piid[2], 50)
+        self.assertEqual(by_piid[4], 0x00FF00)
+        self.assertEqual(dev.last_values[(2, 2)], 50)
+        self.assertEqual(dev.last_values[(2, 4)], 0x00FF00)
+
+        # Group multicast with sig_hsl=True includes 0x8277 UNACK
+        grp_pdus = ctrl.build_group_command_pdus(0xC002, rgb_u32=0x0000FF, sig_hsl=True)
+        self.assertGreaterEqual(len(grp_pdus), 1)
+        grp_ops = [node.ingest_adv_mesh_pdu(p)[0]["opcode"] for p in grp_pdus]
+        self.assertIn(OP_LIGHT_HSL_SET_UNACK.hex(), grp_ops)
+
+
+class TestAsyncCommandVerifier(unittest.IsolatedAsyncioTestCase):
+    async def test_verifier_confirm_retry_recovery_and_mismatch(self) -> None:
+        import asyncio
+
+        from xiaomi_mesh.mesh_crypto import AsyncCommandVerifier
+
+        verifier = AsyncCommandVerifier()
+        calls: list[str] = []
+
+        # 1. Confirm via retry
+        entry = verifier.prepare("dev1", 2, 1, category="switch", target=False, max_retries=2)
+
+        async def _send_retry(_entry, attempt: int) -> bool:
+            calls.append(f"retry_{attempt}")
+            if attempt == 1:
+                verifier.observe_property("dev1", 2, 1, False)
+            return True
+
+        async def _send_get(_entry) -> bool:
+            calls.append("get")
+            return True
+
+        verifier.activate(
+            entry,
+            create_task=lambda c: asyncio.create_task(c),
+            ack_timeout_s=0.02,
+            get_wait_s=0.02,
+            send_retry=_send_retry,
+            send_get=_send_get,
+        )
+        await asyncio.sleep(0.06)
+        self.assertEqual(calls, ["retry_1"])
+        self.assertEqual(verifier.stats["confirmed"], 1)
+        self.assertEqual(verifier.stats["retries"], 1)
+        self.assertEqual(verifier.stats["recovered"], 1)
+
+        # 2. Mismatch callback fires when GET returns conflicting state
+        calls.clear()
+        mismatches: list[object] = []
+        entry2 = verifier.prepare("dev1", 2, 1, category="switch", target=False, max_retries=1)
+
+        async def _send_retry_drop(_entry, attempt: int) -> bool:
+            calls.append(f"retry_{attempt}")
+            return True
+
+        async def _send_get_mismatch(_entry) -> bool:
+            calls.append("get")
+            verifier.observe_property("dev1", 2, 1, True)
+            return True
+
+        verifier.activate(
+            entry2,
+            create_task=lambda c: asyncio.create_task(c),
+            ack_timeout_s=0.02,
+            get_wait_s=0.02,
+            send_retry=_send_retry_drop,
+            send_get=_send_get_mismatch,
+            on_mismatch=lambda e: mismatches.append(e.last_reported),
+        )
+        await asyncio.sleep(0.08)
+        self.assertEqual(calls, ["retry_1", "get"])
+        self.assertEqual(mismatches, [True])
+        self.assertEqual(verifier.stats["mismatches"], 1)
+        verifier.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

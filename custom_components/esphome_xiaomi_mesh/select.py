@@ -5,7 +5,7 @@ from homeassistant.components.select import SelectEntity
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import DOMAIN
@@ -22,7 +22,7 @@ from .mesh import MeshDevice, MiotSpecProperty
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: XiaomiMeshConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     coordinator = entry.runtime_data
     created: set[tuple[str, int, int]] = set()
@@ -69,9 +69,12 @@ class XiaomiMeshSpecSelect(XiaomiMeshEntityMixin, RestoreEntity, SelectEntity):
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         last = await self.async_get_last_state()
-        if last is not None and last.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
-            if last.state in self._attr_options:
-                self._restored = last.state
+        if (
+            last is not None
+            and last.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE, "")
+            and last.state in self._attr_options
+        ):
+            self._restored = last.state
         self._subscribe_mesh_updates()
 
     async def async_select_option(self, option: str) -> None:

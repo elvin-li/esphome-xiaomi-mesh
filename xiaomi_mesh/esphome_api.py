@@ -1,35 +1,13 @@
 """Pure-Python ESPHome Native API (:6053) client with Bluetooth Proxy & Noise NNpsk0.
 
-Implements the official ESPHome Native API wire protocol (`esphome/components/api/api.proto`)
-using only Python stdlib + `cryptography` (X25519 + ChaCha20Poly1305) — zero
-`protobuf`, `aioesphomeapi`, or `noiseprotocol` native extension dependencies.
-
-Supported transport modes:
-  - Plaintext (`0x00` preamble): `[0x00][varint_len][varint_msg_type][protobuf]`
-  - Noise Encryption (`0x01` preamble): `Noise_NNpsk0_25519_ChaChaPoly_SHA256`
-    with ESPHome prologue `b"NoiseAPIInit\\x00\\x00"`, ServerHello parsing, and
-    encrypted transport frames `[0x01][len_u16be][AEAD(u16be_type || u16be_len || pb)]`.
-
-Supported Bluetooth Proxy & Service RPCs:
-  - `HelloRequest` (1) / `HelloResponse` (2)
-  - `PingRequest` (7) / `PingResponse` (8)
-  - `DeviceInfoRequest` (9) / `DeviceInfoResponse` (10)
-  - `ListEntitiesRequest` (11) -> `ListEntitiesServicesResponse` (41) / `Done` (19)
-  - `ExecuteServiceRequest` (42) (for optional `xiaomi_mesh_adv.send_mesh_pdu`)
-  - `SubscribeBluetoothLEAdvertisementsRequest` (66, `flags=1`) ->
-    `BluetoothLERawAdvertisementsResponse` (93)
-  - `BluetoothDeviceRequest` (68: CONNECT_V3 / DISCONNECT) ->
-    `BluetoothDeviceConnectionResponse` (69)
-  - `BluetoothGATTGetServicesRequest` (70) -> `ServicesResponse` (71) / `Done` (72)
-  - `BluetoothGATTWriteRequest` (75) -> `WriteResponse` (83)
-  - `BluetoothGATTNotifyRequest` (78) -> `NotifyResponse` (84) + `NotifyDataResponse` (79)
-  - `SubscribeBluetoothConnectionsFreeRequest` (80) -> `ConnectionsFreeResponse` (81)
-  - `BluetoothGATTErrorResponse` (82)
+Implements ESPHome Native API plaintext and Noise NNpsk0 framing, protobuf wire
+helpers, and Bluetooth Proxy / User Service RPCs using stdlib and `cryptography`.
 """
 from __future__ import annotations
 
 import asyncio
 import base64
+import codecs
 import contextlib
 import hashlib
 import hmac
@@ -42,6 +20,10 @@ from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from typing import TypeVar
 
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
 try:
     from .mibeacon import ParsedBleAdv, parse_raw_ble_adv_fast
 except ImportError:
@@ -50,7 +32,7 @@ except ImportError:
 _LOGGER = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
-# ESPHome Native API Message IDs (verified against esphome/components/api/api.proto)
+# ESPHome Native API message IDs (esphome/components/api/api.proto)
 MSG_HELLO_REQ = 1
 MSG_HELLO_RESP = 2
 MSG_CONNECT_REQ = 3
@@ -69,7 +51,6 @@ MSG_EXECUTE_SERVICE_REQ = 42
 MSG_BLE_SUB_ADV_REQ = 66
 MSG_BLE_DEVICE_REQ = 68
 MSG_BLE_DEVICE_CONN_RESP = 69
-MSG_BLE_CONN_STATE_RESP = MSG_BLE_DEVICE_CONN_RESP
 MSG_BLE_GATT_SERVICES_REQ = 70
 MSG_BLE_GATT_SERVICES_RESP = 71
 MSG_BLE_GATT_SERVICES_DONE = 72
@@ -97,7 +78,6 @@ BLE_HCI_ERR_CONN_FAIL_TO_ESTABLISH = 0x3E  # 62
 BLE_PROXY_FEATURE_ACTIVE_CONNECTIONS = 1 << 1  # 0x02
 BLE_PROXY_FEATURE_REMOTE_CACHING = 1 << 2  # 0x04
 FEATURE_STATE_AND_MODE = 1 << 6  # 0x40
-BLE_PROXY_FEATURE_STATE_AND_MODE = FEATURE_STATE_AND_MODE
 
 # SubscribeBluetoothLEAdvertisementsRequest flags
 BLE_ADV_FLAG_RAW = 1
@@ -105,21 +85,32 @@ BLE_ADV_FLAG_RAW = 1
 NOISE_PROTOCOL_NAME = b"Noise_NNpsk0_25519_ChaChaPoly_SHA256"
 NOISE_PROLOGUE = b"NoiseAPIInit\x00\x00"
 NOISE_CLIENT_HELLO = b"\x01\x00\x00"
+_NOISE_INIT_CK = hashlib.sha256(NOISE_PROTOCOL_NAME).digest()
+_NOISE_DEFAULT_H = hashlib.sha256(_NOISE_INIT_CK + NOISE_PROLOGUE).digest()
 
 _PING_INTERVAL_S = 15.0
 _PING_TIMEOUT_S = 8.0
 _RTT_EWMA_ALPHA = 0.3
 _SUBSCRIPTION_RETRY_DELAYS = (10.0, 30.0, 60.0)
-_SUBSCRIPTION_WARN_INTERVAL = 10
 
 _SINGLE_BYTE_VARINTS = tuple(bytes([i]) for i in range(128))
 _ST_U32_LE = struct.Struct("<I")
 _ST_NOISE_NONCE = struct.Struct("<IQ")
 _ST_NOISE_DATA_HDR = struct.Struct(">HH")
+_ST_NOISE_FRAME_HDR = struct.Struct(">BH")
 _LARGE_BYTEARRAY_BYTES = 65536
 
 
-def _shrink_drained_bytearray(buf: object) -> None:
+def _decode_utf8(raw: bytes | bytearray | memoryview) -> str:
+    return codecs.utf_8_decode(raw, "replace", True)[0]
+
+
+def pb_decode_int32(val: int) -> int:
+    v = int(val) & 0xFFFFFFFF
+    return v - 0x100000000 if v >= 0x80000000 else v
+
+
+def shrink_drained_bytearray(buf: object) -> None:
     """Release excess backing storage on drained >64 KiB `bytearray` buffers."""
     if isinstance(buf, bytearray) and not buf and sys.getsizeof(buf) > _LARGE_BYTEARRAY_BYTES:
         buf.clear()
@@ -166,6 +157,8 @@ def configure_tcp_socket(writer: asyncio.StreamWriter) -> None:
 def pb_encode_varint(val: int) -> bytes:
     if 0 <= val < 128:
         return _SINGLE_BYTE_VARINTS[val]
+    if 128 <= val < 0x4000:
+        return bytes(((val & 0x7F) | 0x80, val >> 7))
     if val < 0:
         val &= 0xFFFFFFFFFFFFFFFF
     out = bytearray()
@@ -226,27 +219,36 @@ def pb_field_fixed32(field_num: int, val: int, *, force: bool = False) -> bytes:
     return pb_tag(field_num, 5) + _ST_U32_LE.pack(val & 0xFFFFFFFF)
 
 
-def pb_field_bytes(field_num: int, data: bytes, *, force: bool = False) -> bytes:
+def pb_field_bytes(field_num: int, data: bytes | bytearray | memoryview, *, force: bool = False) -> bytes:
     if not data and not force:
         return b""
-    return pb_tag(field_num, 2) + pb_encode_varint(len(data)) + data
+    return b"".join((pb_tag(field_num, 2), pb_encode_varint(len(data)), data))
 
 
 def pb_field_str(field_num: int, text: str, *, force: bool = False) -> bytes:
     return pb_field_bytes(field_num, text.encode("utf-8"), force=force)
 
 
-def _pb_iter_views(data: bytes | memoryview) -> Iterator[tuple[int, int, int | memoryview]]:
+def pb_iter_views(data: bytes | memoryview) -> Iterator[tuple[int, int, int | memoryview]]:
     """Yield `(field_num, wire_type, value)` using zero-copy `memoryview` slices."""
     mv = data if isinstance(data, memoryview) else memoryview(data)
     pos = 0
     n = len(mv)
     while pos < n:
-        tag, pos = pb_decode_varint(mv, pos)
+        b0 = mv[pos]
+        if b0 < 0x80:
+            tag = b0
+            pos += 1
+        else:
+            tag, pos = pb_decode_varint(mv, pos)
         fnum = tag >> 3
         wtype = tag & 0x07
         if wtype == 0:
-            val, pos = pb_decode_varint(mv, pos)
+            if pos < n and mv[pos] < 0x80:
+                val = mv[pos]
+                pos += 1
+            else:
+                val, pos = pb_decode_varint(mv, pos)
             yield fnum, wtype, val
         elif wtype == 1:
             if pos + 8 > n:
@@ -254,7 +256,11 @@ def _pb_iter_views(data: bytes | memoryview) -> Iterator[tuple[int, int, int | m
             yield fnum, wtype, mv[pos : pos + 8]
             pos += 8
         elif wtype == 2:
-            length, pos = pb_decode_varint(mv, pos)
+            if pos < n and mv[pos] < 0x80:
+                length = mv[pos]
+                pos += 1
+            else:
+                length, pos = pb_decode_varint(mv, pos)
             if pos + length > n:
                 break
             yield fnum, wtype, mv[pos : pos + length]
@@ -268,11 +274,14 @@ def _pb_iter_views(data: bytes | memoryview) -> Iterator[tuple[int, int, int | m
             break
 
 
+_pb_iter_views = pb_iter_views
+
+
 def pb_iter_fields(data: bytes | memoryview) -> list[tuple[int, int, object]]:
     """Decode all `(field_num, wire_type, value)` tuples from a protobuf message."""
     return [
         (fnum, wtype, val if wtype == 0 else bytes(val))  # type: ignore[arg-type]
-        for fnum, wtype, val in _pb_iter_views(data)
+        for fnum, wtype, val in pb_iter_views(data)
     ]
 
 
@@ -313,18 +322,15 @@ def decode_noise_psk(psk_b64: str) -> bytes:
 class NoiseCipherState:
     """Noise ChaChaPoly CipherState with 64-bit little-endian counter nonce."""
 
-    __slots__ = ("_cls", "_aead", "n")
+    __slots__ = ("_aead", "n")
     _MAX_NONCE = (1 << 64) - 1
 
     def __init__(self, key: bytes | None = None) -> None:
-        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
-
-        self._cls = ChaCha20Poly1305
         self._aead = ChaCha20Poly1305(key) if key is not None else None
         self.n: int = 0
 
     def initialize_key(self, key: bytes) -> None:
-        self._aead = self._cls(key)
+        self._aead = ChaCha20Poly1305(key)
         self.n = 0
 
     def _nonce(self) -> bytes:
@@ -348,31 +354,27 @@ class NoiseCipherState:
 
 
 class NoiseNNpsk0Handshake:
-    """Exact Noise_NNpsk0_25519_ChaChaPoly_SHA256 handshake (both initiator & responder)."""
+    """Noise_NNpsk0_25519_ChaChaPoly_SHA256 handshake (initiator and responder)."""
 
     def __init__(self, psk: bytes, *, initiator: bool = True, prologue: bytes = NOISE_PROLOGUE) -> None:
-        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
-
         if len(psk) != 32:
             raise ValueError("Noise PSK must be 32 bytes")
         self._psk = psk
         self._initiator = initiator
-        self._x25519_cls = X25519PrivateKey
-        self._e_priv = None
-        self._re_pub = None
-
-        # SymmetricState.InitializeSymmetric(protocol_name)
-        if len(NOISE_PROTOCOL_NAME) <= 32:
-            self._h = NOISE_PROTOCOL_NAME.ljust(32, b"\x00")
-        else:
-            self._h = _sha256(NOISE_PROTOCOL_NAME)
-        self._ck = self._h
+        self._e_priv: X25519PrivateKey | None = None
+        self._re_pub: X25519PublicKey | None = None
+        self._ck = _NOISE_INIT_CK
         self._cs = NoiseCipherState()
-        # MixHash(prologue)
-        self._mix_hash(prologue)
+        if prologue == NOISE_PROLOGUE:
+            self._h = _NOISE_DEFAULT_H
+        else:
+            self._h = _NOISE_INIT_CK
+            self._mix_hash(prologue)
 
-    def _mix_hash(self, data: bytes) -> None:
-        self._h = _sha256(self._h + data)
+    def _mix_hash(self, data: bytes | memoryview) -> None:
+        h = hashlib.sha256(self._h)
+        h.update(data)
+        self._h = h.digest()
 
     def _mix_key(self, ikm: bytes) -> None:
         self._ck, temp_k = _noise_hkdf2(self._ck, ikm)
@@ -388,8 +390,8 @@ class NoiseNNpsk0Handshake:
         self._mix_hash(ct)
         return ct
 
-    def _decrypt_and_hash(self, ciphertext: bytes) -> bytes:
-        pt = self._cs.decrypt_with_ad(self._h, ciphertext)
+    def _decrypt_and_hash(self, ciphertext: bytes | memoryview) -> bytes:
+        pt = self._cs.decrypt_with_ad(self._h, bytes(ciphertext))
         self._mix_hash(ciphertext)
         return pt
 
@@ -401,14 +403,10 @@ class NoiseNNpsk0Handshake:
 
     def write_message_1(self, payload: bytes = b"") -> bytes:
         """Initiator message 1: `-> psk, e` (returns 48 bytes for empty payload)."""
-        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-
         if not self._initiator:
             raise RuntimeError("only initiator writes message 1")
-        # psk
         self._mix_key_and_hash(self._psk)
-        # e (in PSK mode, MixHash(e_pub) AND MixKey(e_pub))
-        self._e_priv = self._x25519_cls.generate()
+        self._e_priv = X25519PrivateKey.generate()
         e_pub_bytes = self._e_priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
         self._mix_hash(e_pub_bytes)
         self._mix_key(e_pub_bytes)
@@ -417,8 +415,6 @@ class NoiseNNpsk0Handshake:
 
     def read_message_1(self, message: bytes) -> bytes:
         """Responder reads message 1 (`-> psk, e`)."""
-        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
-
         if self._initiator:
             raise RuntimeError("only responder reads message 1")
         if len(message) < 48:
@@ -432,11 +428,9 @@ class NoiseNNpsk0Handshake:
 
     def write_message_2(self, payload: bytes = b"") -> tuple[bytes, NoiseCipherState, NoiseCipherState]:
         """Responder writes message 2 (`<- e, ee`) and splits `(encrypt_cs, decrypt_cs)`."""
-        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-
         if self._initiator or self._re_pub is None:
             raise RuntimeError("invalid state for message 2")
-        self._e_priv = self._x25519_cls.generate()
+        self._e_priv = X25519PrivateKey.generate()
         e_pub_bytes = self._e_priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
         self._mix_hash(e_pub_bytes)
         self._mix_key(e_pub_bytes)
@@ -446,21 +440,20 @@ class NoiseNNpsk0Handshake:
         enc_cs, dec_cs = self._split()
         return e_pub_bytes + ct, enc_cs, dec_cs
 
-    def read_message_2(self, message: bytes) -> tuple[bytes, NoiseCipherState, NoiseCipherState]:
+    def read_message_2(self, message: bytes | memoryview) -> tuple[bytes, NoiseCipherState, NoiseCipherState]:
         """Initiator reads message 2 (`<- e, ee`) and splits `(encrypt_cs, decrypt_cs)`."""
-        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
-
         if not self._initiator or self._e_priv is None:
             raise RuntimeError("invalid state for message 2")
         if len(message) < 48:
             raise ValueError("truncated Noise message 2")
-        re_pub_bytes = message[:32]
+        mv = message if isinstance(message, memoryview) else memoryview(message)
+        re_pub_bytes = bytes(mv[:32])
         re_pub = X25519PublicKey.from_public_bytes(re_pub_bytes)
         self._mix_hash(re_pub_bytes)
         self._mix_key(re_pub_bytes)
         dh_out = self._e_priv.exchange(re_pub)
         self._mix_key(dh_out)
-        pt = self._decrypt_and_hash(message[32:])
+        pt = self._decrypt_and_hash(mv[32:])
         enc_cs, dec_cs = self._split()
         return pt, enc_cs, dec_cs
 
@@ -537,27 +530,31 @@ def _append_pb_uuids(uuids: list[int], wtype: int, val: int | memoryview) -> Non
 
 
 def _parse_gatt_descriptor(raw: bytes | memoryview) -> GattDescriptor:
-    uuids: list[int] = []
+    uuids: list[int] | None = None
     handle = 0
     short_uuid = 0
-    for fnum, wtype, val in _pb_iter_views(raw):
+    for fnum, wtype, val in pb_iter_views(raw):
         if fnum == 1:
+            if uuids is None:
+                uuids = []
             _append_pb_uuids(uuids, wtype, val)
         elif fnum == 2 and wtype == 0:
             handle = int(val)  # type: ignore[arg-type]
         elif fnum == 3 and wtype == 0:
             short_uuid = int(val)  # type: ignore[arg-type]
-    return GattDescriptor(uuid=_decode_esphome_uuid(uuids, short_uuid), handle=handle)
+    return GattDescriptor(uuid=_decode_esphome_uuid(uuids or (), short_uuid), handle=handle)
 
 
 def _parse_gatt_characteristic(raw: bytes | memoryview) -> GattCharacteristic:
-    uuids: list[int] = []
+    uuids: list[int] | None = None
     handle = 0
     props = 0
     descs: list[GattDescriptor] = []
     short_uuid = 0
-    for fnum, wtype, val in _pb_iter_views(raw):
+    for fnum, wtype, val in pb_iter_views(raw):
         if fnum == 1:
+            if uuids is None:
+                uuids = []
             _append_pb_uuids(uuids, wtype, val)
         elif fnum == 2 and wtype == 0:
             handle = int(val)  # type: ignore[arg-type]
@@ -568,7 +565,7 @@ def _parse_gatt_characteristic(raw: bytes | memoryview) -> GattCharacteristic:
         elif fnum == 5 and wtype == 0:
             short_uuid = int(val)  # type: ignore[arg-type]
     return GattCharacteristic(
-        uuid=_decode_esphome_uuid(uuids, short_uuid),
+        uuid=_decode_esphome_uuid(uuids or (), short_uuid),
         handle=handle,
         properties=props,
         descriptors=descs,
@@ -576,12 +573,14 @@ def _parse_gatt_characteristic(raw: bytes | memoryview) -> GattCharacteristic:
 
 
 def _parse_gatt_service(raw: bytes | memoryview) -> GattService:
-    uuids: list[int] = []
+    uuids: list[int] | None = None
     handle = 0
     chars: list[GattCharacteristic] = []
     short_uuid = 0
-    for fnum, wtype, val in _pb_iter_views(raw):
+    for fnum, wtype, val in pb_iter_views(raw):
         if fnum == 1:
+            if uuids is None:
+                uuids = []
             _append_pb_uuids(uuids, wtype, val)
         elif fnum == 2 and wtype == 0:
             handle = int(val)  # type: ignore[arg-type]
@@ -589,10 +588,10 @@ def _parse_gatt_service(raw: bytes | memoryview) -> GattService:
             chars.append(_parse_gatt_characteristic(val))  # type: ignore[arg-type]
         elif fnum == 4 and wtype == 0:
             short_uuid = int(val)  # type: ignore[arg-type]
-    return GattService(uuid=_decode_esphome_uuid(uuids, short_uuid), handle=handle, characteristics=chars)
+    return GattService(uuid=_decode_esphome_uuid(uuids or (), short_uuid), handle=handle, characteristics=chars)
 
 
-def _parse_raw_adv_msg(raw: bytes | memoryview) -> tuple[bool, ParsedBleAdv | None]:
+def _parse_raw_adv_msg(raw: bytes | memoryview, *, collect_adv: bool = True) -> tuple[bool, ParsedBleAdv | None]:
     """Parse one `BluetoothLERawAdvertisement` message with inlined varint decode & fast-reject."""
     addr = 0
     rssi = -75
@@ -645,7 +644,7 @@ def _parse_raw_adv_msg(raw: bytes | memoryview) -> tuple[bool, ParsedBleAdv | No
             break
     if addr == 0:
         return False, None
-    if data_mv is None:
+    if data_mv is None or not collect_adv:
         return True, None
     return True, parse_raw_ble_adv_fast(addr, rssi, data_mv, address_type=addr_type)
 
@@ -698,26 +697,14 @@ class EspHomeProxyClient:
         self._sub_retry_delays: tuple[float, ...] = _SUBSCRIPTION_RETRY_DELAYS
         self._bg_tasks: set[asyncio.Task] = set()
         self._write_lock = asyncio.Lock()
-        self._connected = False
-        self._closing = False
-        self._disconnect_fired = False
-
+        self._reader_buf: bytearray | None = None
         self.device_info = EspHomeDeviceInfo(name=self.name)
         self.services: dict[str, EspHomeServiceDef] = {}
-        self.connections_free: int = 0
-        self.connections_limit: int = 0
-        self.connections_reported: bool = False
-        self.server_keepalive_interval: int = 0
-        self.scanner_state: int | None = None
-        self.scanner_mode: int | None = None
-        self.scanner_configured_mode: int | None = None
-        self.subscription_confirmed: bool = False
-        self.subscription_conflict: bool = False
         self._sub_max_retries: int = 3
-        self.last_ble_error: int = 0
         self.rtt_ms: float | None = None
         self.adv_count: int = 0
         self.last_error: str = ""
+        self._reset_session_state()
 
         # Pending request futures
         self._pending_one: dict[int, asyncio.Future] = {}
@@ -726,6 +713,21 @@ class EspHomeProxyClient:
         self._pending_write: dict[tuple[int, int], asyncio.Future] = {}
         self._pending_notify: dict[tuple[int, int], asyncio.Future] = {}
         self._pending_list_services: asyncio.Future | None = None
+
+    def _reset_session_state(self) -> None:
+        self._connected = False
+        self._closing = False
+        self._disconnect_fired = False
+        self.connections_free = 0
+        self.connections_limit = 0
+        self.connections_reported = False
+        self.server_keepalive_interval = 0
+        self.scanner_state = None
+        self.scanner_mode = None
+        self.scanner_configured_mode = None
+        self.subscription_confirmed = False
+        self.subscription_conflict = False
+        self.last_ble_error = 0
 
     @property
     def connected(self) -> bool:
@@ -763,10 +765,8 @@ class EspHomeProxyClient:
             return
         self._disconnect_fired = True
         if self._on_disconnect is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self._on_disconnect(self.name, reason)
-            except Exception:  # noqa: BLE001
-                pass
 
     def _spawn_bg(self, coro: Awaitable[object], *, name: str = "") -> None:
         try:
@@ -787,10 +787,8 @@ class EspHomeProxyClient:
         task.add_done_callback(_done)
 
     async def _send_control_reply(self, msg_type: int, payload: bytes, *, close_after: bool = False) -> None:
-        try:
+        with contextlib.suppress(Exception):
             await self._write_and_drain([(msg_type, payload)], timeout=3.0, allow_closing=close_after)
-        except Exception:  # noqa: BLE001
-            pass
         if close_after:
             self._connected = False
             self._fire_disconnect("peer requested disconnect")
@@ -798,23 +796,14 @@ class EspHomeProxyClient:
 
     async def connect(self, timeout: float = 10.0) -> EspHomeDeviceInfo:
         """Connect, perform optional Noise NNpsk0 handshake, Hello, DeviceInfo & service list."""
-        self._closing = False
-        self._disconnect_fired = False
-        self.connections_free = 0
-        self.connections_limit = 0
-        self.connections_reported = False
-        self.server_keepalive_interval = 0
-        self.scanner_state = None
-        self.scanner_mode = None
-        self.scanner_configured_mode = None
-        self.subscription_confirmed = False
-        self.subscription_conflict = False
-        self.last_ble_error = 0
+        self._reset_session_state()
         try:
             self._reader, self._writer = await asyncio.wait_for(
                 asyncio.open_connection(self.host, self.port),
                 timeout=timeout,
             )
+            rbuf = getattr(self._reader, "_buffer", None)
+            self._reader_buf = rbuf if isinstance(rbuf, bytearray) else None
             configure_tcp_socket(self._writer)
             if self.noise_psk:
                 await asyncio.wait_for(self._noise_handshake(), timeout=timeout)
@@ -825,7 +814,6 @@ class EspHomeProxyClient:
             self._connected = True
             self._rx_task = asyncio.create_task(self._rx_loop(), name=f"esphome-rx-{self.name}")
 
-            # 1. HelloRequest -> HelloResponse (also seeds initial EWMA RTT and keepalive interval)
             hello_pb = (
                 pb_field_str(1, self.client_info)
                 + pb_field_varint(2, 1)
@@ -835,35 +823,33 @@ class EspHomeProxyClient:
             hello_resp = await self._request_one(MSG_HELLO_REQ, hello_pb, MSG_HELLO_RESP, timeout=timeout)
             self._record_rtt((time.monotonic() - t0) * 1000.0)
             api_maj, api_min, server_name = 1, 10, self.name
-            for fnum, wtype, val in _pb_iter_views(hello_resp):
+            for fnum, wtype, val in pb_iter_views(hello_resp):
                 if fnum == 1 and wtype == 0:
                     api_maj = int(val)  # type: ignore[arg-type]
                 elif fnum == 2 and wtype == 0:
                     api_min = int(val)  # type: ignore[arg-type]
                 elif fnum == 4 and wtype == 2:
-                    server_name = bytes(val).decode("utf-8", errors="replace") or server_name  # type: ignore[arg-type]
+                    server_name = _decode_utf8(val) or server_name  # type: ignore[arg-type]
                 elif fnum == 5 and wtype == 0:
                     self.server_keepalive_interval = int(val)  # type: ignore[arg-type]
 
-            # ESPHome API < 1.10 requires ConnectRequest (ID 3) -> ConnectResponse (ID 4)
             if (api_maj, api_min) < (1, 10):
                 with contextlib.suppress(TimeoutError):
                     await self._request_one(MSG_CONNECT_REQ, b"", MSG_CONNECT_RESP, timeout=3.0)
 
-            # 2. DeviceInfoRequest -> DeviceInfoResponse
             info_raw = await self._request_one(MSG_DEVICE_INFO_REQ, b"", MSG_DEVICE_INFO_RESP, timeout=timeout)
             name, mac, ver, bt_flags, bt_mac = server_name, "", "", 0, ""
-            for fnum, wtype, val in _pb_iter_views(info_raw):
+            for fnum, wtype, val in pb_iter_views(info_raw):
                 if fnum == 2 and wtype == 2:
-                    name = bytes(val).decode("utf-8", errors="replace") or name  # type: ignore[arg-type]
+                    name = _decode_utf8(val) or name  # type: ignore[arg-type]
                 elif fnum == 3 and wtype == 2:
-                    mac = bytes(val).decode("utf-8", errors="replace")  # type: ignore[arg-type]
+                    mac = _decode_utf8(val)  # type: ignore[arg-type]
                 elif fnum == 4 and wtype == 2:
-                    ver = bytes(val).decode("utf-8", errors="replace")  # type: ignore[arg-type]
+                    ver = _decode_utf8(val)  # type: ignore[arg-type]
                 elif fnum == 15 and wtype == 0:
                     bt_flags = int(val)  # type: ignore[arg-type]
                 elif fnum == 18 and wtype == 2:
-                    bt_mac = bytes(val).decode("utf-8", errors="replace")  # type: ignore[arg-type]
+                    bt_mac = _decode_utf8(val)  # type: ignore[arg-type]
 
             self.name = name or self.name
             self.device_info = EspHomeDeviceInfo(
@@ -876,10 +862,7 @@ class EspHomeProxyClient:
                 api_version_minor=api_min,
             )
 
-            # 3. Discover optional user-defined services (e.g. `send_mesh_pdu`)
             await self._discover_services(timeout=min(timeout, 5.0))
-
-            # 4. Start periodic Ping keepalive
             self._ping_task = asyncio.create_task(self._ping_loop(), name=f"esphome-ping-{self.name}")
             self.last_error = ""
             return self.device_info
@@ -893,24 +876,20 @@ class EspHomeProxyClient:
         psk = decode_noise_psk(self.noise_psk)
         hs = NoiseNNpsk0Handshake(psk, initiator=True)
         msg1 = hs.write_message_1(b"")
-        frame1_len = len(msg1) + 1
-        frame1_hdr = bytes((0x01, (frame1_len >> 8) & 0xFF, frame1_len & 0xFF))
+        frame1_hdr = _ST_NOISE_FRAME_HDR.pack(0x01, len(msg1) + 1)
         self._writer.write(NOISE_CLIENT_HELLO + frame1_hdr + b"\x00" + msg1)
         await self._writer.drain()
 
-        # Frame 1 from server: ServerHello
         srv_hello = await self._read_noise_raw_frame()
         if not srv_hello or srv_hello[0] != 0x01:
             raise EspHomeApiError("invalid Noise ServerHello from ESPHome")
 
-        # Frame 2 from server: Handshake response
         srv_hs = await self._read_noise_raw_frame()
         if not srv_hs:
             raise EspHomeApiError("empty Noise handshake response")
         if srv_hs[0] != 0x00:
-            reason = srv_hs[1:].decode("utf-8", errors="replace")
-            raise EspHomeApiError(f"Noise handshake rejected: {reason}")
-        _, self._enc_cs, self._dec_cs = hs.read_message_2(srv_hs[1:])
+            raise EspHomeApiError(f"Noise handshake rejected: {_decode_utf8(srv_hs[1:])}")
+        _, self._enc_cs, self._dec_cs = hs.read_message_2(memoryview(srv_hs)[1:])
 
     async def _read_noise_raw_frame(self) -> bytes:
         assert self._reader is not None
@@ -922,25 +901,22 @@ class EspHomeProxyClient:
         length = (hdr[1] << 8) | hdr[2]
         return await self._reader.readexactly(length)
 
-    async def _finish_varint_stream(self, first_byte: int, second_byte: int | None = None) -> tuple[int, bool]:
-        """Finish decoding a multi-byte plaintext varint; returns `(value, consumed_second)`."""
+    async def _finish_varint_stream(self, first_byte: int, second_byte: int | None = None) -> int:
         assert self._reader is not None
         result = first_byte & 0x7F
         shift = 7
-        consumed_second = False
         if (first_byte & 0x80) == 0:
-            return result, False
+            return result
         if second_byte is not None:
-            consumed_second = True
             result |= (second_byte & 0x7F) << shift
             if (second_byte & 0x80) == 0:
-                return result, True
+                return result
             shift += 7
         while shift <= 21:
             b = (await self._reader.readexactly(1))[0]
             result |= (b & 0x7F) << shift
             if (b & 0x80) == 0:
-                return result, consumed_second
+                return result
             shift += 7
         raise EspHomeApiError("plaintext varint overflow")
 
@@ -949,16 +925,16 @@ class EspHomeProxyClient:
         if self._dec_cs is not None:
             ct = await self._read_noise_raw_frame()
             plain = self._dec_cs.decrypt_with_ad(b"", ct)
-            _shrink_drained_bytearray(getattr(self._reader, "_buffer", None))
+            if len(ct) > 4096 and self._reader_buf is not None:
+                shrink_drained_bytearray(self._reader_buf)
             if len(plain) < 4:
                 raise EspHomeApiError("decrypted Noise frame too short")
-            msg_type = (plain[0] << 8) | plain[1]
-            msg_len = (plain[2] << 8) | plain[3]
+            msg_type, msg_len = _ST_NOISE_DATA_HDR.unpack_from(plain, 0)
             if 4 + msg_len > len(plain):
                 raise EspHomeApiError(f"truncated Noise payload ({len(plain) - 4} < {msg_len})")
             return msg_type, memoryview(plain)[4 : 4 + msg_len]
 
-        # Plaintext frames always have >= 3 bytes: [0x00][varint_len][varint_type]
+        # Plaintext frames have >= 3 bytes: [0x00][varint_len][varint_type]
         try:
             hdr = await self._reader.readexactly(3)
         except asyncio.IncompleteReadError as exc:
@@ -975,15 +951,15 @@ class EspHomeProxyClient:
             msg_type = b2
         elif (b1 & 0x80) == 0:
             msg_len = b1
-            msg_type, _ = await self._finish_varint_stream(b2)
+            msg_type = await self._finish_varint_stream(b2)
         else:
-            msg_len, _ = await self._finish_varint_stream(b1, b2)
-            t0 = (await self._reader.readexactly(1))[0]
-            msg_type, _ = await self._finish_varint_stream(t0)
+            msg_len = await self._finish_varint_stream(b1, b2)
+            msg_type = await self._finish_varint_stream((await self._reader.readexactly(1))[0])
         if msg_len > 65535:
             raise EspHomeApiError(f"frame too large: {msg_len}")
         payload = await self._reader.readexactly(msg_len) if msg_len else b""
-        _shrink_drained_bytearray(getattr(self._reader, "_buffer", None))
+        if msg_len > 4096 and self._reader_buf is not None:
+            shrink_drained_bytearray(self._reader_buf)
         return msg_type, payload
 
     def _send_packet(self, msg_type: int, payload: bytes, *, allow_closing: bool = False) -> None:
@@ -993,9 +969,8 @@ class EspHomeProxyClient:
             raise EspHomeApiError(f"payload too large: {len(payload)}")
         if self._enc_cs is not None:
             data_hdr = _ST_NOISE_DATA_HDR.pack(msg_type & 0xFFFF, len(payload) & 0xFFFF)
-            ct = self._enc_cs.encrypt_with_ad(b"", data_hdr + payload)
-            hdr = bytes((0x01, (len(ct) >> 8) & 0xFF, len(ct) & 0xFF))
-            self._writer.writelines((hdr, ct))
+            ct = self._enc_cs.encrypt_with_ad(b"", data_hdr if not payload else data_hdr + payload)
+            self._writer.writelines((_ST_NOISE_FRAME_HDR.pack(0x01, len(ct)), ct))
         else:
             self._writer.writelines((b"\x00", pb_encode_varint(len(payload)), pb_encode_varint(msg_type), payload))
 
@@ -1067,7 +1042,7 @@ class EspHomeProxyClient:
         """Retry BLE advertisement subscribe briefly after connect, then yield if HA holds the slot."""
         attempt = 0
         delays = self._sub_retry_delays or _SUBSCRIPTION_RETRY_DELAYS
-        max_retries = max(1, int(getattr(self, "_sub_max_retries", 3) or 3))
+        max_retries = max(1, int(self._sub_max_retries or 3))
         try:
             while self._connected and not self._closing and not self.subscription_confirmed and attempt < max_retries:
                 delay = delays[min(attempt, len(delays) - 1)]
@@ -1075,11 +1050,10 @@ class EspHomeProxyClient:
                 if not self._connected or self._closing or self.subscription_confirmed:
                     return
                 self.subscription_conflict = True
-                if attempt == 0 or (attempt % _SUBSCRIPTION_WARN_INTERVAL == 0):
+                if attempt == 0:
                     _LOGGER.warning(
                         "%s: no BluetoothScannerStateResponse %.0fs after subscribing; "
-                        "another client or stale session (such as HA's ESPHome integration) "
-                        "may hold the single BLE advertisement subscriber slot; resubscribing",
+                        "another client or stale session may hold the single BLE advertisement subscriber slot; resubscribing",
                         self.name,
                         delay,
                     )
@@ -1097,45 +1071,39 @@ class EspHomeProxyClient:
                 except EspHomeApiError as exc:
                     _LOGGER.debug("%s: advertisement resubscribe stopped: %s", self.name, exc)
                     return
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     _LOGGER.debug("%s: advertisement resubscribe failed (%s); retrying", self.name, exc)
                 attempt += 1
             if self._connected and not self._closing and not self.subscription_confirmed:
                 self.subscription_conflict = True
                 _LOGGER.warning(
                     "%s: stopping BLE advertisement resubscribe after %d attempts to avoid "
-                    "interrupting another active client (such as HA's ESPHome/Xiaomi BLE pipeline); "
-                    "use HACS integration mode to share HA's Bluetooth stack without conflict",
+                    "interrupting another active client (such as HA's ESPHome Bluetooth proxy pipeline); "
+                    "use HA integration mode to share HA's Bluetooth stack without conflict",
                     self.name,
                     attempt,
                 )
         except asyncio.CancelledError:
             return
 
-    async def subscribe_ble_adv(self) -> None:
-        """Subscribe to raw BLE advertisements (`flags=1`) and arm stale-slot watchdog when supported."""
+    async def _subscribe_ble(self, *, include_conn_free: bool) -> None:
         self._cancel_subscription_watchdog()
         self.subscription_confirmed = False
         self.subscription_conflict = False
-        await self._write_and_drain(
-            [(MSG_BLE_SUB_ADV_REQ, pb_field_varint(1, BLE_ADV_FLAG_RAW))],
-            timeout=10.0,
-        )
+        pkts: list[tuple[int, bytes]] = []
+        if include_conn_free:
+            pkts.append((MSG_BLE_CONN_FREE_SUB_REQ, b""))
+        pkts.append((MSG_BLE_SUB_ADV_REQ, pb_field_varint(1, BLE_ADV_FLAG_RAW)))
+        await self._write_and_drain(pkts, timeout=10.0)
         self._arm_subscription_watchdog()
+
+    async def subscribe_ble_adv(self) -> None:
+        """Subscribe to raw BLE advertisements (`flags=1`) and arm stale-slot watchdog when supported."""
+        await self._subscribe_ble(include_conn_free=False)
 
     async def subscribe_bluetooth(self) -> None:
         """Subscribe to raw BLE advertisements (`flags=1`) and connection slot counts."""
-        self._cancel_subscription_watchdog()
-        self.subscription_confirmed = False
-        self.subscription_conflict = False
-        await self._write_and_drain(
-            [
-                (MSG_BLE_CONN_FREE_SUB_REQ, b""),
-                (MSG_BLE_SUB_ADV_REQ, pb_field_varint(1, BLE_ADV_FLAG_RAW)),
-            ],
-            timeout=10.0,
-        )
-        self._arm_subscription_watchdog()
+        await self._subscribe_ble(include_conn_free=True)
 
     async def ble_connect(
         self,
@@ -1189,10 +1157,8 @@ class EspHomeProxyClient:
         if not self._connected:
             return
         payload = pb_field_varint(1, address) + pb_field_varint(2, BLE_REQ_DISCONNECT)
-        try:
+        with contextlib.suppress(Exception):
             await self._write_and_drain([(MSG_BLE_DEVICE_REQ, payload)], timeout=5.0)
-        except Exception:  # noqa: BLE001
-            pass
 
     async def ble_get_services(self, address: int, timeout: float = 10.0) -> list[GattService]:
         """Fetch GATT services & characteristics for a connected BLE peripheral."""
@@ -1302,7 +1268,7 @@ class EspHomeProxyClient:
                 self._record_rtt((time.monotonic() - t0) * 1000.0)
         except asyncio.CancelledError:
             return
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             reason = f"ping timeout: {exc}"
             self.last_error = reason
             self._connected = False
@@ -1317,7 +1283,7 @@ class EspHomeProxyClient:
                 self._dispatch_packet(msg_type, payload)
         except asyncio.CancelledError:
             return
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             reason = str(exc) or exc.__class__.__name__
             self.last_error = reason
         finally:
@@ -1336,42 +1302,9 @@ class EspHomeProxyClient:
                     writer.close()
 
     def _dispatch_packet(self, msg_type: int, payload: bytes | memoryview) -> None:
-        if msg_type == MSG_PING_REQ:
-            self._spawn_bg(self._send_control_reply(MSG_PING_RESP, b""), name=f"esphome-pong-{self.name}")
-            return
-
-        if msg_type == MSG_DISCONNECT_REQ:
-            self._connected = False
-            self._spawn_bg(
-                self._send_control_reply(MSG_DISCONNECT_RESP, b"", close_after=True),
-                name=f"esphome-disc-resp-{self.name}",
-            )
-            return
-
-        if msg_type in self._pending_one:
-            fut = self._pending_one.pop(msg_type)
-            if not fut.done():
-                fut.set_result(payload if isinstance(payload, bytes) else bytes(payload))
-            return
-
-        if msg_type == MSG_LIST_ENTITIES_SERVICE_RESP:
-            sname, skey = "", 0
-            for fnum, wtype, val in _pb_iter_views(payload):
-                if fnum == 1 and wtype == 2:
-                    sname = bytes(val).decode("utf-8", errors="replace")  # type: ignore[arg-type]
-                elif fnum == 2 and wtype == 5:
-                    skey = _ST_U32_LE.unpack_from(val, 0)[0]  # type: ignore[arg-type]
-            if sname:
-                self.services[sname] = EspHomeServiceDef(name=sname, key=skey)
-            return
-
-        if msg_type == MSG_LIST_ENTITIES_DONE:
-            if self._pending_list_services is not None and not self._pending_list_services.done():
-                self._pending_list_services.set_result(True)
-            return
-
         if msg_type == MSG_BLE_RAW_ADV_RESP:
             cb = self._on_raw_adv
+            collect_adv = cb is not None
             mv = payload if isinstance(payload, memoryview) else memoryview(payload)
             pos = 0
             n = len(mv)
@@ -1393,7 +1326,7 @@ class EspHomeProxyClient:
                     if pos + length > n:
                         break
                     if fnum == 1:
-                        has_addr, adv = _parse_raw_adv_msg(mv[pos : pos + length])
+                        has_addr, adv = _parse_raw_adv_msg(mv[pos : pos + length], collect_adv=collect_adv)
                         if has_addr:
                             self.adv_count += 1
                             if adv is not None and cb is not None:
@@ -1412,9 +1345,56 @@ class EspHomeProxyClient:
                     break
             return
 
+        if msg_type == MSG_BLE_GATT_NOTIFY_DATA_RESP:
+            addr, handle, data_mv = 0, 0, None
+            for fnum, wtype, val in pb_iter_views(payload):
+                if fnum == 1 and wtype == 0:
+                    addr = int(val)  # type: ignore[arg-type]
+                elif fnum == 2 and wtype == 0:
+                    handle = int(val)  # type: ignore[arg-type]
+                elif fnum == 3 and wtype == 2:
+                    data_mv = val  # type: ignore[assignment]
+            if self._on_gatt_notify is not None and addr and handle and data_mv is not None:
+                self._on_gatt_notify(self.name, addr, handle, bytes(data_mv))
+            return
+
+        if msg_type == MSG_PING_REQ:
+            self._spawn_bg(self._send_control_reply(MSG_PING_RESP, b""), name=f"esphome-pong-{self.name}")
+            return
+
+        if msg_type == MSG_DISCONNECT_REQ:
+            self._connected = False
+            self._spawn_bg(
+                self._send_control_reply(MSG_DISCONNECT_RESP, b"", close_after=True),
+                name=f"esphome-disc-resp-{self.name}",
+            )
+            return
+
+        if msg_type in self._pending_one:
+            fut = self._pending_one.pop(msg_type)
+            if not fut.done():
+                fut.set_result(payload if isinstance(payload, bytes) else bytes(payload))
+            return
+
+        if msg_type == MSG_LIST_ENTITIES_SERVICE_RESP:
+            sname, skey = "", 0
+            for fnum, wtype, val in pb_iter_views(payload):
+                if fnum == 1 and wtype == 2:
+                    sname = _decode_utf8(val)  # type: ignore[arg-type]
+                elif fnum == 2 and wtype == 5:
+                    skey = _ST_U32_LE.unpack_from(val, 0)[0]  # type: ignore[arg-type]
+            if sname:
+                self.services[sname] = EspHomeServiceDef(name=sname, key=skey)
+            return
+
+        if msg_type == MSG_LIST_ENTITIES_DONE:
+            if self._pending_list_services is not None and not self._pending_list_services.done():
+                self._pending_list_services.set_result(True)
+            return
+
         if msg_type == MSG_BLE_SCANNER_STATE_RESP:
             state, mode, cfg_mode = 0, 0, 0
-            for fnum, wtype, val in _pb_iter_views(payload):
+            for fnum, wtype, val in pb_iter_views(payload):
                 if fnum == 1 and wtype == 0:
                     state = int(val)  # type: ignore[arg-type]
                 elif fnum == 2 and wtype == 0:
@@ -1428,14 +1408,12 @@ class EspHomeProxyClient:
             self.subscription_conflict = False
             self._cancel_subscription_watchdog()
             if self._on_scanner_state is not None:
-                try:
+                with contextlib.suppress(Exception):
                     self._on_scanner_state(self.name, state, mode, cfg_mode)
-                except Exception:  # noqa: BLE001
-                    pass
             return
 
         if msg_type == MSG_BLE_CONN_FREE_RESP:
-            for fnum, wtype, val in _pb_iter_views(payload):
+            for fnum, wtype, val in pb_iter_views(payload):
                 if fnum == 1 and wtype == 0:
                     self.connections_free = int(val)  # type: ignore[arg-type]
                 elif fnum == 2 and wtype == 0:
@@ -1445,7 +1423,7 @@ class EspHomeProxyClient:
 
         if msg_type == MSG_BLE_DEVICE_CONN_RESP:
             addr, conn, mtu, err = 0, False, 23, 0
-            for fnum, wtype, val in _pb_iter_views(payload):
+            for fnum, wtype, val in pb_iter_views(payload):
                 if fnum == 1 and wtype == 0:
                     addr = int(val)  # type: ignore[arg-type]
                 elif fnum == 2 and wtype == 0:
@@ -1453,9 +1431,7 @@ class EspHomeProxyClient:
                 elif fnum == 3 and wtype == 0:
                     mtu = int(val)  # type: ignore[arg-type]
                 elif fnum == 4 and wtype == 0:
-                    err = int(val) & 0xFFFFFFFF  # type: ignore[arg-type]
-                    if err >= 0x80000000:
-                        err -= 0x100000000
+                    err = pb_decode_int32(int(val))  # type: ignore[arg-type]
             self.last_ble_error = err
             fut = self._pending_conn.pop(addr, None)
             if not conn:
@@ -1473,7 +1449,7 @@ class EspHomeProxyClient:
         if msg_type == MSG_BLE_GATT_SERVICES_RESP:
             addr = 0
             svcs: list[GattService] = []
-            for fnum, wtype, val in _pb_iter_views(payload):
+            for fnum, wtype, val in pb_iter_views(payload):
                 if fnum == 1 and wtype == 0:
                     addr = int(val)  # type: ignore[arg-type]
                 elif fnum == 2 and wtype == 2:
@@ -1485,7 +1461,7 @@ class EspHomeProxyClient:
 
         if msg_type == MSG_BLE_GATT_SERVICES_DONE:
             addr = 0
-            for fnum, wtype, val in _pb_iter_views(payload):
+            for fnum, wtype, val in pb_iter_views(payload):
                 if fnum == 1 and wtype == 0:
                     addr = int(val)  # type: ignore[arg-type]
             entry = self._pending_services.pop(addr, None)
@@ -1493,54 +1469,28 @@ class EspHomeProxyClient:
                 entry[1].set_result(entry[0])
             return
 
-        if msg_type == MSG_BLE_GATT_NOTIFY_DATA_RESP:
-            addr, handle, data_mv = 0, 0, None
-            for fnum, wtype, val in _pb_iter_views(payload):
-                if fnum == 1 and wtype == 0:
-                    addr = int(val)  # type: ignore[arg-type]
-                elif fnum == 2 and wtype == 0:
-                    handle = int(val)  # type: ignore[arg-type]
-                elif fnum == 3 and wtype == 2:
-                    data_mv = val  # type: ignore[assignment]
-            if self._on_gatt_notify is not None and addr and handle and data_mv is not None:
-                self._on_gatt_notify(self.name, addr, handle, bytes(data_mv))
-            return
-
-        if msg_type == MSG_BLE_GATT_WRITE_RESP:
+        if msg_type in (MSG_BLE_GATT_WRITE_RESP, MSG_BLE_GATT_NOTIFY_RESP):
             addr, handle = 0, 0
-            for fnum, wtype, val in _pb_iter_views(payload):
+            for fnum, wtype, val in pb_iter_views(payload):
                 if fnum == 1 and wtype == 0:
                     addr = int(val)  # type: ignore[arg-type]
                 elif fnum == 2 and wtype == 0:
                     handle = int(val)  # type: ignore[arg-type]
-            fut = self._pending_write.pop((addr, handle), None)
-            if fut is not None and not fut.done():
-                fut.set_result(None)
-            return
-
-        if msg_type == MSG_BLE_GATT_NOTIFY_RESP:
-            addr, handle = 0, 0
-            for fnum, wtype, val in _pb_iter_views(payload):
-                if fnum == 1 and wtype == 0:
-                    addr = int(val)  # type: ignore[arg-type]
-                elif fnum == 2 and wtype == 0:
-                    handle = int(val)  # type: ignore[arg-type]
-            fut = self._pending_notify.pop((addr, handle), None)
+            mapping = self._pending_write if msg_type == MSG_BLE_GATT_WRITE_RESP else self._pending_notify
+            fut = mapping.pop((addr, handle), None)
             if fut is not None and not fut.done():
                 fut.set_result(None)
             return
 
         if msg_type == MSG_BLE_GATT_ERROR_RESP:
             addr, handle, err = 0, 0, 0
-            for fnum, wtype, val in _pb_iter_views(payload):
+            for fnum, wtype, val in pb_iter_views(payload):
                 if fnum == 1 and wtype == 0:
                     addr = int(val)  # type: ignore[arg-type]
                 elif fnum == 2 and wtype == 0:
                     handle = int(val)  # type: ignore[arg-type]
                 elif fnum == 3 and wtype == 0:
-                    err = int(val) & 0xFFFFFFFF  # type: ignore[arg-type]
-                    if err >= 0x80000000:
-                        err -= 0x100000000
+                    err = pb_decode_int32(int(val))  # type: ignore[arg-type]
             exc = EspHomeApiError(f"GATT error {err} on handle {handle}", error_code=err)
             for mapping in (self._pending_write, self._pending_notify):
                 fut = mapping.pop((addr, handle), None)
@@ -1591,11 +1541,9 @@ class EspHomeProxyClient:
         if self._writer is not None:
             writer = self._writer
             self._writer = None
-            try:
+            with contextlib.suppress(Exception):
                 writer.close()
                 await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
-            except Exception:  # noqa: BLE001
-                pass
         self._reader = None
         if to_await:
             await asyncio.gather(*to_await, return_exceptions=True)

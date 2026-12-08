@@ -184,9 +184,7 @@ bool XiaomiMeshAdvComponent::start_next_tx_() {
   if (esp32_ble::global_ble == nullptr || !esp32_ble::global_ble->is_active() || this->queue_count_ == 0) {
     return false;
   }
-  const PduEntry entry = this->queue_[this->queue_head_];
-  this->queue_head_ = static_cast<uint8_t>((this->queue_head_ + 1U) % MAX_QUEUE_LEN);
-  this->queue_count_--;
+  const PduEntry &entry = this->queue_[this->queue_head_];
 
   // Build BLE Advertising LTV structure: [len = 1 + entry.len][0x2A (SIG Mesh Message)][net_pdu...]
   uint8_t adv_raw[31];
@@ -194,6 +192,9 @@ bool XiaomiMeshAdvComponent::start_next_tx_() {
   adv_raw[1] = 0x2A;
   std::memcpy(&adv_raw[2], entry.data, entry.len);
   const uint32_t adv_len = static_cast<uint32_t>(2 + entry.len);
+
+  this->queue_head_ = static_cast<uint8_t>((this->queue_head_ + 1U) % MAX_QUEUE_LEN);
+  this->queue_count_--;
 
   this->state_ = AdvTxState::CONFIGURING_DATA;
   this->state_deadline_ms_ = millis() + GAP_OP_WATCHDOG_MS;

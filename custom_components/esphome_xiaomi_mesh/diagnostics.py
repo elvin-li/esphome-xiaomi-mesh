@@ -182,7 +182,6 @@ def _fallback_runtime_snapshot(coordinator: XiaomiMeshCoordinator) -> dict[str, 
             "nearby_unprov_xiaomi_count": len(coordinator.all_nearby_unprov_xiaomi),
             "nearby_mibeacon_count": len(coordinator.all_nearby_mibeacon),
         },
-        "subscription_conflicts": coordinator.pool.subscription_conflicts,
         "repair_issues": sorted(getattr(coordinator, "_active_repair_issues", ())),
         "catalog": {
             "loaded": getattr(reg, "_catalog_loaded", False),

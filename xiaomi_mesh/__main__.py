@@ -155,10 +155,8 @@ def main(argv: list[str] | None = None) -> int:
         level=level,
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
-    try:
+    with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(_run(args))
-    except KeyboardInterrupt:
-        pass
     return 0
 
 

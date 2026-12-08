@@ -1,25 +1,28 @@
-"""Xiaomi 0xFE95 MiBeacon v2-v5 passive decryptor & raw BLE AD parser.
+"""Passive BLE advertisement parser and multi-brand sensor decoder.
 
-Parses raw BLE Advertisement data (`BluetoothLERawAdvertisement.data` from
-ESPHome proxies or local BLE scanners) into structured AD elements:
-  - `0x16` Service Data `0xFE95`: Xiaomi MiBeacon v2-v5 (decrypted via AES-CCM)
-  - `0x16` Service Data `0x1828`: SIG BLE Mesh GATT Proxy advertisement
-  - `0x16` Service Data `0x1827`: SIG BLE Mesh PB-GATT Provisioning advertisement
-  - `0x2A` Mesh Message: Raw encrypted SIG BLE Mesh Network PDU (Bluetooth Assigned Numbers)
-  - `0x2B` Mesh Beacon: SIG BLE Mesh Secure Network Beacon / Unprovisioned Beacon
-  - `0x08`/`0x09` Complete/Shortened Local Name
+Parses raw BLE advertising payloads (`0xFE95` MiBeacon v2-v5, `0xFDCD` Qingping,
+`0x181A` ATC1441/PVVX, `0xFCD2` BTHome v2, `0xFD3D`/`0x0969` SwitchBot) alongside
+SIG BLE Mesh (`0x1827`/`0x1828`/`0x2A`/`0x2B`) and local names (`0x08`/`0x09`).
 """
 from __future__ import annotations
 
 import collections
 import functools
 import math
-import re
 import struct
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
-_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
 _BUTTON_NAMES = {0: "single", 1: "double", 2: "long", 3: "triple", 4: "rotate", 5: "hold"}
+_BTHOME_BUTTON_NAMES = {
+    1: "single",
+    2: "double",
+    3: "triple",
+    4: "long",
+    5: "long_double",
+    6: "long_triple",
+    0x80: "hold",
+}
 _ACTION_EID_MAP = {
     0x4E01: "single",
     0x4E02: "double",
@@ -33,23 +36,43 @@ _ACTION_EID_MAP = {
     0x560D: "double",
     0x560E: "long",
 }
-_RELEVANT_SVC_UUIDS = frozenset((0xFE95, 0x1828, 0x1827))
+_RELEVANT_SVC_UUIDS = frozenset((0xFE95, 0x1828, 0x1827, 0xFDCD, 0x181A, 0xFCD2, 0xFD3D))
 _RELEVANT_LIST_UUIDS = frozenset((0x1828, 0x1827))
+_RELEVANT_MFR_IDS = frozenset((0x0969,))
+_PLACEHOLDER_KEY_BYTES = frozenset((b"\x00" * 12, b"\xff" * 12, b"\x00" * 16, b"\xff" * 16))
+_PLACEHOLDER_KEY_HEX = frozenset(("0" * 24, "f" * 24, "0" * 32, "f" * 32))
 _REBOOT_SILENCE_S = 600.0
 
 _ST_U16_LE = struct.Struct("<H")
 _ST_I16_LE = struct.Struct("<h")
+_ST_U16_BE = struct.Struct(">H")
+_ST_I16_BE = struct.Struct(">h")
 _ST_U32_LE = struct.Struct("<I")
+_ST_I32_LE = struct.Struct("<i")
 _ST_F32_LE = struct.Struct("<f")
 _ST_TEMP_HUM = struct.Struct("<hH")
 _ST_MIBEACON_HDR = struct.Struct("<HHB")
 _ST_TLV_HDR = struct.Struct("<HB")
+_ST_NONCE_V4 = struct.Struct("<6sHB3s")
+_ST_IV_V2 = struct.Struct("<BHHB3s5s2s")
 
 _META_TEMP = {"device_class": "temperature", "unit_of_measurement": "°C", "state_class": "measurement"}
 _META_HUM = {"device_class": "humidity", "unit_of_measurement": "%", "state_class": "measurement"}
 _META_BAT = {"device_class": "battery", "unit_of_measurement": "%", "state_class": "measurement"}
+_META_BAT_LOW = {"device_class": "battery"}
 _META_LUX = {"device_class": "illuminance", "unit_of_measurement": "lx", "state_class": "measurement"}
 _META_DUR = {"device_class": "duration", "unit_of_measurement": "s", "state_class": "measurement"}
+_META_PRESSURE = {"device_class": "atmospheric_pressure", "unit_of_measurement": "hPa", "state_class": "measurement"}
+_META_VOLTAGE = {
+    "device_class": "voltage",
+    "unit_of_measurement": "V",
+    "state_class": "measurement",
+    "entity_category": "diagnostic",
+}
+_META_PM25 = {"device_class": "pm25", "unit_of_measurement": "µg/m³", "state_class": "measurement"}
+_META_PM10 = {"device_class": "pm10", "unit_of_measurement": "µg/m³", "state_class": "measurement"}
+_META_POWER = {"device_class": "power", "unit_of_measurement": "W", "state_class": "measurement"}
+_META_ENERGY = {"device_class": "energy", "unit_of_measurement": "kWh", "state_class": "total_increasing"}
 _META_OCC = {"device_class": "occupancy"}
 _META_LIGHT = {"device_class": "light"}
 _META_DOOR = {"device_class": "door"}
@@ -66,22 +89,16 @@ _META_TAMPER = {"device_class": "tamper"}
 _META_LOCK = {"device_class": "lock", "payload_on": "OFF", "payload_off": "ON"}
 _META_LOCK_INFO = {"icon": "mdi:lock"}
 
-_MB_CRYPTO_CACHE: tuple | None = None
-_MB_CRYPTO_CHECKED = False
 
-
+@functools.lru_cache(maxsize=1)
 def _mb_crypto():
-    global _MB_CRYPTO_CACHE, _MB_CRYPTO_CHECKED
-    if not _MB_CRYPTO_CHECKED:
-        _MB_CRYPTO_CHECKED = True
-        try:
-            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-            from cryptography.hazmat.primitives.ciphers.aead import AESCCM
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 
-            _MB_CRYPTO_CACHE = (AESCCM, Cipher, algorithms, modes)
-        except Exception:  # noqa: BLE001
-            _MB_CRYPTO_CACHE = None
-    return _MB_CRYPTO_CACHE
+        return (AESCCM, Cipher, algorithms, modes)
+    except Exception:
+        return None
 
 
 @functools.lru_cache(maxsize=256)
@@ -102,9 +119,16 @@ def _aes_algo_v2(beaconkey: bytes):
     return mod[2].AES(key16)
 
 
+def _unprov_beacon_uuid(beacons: list[bytes]) -> str:
+    for b in beacons:
+        if len(b) >= 17 and b[0] == 0x00:
+            return b[1:17].hex()
+    return ""
+
+
 @dataclass(frozen=True, slots=True)
 class ParsedBleAdv:
-    """Extracted Xiaomi & SIG Mesh fields from raw BLE advertising bytes."""
+    """Extracted passive BLE & SIG Mesh fields from raw BLE advertising bytes."""
 
     mac: str
     rssi: int
@@ -114,10 +138,26 @@ class ParsedBleAdv:
     mesh_pdus: list[bytes] = field(default_factory=list)  # AD Type 0x2A (Mesh Message)
     mesh_beacons: list[bytes] = field(default_factory=list)  # AD Type 0x2B (Mesh Beacon)
     service_uuids_16: tuple[int, ...] = ()
+    manufacturer_data: dict[int, bytes] = field(default_factory=dict)
 
     @property
     def mibeacon_raw(self) -> bytes | None:
         return self.service_data_16.get(0xFE95)
+
+    @property
+    def passive_ble_raw(self) -> tuple[int, bytes] | None:
+        """Return `(uuid16_or_company_id, payload)` for non-MiBeacon passive BLE protocols."""
+        for uid in (0xFCD2, 0xFDCD, 0x181A, 0xFD3D):
+            if (raw := self.service_data_16.get(uid)) is not None:
+                return uid, raw
+        if (mfr := self.manufacturer_data.get(0x0969)) is not None:
+            return 0x0969, mfr
+        return None
+
+    @property
+    def has_passive_ble(self) -> bool:
+        """True if advertisement carries MiBeacon (`0xFE95`) or another passive BLE payload."""
+        return 0xFE95 in self.service_data_16 or self.passive_ble_raw is not None
 
     @property
     def mesh_proxy_data(self) -> bytes | None:
@@ -140,16 +180,15 @@ class ParsedBleAdv:
         d = self.service_data_16.get(0x1827)
         if d and len(d) >= 16:
             return d[:16].hex()
-        for b in self.mesh_beacons:
-            if len(b) >= 17 and b[0] == 0x00:
-                return b[1:17].hex()
-        return ""
+        return _unprov_beacon_uuid(self.mesh_beacons)
 
     @property
     def is_sig_unprovisioned(self) -> bool:
-        if 0x1827 in self.service_data_16 or 0x1827 in self.service_uuids_16:
-            return True
-        return any(len(b) >= 17 and b[0] == 0x00 for b in self.mesh_beacons)
+        return (
+            0x1827 in self.service_data_16
+            or 0x1827 in self.service_uuids_16
+            or bool(_unprov_beacon_uuid(self.mesh_beacons))
+        )
 
 
 @functools.lru_cache(maxsize=256)
@@ -165,10 +204,15 @@ def mac_int_to_str(address: int) -> str:
 @functools.lru_cache(maxsize=256)
 def _fallback_mac_pair(text: str) -> tuple[str, bytes] | None:
     s = text.strip()
-    if not s or not _MAC_RE.fullmatch(s):
+    if len(s) != 17 or s[2::3] != ":::::":
         return None
-    mac = s.upper()
-    return mac, bytes.fromhex(mac.replace(":", ""))[::-1]
+    try:
+        raw6 = bytes.fromhex(s.replace(":", ""))
+    except ValueError:
+        return None
+    if len(raw6) != 6:
+        return None
+    return s.upper(), raw6[::-1]
 
 
 def mac_str_to_int(mac: str) -> int:
@@ -180,7 +224,7 @@ def mac_str_to_int(mac: str) -> int:
 
 
 def _has_relevant_ble_ad(mv: memoryview) -> bool:
-    """Zero-allocation scan checking if raw BLE AD bytes carry Xiaomi or SIG Mesh data."""
+    """Zero-allocation scan checking if raw BLE AD bytes carry Mesh or supported passive BLE data."""
     pos = 0
     n = len(mv)
     while pos < n:
@@ -194,22 +238,49 @@ def _has_relevant_ble_ad(mv: memoryview) -> bool:
         pos += length
 
         if ad_type == 0x16 and val_len >= 2:
-            if _ST_U16_LE.unpack_from(mv, val_start)[0] in _RELEVANT_SVC_UUIDS:
+            if (mv[val_start] | (mv[val_start + 1] << 8)) in _RELEVANT_SVC_UUIDS:
                 return True
-        elif ad_type == 0x2A and val_len >= 14:
-            return True
-        elif ad_type == 0x2B and val_len >= 14:
+        elif ad_type == 0xFF and val_len >= 2:
+            if (mv[val_start] | (mv[val_start + 1] << 8)) in _RELEVANT_MFR_IDS:
+                return True
+        elif ad_type in (0x2A, 0x2B) and val_len >= 14:
             return True
         elif ad_type in (0x02, 0x03) and val_len >= 2:
             for off in range(0, val_len - 1, 2):
-                if _ST_U16_LE.unpack_from(mv, val_start + off)[0] in _RELEVANT_LIST_UUIDS:
+                if (mv[val_start + off] | (mv[val_start + off + 1] << 8)) in _RELEVANT_LIST_UUIDS:
                     return True
     return False
 
 
-def _parse_ad_structures(mv: memoryview) -> tuple[dict[int, bytes], list[int], list[bytes], list[bytes], str]:
-    """Extract structured Xiaomi/SIG Mesh AD fields from a raw AD `memoryview`."""
+def _classify_mesh_ad(
+    ad_type: int,
+    mv: memoryview,
+    val_start: int,
+    val_end: int,
+    mesh_pdus: list[bytes],
+    mesh_beacons: list[bytes],
+) -> None:
+    val_len = val_end - val_start
+    if val_len < 14:
+        return
+    if ad_type == 0x2A:
+        mesh_pdus.append(bytes(mv[val_start:val_end]))
+    elif ad_type == 0x2B:
+        v0 = mv[val_start]
+        raw_slice = bytes(mv[val_start:val_end])
+        if (v0 == 0x00 and val_len >= 17) or (v0 == 0x01 and val_len >= 22 and mv[val_start + 1] <= 0x03):
+            mesh_beacons.append(raw_slice)
+        else:
+            # Non-beacon 0x2B frames route to Mesh Network PDU handling.
+            mesh_pdus.append(raw_slice)
+
+
+def _parse_ad_structures(
+    mv: memoryview,
+) -> tuple[dict[int, bytes], list[int], list[bytes], list[bytes], str, dict[int, bytes]]:
+    """Extract structured passive BLE & SIG Mesh AD fields from a raw AD `memoryview`."""
     svc16: dict[int, bytes] = {}
+    mfr_data: dict[int, bytes] = {}
     uuids16: list[int] = []
     mesh_pdus: list[bytes] = []
     mesh_beacons: list[bytes] = []
@@ -229,33 +300,22 @@ def _parse_ad_structures(mv: memoryview) -> tuple[dict[int, bytes], list[int], l
         pos = val_end
 
         if ad_type == 0x16 and val_len >= 2:
-            uuid16 = _ST_U16_LE.unpack_from(mv, val_start)[0]
-            svc16[uuid16] = bytes(mv[val_start + 2 : val_end])
+            svc16[mv[val_start] | (mv[val_start + 1] << 8)] = bytes(mv[val_start + 2 : val_end])
+        elif ad_type == 0xFF and val_len >= 2:
+            cid = mv[val_start] | (mv[val_start + 1] << 8)
+            if cid in _RELEVANT_MFR_IDS:
+                mfr_data[cid] = bytes(mv[val_start + 2 : val_end])
         elif ad_type in (0x02, 0x03) and val_len >= 2:
             for off in range(0, val_len - 1, 2):
-                u16 = _ST_U16_LE.unpack_from(mv, val_start + off)[0]
+                u16 = mv[val_start + off] | (mv[val_start + off + 1] << 8)
                 if u16 not in uuids16:
                     uuids16.append(u16)
-        elif ad_type == 0x2A:
-            # Bluetooth Assigned Numbers: 0x2A = Mesh Message (encrypted Network PDU)
-            if val_len >= 14:
-                mesh_pdus.append(bytes(mv[val_start:val_end]))
-        elif ad_type == 0x2B:
-            # Bluetooth Assigned Numbers: 0x2B = Mesh Beacon (0x00 Unprovisioned / 0x01 Secure Network)
-            if val_len >= 14:
-                v0 = mv[val_start]
-                raw_slice = bytes(mv[val_start:val_end])
-                if v0 == 0x00 and val_len >= 17:
-                    mesh_beacons.append(raw_slice)
-                elif v0 == 0x01 and val_len >= 22 and mv[val_start + 1] <= 0x03:
-                    mesh_beacons.append(raw_slice)
-                else:
-                    # Non-beacon 0x2B Mesh PDU frames route to network PDU handling
-                    mesh_pdus.append(raw_slice)
+        elif ad_type in (0x2A, 0x2B):
+            _classify_mesh_ad(ad_type, mv, val_start, val_end, mesh_pdus, mesh_beacons)
         elif ad_type in (0x08, 0x09) and not local_name and val_len > 0:
             local_name = bytes(mv[val_start:val_end]).decode("utf-8", errors="replace").strip("\x00 ")
 
-    return svc16, uuids16, mesh_pdus, mesh_beacons, local_name
+    return svc16, uuids16, mesh_pdus, mesh_beacons, local_name, mfr_data
 
 
 def parse_raw_ble_adv(
@@ -267,7 +327,7 @@ def parse_raw_ble_adv(
 ) -> ParsedBleAdv:
     """Parse Bluetooth Core Spec LTV AD structures from a raw advertisement payload."""
     mv = raw_ad if isinstance(raw_ad, memoryview) else memoryview(raw_ad)
-    svc16, uuids16, mesh_pdus, mesh_beacons, local_name = _parse_ad_structures(mv)
+    svc16, uuids16, mesh_pdus, mesh_beacons, local_name, mfr_data = _parse_ad_structures(mv)
     return ParsedBleAdv(
         mac=mac.strip().upper(),
         rssi=int(rssi),
@@ -277,6 +337,7 @@ def parse_raw_ble_adv(
         mesh_pdus=mesh_pdus,
         mesh_beacons=mesh_beacons,
         service_uuids_16=tuple(uuids16),
+        manufacturer_data=mfr_data,
     )
 
 
@@ -291,7 +352,7 @@ def parse_raw_ble_adv_fast(
     mv = raw_ad if isinstance(raw_ad, memoryview) else memoryview(raw_ad)
     if not mv or not _has_relevant_ble_ad(mv):
         return None
-    svc16, uuids16, mesh_pdus, mesh_beacons, local_name = _parse_ad_structures(mv)
+    svc16, uuids16, mesh_pdus, mesh_beacons, local_name, mfr_data = _parse_ad_structures(mv)
     return ParsedBleAdv(
         mac=mac_int_to_str(address),
         rssi=int(rssi),
@@ -301,6 +362,7 @@ def parse_raw_ble_adv_fast(
         mesh_pdus=mesh_pdus,
         mesh_beacons=mesh_beacons,
         service_uuids_16=tuple(uuids16),
+        manufacturer_data=mfr_data,
     )
 
 
@@ -318,20 +380,10 @@ def parse_mesh_raw_ad(raw_ad: bytes | memoryview) -> tuple[list[bytes], list[byt
             break
         ad_type = mv[pos]
         val_start = pos + 1
-        val_len = length - 1
         val_end = pos + length
         pos = val_end
-        if ad_type == 0x2A and val_len >= 14:
-            mesh_pdus.append(bytes(mv[val_start:val_end]))
-        elif ad_type == 0x2B and val_len >= 14:
-            v0 = mv[val_start]
-            raw_slice = bytes(mv[val_start:val_end])
-            if v0 == 0x00 and val_len >= 17:
-                mesh_beacons.append(raw_slice)
-            elif v0 == 0x01 and val_len >= 22 and mv[val_start + 1] <= 0x03:
-                mesh_beacons.append(raw_slice)
-            else:
-                mesh_pdus.append(raw_slice)
+        if ad_type in (0x2A, 0x2B):
+            _classify_mesh_ad(ad_type, mv, val_start, val_end, mesh_pdus, mesh_beacons)
     return mesh_pdus, mesh_beacons
 
 
@@ -385,7 +437,7 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
         if pos + 6 > len(raw):
             return None
         mac_le = raw[pos : pos + 6]
-        mac = mac_le[::-1].hex(":").upper()
+        mac = _mac_int_to_str_cached(int.from_bytes(mac_le, "little"))
         pos += 6
     elif fallback_mac:
         pair = _fallback_mac_pair(fallback_mac)
@@ -448,6 +500,14 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
     )
 
 
+def _u24_le(buf: bytes, off: int = 0) -> int:
+    return buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16)
+
+
+def _full_frame_cnt(low8: int, buf: bytes, off: int) -> int:
+    return low8 | (_u24_le(buf, off) << 8)
+
+
 def extract_mibeacon_frame_counter(frame_or_raw: MiBeaconFrame | bytes | memoryview) -> int | None:
     """Extract full 8-bit or 32-bit MiBeacon frame counter BEFORE AES-CCM/CTR decryption."""
     if isinstance(frame_or_raw, MiBeaconFrame):
@@ -464,12 +524,10 @@ def extract_mibeacon_frame_counter(frame_or_raw: MiBeaconFrame | bytes | memoryv
     if frame.version >= 4:
         if len(payload) < 10:
             return None
-        ext_cnt = payload[-7:-4]
-        return frame.frame_cnt | (ext_cnt[0] << 8) | (ext_cnt[1] << 16) | (ext_cnt[2] << 24)
+        return _full_frame_cnt(frame.frame_cnt, payload, len(payload) - 7)
     if len(payload) < 7:
         return None
-    ext = payload[-4:-1]
-    return frame.frame_cnt | (ext[0] << 8) | (ext[1] << 16) | (ext[2] << 24)
+    return _full_frame_cnt(frame.frame_cnt, payload, len(payload) - 4)
 
 
 @dataclass(slots=True)
@@ -509,8 +567,7 @@ class MiBeaconCounterTracker:
         st = self._entries.get(mac)
         if st is None:
             self._entries[mac] = _CounterEntry(last_cnt=cnt, last_seen=now)
-            self._entries.move_to_end(mac)
-            while len(self._entries) > self._max_entries:
+            if len(self._entries) > self._max_entries:
                 self._entries.popitem(last=False)
             return True
 
@@ -555,18 +612,12 @@ def is_placeholder_beaconkey(raw: str | bytes | bytearray | memoryview | None) -
     """Return True if `raw` is a known Xiaomi Cloud all-zero or all-F placeholder beaconkey."""
     if raw is None:
         return False
-    if isinstance(raw, (bytes, bytearray, memoryview)):
-        b = bytes(raw)
-        if len(b) not in (12, 16):
-            return False
-        first = b[0]
-        return first in (0x00, 0xFF) and all(x == first for x in b)
+    if isinstance(raw, bytes):
+        return raw in _PLACEHOLDER_KEY_BYTES
+    if isinstance(raw, (bytearray, memoryview)):
+        return bytes(raw) in _PLACEHOLDER_KEY_BYTES
     if isinstance(raw, str):
-        s = raw.strip().lower()
-        if len(s) not in (24, 32):
-            return False
-        first_c = s[0]
-        return first_c in ("0", "f") and all(ch == first_c for ch in s)
+        return raw.strip().lower() in _PLACEHOLDER_KEY_HEX
     return False
 
 
@@ -586,18 +637,16 @@ def decrypt_mibeacon(frame: MiBeaconFrame, beaconkey: bytes) -> tuple[bytes, int
     if frame.version >= 4:
         if len(payload) < 10 or len(beaconkey) != 16:
             return None
-        ciphertext = payload[:-7]
-        ext_cnt = payload[-7:-4]
-        mic = payload[-4:]
-        full_cnt = frame.frame_cnt | (ext_cnt[0] << 8) | (ext_cnt[1] << 16) | (ext_cnt[2] << 24)
-        nonce = frame.mac_le + _ST_TLV_HDR.pack(frame.pdid, frame.frame_cnt) + ext_cnt
+        ext_off = len(payload) - 7
+        full_cnt = _full_frame_cnt(frame.frame_cnt, payload, ext_off)
+        nonce = _ST_NONCE_V4.pack(frame.mac_le, frame.pdid, frame.frame_cnt, payload[ext_off : ext_off + 3])
         ccm = _aesccm_v4(beaconkey)
         if ccm is None:
             return None
         try:
-            plain = ccm.decrypt(nonce, ciphertext + mic, b"\x11")
+            plain = ccm.decrypt(nonce, payload[:ext_off] + payload[-4:], b"\x11")
             return plain, full_cnt
-        except Exception:  # noqa: BLE001
+        except Exception:
             return None
 
     # MiBeacon v2/v3: 4-byte trailer = 3B ext_cnt + 1B truncated MIC, AES-128-CTR stream
@@ -608,15 +657,12 @@ def decrypt_mibeacon(frame: MiBeaconFrame, beaconkey: bytes) -> tuple[bytes, int
         return None
     try:
         _aesccm, cipher_cls, _algorithms, modes = mod
-        ct = payload[:-4]
-        ext = payload[-4:-1]
-        nonce = _ST_MIBEACON_HDR.pack(frame.frame_ctrl, frame.pdid, frame.frame_cnt) + ext + frame.mac_le[:-1]
-        full_cnt = frame.frame_cnt | (ext[0] << 8) | (ext[1] << 16) | (ext[2] << 24)
-        # AES-CCM CTR counter block A_1: [flags=0x01][13-byte nonce][counter=0x0001]
-        iv = b"\x01" + nonce + b"\x00\x01"
+        ext_off = len(payload) - 4
+        ext = payload[ext_off : ext_off + 3]
+        full_cnt = _full_frame_cnt(frame.frame_cnt, payload, ext_off)
+        iv = _ST_IV_V2.pack(0x01, frame.frame_ctrl, frame.pdid, frame.frame_cnt, ext, frame.mac_le[:5], b"\x00\x01")
         dec_ctx = cipher_cls(aes_algo, modes.CTR(iv)).decryptor()
-        plain = dec_ctx.update(ct) + dec_ctx.finalize()
-        # Verify TLV structure cleanly consumes all decrypted bytes to reject wrong keys
+        plain = dec_ctx.update(payload[:ext_off]) + dec_ctx.finalize()
         pos = 0
         objs_ok = 0
         while pos + 3 <= len(plain):
@@ -626,7 +672,7 @@ def decrypt_mibeacon(frame: MiBeaconFrame, beaconkey: bytes) -> tuple[bytes, int
         if objs_ok == 0 or pos != len(plain):
             return None
         return plain, full_cnt
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
 
 
@@ -645,196 +691,780 @@ def parse_mibeacon_objects(plaintext: bytes) -> list[MiBeaconObject]:
     return out
 
 
-def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, dict]]:
-    """Decode a MiBeacon `(eid, edata)` object into `(key, value, ha_component, meta)` entries."""
-    out: list[tuple[str, object, str, dict]] = []
+_EID_ITEM = tuple[str, object, str, dict]
+
+
+def _emit_temp(out: list[_EID_ITEM], raw_temp: float, *, ndigits: int = 1) -> None:
+    if math.isfinite(raw_temp):
+        temp = round(raw_temp, ndigits)
+        if -60.0 <= temp <= 125.0:
+            out.append(("temperature", temp, "sensor", _META_TEMP))
+
+
+def _emit_hum(out: list[_EID_ITEM], raw_hum: float, *, ndigits: int = 1) -> None:
+    if math.isfinite(raw_hum):
+        hum = round(raw_hum, ndigits) if ndigits > 0 else raw_hum
+        if 0.0 <= hum <= 100.0:
+            out.append(("humidity", hum, "sensor", _META_HUM))
+
+
+def _emit_bat(out: list[_EID_ITEM], val: int) -> None:
+    out.append(("battery", min(100, max(0, int(val))), "sensor", _META_BAT))
+
+
+def _emit_lux(out: list[_EID_ITEM], raw_lux: float, *, ndigits: int = 1) -> None:
+    if math.isfinite(raw_lux):
+        lux = round(raw_lux, ndigits) if ndigits > 0 else raw_lux
+        if 0.0 <= lux <= 200000.0:
+            out.append(("illuminance", lux, "sensor", _META_LUX))
+
+
+def _emit_pressure(out: list[_EID_ITEM], raw_hpa: float, *, ndigits: int = 1) -> None:
+    if math.isfinite(raw_hpa):
+        p = round(raw_hpa, ndigits)
+        if 200.0 <= p <= 1200.0:
+            out.append(("pressure", p, "sensor", _META_PRESSURE))
+
+
+def _emit_voltage_mv(out: list[_EID_ITEM], raw_mv: int) -> None:
+    if 0 < raw_mv <= 65000:
+        out.append(("voltage", round(raw_mv / 1000.0, 3), "sensor", _META_VOLTAGE))
+
+
+def _eid_temp_i16(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if len(edata) >= 2:
+        _emit_temp(out, _ST_I16_LE.unpack_from(edata, 0)[0] / 10.0)
+
+
+def _eid_temp_f32(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if len(edata) >= 4:
+        _emit_temp(out, _ST_F32_LE.unpack_from(edata, 0)[0])
+
+
+def _eid_hum_u16(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if len(edata) >= 2:
+        _emit_hum(out, _ST_U16_LE.unpack_from(edata, 0)[0] / 10.0)
+
+
+def _eid_hum_u8_or_f32(edata: bytes, out: list[_EID_ITEM]) -> None:
     n = len(edata)
-    if eid == 0x1004 and n >= 2:
-        temp = round(_ST_I16_LE.unpack_from(edata, 0)[0] / 10.0, 1)
-        if -60.0 <= temp <= 125.0:
-            out.append(("temperature", temp, "sensor", _META_TEMP))
-    elif eid in (0x4801, 0x4C01) and n >= 4:
-        raw_t = _ST_F32_LE.unpack_from(edata, 0)[0]
-        if math.isfinite(raw_t):
-            temp = round(raw_t, 1)
-            if -60.0 <= temp <= 125.0:
-                out.append(("temperature", temp, "sensor", _META_TEMP))
-    elif eid == 0x1006 and n >= 2:
-        hum = round(_ST_U16_LE.unpack_from(edata, 0)[0] / 10.0, 1)
-        if 0.0 <= hum <= 100.0:
-            out.append(("humidity", hum, "sensor", _META_HUM))
-    elif eid in (0x4802, 0x4C02) and n in (1, 4):
-        raw_h = float(edata[0]) if n == 1 else _ST_F32_LE.unpack_from(edata, 0)[0]
-        if math.isfinite(raw_h):
-            hum = raw_h if n == 1 else round(raw_h, 1)
-            if 0.0 <= hum <= 100.0:
-                out.append(("humidity", hum, "sensor", _META_HUM))
-    elif eid in (0x4808, 0x4C08) and n >= 4:
-        raw_h = _ST_F32_LE.unpack_from(edata, 0)[0]
-        if math.isfinite(raw_h):
-            hum = round(raw_h, 1)
-            if 0.0 <= hum <= 100.0:
-                out.append(("humidity", hum, "sensor", _META_HUM))
-    elif eid == 0x100D and n >= 4:
+    if n == 1:
+        _emit_hum(out, float(edata[0]), ndigits=0)
+    elif n == 4:
+        _emit_hum(out, _ST_F32_LE.unpack_from(edata, 0)[0])
+
+
+def _eid_hum_f32(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if len(edata) >= 4:
+        _emit_hum(out, _ST_F32_LE.unpack_from(edata, 0)[0])
+
+
+def _eid_temp_hum(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if len(edata) >= 4:
         temp_i, hum_raw = _ST_TEMP_HUM.unpack_from(edata, 0)
-        temp = round(temp_i / 10.0, 1)
-        hum = round(hum_raw / 10.0, 1)
-        if -60.0 <= temp <= 125.0:
-            out.append(("temperature", temp, "sensor", _META_TEMP))
-        if 0.0 <= hum <= 100.0:
-            out.append(("humidity", hum, "sensor", _META_HUM))
-    elif eid in (0x100A, 0x4803, 0x4C03, 0x5003) and n >= 1:
-        bat = min(100, max(0, int(edata[0])))
-        out.append(("battery", bat, "sensor", _META_BAT))
-    elif eid == 0x1007 and n >= 3:
-        lux = edata[0] | (edata[1] << 8) | (edata[2] << 16)
-        out.append(("illuminance", lux, "sensor", _META_LUX))
-    elif eid == 0x1018 and n >= 1:
+        _emit_temp(out, temp_i / 10.0)
+        _emit_hum(out, hum_raw / 10.0)
+
+
+def _eid_bat(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if edata:
+        _emit_bat(out, edata[0])
+
+
+def _eid_lux_u24(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if len(edata) >= 3:
+        out.append(("illuminance", _u24_le(edata, 0), "sensor", _META_LUX))
+
+
+def _eid_light(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if edata:
         out.append(("light", "ON" if edata[0] != 0 else "OFF", "binary_sensor", _META_LIGHT))
-    elif eid in (0x4805, 0x4807) and n >= 4:
-        raw_l = _ST_F32_LE.unpack_from(edata, 0)[0]
-        if math.isfinite(raw_l):
-            lux_f = round(raw_l, 1)
-            if 0.0 <= lux_f <= 200000.0:
-                out.append(("illuminance", lux_f, "sensor", _META_LUX))
-    elif eid == 0x1019 and n >= 1:
-        # 0 = open, 1 = closed, 2 = open too long, >2 = unknown/reset (ignored)
-        code = edata[0]
-        if code == 0:
-            out.append(("opening", "ON", "binary_sensor", _META_DOOR))
-        elif code == 1:
-            out.append(("opening", "OFF", "binary_sensor", _META_DOOR))
-            out.append(("door_left_open", "OFF", "binary_sensor", _META_PROBLEM))
-        elif code == 2:
-            out.append(("opening", "ON", "binary_sensor", _META_DOOR))
-            out.append(("door_left_open", "ON", "binary_sensor", _META_PROBLEM))
-    elif eid == 0x4804 and n >= 1:
-        code = edata[0]
-        if code == 1:
-            out.append(("opening", "ON", "binary_sensor", _META_DOOR))
-        elif code == 2:
-            out.append(("opening", "OFF", "binary_sensor", _META_DOOR))
-            out.append(("door_left_open", "OFF", "binary_sensor", _META_PROBLEM))
-            out.append(("tamper", "OFF", "binary_sensor", _META_TAMPER))
-    elif eid == 0x480C and n >= 1:
-        code = edata[0]
-        if code == 0:
-            out.append(("opening", "ON", "binary_sensor", _META_DOOR))
-        elif code == 1:
-            out.append(("opening", "OFF", "binary_sensor", _META_DOOR))
-    elif eid == 0x4A0F and n >= 1:
-        if edata[0] == 1:
-            out.append(("opening", "ON", "binary_sensor", _META_DOOR))
-            out.append(("tamper", "ON", "binary_sensor", _META_TAMPER))
-    elif eid == 0x4A1A and n >= 1:
-        if edata[0] == 1:
-            out.append(("opening", "ON", "binary_sensor", _META_DOOR))
-            out.append(("door_left_open", "ON", "binary_sensor", _META_PROBLEM))
-    elif eid == 0x0006 and n >= 5:
-        if edata[4] == 0x00:
-            out.append(("lock_key_id", _ST_U32_LE.unpack_from(edata, 0)[0], "sensor", _META_LOCK_INFO))
-            out.append(("lock_method", 1, "sensor", _META_LOCK_INFO))
-    elif eid == 0x0007 and n >= 1:
-        code = edata[0]
-        if code == 0x00:
-            out.append(("opening", "ON", "binary_sensor", _META_DOOR))
-            out.append(("door_stuck", "OFF", "binary_sensor", _META_PROBLEM))
-            out.append(("knock", "OFF", "binary_sensor", _META_VIBRATION))
-        elif code == 0x01:
-            out.append(("opening", "OFF", "binary_sensor", _META_DOOR))
-            out.append(("door_stuck", "OFF", "binary_sensor", _META_PROBLEM))
-        elif code == 0x02:
-            out.append(("opening", "ON", "binary_sensor", _META_DOOR))
-            out.append(("door_left_open", "ON", "binary_sensor", _META_PROBLEM))
-        elif code == 0x03:
-            out.append(("knock", "ON", "binary_sensor", _META_VIBRATION))
-        elif code == 0x04:
-            out.append(("tamper", "ON", "binary_sensor", _META_TAMPER))
-        elif code == 0x05:
-            out.append(("door_stuck", "ON", "binary_sensor", _META_PROBLEM))
-    elif eid == 0x0008 and n >= 1:
+
+
+def _eid_lux_f32(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if len(edata) >= 4:
+        _emit_lux(out, _ST_F32_LE.unpack_from(edata, 0)[0])
+
+
+def _eid_door_1019(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if not edata:
+        return
+    code = edata[0]
+    if code == 0:
+        out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+    elif code == 1:
+        out.append(("opening", "OFF", "binary_sensor", _META_DOOR))
+        out.append(("door_left_open", "OFF", "binary_sensor", _META_PROBLEM))
+    elif code == 2:
+        out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+        out.append(("door_left_open", "ON", "binary_sensor", _META_PROBLEM))
+
+
+def _eid_door_4804(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if not edata:
+        return
+    code = edata[0]
+    if code == 1:
+        out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+    elif code == 2:
+        out.append(("opening", "OFF", "binary_sensor", _META_DOOR))
+        out.append(("door_left_open", "OFF", "binary_sensor", _META_PROBLEM))
+        out.append(("tamper", "OFF", "binary_sensor", _META_TAMPER))
+
+
+def _eid_door_480c(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if not edata:
+        return
+    code = edata[0]
+    if code in (0, 1):
+        out.append(("opening", "ON" if code == 0 else "OFF", "binary_sensor", _META_DOOR))
+
+
+def _eid_door_tamper(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if edata and edata[0] == 1:
+        out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+        out.append(("tamper", "ON", "binary_sensor", _META_TAMPER))
+
+
+def _eid_door_left_open(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if edata and edata[0] == 1:
+        out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+        out.append(("door_left_open", "ON", "binary_sensor", _META_PROBLEM))
+
+
+def _eid_lock_key(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if len(edata) >= 5 and edata[4] == 0x00:
+        out.append(("lock_key_id", _ST_U32_LE.unpack_from(edata, 0)[0], "sensor", _META_LOCK_INFO))
+        out.append(("lock_method", 1, "sensor", _META_LOCK_INFO))
+
+
+def _eid_lock_door_0007(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if not edata:
+        return
+    code = edata[0]
+    if code == 0x00:
+        out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+        out.append(("door_stuck", "OFF", "binary_sensor", _META_PROBLEM))
+        out.append(("knock", "OFF", "binary_sensor", _META_VIBRATION))
+    elif code == 0x01:
+        out.append(("opening", "OFF", "binary_sensor", _META_DOOR))
+        out.append(("door_stuck", "OFF", "binary_sensor", _META_PROBLEM))
+    elif code == 0x02:
+        out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+        out.append(("door_left_open", "ON", "binary_sensor", _META_PROBLEM))
+    elif code == 0x03:
+        out.append(("knock", "ON", "binary_sensor", _META_VIBRATION))
+    elif code == 0x04:
+        out.append(("tamper", "ON", "binary_sensor", _META_TAMPER))
+    elif code == 0x05:
+        out.append(("door_stuck", "ON", "binary_sensor", _META_PROBLEM))
+
+
+def _eid_lock_armed(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if edata:
         out.append(("armed", "ON" if edata[0] == 0 else "OFF", "binary_sensor", _META_LOCK_INFO))
-    elif eid == 0x000B and n >= 9:
-        action = edata[0] & 0x0F
-        method = (edata[0] >> 4) & 0x0F
-        key_id = _ST_U32_LE.unpack_from(edata, 1)[0]
-        out.append(("lock_action", action, "sensor", _META_LOCK_INFO))
-        out.append(("lock_method", method, "sensor", _META_LOCK_INFO))
-        out.append(("lock_key_id", key_id, "sensor", _META_LOCK_INFO))
-        if action in (0x00, 0x04):
-            out.append(("locked", "OFF", "binary_sensor", _META_LOCK))
-        elif action in (0x01, 0x02, 0x05, 0x06, 0x07, 0x08):
-            out.append(("locked", "ON", "binary_sensor", _META_LOCK))
-    elif eid == 0x100E and n >= 1:
+
+
+def _eid_lock_event(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if len(edata) < 9:
+        return
+    action = edata[0] & 0x0F
+    method = (edata[0] >> 4) & 0x0F
+    key_id = _ST_U32_LE.unpack_from(edata, 1)[0]
+    out.append(("lock_action", action, "sensor", _META_LOCK_INFO))
+    out.append(("lock_method", method, "sensor", _META_LOCK_INFO))
+    out.append(("lock_key_id", key_id, "sensor", _META_LOCK_INFO))
+    if action in (0x00, 0x04):
+        out.append(("locked", "OFF", "binary_sensor", _META_LOCK))
+    elif action in (0x01, 0x02, 0x05, 0x06, 0x07, 0x08):
+        out.append(("locked", "ON", "binary_sensor", _META_LOCK))
+
+
+def _eid_locked(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if edata:
         out.append(("locked", "ON" if (edata[0] & 0x01) else "OFF", "binary_sensor", _META_LOCK))
-    elif eid == 0x484E and n >= 1:
-        mask = edata[0]
-        out.append(("occupancy", "ON" if mask > 0 else "OFF", "binary_sensor", _META_OCC))
-        out.append(("occupancy_zones_mask", mask, "sensor", _META_ZONES))
-        if mask > 0:
-            low_bit = (mask & -mask).bit_length() - 1
-            dist_m = round((low_bit + 1) * 0.75, 2)
-            if math.isfinite(dist_m) and 0.0 < dist_m <= 10.0:
-                out.append(("occupancy_distance_m", dist_m, "sensor", _META_DIST))
-    elif eid == 0x483C and n >= 1:
+
+
+def _eid_radar_zones(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if not edata:
+        return
+    mask = edata[0]
+    out.append(("occupancy", "ON" if mask > 0 else "OFF", "binary_sensor", _META_OCC))
+    out.append(("occupancy_zones_mask", mask, "sensor", _META_ZONES))
+    if mask > 0:
+        low_bit = (mask & -mask).bit_length() - 1
+        out.append(("occupancy_distance_m", round((low_bit + 1) * 0.75, 2), "sensor", _META_DIST))
+
+
+def _eid_occ_u8(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if edata:
         out.append(("occupancy", "ON" if edata[0] > 0 else "OFF", "binary_sensor", _META_OCC))
-    elif eid in (0x5412, 0x5413) and n >= 1:
+
+
+def _eid_occ_close(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if edata:
         out.append(("occupancy_close_range", "ON" if edata[0] > 0 else "OFF", "binary_sensor", _META_OCC))
-    elif eid == 0x4C1D and n >= 2:
+
+
+def _eid_co2(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if len(edata) >= 2:
         co2 = _ST_U16_LE.unpack_from(edata, 0)[0]
         if 200 <= co2 <= 10000:
             out.append(("co2", co2, "sensor", _META_CO2))
-    elif eid == 0x4A08 and n >= 1:
-        if n >= 4:
-            # Xiaomi Motion 2S / Human Presence: 4-byte float lux implies motion/presence detected
-            out.append(("occupancy", "ON", "binary_sensor", _META_OCC))
-            raw_l = _ST_F32_LE.unpack_from(edata, 0)[0]
-            if math.isfinite(raw_l):
-                lux_f = round(raw_l, 1)
-                if 0.0 <= lux_f <= 200000.0:
-                    out.append(("illuminance", lux_f, "sensor", _META_LUX))
-        else:
-            out.append(("occupancy", "ON" if edata[0] != 0 else "OFF", "binary_sensor", _META_OCC))
-    elif eid == 0x0003:
+
+
+def _eid_4a08(edata: bytes, out: list[_EID_ITEM]) -> None:
+    n = len(edata)
+    if n >= 4:
+        # 4B f32 lux implies occupancy=ON
         out.append(("occupancy", "ON", "binary_sensor", _META_OCC))
-    elif eid == 0x000F and n >= 3:
-        # Motion detected with 24-bit LE lux (edata[0] == 0 can occur at lux=0 or multiples of 256)
-        lux = edata[0] | (edata[1] << 8) | (edata[2] << 16)
+        _emit_lux(out, _ST_F32_LE.unpack_from(edata, 0)[0])
+    elif n >= 1:
+        out.append(("occupancy", "ON" if edata[0] != 0 else "OFF", "binary_sensor", _META_OCC))
+
+
+def _eid_0003(edata: bytes, out: list[_EID_ITEM]) -> None:
+    out.append(("occupancy", "ON", "binary_sensor", _META_OCC))
+
+
+def _eid_000f(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if len(edata) >= 3:
+        # 3B u24 lux implies occupancy=ON even at 0 lx
         out.append(("occupancy", "ON", "binary_sensor", _META_OCC))
-        out.append(("illuminance", lux, "sensor", _META_LUX))
-    elif eid in (0x100F, 0x4A01) and n >= 1:
-        occ = edata[0] != 0
-        out.append(("occupancy", "ON" if occ else "OFF", "binary_sensor", _META_OCC))
-        if eid == 0x100F and n >= 4:
-            lux = edata[1] | (edata[2] << 8) | (edata[3] << 16)
-            out.append(("illuminance", lux, "sensor", _META_LUX))
-    elif eid == 0x4818 and n >= 2:
-        idle_s = _ST_U32_LE.unpack_from(edata, 0)[0] if n >= 4 else _ST_U16_LE.unpack_from(edata, 0)[0]
+        out.append(("illuminance", _u24_le(edata, 0), "sensor", _META_LUX))
+
+
+def _eid_100f(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if edata:
+        out.append(("occupancy", "ON" if edata[0] != 0 else "OFF", "binary_sensor", _META_OCC))
+        if len(edata) >= 4:
+            out.append(("illuminance", _u24_le(edata, 1), "sensor", _META_LUX))
+
+
+def _eid_no_motion_4818(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if len(edata) >= 2:
+        idle_s = _ST_U32_LE.unpack_from(edata, 0)[0] if len(edata) >= 4 else _ST_U16_LE.unpack_from(edata, 0)[0]
         out.append(("no_motion_seconds", idle_s, "sensor", _META_DUR))
         out.append(("occupancy", "ON" if idle_s == 0 else "OFF", "binary_sensor", _META_OCC))
-    elif eid == 0x1017 and n >= 4:
+
+
+def _eid_no_motion_1017(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if len(edata) >= 4:
         idle_s = _ST_U32_LE.unpack_from(edata, 0)[0]
         out.append(("no_motion_seconds", idle_s, "sensor", _META_DUR))
         if idle_s > 0:
             out.append(("occupancy", "OFF", "binary_sensor", _META_OCC))
-    elif eid == 0x4E16:
-        occ = True if n == 0 else (edata[0] != 0)
-        out.append(("occupancy", "ON" if occ else "OFF", "binary_sensor", _META_OCC))
-    elif eid == 0x4E17:
-        out.append(("occupancy", "OFF", "binary_sensor", _META_OCC))
-    elif eid in (0x1014, 0x4A12, 0x4806, 0x487B) and n >= 1:
+
+
+def _eid_4e16(edata: bytes, out: list[_EID_ITEM]) -> None:
+    occ = True if not edata else (edata[0] != 0)
+    out.append(("occupancy", "ON" if occ else "OFF", "binary_sensor", _META_OCC))
+
+
+def _eid_4e17(edata: bytes, out: list[_EID_ITEM]) -> None:
+    out.append(("occupancy", "OFF", "binary_sensor", _META_OCC))
+
+
+def _eid_moisture(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if edata:
         out.append(("moisture", "ON" if edata[0] != 0 else "OFF", "binary_sensor", _META_MOISTURE))
-    elif eid == 0x1015 and n >= 1:
+
+
+def _eid_smoke(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if edata:
         out.append(("smoke", "ON" if edata[0] != 0 else "OFF", "binary_sensor", _META_SMOKE))
-    elif eid == 0x1016 and n >= 1:
+
+
+def _eid_gas(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if edata:
         out.append(("gas", "ON" if edata[0] != 0 else "OFF", "binary_sensor", _META_GAS))
-    elif eid == 0x1001 and n >= 3:
+
+
+def _eid_button_1001(edata: bytes, out: list[_EID_ITEM]) -> None:
+    if len(edata) >= 3:
         btn_type = _BUTTON_NAMES.get(edata[2])
         btn_idx = edata[0]
         if btn_type is not None and btn_idx <= 16:
             act = f"button_{btn_idx}_{btn_type}" if btn_idx > 0 else btn_type
             out.append(("action", act, "sensor", _META_ACTION))
-    elif eid in _ACTION_EID_MAP:
-        suffix = f"_{edata[0]}" if n >= 1 and edata[0] not in (0, 1) else ""
-        out.append(("action", f"{_ACTION_EID_MAP[eid]}{suffix}", "sensor", _META_ACTION))
+
+
+_MIBEACON_EID_HANDLERS: dict[int, Callable[[bytes, list[_EID_ITEM]], None]] = {
+    0x1004: _eid_temp_i16,
+    0x4801: _eid_temp_f32,
+    0x4C01: _eid_temp_f32,
+    0x1006: _eid_hum_u16,
+    0x4802: _eid_hum_u8_or_f32,
+    0x4C02: _eid_hum_u8_or_f32,
+    0x4808: _eid_hum_f32,
+    0x4C08: _eid_hum_f32,
+    0x100D: _eid_temp_hum,
+    0x100A: _eid_bat,
+    0x4803: _eid_bat,
+    0x4C03: _eid_bat,
+    0x5003: _eid_bat,
+    0x1007: _eid_lux_u24,
+    0x1018: _eid_light,
+    0x4805: _eid_lux_f32,
+    0x4807: _eid_lux_f32,
+    0x1019: _eid_door_1019,
+    0x4804: _eid_door_4804,
+    0x480C: _eid_door_480c,
+    0x4A0F: _eid_door_tamper,
+    0x4A1A: _eid_door_left_open,
+    0x0006: _eid_lock_key,
+    0x0007: _eid_lock_door_0007,
+    0x0008: _eid_lock_armed,
+    0x000B: _eid_lock_event,
+    0x100E: _eid_locked,
+    0x484E: _eid_radar_zones,
+    0x483C: _eid_occ_u8,
+    0x5412: _eid_occ_close,
+    0x5413: _eid_occ_close,
+    0x4C1D: _eid_co2,
+    0x4A08: _eid_4a08,
+    0x0003: _eid_0003,
+    0x000F: _eid_000f,
+    0x100F: _eid_100f,
+    0x4A01: _eid_occ_u8,
+    0x4818: _eid_no_motion_4818,
+    0x1017: _eid_no_motion_1017,
+    0x4E16: _eid_4e16,
+    0x4E17: _eid_4e17,
+    0x1014: _eid_moisture,
+    0x4A12: _eid_moisture,
+    0x4806: _eid_moisture,
+    0x487B: _eid_moisture,
+    0x1015: _eid_smoke,
+    0x1016: _eid_gas,
+    0x1001: _eid_button_1001,
+}
+
+
+def decode_mibeacon_eid(eid: int, edata: bytes) -> list[_EID_ITEM]:
+    """Decode a MiBeacon `(eid, edata)` object into `(key, value, ha_component, meta)` entries."""
+    out: list[_EID_ITEM] = []
+    handler = _MIBEACON_EID_HANDLERS.get(eid)
+    if handler is not None:
+        handler(edata, out)
+    elif (act_base := _ACTION_EID_MAP.get(eid)) is not None:
+        suffix = f"_{edata[0]}" if edata and edata[0] not in (0, 1) else ""
+        out.append(("action", f"{act_base}{suffix}", "sensor", _META_ACTION))
     return out
+
+
+@dataclass(frozen=True, slots=True)
+class PassiveBleResult:
+    """Decoded multi-brand passive BLE sensor payload."""
+
+    mac: str
+    brand: str
+    model: str
+    protocol: str
+    frame_cnt: int | None
+    items: list[_EID_ITEM]
+    encrypted: bool = False
+    need_key: bool = False
+
+
+_BTHOME_SKIP_SIZES: dict[int, int] = {
+    0x06: 2,
+    0x07: 2,
+    0x08: 2,
+    0x09: 1,
+    0x0D: 2,
+    0x0E: 2,
+    0x10: 1,
+    0x13: 2,
+    0x14: 2,
+    0x16: 1,
+    0x17: 1,
+    0x18: 1,
+    0x19: 1,
+    0x1B: 1,
+    0x1D: 1,
+    0x22: 1,
+    0x24: 1,
+    0x25: 1,
+    0x26: 1,
+    0x27: 1,
+    0x28: 1,
+    0x2A: 1,
+    0x2F: 1,
+    0x3D: 2,
+    0x3E: 4,
+    0x3F: 2,
+    0x40: 2,
+    0x41: 2,
+    0x42: 3,
+    0x43: 2,
+    0x44: 4,
+    0x46: 1,
+    0x47: 2,
+    0x48: 2,
+    0x49: 2,
+    0x4B: 3,
+    0x4C: 4,
+    0x4D: 4,
+    0x4E: 4,
+    0x4F: 4,
+    0x50: 4,
+}
+
+
+def decode_qingping_service_data(raw: bytes, fallback_mac: str = "") -> PassiveBleResult | None:
+    """Decode Qingping (`0xFDCD`) service data."""
+    if not raw or len(raw) < 8:
+        return None
+    fctrl = raw[0]
+    mac = _mac_int_to_str_cached(int.from_bytes(raw[2:8], "little"))
+    if fallback_mac:
+        pair = _fallback_mac_pair(fallback_mac)
+        if pair is not None and raw[2:8] == b"\x00\x00\x00\x00\x00\x00":
+            mac = pair[0]
+    pid = raw[1]
+    model = f"CGPD.{pid:02X}"
+    if fctrl & 0x01:
+        return PassiveBleResult(
+            mac=mac, brand="Qingping", model=model, protocol="qingping", frame_cnt=None, items=[], encrypted=True, need_key=True
+        )
+    out: list[_EID_ITEM] = []
+    frame_cnt: int | None = None
+    pos = 8
+    n = len(raw)
+    while pos + 2 <= n:
+        xid = raw[pos]
+        xlen = raw[pos + 1]
+        pos += 2
+        if pos + xlen > n:
+            break
+        xdata = raw[pos : pos + xlen]
+        pos += xlen
+        if xid == 0x01 and xlen >= 4:
+            ti, hu = _ST_TEMP_HUM.unpack_from(xdata, 0)
+            _emit_temp(out, ti / 10.0)
+            _emit_hum(out, hu / 10.0)
+        elif xid == 0x02 and xlen >= 1:
+            _emit_bat(out, xdata[0])
+        elif xid == 0x04 and xlen >= 1:
+            code = xdata[0]
+            if code in (0, 1, 2):
+                out.append(("opening", "ON" if code != 0 else "OFF", "binary_sensor", _META_DOOR))
+            if code == 2:
+                out.append(("door_left_open", "ON", "binary_sensor", _META_PROBLEM))
+        elif xid == 0x07 and xlen >= 2:
+            _emit_pressure(out, _ST_U16_LE.unpack_from(xdata, 0)[0] / 10.0)
+        elif xid == 0x08 and xlen >= 4:
+            out.append(("occupancy", "ON" if xdata[0] != 0 else "OFF", "binary_sensor", _META_OCC))
+            out.append(("illuminance", _u24_le(xdata, 1), "sensor", _META_LUX))
+        elif xid == 0x09 and xlen >= 4:
+            _emit_lux(out, float(_ST_U32_LE.unpack_from(xdata, 0)[0]), ndigits=0)
+        elif xid == 0x0F and xlen >= 1:
+            frame_cnt = xdata[0]
+        elif xid == 0x11 and xlen >= 1:
+            out.append(("light", "ON" if xdata[0] != 0 else "OFF", "binary_sensor", _META_LIGHT))
+        elif xid == 0x12 and xlen >= 4:
+            pm25, pm10 = _ST_U16_LE.unpack_from(xdata, 0)[0], _ST_U16_LE.unpack_from(xdata, 2)[0]
+            if pm25 <= 2000:
+                out.append(("pm25", pm25, "sensor", _META_PM25))
+            if pm10 <= 2000:
+                out.append(("pm10", pm10, "sensor", _META_PM10))
+        elif xid == 0x13 and xlen >= 2:
+            co2 = _ST_U16_LE.unpack_from(xdata, 0)[0]
+            if 200 <= co2 <= 10000:
+                out.append(("co2", co2, "sensor", _META_CO2))
+    if not out:
+        return None
+    return PassiveBleResult(
+        mac=mac, brand="Qingping", model=model, protocol="qingping", frame_cnt=frame_cnt, items=out
+    )
+
+
+def decode_atc_pvvx_service_data(raw: bytes, fallback_mac: str = "") -> PassiveBleResult | None:
+    """Decode ATC1441 (13B) and PVVX (15-18B) custom thermometer (`0x181A`) service data."""
+    if not raw:
+        return None
+    n = len(raw)
+    out: list[_EID_ITEM] = []
+    if n == 13:
+        mac = _mac_int_to_str_cached(int.from_bytes(raw[0:6], "big"))
+        _emit_temp(out, _ST_I16_BE.unpack_from(raw, 6)[0] / 10.0)
+        _emit_hum(out, float(raw[8]), ndigits=0)
+        _emit_bat(out, raw[9])
+        _emit_voltage_mv(out, _ST_U16_BE.unpack_from(raw, 10)[0])
+        return PassiveBleResult(
+            mac=mac,
+            brand="PVVX/ATC",
+            model="LYWSD03MMC (ATC1441)",
+            protocol="atc1441",
+            frame_cnt=raw[12],
+            items=out,
+        )
+    if 15 <= n <= 18:
+        mac = _mac_int_to_str_cached(int.from_bytes(raw[0:6], "little"))
+        _emit_temp(out, _ST_I16_LE.unpack_from(raw, 6)[0] / 100.0, ndigits=2)
+        _emit_hum(out, _ST_U16_LE.unpack_from(raw, 8)[0] / 100.0, ndigits=2)
+        _emit_voltage_mv(out, _ST_U16_LE.unpack_from(raw, 10)[0])
+        _emit_bat(out, raw[12])
+        return PassiveBleResult(
+            mac=mac,
+            brand="PVVX/ATC",
+            model="LYWSD03MMC (PVVX)",
+            protocol="pvvx",
+            frame_cnt=raw[13],
+            items=out,
+        )
+    if fallback_mac and (pair := _fallback_mac_pair(fallback_mac)) is not None and n in (8, 11, 12, 14):
+        return PassiveBleResult(
+            mac=pair[0], brand="PVVX/ATC", model="ATC/PVVX Encrypted", protocol="pvvx", frame_cnt=None, items=[], encrypted=True, need_key=True
+        )
+    return None
+
+
+def decode_bthome_v2_service_data(
+    raw: bytes,
+    mac: str,
+    *,
+    bindkey: bytes = b"",
+    counter_tracker: MiBeaconCounterTracker | None = None,
+    now: float = 0.0,
+) -> PassiveBleResult | None:
+    """Decode BTHome v2 (`0xFCD2`) plaintext or AES-CCM encrypted service data."""
+    if not raw or len(raw) < 2:
+        return None
+    dev_info = raw[0]
+    if ((dev_info >> 5) & 0x07) != 2:
+        return None
+    norm_pair = _fallback_mac_pair(mac)
+    if norm_pair is None:
+        return None
+    norm_mac, mac_le = norm_pair
+    encrypted = bool(dev_info & 0x01)
+    frame_cnt: int | None = None
+
+    if encrypted:
+        if len(raw) < 10:
+            return None
+        cnt = _ST_U32_LE.unpack_from(raw, len(raw) - 8)[0]
+        frame_cnt = cnt
+        if len(bindkey) != 16 or is_placeholder_beaconkey(bindkey):
+            return PassiveBleResult(
+                mac=norm_mac,
+                brand="BTHome",
+                model="BTHome v2 Sensor",
+                protocol="bthome_v2",
+                frame_cnt=cnt,
+                items=[],
+                encrypted=True,
+                need_key=True,
+            )
+        if counter_tracker is not None and not counter_tracker.should_decrypt(norm_mac, cnt, now, strict_v4=True):
+            return None
+        ccm = _aesccm_v4(bindkey)
+        if ccm is None:
+            return PassiveBleResult(
+                mac=norm_mac,
+                brand="BTHome",
+                model="BTHome v2 Sensor",
+                protocol="bthome_v2",
+                frame_cnt=cnt,
+                items=[],
+                encrypted=True,
+                need_key=True,
+            )
+        nonce = mac_le[::-1] + b"\xd2\xfc" + raw[0:1] + raw[-8:-4]
+        try:
+            payload = ccm.decrypt(nonce, raw[1:-8] + raw[-4:], b"")
+        except Exception:
+            return None
+        if counter_tracker is not None and not counter_tracker.commit(norm_mac, cnt, now, strict_v4=True):
+            return None
+    else:
+        payload = raw[1:]
+
+    out: list[_EID_ITEM] = []
+    pos = 0
+    n = len(payload)
+    while pos < n:
+        oid = payload[pos]
+        pos += 1
+        if oid == 0x00 and pos + 1 <= n:
+            if not encrypted:
+                frame_cnt = payload[pos]
+            pos += 1
+        elif oid == 0x01 and pos + 1 <= n:
+            _emit_bat(out, payload[pos])
+            pos += 1
+        elif oid == 0x02 and pos + 2 <= n:
+            _emit_temp(out, _ST_I16_LE.unpack_from(payload, pos)[0] * 0.01, ndigits=2)
+            pos += 2
+        elif oid == 0x45 and pos + 2 <= n:
+            _emit_temp(out, _ST_I16_LE.unpack_from(payload, pos)[0] * 0.1, ndigits=1)
+            pos += 2
+        elif oid == 0x03 and pos + 2 <= n:
+            _emit_hum(out, _ST_U16_LE.unpack_from(payload, pos)[0] * 0.01, ndigits=2)
+            pos += 2
+        elif oid == 0x2E and pos + 1 <= n:
+            _emit_hum(out, float(payload[pos]), ndigits=0)
+            pos += 1
+        elif oid == 0x04 and pos + 3 <= n:
+            _emit_pressure(out, _u24_le(payload, pos) * 0.01, ndigits=2)
+            pos += 3
+        elif oid == 0x05 and pos + 3 <= n:
+            _emit_lux(out, _u24_le(payload, pos) * 0.01, ndigits=2)
+            pos += 3
+        elif oid == 0x0A and pos + 3 <= n:
+            out.append(("energy", round(_u24_le(payload, pos) * 0.001, 3), "sensor", _META_ENERGY))
+            pos += 3
+        elif oid == 0x0B and pos + 3 <= n:
+            out.append(("power", round(_u24_le(payload, pos) * 0.01, 2), "sensor", _META_POWER))
+            pos += 3
+        elif oid == 0x0C and pos + 2 <= n:
+            _emit_voltage_mv(out, _ST_U16_LE.unpack_from(payload, pos)[0])
+            pos += 2
+        elif oid == 0x4A and pos + 2 <= n:
+            _emit_voltage_mv(out, _ST_U16_LE.unpack_from(payload, pos)[0] * 100)
+            pos += 2
+        elif oid in (0x11, 0x1A, 0x2D) and pos + 1 <= n:
+            out.append(("opening", "ON" if payload[pos] != 0 else "OFF", "binary_sensor", _META_DOOR))
+            pos += 1
+        elif oid == 0x12 and pos + 2 <= n:
+            co2 = _ST_U16_LE.unpack_from(payload, pos)[0]
+            if 200 <= co2 <= 10000:
+                out.append(("co2", co2, "sensor", _META_CO2))
+            pos += 2
+        elif oid == 0x15 and pos + 1 <= n:
+            out.append(("battery_low", "ON" if payload[pos] != 0 else "OFF", "binary_sensor", _META_BAT_LOW))
+            pos += 1
+        elif oid == 0x1C and pos + 1 <= n:
+            out.append(("gas", "ON" if payload[pos] != 0 else "OFF", "binary_sensor", _META_GAS))
+            pos += 1
+        elif oid == 0x1E and pos + 1 <= n:
+            out.append(("light", "ON" if payload[pos] != 0 else "OFF", "binary_sensor", _META_LIGHT))
+            pos += 1
+        elif oid == 0x1F and pos + 1 <= n:
+            out.append(("lock_open", "ON" if payload[pos] != 0 else "OFF", "binary_sensor", _META_LOCK_INFO))
+            pos += 1
+        elif oid == 0x20 and pos + 1 <= n:
+            out.append(("moisture", "ON" if payload[pos] != 0 else "OFF", "binary_sensor", _META_MOISTURE))
+            pos += 1
+        elif oid in (0x21, 0x23) and pos + 1 <= n:
+            out.append(("occupancy", "ON" if payload[pos] != 0 else "OFF", "binary_sensor", _META_OCC))
+            pos += 1
+        elif oid == 0x29 and pos + 1 <= n:
+            out.append(("smoke", "ON" if payload[pos] != 0 else "OFF", "binary_sensor", _META_SMOKE))
+            pos += 1
+        elif oid == 0x2B and pos + 1 <= n:
+            out.append(("tamper", "ON" if payload[pos] != 0 else "OFF", "binary_sensor", _META_TAMPER))
+            pos += 1
+        elif oid == 0x2C and pos + 1 <= n:
+            out.append(("vibration", "ON" if payload[pos] != 0 else "OFF", "binary_sensor", _META_VIBRATION))
+            pos += 1
+        elif oid == 0x3A and pos + 1 <= n:
+            act = _BTHOME_BUTTON_NAMES.get(payload[pos])
+            if act is not None:
+                out.append(("action", act, "sensor", _META_ACTION))
+            pos += 1
+        elif oid == 0x3C and pos + 2 <= n:
+            direction, steps = payload[pos], payload[pos + 1]
+            if direction == 1 and steps > 0:
+                out.append(("action", f"rotate_left_{steps}", "sensor", _META_ACTION))
+            elif direction == 2 and steps > 0:
+                out.append(("action", f"rotate_right_{steps}", "sensor", _META_ACTION))
+            pos += 2
+        elif oid in (0x53, 0x54) and pos + 1 <= n:
+            slen = payload[pos]
+            pos += 1 + slen
+        elif (skip := _BTHOME_SKIP_SIZES.get(oid)) is not None and pos + skip <= n:
+            pos += skip
+        else:
+            break
+
+    if not out:
+        return None
+    return PassiveBleResult(
+        mac=norm_mac, brand="BTHome", model="BTHome v2 Sensor", protocol="bthome_v2", frame_cnt=frame_cnt, items=out
+    )
+
+
+def decode_switchbot_adv(
+    svc_data: bytes | None,
+    mfr_data: bytes | None = None,
+    *,
+    mac: str,
+) -> PassiveBleResult | None:
+    """Decode SwitchBot (`0xFD3D` / manufacturer `0x0969`) sensor advertisements."""
+    pair = _fallback_mac_pair(mac)
+    if pair is None:
+        return None
+    norm_mac, _ = pair
+    svc = svc_data or b""
+    mfr = mfr_data or b""
+    out: list[_EID_ITEM] = []
+    dev_type = (svc[0] & 0x7F) if svc else 0
+    model = "SwitchBot BLE"
+
+    if dev_type in (0x54, 0x69, 0x77, 0x35):  # Meter / Meter Plus / Outdoor / Pro CO2
+        model = {0x54: "WoSensorTH", 0x69: "WoSensorTHPlus", 0x77: "WoIOSensorTH", 0x35: "MeterProCO2"}[dev_type]
+        if len(svc) >= 3:
+            _emit_bat(out, svc[2] & 0x7F)
+        th_buf = mfr[8:11] if len(mfr) >= 11 else (svc[3:6] if len(svc) >= 6 else b"")
+        if len(th_buf) == 3:
+            sign = 1.0 if (th_buf[1] & 0x80) else -1.0
+            temp = sign * ((th_buf[1] & 0x7F) + (th_buf[0] & 0x0F) * 0.1)
+            _emit_temp(out, temp)
+            _emit_hum(out, float(th_buf[2] & 0x7F), ndigits=0)
+        if dev_type == 0x35 and len(mfr) >= 15:
+            co2 = _ST_U16_BE.unpack_from(mfr, 13)[0]
+            if 200 <= co2 <= 10000:
+                out.append(("co2", co2, "sensor", _META_CO2))
+    elif dev_type == 0x64 and len(svc) >= 4:  # Contact
+        model = "WoContact"
+        _emit_bat(out, svc[2] & 0x7F)
+        out.append(("occupancy", "ON" if (svc[1] & 0x40) else "OFF", "binary_sensor", _META_OCC))
+        out.append(("opening", "ON" if (svc[3] & 0x06) else "OFF", "binary_sensor", _META_DOOR))
+        out.append(("light", "ON" if (svc[3] & 0x01) else "OFF", "binary_sensor", _META_LIGHT))
+    elif dev_type == 0x73 and len(svc) >= 6:  # Motion
+        model = "WoMotion"
+        _emit_bat(out, svc[2] & 0x7F)
+        out.append(("occupancy", "ON" if (svc[1] & 0x40) else "OFF", "binary_sensor", _META_OCC))
+        out.append(("light", "ON" if (svc[5] & 0x02) else "OFF", "binary_sensor", _META_LIGHT))
+    elif dev_type == 0x26 and len(svc) >= 3:  # Water Leak
+        model = "WoWaterLeak"
+        _emit_bat(out, svc[2] & 0x7F)
+        out.append(("moisture", "ON" if (svc[1] & 0x01) else "OFF", "binary_sensor", _META_MOISTURE))
+    elif dev_type == 0x48 and len(svc) >= 3:  # Bot
+        model = "WoHand"
+        _emit_bat(out, svc[2] & 0x7F)
+    elif len(mfr) >= 11 and not svc:  # Manufacturer-only Meter Plus / Outdoor packet
+        th_buf = mfr[8:11]
+        sign = 1.0 if (th_buf[1] & 0x80) else -1.0
+        _emit_temp(out, sign * ((th_buf[1] & 0x7F) + (th_buf[0] & 0x0F) * 0.1))
+        _emit_hum(out, float(th_buf[2] & 0x7F), ndigits=0)
+    if not out:
+        return None
+    return PassiveBleResult(mac=norm_mac, brand="SwitchBot", model=model, protocol="switchbot", frame_cnt=None, items=out)
+
+
+def decode_multi_brand_passive_adv(
+    adv: ParsedBleAdv,
+    *,
+    bindkey: bytes = b"",
+    counter_tracker: MiBeaconCounterTracker | None = None,
+    now: float = 0.0,
+) -> PassiveBleResult | None:
+    """Decode non-MiBeacon passive BLE advertisements (`0xFCD2`, `0xFDCD`, `0x181A`, `0xFD3D`/`0x0969`)."""
+    svc = adv.service_data_16
+    if (bth := svc.get(0xFCD2)) is not None:
+        return decode_bthome_v2_service_data(
+            bth, adv.mac, bindkey=bindkey, counter_tracker=counter_tracker, now=now
+        )
+    if (qp := svc.get(0xFDCD)) is not None:
+        return decode_qingping_service_data(qp, fallback_mac=adv.mac)
+    if (atc := svc.get(0x181A)) is not None:
+        return decode_atc_pvvx_service_data(atc, fallback_mac=adv.mac)
+    sb_svc = svc.get(0xFD3D)
+    sb_mfr = adv.manufacturer_data.get(0x0969)
+    if sb_svc is not None or sb_mfr is not None:
+        return decode_switchbot_adv(sb_svc, sb_mfr, mac=adv.mac)
+    return None

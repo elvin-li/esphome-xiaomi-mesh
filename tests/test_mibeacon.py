@@ -392,6 +392,122 @@ class TestMiBeaconAndRawAdv(unittest.TestCase):
         self.assertEqual(decode_mibeacon_eid(0x560D, b"\x00")[0][:2], ("action", "double"))
         self.assertEqual(decode_mibeacon_eid(0x560E, b"\x00")[0][:2], ("action", "long"))
 
+    def test_multi_brand_passive_ble_decoders(self) -> None:
+        from xiaomi_mesh.mibeacon import (
+            decode_atc_pvvx_service_data,
+            decode_bthome_v2_service_data,
+            decode_multi_brand_passive_adv,
+            decode_qingping_service_data,
+            decode_switchbot_adv,
+        )
+
+        # 1. Qingping (0xFDCD): Temp/Hum + Pressure + PM2.5/PM10 + CO2 + Battery
+        qp_mac_le = bytes.fromhex("582D34010203")[::-1]
+        qp_raw = (
+            bytes([0x00, 0x0E])
+            + qp_mac_le
+            + bytes([0x01, 4])
+            + struct.pack("<hH", 235, 512)
+            + bytes([0x07, 2])
+            + struct.pack("<H", 10132)
+            + bytes([0x12, 4])
+            + struct.pack("<HH", 12, 18)
+            + bytes([0x13, 2])
+            + struct.pack("<H", 620)
+            + bytes([0x02, 1, 88])
+        )
+        qp = decode_qingping_service_data(qp_raw)
+        assert qp is not None
+        self.assertEqual(qp.brand, "Qingping")
+        self.assertEqual(qp.mac, "58:2D:34:01:02:03")
+        qp_map = {k: v for k, v, _, _ in qp.items}
+        self.assertEqual(qp_map["temperature"], 23.5)
+        self.assertEqual(qp_map["humidity"], 51.2)
+        self.assertEqual(qp_map["pressure"], 1013.2)
+        self.assertEqual(qp_map["pm25"], 12)
+        self.assertEqual(qp_map["pm10"], 18)
+        self.assertEqual(qp_map["co2"], 620)
+        self.assertEqual(qp_map["battery"], 88)
+
+        # 2. ATC1441 & PVVX (0x181A)
+        atc_raw = bytes.fromhex("A4C138112233") + struct.pack(">hBBHB", 245, 55, 92, 2985, 7)
+        atc = decode_atc_pvvx_service_data(atc_raw)
+        assert atc is not None
+        self.assertEqual(atc.protocol, "atc1441")
+        atc_map = {k: v for k, v, _, _ in atc.items}
+        self.assertEqual(atc_map["temperature"], 24.5)
+        self.assertEqual(atc_map["voltage"], 2.985)
+
+        pvvx_raw = bytes.fromhex("A4C138112233")[::-1] + struct.pack("<hHHBBB", 2465, 5525, 2990, 93, 9, 0x04)
+        pvvx = decode_atc_pvvx_service_data(pvvx_raw)
+        assert pvvx is not None
+        self.assertEqual(pvvx.protocol, "pvvx")
+        pvvx_map = {k: v for k, v, _, _ in pvvx.items}
+        self.assertEqual(pvvx_map["temperature"], 24.65)
+        self.assertEqual(pvvx_map["humidity"], 55.25)
+        self.assertEqual(pvvx_map["voltage"], 2.99)
+        self.assertEqual(pvvx_map["battery"], 93)
+
+        # 3. BTHome v2 (0xFCD2) plaintext + AES-CCM + replay protection
+        bth_plain_raw = (
+            bytes([0x40, 0x00, 11, 0x01, 87, 0x02])
+            + struct.pack("<h", 2345)
+            + bytes([0x03])
+            + struct.pack("<H", 4820)
+            + bytes([0x04])
+            + (101235).to_bytes(3, "little")
+        )
+        bth_plain = decode_bthome_v2_service_data(bth_plain_raw, "A4:C1:38:55:66:77")
+        assert bth_plain is not None
+        self.assertEqual(bth_plain.brand, "BTHome")
+        bth_pmap = {k: v for k, v, _, _ in bth_plain.items}
+        self.assertEqual(bth_pmap["battery"], 87)
+        self.assertEqual(bth_pmap["temperature"], 23.45)
+        self.assertEqual(bth_pmap["humidity"], 48.2)
+        self.assertEqual(bth_pmap["pressure"], 1012.35)
+
+        bth_key = bytes.fromhex("00112233445566778899aabbccddeeff")
+        cnt_bytes = struct.pack("<I", 42)
+        nonce = bytes.fromhex("A4C138556677") + b"\xd2\xfc\x41" + cnt_bytes
+        ct_mic = AESCCM(bth_key, tag_length=4).encrypt(
+            nonce, bytes([0x01, 79, 0x02]) + struct.pack("<h", 2150), b""
+        )
+        bth_enc_raw = b"\x41" + ct_mic[:-4] + cnt_bytes + ct_mic[-4:]
+        tracker = MiBeaconCounterTracker()
+        bth_enc = decode_bthome_v2_service_data(
+            bth_enc_raw, "A4:C1:38:55:66:77", bindkey=bth_key, counter_tracker=tracker, now=10.0
+        )
+        assert bth_enc is not None
+        self.assertEqual({k: v for k, v, _, _ in bth_enc.items}, {"battery": 79, "temperature": 21.5})
+        # Duplicate counter rejected as replay
+        self.assertIsNone(
+            decode_bthome_v2_service_data(
+                bth_enc_raw, "A4:C1:38:55:66:77", bindkey=bth_key, counter_tracker=tracker, now=11.0
+            )
+        )
+
+        # 4. SwitchBot (0xFD3D + mfr 0x0969) & unified dispatcher
+        sb_svc = bytes([0x35, 0x00, 95])
+        sb_mfr = b"\x00" * 8 + bytes([0x05, 0x80 | 24, 52]) + b"\x00\x00" + struct.pack(">H", 780)
+        sb = decode_switchbot_adv(sb_svc, sb_mfr, mac="CC:DD:EE:01:02:03")
+        assert sb is not None
+        self.assertEqual(sb.brand, "SwitchBot")
+        self.assertEqual(sb.model, "MeterProCO2")
+        self.assertEqual(
+            {k: v for k, v, _, _ in sb.items},
+            {"battery": 95, "temperature": 24.5, "humidity": 52.0, "co2": 780},
+        )
+        adv = ParsedBleAdv(
+            mac="CC:DD:EE:01:02:03",
+            rssi=-55,
+            service_data_16={0xFD3D: sb_svc},
+            manufacturer_data={0x0969: sb_mfr},
+        )
+        self.assertTrue(adv.has_passive_ble)
+        unified = decode_multi_brand_passive_adv(adv)
+        assert unified is not None
+        self.assertEqual(unified.protocol, "switchbot")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -38,7 +38,17 @@ _DISCONNECT_TIMEOUT_S = 4.0
 _MACOS_ARP_CHECKED = False
 _MACOS_ARP_FN = None
 _CB_UUIDS_CHECKED = False
-_CB_UUIDS_TRIPLE: tuple[object, object, object] | None = None
+_CB_SD_UUIDS: tuple[object, ...] | None = None
+_CB_MESH_UUIDS: tuple[object, object] | None = None
+_CB_SCAN_UUID16_MAP = {
+    "0000fe95": 0xFE95,
+    "0000fcd2": 0xFCD2,
+    "0000fdcd": 0xFDCD,
+    "0000181a": 0x181A,
+    "0000fd3d": 0xFD3D,
+    "00001828": 0x1828,
+    "00001827": 0x1827,
+}
 
 
 def _macos_autorelease_pool():
@@ -51,7 +61,7 @@ def _macos_autorelease_pool():
             import objc  # type: ignore[import-not-found]
 
             _MACOS_ARP_FN = getattr(objc, "autorelease_pool", None)
-        except Exception:  # noqa: BLE001
+        except Exception:
             _MACOS_ARP_FN = None
     return _MACOS_ARP_FN
 
@@ -71,12 +81,12 @@ def _install_macos_autorelease_loop(loop: asyncio.AbstractEventLoop) -> bool:
         loop._run_once = _wrapped_run_once  # type: ignore[method-assign]
         loop._exm_arp_installed = True  # type: ignore[attr-defined]
         return True
-    except Exception:  # noqa: BLE001
+    except Exception:
         return False
 
 
-def _cb_target_uuids() -> tuple[object, object, object] | None:
-    global _CB_UUIDS_CHECKED, _CB_UUIDS_TRIPLE
+def _cb_target_uuids() -> tuple[tuple[object, ...], tuple[object, object]] | None:
+    global _CB_UUIDS_CHECKED, _CB_SD_UUIDS, _CB_MESH_UUIDS
     if sys.platform != "darwin":
         return None
     if not _CB_UUIDS_CHECKED:
@@ -84,26 +94,36 @@ def _cb_target_uuids() -> tuple[object, object, object] | None:
         try:
             from CoreBluetooth import CBUUID  # type: ignore[import-not-found]
 
-            _CB_UUIDS_TRIPLE = (
+            u1828 = CBUUID.UUIDWithString_("1828")
+            u1827 = CBUUID.UUIDWithString_("1827")
+            _CB_MESH_UUIDS = (u1828, u1827)
+            _CB_SD_UUIDS = (
                 CBUUID.UUIDWithString_("FE95"),
-                CBUUID.UUIDWithString_("1828"),
-                CBUUID.UUIDWithString_("1827"),
+                CBUUID.UUIDWithString_("FCD2"),
+                CBUUID.UUIDWithString_("FDCD"),
+                CBUUID.UUIDWithString_("181A"),
+                CBUUID.UUIDWithString_("FD3D"),
+                u1828,
+                u1827,
             )
-        except Exception:  # noqa: BLE001
-            _CB_UUIDS_TRIPLE = None
-    return _CB_UUIDS_TRIPLE
+        except Exception:
+            _CB_SD_UUIDS = None
+            _CB_MESH_UUIDS = None
+    if _CB_SD_UUIDS is None or _CB_MESH_UUIDS is None:
+        return None
+    return _CB_SD_UUIDS, _CB_MESH_UUIDS
 
 
 def _install_cb_service_data_filter(scanner: object) -> None:
-    """Drop non-Xiaomi/non-Mesh advertisements in O(1) and drain PyObjC autorelease pool."""
+    """Drop non-telemetry/non-Mesh advertisements in O(1) and drain PyObjC autorelease pool."""
     backend = getattr(scanner, "_backend", None)
     manager = getattr(backend, "_manager", None)
     cb_map = getattr(manager, "callbacks", None)
     if not isinstance(cb_map, dict) or not cb_map:
         return
     arp = _macos_autorelease_pool()
-    uuids = _cb_target_uuids()
-    cb_fe95, cb_1828, cb_1827 = uuids if uuids is not None else (None, None, None)
+    targets = _cb_target_uuids()
+    sd_uuids, mesh_uuids = targets if targets is not None else ((), ())
     for key, orig_cb in list(cb_map.items()):
         if callable(orig_cb) and not getattr(orig_cb, "_exm_sd_filtered", False):
             if arp is not None:
@@ -114,44 +134,40 @@ def _install_cb_service_data_filter(scanner: object) -> None:
                     r,
                     _orig=orig_cb,
                     _pool=arp,
-                    _u1=cb_fe95,
-                    _u2=cb_1828,
-                    _u3=cb_1827,
+                    _sd_uuids=sd_uuids,
+                    _mesh_uuids=mesh_uuids,
                 ):
                     with _pool():
                         obj_for_key = getattr(a, "objectForKey_", None)
                         if obj_for_key is not None:
                             sd = obj_for_key("kCBAdvDataServiceData")
                             su = obj_for_key("kCBAdvDataServiceUUIDs")
+                            md = obj_for_key("kCBAdvDataManufacturerData")
                             matched = False
-                            if sd and _u1 is not None:
+                            if sd and _sd_uuids:
                                 sd_get = getattr(sd, "objectForKey_", None)
-                                if sd_get is not None:
-                                    matched = (
-                                        sd_get(_u1) is not None
-                                        or sd_get(_u2) is not None
-                                        or sd_get(_u3) is not None
-                                    )
-                                else:
-                                    matched = True
+                                matched = any(sd_get(u) is not None for u in _sd_uuids) if sd_get is not None else True
                             elif sd:
                                 matched = True
-                            if not matched and su and _u2 is not None:
+                            if not matched and md:
+                                matched = True
+                            if not matched and su and _mesh_uuids:
                                 contains = getattr(su, "containsObject_", None)
-                                if contains is not None:
-                                    matched = bool(contains(_u2) or contains(_u3))
-                                else:
-                                    matched = True
+                                matched = (
+                                    bool(contains(_mesh_uuids[0]) or contains(_mesh_uuids[1]))
+                                    if contains is not None
+                                    else True
+                                )
                             if not matched:
                                 return
                             _orig(p, a, r)
-                        elif a.get("kCBAdvDataServiceData") or a.get("kCBAdvDataServiceUUIDs"):
+                        elif a.get("kCBAdvDataServiceData") or a.get("kCBAdvDataServiceUUIDs") or a.get("kCBAdvDataManufacturerData"):
                             _orig(p, a, r)
 
             else:
 
                 def _filtered(p, a, r, _orig=orig_cb):
-                    if a.get("kCBAdvDataServiceData") or a.get("kCBAdvDataServiceUUIDs"):
+                    if a.get("kCBAdvDataServiceData") or a.get("kCBAdvDataServiceUUIDs") or a.get("kCBAdvDataManufacturerData"):
                         _orig(p, a, r)
 
             _filtered._exm_sd_filtered = True  # type: ignore[attr-defined]
@@ -176,7 +192,7 @@ def has_bleak() -> bool:
         import bleak  # noqa: F401
 
         return True
-    except Exception:  # noqa: BLE001
+    except Exception:
         return False
 
 
@@ -320,8 +336,42 @@ class LocalBleakBackend:
     def get_nearby_mibeacon(self) -> list[dict]:
         return self._fresh_nearby(self._nearby_mibeacon, time.monotonic())
 
+    @staticmethod
+    def _upsert_local_nearby(
+        store: OrderedDict[str, dict],
+        mac: str,
+        rssi: int,
+        now: float,
+        fields: dict[str, object],
+        *,
+        local_name: str = "",
+    ) -> None:
+        prev = store.get(mac)
+        if prev is not None:
+            prev.update(fields)
+            prev["proxy"] = "local_ble"
+            prev["rssi"] = rssi
+            prev["last_seen"] = now
+            if local_name:
+                prev["local_name"] = local_name
+            store.move_to_end(mac)
+        else:
+            put_lru(
+                store,
+                mac,
+                {
+                    "mac": mac,
+                    "proxy": "local_ble",
+                    "rssi": rssi,
+                    "last_seen": now,
+                    "local_name": local_name,
+                    **fields,
+                },
+                limit=_MAX_NEARBY_ENTRIES,
+            )
+
     def process_adv(self, parsed: ParsedBleAdv) -> None:
-        """Ingest one parsed local BLE advertisement for MiBeacon, Mesh Proxy, and provisioning."""
+        """Ingest one parsed local BLE advertisement for passive telemetry, Mesh Proxy, and provisioning."""
         now = time.monotonic()
         mac = parsed.mac
         rssi = parsed.rssi
@@ -340,127 +390,78 @@ class LocalBleakBackend:
                         self._wake_loop()
             if mac:
                 prev_p = self._nearby_proxies.get(mac)
-                if prev_p is not None:
-                    prev_p["rssi"] = rssi
-                    prev_p["address_type"] = parsed.address_type
-                    if parsed.mesh_proxy_id_type is not None:
-                        prev_p["id_type"] = parsed.mesh_proxy_id_type
-                    if parsed.mesh_proxy_network_id:
-                        prev_p["network_id"] = parsed.mesh_proxy_network_id
-                    prev_p["matches_network"] = bool(matched)
-                    prev_p["matched_addr"] = matched_addr
-                    prev_p["last_seen"] = now
-                    if raw_svc:
-                        prev_p["_raw_svc"] = raw_svc
-                    self._nearby_proxies.move_to_end(mac)
-                else:
-                    put_lru(
-                        self._nearby_proxies,
-                        mac,
-                        {
-                            "mac": mac,
-                            "proxy": "local_ble",
-                            "rssi": rssi,
-                            "address_type": parsed.address_type,
-                            "id_type": parsed.mesh_proxy_id_type,
-                            "network_id": parsed.mesh_proxy_network_id,
-                            "matches_network": bool(matched),
-                            "matched_addr": matched_addr,
-                            "last_seen": now,
-                            "_raw_svc": raw_svc,
-                        },
-                        limit=_MAX_NEARBY_ENTRIES,
-                    )
+                fields: dict[str, object] = {
+                    "address_type": parsed.address_type,
+                    "matches_network": bool(matched),
+                    "matched_addr": matched_addr,
+                }
+                if parsed.mesh_proxy_id_type is not None or prev_p is None:
+                    fields["id_type"] = parsed.mesh_proxy_id_type
+                if parsed.mesh_proxy_network_id or prev_p is None:
+                    fields["network_id"] = parsed.mesh_proxy_network_id
+                if raw_svc or prev_p is None:
+                    fields["_raw_svc"] = raw_svc
+                self._upsert_local_nearby(self._nearby_proxies, mac, rssi, now, fields)
 
         if parsed.is_sig_unprovisioned and mac:
             prev_u = self._nearby_unprov_sig.get(mac)
-            if prev_u is not None:
-                prev_u["rssi"] = rssi
-                prev_u["address_type"] = parsed.address_type
-                if parsed.mesh_prov_uuid:
-                    prev_u["uuid"] = parsed.mesh_prov_uuid
-                if parsed.local_name:
-                    prev_u["local_name"] = parsed.local_name
-                prev_u["last_seen"] = now
-                self._nearby_unprov_sig.move_to_end(mac)
-            else:
-                put_lru(
-                    self._nearby_unprov_sig,
-                    mac,
-                    {
-                        "mac": mac,
-                        "proxy": "local_ble",
-                        "rssi": rssi,
-                        "address_type": parsed.address_type,
-                        "uuid": parsed.mesh_prov_uuid,
-                        "local_name": parsed.local_name,
-                        "last_seen": now,
-                    },
-                    limit=_MAX_NEARBY_ENTRIES,
-                )
+            sig_fields: dict[str, object] = {"address_type": parsed.address_type}
+            if parsed.mesh_prov_uuid or prev_u is None:
+                sig_fields["uuid"] = parsed.mesh_prov_uuid
+            self._upsert_local_nearby(
+                self._nearby_unprov_sig,
+                mac,
+                rssi,
+                now,
+                sig_fields,
+                local_name=parsed.local_name,
+            )
 
-        if parsed.mibeacon_raw is not None:
-            frame = parse_mibeacon(parsed.mibeacon_raw, rssi=rssi, fallback_mac=mac)
-            if frame is not None:
-                if frame.is_mesh and frame.is_unprov:
-                    prev_ux = self._nearby_unprov_xiaomi.get(frame.mac)
-                    if prev_ux is not None:
-                        prev_ux["rssi"] = rssi
-                        prev_ux["pdid"] = frame.pdid
-                        prev_ux["mesh_ver"] = frame.mesh_ver
-                        prev_ux["pb_type"] = frame.pb_type
-                        prev_ux["local_name"] = parsed.local_name
-                        prev_ux["last_seen"] = now
-                        self._nearby_unprov_xiaomi.move_to_end(frame.mac)
-                    else:
-                        put_lru(
+        if parsed.has_passive_ble:
+            if parsed.mibeacon_raw is not None:
+                frame = parse_mibeacon(parsed.mibeacon_raw, rssi=rssi, fallback_mac=mac)
+                if frame is not None:
+                    if frame.is_mesh and frame.is_unprov:
+                        self._upsert_local_nearby(
                             self._nearby_unprov_xiaomi,
                             frame.mac,
-                            {
-                                "mac": frame.mac,
-                                "proxy": "local_ble",
-                                "rssi": rssi,
-                                "pdid": frame.pdid,
-                                "mesh_ver": frame.mesh_ver,
-                                "pb_type": frame.pb_type,
-                                "local_name": parsed.local_name,
-                                "last_seen": now,
-                            },
-                            limit=_MAX_NEARBY_ENTRIES,
+                            rssi,
+                            now,
+                            {"pdid": frame.pdid, "mesh_ver": frame.mesh_ver, "pb_type": frame.pb_type},
+                            local_name=parsed.local_name,
                         )
-                else:
-                    prev_mb = self._nearby_mibeacon.get(frame.mac)
-                    if prev_mb is not None:
-                        prev_mb["rssi"] = rssi
-                        prev_mb["pdid"] = frame.pdid
-                        prev_mb["version"] = frame.version
-                        prev_mb["encrypted"] = frame.is_encrypted
-                        prev_mb["has_object"] = frame.has_object
-                        prev_mb["local_name"] = parsed.local_name
-                        prev_mb["last_seen"] = now
-                        self._nearby_mibeacon.move_to_end(frame.mac)
                     else:
-                        put_lru(
+                        self._upsert_local_nearby(
                             self._nearby_mibeacon,
                             frame.mac,
+                            rssi,
+                            now,
                             {
-                                "mac": frame.mac,
-                                "proxy": "local_ble",
-                                "rssi": rssi,
                                 "pdid": frame.pdid,
                                 "version": frame.version,
                                 "encrypted": frame.is_encrypted,
                                 "has_object": frame.has_object,
-                                "local_name": parsed.local_name,
-                                "last_seen": now,
                             },
-                            limit=_MAX_NEARBY_ENTRIES,
+                            local_name=parsed.local_name,
                         )
+            elif mac:
+                passive = parsed.passive_ble_raw
+                self._upsert_local_nearby(
+                    self._nearby_mibeacon,
+                    mac,
+                    rssi,
+                    now,
+                    {
+                        "pdid": passive[0] if passive is not None else 0,
+                        "version": 0,
+                        "encrypted": False,
+                        "has_object": True,
+                    },
+                    local_name=parsed.local_name,
+                )
             if self._on_mibeacon_adv is not None:
-                try:
+                with contextlib.suppress(Exception):
                     self._on_mibeacon_adv("local_ble", parsed)
-                except Exception:  # noqa: BLE001
-                    pass
 
     @staticmethod
     async def _safe_disconnect(client) -> None:
@@ -509,16 +510,19 @@ class LocalBleakBackend:
         def _cb(device, adv_data) -> None:
             raw_sd = getattr(adv_data, "service_data", None)
             raw_uu = getattr(adv_data, "service_uuids", None)
+            raw_md = getattr(adv_data, "manufacturer_data", None)
             svc16: dict[int, bytes] = {}
             if raw_sd:
                 for uuid_str, data in raw_sd.items():
-                    u = uuid_str.lower()
-                    if u.startswith("0000fe95"):
-                        svc16[0xFE95] = bytes(data)
-                    elif u.startswith("00001828"):
-                        svc16[0x1828] = bytes(data)
-                    elif u.startswith("00001827"):
-                        svc16[0x1827] = bytes(data)
+                    u16 = _CB_SCAN_UUID16_MAP.get(uuid_str.lower()[:8])
+                    if u16 is not None:
+                        svc16[u16] = bytes(data)
+            mfr_data: dict[int, bytes] = {}
+            if isinstance(raw_md, dict):
+                for cid, data in raw_md.items():
+                    cid16 = int(cid) & 0xFFFF
+                    if cid16 == 0x0969:
+                        mfr_data[cid16] = bytes(data)
             svc_uuids_16: list[int] = []
             if raw_uu:
                 for uuid_str in raw_uu:
@@ -527,18 +531,20 @@ class LocalBleakBackend:
                         svc_uuids_16.append(0x1828)
                     elif u.startswith("00001827"):
                         svc_uuids_16.append(0x1827)
-            if not svc16 and not svc_uuids_16:
+            if not svc16 and not mfr_data and not svc_uuids_16:
                 return
             mac = str(getattr(device, "address", "") or "").upper()
             if not mac:
                 return
-            rssi = int(getattr(adv_data, "rssi", -75) or -75)
+            raw_rssi = getattr(adv_data, "rssi", None)
+            rssi = -75 if raw_rssi is None else int(raw_rssi)
             parsed = ParsedBleAdv(
                 mac=mac,
                 rssi=rssi,
                 local_name=str(getattr(adv_data, "local_name", "") or ""),
                 service_data_16=svc16,
                 service_uuids_16=tuple(svc_uuids_16),
+                manufacturer_data=mfr_data,
             )
             self.process_adv(parsed)
 
@@ -640,16 +646,14 @@ class LocalBleakBackend:
                 wait_s = 60.0
                 _LOGGER.info("Local BLE GATT Proxy connected to %s (MTU %d)", target, mtu)
                 if self._on_gatt_connected is not None:
-                    try:
+                    with contextlib.suppress(Exception):
                         self._on_gatt_connected(target, mtu)
-                    except Exception:  # noqa: BLE001
-                        pass
             except asyncio.CancelledError:
                 if connected and client is not None:
                     with contextlib.suppress(BaseException):
                         await finish_cleanup(self._safe_disconnect(client), grace=3.0)
                 return
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 self.last_error = str(exc)
                 _LOGGER.debug("Local BLE GATT connect to %s failed: %s", target, exc)
                 self._record_failure(target)
@@ -665,10 +669,8 @@ class LocalBleakBackend:
         for evt in self.mesh.ingest_proxy_pdu(mtype, payload):
             evt["proxy"] = "local_ble"
             if self._on_mesh_event is not None:
-                try:
+                with contextlib.suppress(Exception):
                     self._on_mesh_event(evt)
-                except Exception:  # noqa: BLE001
-                    pass
         acks = self.mesh.pop_pending_segment_acks()
         if acks:
             self._spawn_bg(self.send_mesh_pdus(acks), name="local-bleak-seg-ack")
@@ -682,16 +684,18 @@ class LocalBleakBackend:
                 return False
             try:
                 mtu = int(getattr(client, "mtu_size", 23) or 23)
-                chunks = [chunk for net_pdu in net_pdus for chunk in sar_encode(PROXY_MSG_NETWORK, net_pdu, mtu=mtu)]
-                for idx, chunk in enumerate(chunks):
-                    if idx > 0:
-                        await asyncio.sleep(0.012)
-                    await asyncio.wait_for(
-                        client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False),
-                        timeout=_GATT_WRITE_TIMEOUT_S,
-                    )
+                first = True
+                for net_pdu in net_pdus:
+                    for chunk in sar_encode(PROXY_MSG_NETWORK, net_pdu, mtu=mtu):
+                        if not first:
+                            await asyncio.sleep(0.012)
+                        first = False
+                        await asyncio.wait_for(
+                            client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False),
+                            timeout=_GATT_WRITE_TIMEOUT_S,
+                        )
                 return True
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 _LOGGER.warning("Local BLE GATT write failed: %s", exc)
                 if self._client is client:
                     mac = self._connected_mac

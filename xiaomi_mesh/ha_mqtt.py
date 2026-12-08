@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import functools
 import hashlib
 import json
 import logging
@@ -26,6 +27,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .mesh_crypto import MeshDevice, is_group_address
+from .miot_spec import infer_brand_manufacturer
 
 _LOGGER = logging.getLogger(__name__)
 _MAX_PACKET_BYTES = 64 * 1024
@@ -267,7 +269,7 @@ def _lookup_label_for_val(pairs: list[tuple[int, str]], val: object) -> str | No
     if isinstance(val, bool) or val is None:
         return None
     try:
-        iv = int(round(float(val)))  # type: ignore[arg-type]
+        iv = round(float(val))  # type: ignore[arg-type]
     except (ValueError, TypeError):
         s = str(val).strip()
         for _v, lbl in pairs:
@@ -392,8 +394,8 @@ def _light_specs_for_dev(dev: MeshDevice) -> list[dict[str, Any]]:
             "siid": 2,
             "on_piid": 1,
             "brightness_piid": 2,
-            "color_temp_piid": 3 if dev.category == "cct_light" else None,
-            "color_piid": None,
+            "color_temp_piid": 3 if dev.category in ("cct_light", "rgb_light") else None,
+            "color_piid": 4 if dev.category == "rgb_light" else None,
             "mode_piid": None,
             "brightness_range": (bri_lo, bri_hi),
             "color_temp_range": (ct_lo, ct_hi),
@@ -461,10 +463,13 @@ def _climate_specs_for_dev(dev: MeshDevice) -> list[dict[str, Any]]:
 
 
 def _mesh_device_obj(node: str, dev: MeshDevice) -> dict[str, object]:
+    is_grp = bool(dev.is_group or is_group_address(dev.pri_address))
     return {
         "identifiers": [node],
         "name": dev.name or dev.did,
-        "manufacturer": "Xiaomi",
+        "manufacturer": infer_brand_manufacturer(
+            dev.model, protocol=dev.proto or dev.learned_proto, is_group=is_grp
+        ),
         "model": dev.model or f"BLE Mesh ({dev.category})",
     }
 
@@ -507,7 +512,7 @@ def _light_ranges(dev: MeshDevice) -> tuple[int, int, int, int]:
     else:
         bprop = spec.get_property(2, 2)
         if bprop is not None and bprop.value_range is not None and bprop.value_range[1] >= 1:
-            bri_lo, bri_hi = max(0, int(round(bprop.value_range[0]))), int(round(bprop.value_range[1]))
+            bri_lo, bri_hi = max(0, round(bprop.value_range[0])), round(bprop.value_range[1])
 
     ct_fn = getattr(spec, "light_color_temp_range", None)
     if callable(ct_fn):
@@ -522,7 +527,7 @@ def _light_ranges(dev: MeshDevice) -> tuple[int, int, int, int]:
         if cprop is not None and cprop.value_range is not None:
             lo_f, hi_f = cprop.value_range[0], cprop.value_range[1]
             if 1000 <= lo_f < hi_f <= 20000:
-                ct_lo, ct_hi = int(round(lo_f)), int(round(hi_f))
+                ct_lo, ct_hi = round(lo_f), round(hi_f)
     return bri_lo, bri_hi, ct_lo, ct_hi
 
 
@@ -616,6 +621,7 @@ def _event_group_device_class(grp: object) -> str:
     return ""
 
 
+@functools.lru_cache(maxsize=512)
 def node_id_for_did(did: str) -> str:
     digest = hashlib.sha1(did.strip().encode("utf-8")).hexdigest()[:10]
     return f"exm_{digest}"
@@ -869,8 +875,8 @@ class HaMqttBridge:
             device_obj = {
                 "identifiers": [node],
                 "name": name,
-                "manufacturer": "Xiaomi",
-                "model": model or "MiBeacon BLE",
+                "manufacturer": infer_brand_manufacturer(model, protocol="mibeacon"),
+                "model": model or "BLE Passive Sensor",
             }
 
             disc_key = (node, f"ble_{eff_key}")
@@ -962,7 +968,7 @@ class HaMqttBridge:
         dev_label = dev.name or dev.did
 
         desired: dict[tuple[str, str], tuple[str, bytes]] = {}
-        if dev.category in ("light", "dimmer", "cct_light"):
+        if dev.category in ("light", "dimmer", "cct_light", "rgb_light"):
             lspecs = _light_specs_for_dev(dev)
             self._node_light_specs[node] = lspecs
             for idx, ls in enumerate(lspecs):
@@ -1351,7 +1357,7 @@ class HaMqttBridge:
                 self._queue.append((st_topic, raw_val, True))
                 return
 
-        if dev.category in ("light", "dimmer", "cct_light"):
+        if dev.category in ("light", "dimmer", "cct_light", "rgb_light"):
             lspecs = self._node_light_specs.get(node) or _light_specs_for_dev(dev)
             matched = [(idx, ls) for idx, ls in enumerate(lspecs) if ls["siid"] == siid]
             if not matched and siid == 2 and lspecs:
@@ -1373,7 +1379,7 @@ class HaMqttBridge:
                     c_mode = "color_temp"
                 elif col_piid is not None:
                     c_mode = "rgb"
-                if col_piid is not None and piid == col_piid:
+                if col_piid is not None and (piid == col_piid or dev.category == "rgb_light"):
                     c_mode = "rgb"
                 elif ct_piid is not None and piid == ct_piid:
                     c_mode = "color_temp"
@@ -1386,13 +1392,13 @@ class HaMqttBridge:
                     with contextlib.suppress(ValueError, TypeError):
                         state_doc["brightness"] = max(
                             0,
-                            min(bri_hi, int(round(float(dev.last_values[(ls_siid, bri_piid)])))),  # type: ignore[arg-type]
+                            min(bri_hi, round(float(dev.last_values[(ls_siid, bri_piid)]))),  # type: ignore[arg-type]
                         )
                 if ct_piid is not None and (ls_siid, ct_piid) in dev.last_values:
                     with contextlib.suppress(ValueError, TypeError):
                         state_doc["color_temp"] = max(
                             ct_lo,
-                            min(ct_hi, int(round(float(dev.last_values[(ls_siid, ct_piid)])))),  # type: ignore[arg-type]
+                            min(ct_hi, round(float(dev.last_values[(ls_siid, ct_piid)]))),  # type: ignore[arg-type]
                         )
                 if col_piid is not None and (ls_siid, col_piid) in dev.last_values:
                     with contextlib.suppress(ValueError, TypeError):
@@ -1401,7 +1407,7 @@ class HaMqttBridge:
                         state_doc["color"] = {"r": r_c, "g": g_c, "b": b_c}
                         rgb_sub = "rgb" if idx == 0 else f"light_s{ls_siid}_rgb"
                         self._queue.append(
-                            (f"{topic_prefix}/mesh/{node}/{rgb_sub}/state", f"{r_c},{g_c},{b_c}".encode("utf-8"), True)
+                            (f"{topic_prefix}/mesh/{node}/{rgb_sub}/state", f"{r_c},{g_c},{b_c}".encode(), True)
                         )
                 if mode_piid is not None and ls["effects"] and (ls_siid, mode_piid) in dev.last_values:
                     eff_lbl = _lookup_label_for_val(ls["effects"], dev.last_values[(ls_siid, mode_piid)])
@@ -1432,7 +1438,7 @@ class HaMqttBridge:
                 st_piid = cspec["status_piid"]
                 if piid is not None and piid in (cur_piid, tgt_piid):
                     with contextlib.suppress(ValueError, TypeError):
-                        pos = max(0, min(100, int(round(float(value)))))  # type: ignore[arg-type]
+                        pos = max(0, min(100, round(float(value))))  # type: ignore[arg-type]
                         self._queue.append(
                             (f"{topic_prefix}/mesh/{node}/{cmd_sub}/position", str(pos).encode("utf-8"), True)
                         )
@@ -1467,13 +1473,12 @@ class HaMqttBridge:
                             self._queue.append(
                                 (f"{topic_prefix}/mesh/{node}/climate_mode{sfx}/state", m_lbl.encode("utf-8"), True)
                             )
-                elif mode_piid is not None and piid == mode_piid:
-                    if self._node_climate_on.get((node, cl_siid)) is not False:
-                        m_lbl = _lookup_label_for_val(cl["hvac_modes"], value)
-                        if m_lbl is not None:
-                            self._queue.append(
-                                (f"{topic_prefix}/mesh/{node}/climate_mode{sfx}/state", m_lbl.encode("utf-8"), True)
-                            )
+                elif mode_piid is not None and piid == mode_piid and self._node_climate_on.get((node, cl_siid)) is not False:
+                    m_lbl = _lookup_label_for_val(cl["hvac_modes"], value)
+                    if m_lbl is not None:
+                        self._queue.append(
+                            (f"{topic_prefix}/mesh/{node}/climate_mode{sfx}/state", m_lbl.encode("utf-8"), True)
+                        )
                 elif cl["target_temp_piid"] is not None and piid == cl["target_temp_piid"]:
                     self._queue.append(
                         (f"{topic_prefix}/mesh/{node}/climate_temp{sfx}/state", str(value).encode("utf-8"), True)
@@ -1597,22 +1602,14 @@ class HaMqttBridge:
     def _handle_incoming_publish(self, topic: str, payload: bytes) -> None:
         with self._lock:
             disc_prefix, topic_prefix, _ = self._topic_prefixes_locked()
-            node_map = dict(self._node_to_did)
-            spec_props = dict(self._node_spec_props)
-            curtain_specs_map = {k: list(v) for k, v in self._node_curtain_specs.items()}
-            light_specs_map = {k: list(v) for k, v in self._node_light_specs.items()}
-            climate_specs_map = {k: list(v) for k, v in self._node_climate_specs.items()}
-            climate_on_map = dict(self._node_climate_on)
 
         # Home Assistant birth message -> re-announce all discovery docs & states
         if topic == f"{disc_prefix}/status":
             if payload.decode("utf-8", errors="replace").strip().lower() == "online":
                 self._requeue_all_discovery()
                 if self._on_connect is not None:
-                    try:
+                    with contextlib.suppress(Exception):
                         self._on_connect()
-                    except Exception:  # noqa: BLE001
-                        pass
             return
 
         if self._on_mesh_command is None:
@@ -1622,16 +1619,30 @@ class HaMqttBridge:
             return
         rest = topic[len(prefix) : -len("/set")].split("/")
         node = rest[0]
-        did = node_map.get(node)
-        if not did:
-            return
+        with self._lock:
+            did = self._node_to_did.get(node)
+            if not did:
+                return
+            curtain_specs = list(self._node_curtain_specs.get(node, ()))
+            light_specs = list(self._node_light_specs.get(node, ()))
+            climate_specs = list(self._node_climate_specs.get(node, ()))
+            climate_on_map = (
+                {k: v for k, v in self._node_climate_on.items() if k[0] == node}
+                if climate_specs
+                else {}
+            )
+            spec_prop = None
+            if len(rest) == 2 and rest[1].startswith("p_"):
+                p_parts = rest[1].split("_")
+                if len(p_parts) == 3 and p_parts[1].isdigit() and p_parts[2].isdigit():
+                    spec_prop = self._node_spec_props.get((node, int(p_parts[1]), int(p_parts[2])))
         text = payload.decode("utf-8", errors="replace").strip()
         self.commands_rx += 1
 
         # Cover command topic: .../mesh/<node>/cover[_s<siid>]/set (OPEN / CLOSE / STOP)
         if len(rest) == 2 and (rest[1] == "cover" or rest[1].startswith("cover_s")):
             cspec = self._resolve_channel_spec(
-                curtain_specs_map.get(node) or [_default_curtain_spec()],
+                curtain_specs or [_default_curtain_spec()],
                 rest[1],
                 "cover",
             )
@@ -1658,7 +1669,7 @@ class HaMqttBridge:
         # Cover target position topic: .../mesh/<node>/cover_pos[_s<siid>]/set (0..100)
         if len(rest) == 2 and (rest[1] == "cover_pos" or rest[1].startswith("cover_pos_s")):
             cspec = self._resolve_channel_spec(
-                curtain_specs_map.get(node) or [_default_curtain_spec()],
+                curtain_specs or [_default_curtain_spec()],
                 rest[1],
                 "cover_pos",
             )
@@ -1668,7 +1679,7 @@ class HaMqttBridge:
             if tgt_piid is None:
                 return
             try:
-                pos = max(0, min(100, int(round(float(text)))))
+                pos = max(0, min(100, round(float(text))))
             except ValueError:
                 return
             self._on_mesh_command(did, int(cspec.get("siid", 2)), int(tgt_piid), pos)
@@ -1676,7 +1687,7 @@ class HaMqttBridge:
 
         # Climate mode command topic: .../mesh/<node>/climate_mode[_s<siid>]/set
         if len(rest) == 2 and (rest[1] == "climate_mode" or rest[1].startswith("climate_mode_s")):
-            cl = self._resolve_channel_spec(climate_specs_map.get(node) or [], rest[1], "climate_mode")
+            cl = self._resolve_channel_spec(climate_specs, rest[1], "climate_mode")
             if cl is None:
                 return
             cl_siid = int(cl["siid"])
@@ -1701,7 +1712,7 @@ class HaMqttBridge:
 
         # Climate target temperature command topic: .../mesh/<node>/climate_temp[_s<siid>]/set
         if len(rest) == 2 and (rest[1] == "climate_temp" or rest[1].startswith("climate_temp_s")):
-            cl = self._resolve_channel_spec(climate_specs_map.get(node) or [], rest[1], "climate_temp")
+            cl = self._resolve_channel_spec(climate_specs, rest[1], "climate_temp")
             if cl is None or cl.get("target_temp_piid") is None:
                 return
             try:
@@ -1711,7 +1722,7 @@ class HaMqttBridge:
             t_min, t_max, t_step = cl["temp_range"]
             t_val = max(float(t_min), min(float(t_max), t_val))
             if t_step >= 1.0 and abs(t_val - round(t_val)) < 1e-6:
-                cmd_t: int | float = int(round(t_val))
+                cmd_t: int | float = round(t_val)
             else:
                 cmd_t = round(t_val, 1)
             self._on_mesh_command(did, int(cl["siid"]), int(cl["target_temp_piid"]), cmd_t)
@@ -1719,7 +1730,7 @@ class HaMqttBridge:
 
         # Climate fan mode command topic: .../mesh/<node>/climate_fan[_s<siid>]/set
         if len(rest) == 2 and (rest[1] == "climate_fan" or rest[1].startswith("climate_fan_s")):
-            cl = self._resolve_channel_spec(climate_specs_map.get(node) or [], rest[1], "climate_fan")
+            cl = self._resolve_channel_spec(climate_specs, rest[1], "climate_fan")
             if cl is None or cl.get("fan_piid") is None:
                 return
             f_val = _lookup_val_for_label(cl["fan_modes"], text)
@@ -1730,7 +1741,7 @@ class HaMqttBridge:
         # Light RGB command topic: .../mesh/<node>/rgb/set or .../light_s<siid>_rgb/set ("r,g,b")
         if len(rest) == 2 and (rest[1] == "rgb" or (rest[1].startswith("light_s") and rest[1].endswith("_rgb"))):
             siid_hint = int(rest[1][7:-4]) if rest[1].startswith("light_s") and rest[1][7:-4].isdigit() else None
-            ls = self._resolve_light_spec(light_specs_map.get(node) or [], siid_hint)
+            ls = self._resolve_light_spec(light_specs, siid_hint)
             col_piid = ls.get("color_piid")
             if col_piid is None:
                 return
@@ -1738,7 +1749,7 @@ class HaMqttBridge:
             if len(parts) != 3:
                 return
             try:
-                r_c, g_c, b_c = (max(0, min(255, int(round(float(x))))) for x in parts)
+                r_c, g_c, b_c = (max(0, min(255, round(float(x)))) for x in parts)
             except ValueError:
                 return
             rgb_u32 = ((r_c & 0xFF) << 16) | ((g_c & 0xFF) << 8) | (b_c & 0xFF)
@@ -1748,7 +1759,7 @@ class HaMqttBridge:
         # Light Effect command topic: .../mesh/<node>/effect/set or .../light_s<siid>_effect/set
         if len(rest) == 2 and (rest[1] == "effect" or (rest[1].startswith("light_s") and rest[1].endswith("_effect"))):
             siid_hint = int(rest[1][7:-7]) if rest[1].startswith("light_s") and rest[1][7:-7].isdigit() else None
-            ls = self._resolve_light_spec(light_specs_map.get(node) or [], siid_hint)
+            ls = self._resolve_light_spec(light_specs, siid_hint)
             mode_piid = ls.get("mode_piid")
             if mode_piid is None or not ls.get("effects"):
                 return
@@ -1776,7 +1787,7 @@ class HaMqttBridge:
                     piid = int(parts[2])
                 except ValueError:
                     return
-                sprop = spec_props.get((node, siid, piid))
+                sprop = spec_prop
                 cmd_val: object = text
                 if sprop is not None:
                     kind = getattr(sprop, "entity_kind", "")
@@ -1789,7 +1800,7 @@ class HaMqttBridge:
                         cmd_val = mapped
                     elif kind == "number":
                         try:
-                            cmd_val = float(text) if getattr(sprop, "fmt", "") == "float" else int(round(float(text)))
+                            cmd_val = float(text) if getattr(sprop, "fmt", "") == "float" else round(float(text))
                         except ValueError:
                             return
                         clamp_fn = getattr(sprop, "clamp_value", None)
@@ -1802,7 +1813,7 @@ class HaMqttBridge:
         siid_hint = None
         if len(rest) == 2 and rest[1].startswith("light_s") and rest[1][7:].isdigit():
             siid_hint = int(rest[1][7:])
-        ls = self._resolve_light_spec(light_specs_map.get(node) or [], siid_hint)
+        ls = self._resolve_light_spec(light_specs, siid_hint)
         ls_siid = int(ls["siid"])
         on_piid = int(ls["on_piid"]) if ls.get("on_piid") is not None else 1
         bri_piid = ls.get("brightness_piid")
@@ -1820,29 +1831,23 @@ class HaMqttBridge:
             if "state" in obj:
                 self._on_mesh_command(did, ls_siid, on_piid, str(obj["state"]).upper() == "ON")
             if "brightness" in obj and bri_piid is not None:
-                try:
-                    self._on_mesh_command(did, ls_siid, int(bri_piid), int(round(float(obj["brightness"]))))
-                except (ValueError, TypeError):
-                    pass
+                with contextlib.suppress(ValueError, TypeError):
+                    self._on_mesh_command(did, ls_siid, int(bri_piid), round(float(obj["brightness"])))
             ct_val = obj.get("color_temp_kelvin")
             if ct_val is None:
                 ct_val = obj.get("color_temp")
             if ct_val is not None and ct_piid is not None:
-                try:
-                    self._on_mesh_command(did, ls_siid, int(ct_piid), int(round(float(ct_val))))
-                except (ValueError, TypeError):
-                    pass
+                with contextlib.suppress(ValueError, TypeError):
+                    self._on_mesh_command(did, ls_siid, int(ct_piid), round(float(ct_val)))
             if isinstance(obj.get("color"), dict) and col_piid is not None:
                 cobj = obj["color"]
                 if all(k in cobj for k in ("r", "g", "b")):
-                    try:
-                        r_c = max(0, min(255, int(round(float(cobj["r"])))))
-                        g_c = max(0, min(255, int(round(float(cobj["g"])))))
-                        b_c = max(0, min(255, int(round(float(cobj["b"])))))
+                    with contextlib.suppress(ValueError, TypeError):
+                        r_c = max(0, min(255, round(float(cobj["r"]))))
+                        g_c = max(0, min(255, round(float(cobj["g"]))))
+                        b_c = max(0, min(255, round(float(cobj["b"]))))
                         rgb_u32 = ((r_c & 0xFF) << 16) | ((g_c & 0xFF) << 8) | (b_c & 0xFF)
                         self._on_mesh_command(did, ls_siid, int(col_piid), rgb_u32)
-                    except (ValueError, TypeError):
-                        pass
             if "effect" in obj and mode_piid is not None and ls.get("effects"):
                 eff_val = _lookup_val_for_label(ls["effects"], str(obj["effect"]))
                 if eff_val is not None:
@@ -1943,29 +1948,28 @@ class HaMqttBridge:
                 self._send_all_blocking(sock, build_mqtt_subscribe(3, f"{disc_prefix}/status"))
                 self._requeue_all_discovery()
                 if self._on_connect is not None:
-                    try:
+                    with contextlib.suppress(Exception):
                         self._on_connect()
-                    except Exception:  # noqa: BLE001
-                        pass
 
                 now = time.monotonic()
                 last_ping = now
                 last_rx = now
                 while not self._stop.is_set():
-                    # 1. Flush retained discovery configs first (pop only AFTER send succeeds)
+                    # 1. Flush retained discovery configs in batches
                     flushed_disc = 0
                     while True:
                         with self._lock:
                             if not self._pending_discovery:
                                 break
-                            d_topic = next(iter(self._pending_discovery))
-                            d_payload = self._pending_discovery[d_topic]
-                        self._send_all_blocking(sock, build_mqtt_publish(d_topic, d_payload, retain=True))
+                            disc_batch = list(self._pending_discovery.items())[:16]
+                        wire_disc = b"".join(build_mqtt_publish(t, p, retain=True) for t, p in disc_batch)
+                        self._send_all_blocking(sock, wire_disc)
                         with self._lock:
-                            if self._pending_discovery.get(d_topic) == d_payload:
-                                self._pending_discovery.pop(d_topic, None)
-                        self.published += 1
-                        flushed_disc += 1
+                            for d_topic, d_payload in disc_batch:
+                                if self._pending_discovery.get(d_topic) == d_payload:
+                                    self._pending_discovery.pop(d_topic, None)
+                        self.published += len(disc_batch)
+                        flushed_disc += len(disc_batch)
 
                     # Let HA subscribe after newly emitted discovery before firing non-retained events
                     if flushed_disc > 0:
@@ -1974,18 +1978,19 @@ class HaMqttBridge:
                         if has_non_retained:
                             self._stop.wait(0.12)
 
-                    # 2. Flush state/event queue (pop only AFTER send succeeds)
+                    # 2. Flush state/event queue in batches
                     while True:
                         with self._lock:
                             if not self._queue:
                                 break
-                            item = self._queue[0]
-                        topic, payload, retain = item
-                        self._send_all_blocking(sock, build_mqtt_publish(topic, payload, retain=retain))
+                            state_batch = [self._queue[i] for i in range(min(32, len(self._queue)))]
+                        wire_state = b"".join(build_mqtt_publish(t, p, retain=r) for t, p, r in state_batch)
+                        self._send_all_blocking(sock, wire_state)
                         with self._lock:
-                            if self._queue and self._queue[0] == item:
-                                self._queue.popleft()
-                        self.published += 1
+                            for item in state_batch:
+                                if self._queue and self._queue[0] == item:
+                                    self._queue.popleft()
+                        self.published += len(state_batch)
 
                     now = time.monotonic()
                     if now - last_rx > _KEEPALIVE_S * 1.5:
@@ -2032,7 +2037,7 @@ class HaMqttBridge:
                                         self._handle_incoming_publish(topic_s, body[p_start:])
                             if not (isinstance(sock, ssl.SSLSocket) and sock.pending() > 0):
                                 break
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 self.connected = False
                 self.last_error = str(exc)
                 _LOGGER.debug("HA MQTT disconnected: %s", exc)

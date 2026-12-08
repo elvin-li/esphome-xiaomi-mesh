@@ -190,6 +190,7 @@
         "light": "灯具",
         "dimmer": "调光灯",
         "cct_light": "色温灯",
+        "rgb_light": "彩光灯 (RGB)",
         "sensor": "传感器",
         "curtain": "窗帘",
         "climate": "空调 / 温控"
@@ -300,7 +301,11 @@
       "lock_key_id": { "name": "开锁钥匙 ID" },
       "lock_method": { "name": "开锁方式" },
       "no_motion_seconds": { "name": "无人时长" },
-      "temperature": { "name": "温度" }
+      "pm10": { "name": "PM10" },
+      "pm25": { "name": "PM2.5" },
+      "pressure": { "name": "气压" },
+      "temperature": { "name": "温度" },
+      "voltage": { "name": "电压" }
     },
     "switch": {
       "channel": { "name": "第 {channel} 路" }

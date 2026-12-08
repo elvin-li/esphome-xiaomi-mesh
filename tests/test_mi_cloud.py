@@ -498,6 +498,25 @@ class TestMiCloudQrExtractor(unittest.IsolatedAsyncioTestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_multi_brand_mesh_classification_and_manufacturer(self) -> None:
+        from xiaomi_mesh.mi_cloud import _infer_ele_num, _infer_mesh_category, _is_mesh_device
+        from xiaomi_mesh.miot_spec import infer_brand_manufacturer
+
+        self.assertEqual(_infer_mesh_category("yeelink.light.strip6", ""), "cct_light")
+        self.assertEqual(_infer_mesh_category("yeelink.light.mono1", ""), "light")
+        self.assertEqual(_infer_mesh_category("linp.switch.sw3", ""), "switch")
+        self.assertEqual(_infer_mesh_category("dooya.curtain.m1", ""), "curtain")
+        self.assertEqual(_infer_mesh_category("midea.aircondition.v1", ""), "climate")
+        self.assertEqual(_infer_ele_num("lemesh.switch.sw3b", split_count=0, model_ele_count=0), 3)
+        self.assertTrue(_is_mesh_device({"did": "123456", "model": "090615.switch.akstft", "pid": "16"}))
+        self.assertFalse(
+            _is_mesh_device({"did": "789012", "model": "linp.switch.q33", "localip": "192.168.1.2"})
+        )
+        self.assertEqual(infer_brand_manufacturer("linp.switch.q33"), "Linptech")
+        self.assertEqual(infer_brand_manufacturer("yeelink.light.color1"), "Yeelight")
+        self.assertEqual(infer_brand_manufacturer("lumi.switch.b2na"), "Aqara")
+        self.assertEqual(infer_brand_manufacturer("", protocol="bthome_v2"), "BTHome")
+
 
 if __name__ == "__main__":
     unittest.main()

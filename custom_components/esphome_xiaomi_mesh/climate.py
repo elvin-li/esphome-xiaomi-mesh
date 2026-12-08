@@ -20,7 +20,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import DOMAIN
@@ -62,7 +62,7 @@ def _is_group_device(dev: MeshDevice) -> bool:
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: XiaomiMeshConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     coordinator = entry.runtime_data
     created: set[tuple[str, int]] = set()
@@ -210,7 +210,7 @@ class XiaomiMeshClimate(XiaomiMeshEntityMixin, RestoreEntity, ClimateEntity):
             raw_mode = dev.last_values[(clspec.siid, clspec.mode_piid)]
             if raw_mode is not None and not isinstance(raw_mode, bool):
                 try:
-                    mapped = self._val_to_hvac.get(int(round(float(raw_mode))))  # type: ignore[arg-type]
+                    mapped = self._val_to_hvac.get(round(float(raw_mode)))  # type: ignore[arg-type]
                     if mapped is not None:
                         self._restored_hvac_mode = None
                         return mapped
@@ -273,7 +273,7 @@ class XiaomiMeshClimate(XiaomiMeshEntityMixin, RestoreEntity, ClimateEntity):
                 raw = dev.last_values[(fan_siid, clspec.fan_piid)]
                 if raw is not None and not isinstance(raw, bool):
                     try:
-                        mapped = self._val_to_fan.get(int(round(float(raw))))  # type: ignore[arg-type]
+                        mapped = self._val_to_fan.get(round(float(raw)))  # type: ignore[arg-type]
                         if mapped is not None:
                             self._restored_fan_mode = None
                             return mapped
@@ -376,7 +376,7 @@ class XiaomiMeshClimate(XiaomiMeshEntityMixin, RestoreEntity, ClimateEntity):
         if prop is not None:
             payload: int | float = prop.clamp_value(clamped)
         elif float(step_t).is_integer() and float(lo_t).is_integer():
-            payload = int(round(clamped))
+            payload = round(clamped)
         else:
             payload = round(clamped, 1)
         await self._async_send_climate_prop(

@@ -1,20 +1,24 @@
 """Light entities for Xiaomi BLE Mesh lights, dimmers, CCT, RGB, and multi-channel panels."""
 from __future__ import annotations
 
+import contextlib
 import math
 from typing import Any
 
-from homeassistant.components import light as _ha_light
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
+    ATTR_COLOR_MODE,
     ATTR_COLOR_TEMP_KELVIN,
+    ATTR_EFFECT,
+    ATTR_RGB_COLOR,
     ColorMode,
     LightEntity,
+    LightEntityFeature,
 )
 from homeassistant.const import STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import DOMAIN
@@ -28,15 +32,11 @@ from .core._entity_base import XiaomiMeshEntityMixin, async_setup_mesh_platform
 from .mesh import MeshDevice
 from .mesh._miot_spec import MiotLightSpec
 
-ATTR_COLOR_MODE = getattr(_ha_light, "ATTR_COLOR_MODE", "color_mode")
-ATTR_EFFECT = getattr(_ha_light, "ATTR_EFFECT", "effect")
-ATTR_RGB_COLOR = getattr(_ha_light, "ATTR_RGB_COLOR", "rgb_color")
-_LIGHT_ENTITY_FEATURE = getattr(_ha_light, "LightEntityFeature", None)
-_FEATURE_EFFECT = getattr(_LIGHT_ENTITY_FEATURE, "EFFECT", 4) if _LIGHT_ENTITY_FEATURE is not None else 4
-_COLOR_MODE_RGB = getattr(ColorMode, "RGB", "rgb")
-_COLOR_MODE_ONOFF = getattr(ColorMode, "ONOFF", "onoff")
+_FEATURE_EFFECT = LightEntityFeature.EFFECT
+_COLOR_MODE_RGB = ColorMode.RGB
+_COLOR_MODE_ONOFF = ColorMode.ONOFF
 
-_LIGHT_CATEGORIES = frozenset({"light", "dimmer", "cct_light"})
+_LIGHT_CATEGORIES = frozenset({"light", "dimmer", "cct_light", "rgb_light"})
 
 
 def _is_group_device(dev: MeshDevice) -> bool:
@@ -50,24 +50,24 @@ def _to_ha_brightness(raw: float, lo: int, hi: int) -> int:
     if clamped <= 0:
         return 0
     if lo <= 1:
-        return max(1, min(255, int(round(clamped * 255.0 / hi))))
-    return max(1, min(255, int(round(1.0 + (max(float(lo), clamped) - lo) * 254.0 / (hi - lo)))))
+        return max(1, min(255, round(clamped * 255.0 / hi)))
+    return max(1, min(255, round(1.0 + (max(float(lo), clamped) - lo) * 254.0 / (hi - lo))))
 
 
 def _from_ha_brightness(ha_bri: float, lo: int, hi: int) -> int:
-    b = max(1, min(255, int(round(ha_bri))))
+    b = max(1, min(255, round(ha_bri)))
     if hi <= lo:
         return max(1, hi)
     if lo <= 1:
-        return max(max(1, lo), min(hi, int(round(b * hi / 255.0))))
-    return max(lo, min(hi, int(round(lo + (b - 1) * (hi - lo) / 254.0))))
+        return max(max(1, lo), min(hi, round(b * hi / 255.0)))
+    return max(lo, min(hi, round(lo + (b - 1) * (hi - lo) / 254.0)))
 
 
 def _u32_to_rgb(raw: object) -> tuple[int, int, int] | None:
     if raw is None or isinstance(raw, bool):
         return None
     try:
-        val = int(round(float(raw)))  # type: ignore[arg-type]
+        val = round(float(raw))  # type: ignore[arg-type]
     except (ValueError, TypeError):
         return None
     val &= 0xFFFFFF
@@ -77,9 +77,9 @@ def _u32_to_rgb(raw: object) -> tuple[int, int, int] | None:
 def _rgb_to_u32(rgb: Any) -> int:
     if not isinstance(rgb, (list, tuple)) or len(rgb) != 3:
         raise ValueError(f"Invalid RGB color: {rgb!r}")
-    r = max(0, min(255, int(round(float(rgb[0])))))
-    g = max(0, min(255, int(round(float(rgb[1])))))
-    b = max(0, min(255, int(round(float(rgb[2])))))
+    r = max(0, min(255, round(float(rgb[0]))))
+    g = max(0, min(255, round(float(rgb[1]))))
+    b = max(0, min(255, round(float(rgb[2]))))
     return (r << 16) | (g << 8) | b
 
 
@@ -88,8 +88,8 @@ def _fallback_light_spec(category: str) -> MiotLightSpec:
         siid=2,
         on_piid=1,
         brightness_piid=2,
-        color_temp_piid=3 if category == "cct_light" else None,
-        color_piid=None,
+        color_temp_piid=3 if category in ("cct_light", "rgb_light") else None,
+        color_piid=4 if category == "rgb_light" else None,
         mode_piid=None,
         brightness_range=(1, 100),
         color_temp_range=(2700, 6500),
@@ -101,7 +101,7 @@ def _fallback_light_spec(category: str) -> MiotLightSpec:
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: XiaomiMeshConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     coordinator = entry.runtime_data
     created: set[tuple[str, int]] = set()
@@ -263,27 +263,27 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
             r_lo, r_hi = self._ct_raw_range
             clamped = max(float(r_lo), min(float(r_hi), raw_val))
             k = lo_k + (clamped - r_lo) * (hi_k - lo_k) / max(1, r_hi - r_lo)
-            return max(lo_k, min(hi_k, int(round(k))))
-        n = int(round(raw_val))
+            return max(lo_k, min(hi_k, round(k)))
+        n = round(raw_val)
         if self._ct_mode == "mired":
             if n <= 0:
                 return None
-            return max(lo_k, min(hi_k, int(round(1_000_000 / n))))
+            return max(lo_k, min(hi_k, round(1_000_000 / n)))
         return max(lo_k, min(hi_k, n))
 
     def _kelvin_to_raw(self, kelvin: float) -> int:
         lo_k = self._attr_min_color_temp_kelvin
         hi_k = self._attr_max_color_temp_kelvin
-        k = max(lo_k, min(hi_k, int(round(kelvin))))
+        k = max(lo_k, min(hi_k, round(kelvin)))
         if self._ct_mode == "percent":
             r_lo, r_hi = self._ct_raw_range
             if hi_k <= lo_k:
                 return r_lo
             raw = r_lo + (k - lo_k) * (r_hi - r_lo) / (hi_k - lo_k)
-            return max(r_lo, min(r_hi, int(round(raw))))
+            return max(r_lo, min(r_hi, round(raw)))
         if self._ct_mode == "mired":
             r_lo, r_hi = self._ct_raw_range
-            return max(r_lo, min(r_hi, int(round(1_000_000 / max(1, k)))))
+            return max(r_lo, min(r_hi, round(1_000_000 / max(1, k))))
         return k
 
     def _sync_color_mode_from_dev(self, dev: MeshDevice | None) -> None:
@@ -367,7 +367,7 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
         if raw is None or isinstance(raw, bool):
             return None
         try:
-            return self._val_to_effect.get(int(round(float(raw))))  # type: ignore[arg-type]
+            return self._val_to_effect.get(round(float(raw)))  # type: ignore[arg-type]
         except (ValueError, TypeError):
             return None
 
@@ -411,12 +411,10 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
                     if need_bri and bri_piid is not None:
                         bri = last.attributes.get(ATTR_BRIGHTNESS)
                         if bri is not None:
-                            try:
+                            with contextlib.suppress(ValueError, TypeError):
                                 dev.last_values[(self._siid, bri_piid)] = _from_ha_brightness(
                                     float(bri), self._bri_min, self._bri_max
                                 )
-                            except (ValueError, TypeError):
-                                pass
                     if need_ct and ct_piid is not None:
                         ct = last.attributes.get(ATTR_COLOR_TEMP_KELVIN)
                         if ct is not None:

@@ -28,6 +28,7 @@ from xiaomi_mesh.mesh_crypto import (
     SIG_MODEL_GEN_ONOFF_SERVER,
     SIG_MODEL_LIGHT_CTL_SERVER,
     SIG_MODEL_LIGHT_CTL_TEMP_SERVER,
+    SIG_MODEL_LIGHT_HSL_SERVER,
     SIG_MODEL_LIGHT_LIGHTNESS_SERVER,
     MeshEngine,
     ProxySarAssembler,
@@ -242,7 +243,7 @@ class SimulatedSigMeshDevice:
                     )
                     await self._send_proxy_access(dec.src, OP_CFG_APPKEY_STATUS + b"\x00" + idx3, is_dev_key=True)
                 elif access.startswith(OP_CFG_MODEL_APP_BIND) and len(access) >= 8:
-                    elem_addr, app_idx, mid = struct.unpack_from("<HHH", access, 2)
+                    elem_addr, _app_idx, mid = struct.unpack_from("<HHH", access, 2)
                     self.bound_models.append((elem_addr, mid))
                     resp = OP_CFG_MODEL_APP_STATUS + b"\x00" + access[2:]
                     await self._send_proxy_access(dec.src, resp, is_dev_key=True)
@@ -650,6 +651,23 @@ class TestProvisionerAndDiagnostics(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(snap["mesh"]["command_verify_stats"]["mismatches"], 1)
             finally:
                 await app.stop()
+
+    def test_composition_page0_infers_rgb_light_from_hsl_server(self) -> None:
+        hdr = struct.pack("<HHHHH", 0x038F, 0x0002, 0x0001, 16, 0x0003)
+        e0 = struct.pack(
+            "<HBBHHH",
+            0x0000,
+            3,
+            0,
+            SIG_MODEL_GEN_ONOFF_SERVER,
+            SIG_MODEL_LIGHT_LIGHTNESS_SERVER,
+            SIG_MODEL_LIGHT_HSL_SERVER,
+        )
+        comp = parse_composition_data_page0(hdr + e0)
+        self.assertIsNotNone(comp)
+        assert comp is not None
+        self.assertIn(SIG_MODEL_LIGHT_HSL_SERVER, comp["elements"][0]["sig_models"])
+        self.assertEqual(comp["inferred_category"], "rgb_light")
 
 
 if __name__ == "__main__":

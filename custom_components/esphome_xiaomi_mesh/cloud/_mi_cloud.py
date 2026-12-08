@@ -51,7 +51,6 @@ _JSON_PREFIX = "&&&START&&&"
 _UA_LOWER = string.ascii_lowercase
 _UA_UPPER = string.ascii_uppercase
 _RC4_DROP = 1024
-_RC4_DROP_BYTES = bytes(_RC4_DROP)
 _MAX_QR_BYTES = 256 * 1024
 _MAX_RESP_BYTES = 2 * 1024 * 1024
 _MAX_DEVICES_DETAIL = 64
@@ -63,14 +62,32 @@ _HEX24_OR_32_RE = re.compile(r"^[0-9a-fA-F]{24}$|^[0-9a-fA-F]{32}$")
 _MESH_URN_RE = re.compile(r":0000[cC]8[0-9a-fA-F]{2}$")
 _SPLIT_DID_RE = re.compile(r"^(.+)\.s(\d+)$")
 _MESH_MODEL_PREFIXES = (
+    "xiaomi.",
+    "mijia.",
+    "lumi.",
+    "aqara.",
+    "linp.",
+    "yeelink.",
+    "yilai.",
+    "ptx.",
     "lemesh.",
-    "linp.switch.",
-    "linp.sensor_occupy.",
-    "yeelink.light.ml",
-    "yeelink.light.mbulb",
-    "isa.light.",
-    "ptx.switch.",
-    "zimi.switch.",
+    "leshi.",
+    "iot.",
+    "qudian.",
+    "dooya.",
+    "babai.",
+    "opple.",
+    "philips.",
+    "nvc.",
+    "nvcsmt.",
+    "cuco.",
+    "giot.",
+    "090615.",
+    "lipro.",
+    "aupu.",
+    "novo.",
+    "isa.",
+    "zimi.",
 )
 
 
@@ -96,7 +113,7 @@ class CloudRegionEndpoints:
         *,
         account_base: str | None = None,
         api_base: str | None = None,
-    ) -> "CloudRegionEndpoints":
+    ) -> CloudRegionEndpoints:
         r = (region or "cn").strip().lower()
         if r not in CLOUD_REGIONS:
             raise MiCloudError(f"不支持的区域 {region!r}，可选: {', '.join(CLOUD_REGIONS)}")
@@ -123,7 +140,7 @@ def _extract_row_pdid(row: dict[str, Any]) -> int:
         row.get("pdid"),
         row.get("extra", {}).get("pdid") if isinstance(row.get("extra"), dict) else None,
     ):
-        if isinstance(cand, int) and cand > 0:
+        if isinstance(cand, int) and not isinstance(cand, bool) and cand > 0:
             return cand
         if isinstance(cand, str) and cand.strip().isdigit():
             val = int(cand.strip())
@@ -156,7 +173,7 @@ def _parse_unicast(raw: Any) -> int:
 class RC4:
     """Standard RC4 cipher compatible with Xiaomi MiOT `ENCRYPT-RC4` transport."""
 
-    __slots__ = ("_s", "_i", "_j")
+    __slots__ = ("_i", "_j", "_s")
 
     def __init__(self, key: bytes) -> None:
         if not key:
@@ -178,6 +195,17 @@ class RC4:
         r._j = self._j
         return r
 
+    def drop(self, n: int = _RC4_DROP) -> None:
+        s = self._s
+        i = self._i
+        j = self._j
+        for _ in range(n):
+            i = (i + 1) & 0xFF
+            j = (j + s[i]) & 0xFF
+            s[i], s[j] = s[j], s[i]
+        self._i = i
+        self._j = j
+
     def crypt(self, data: bytes) -> bytes:
         s = self._s
         i = self._i
@@ -195,7 +223,7 @@ class RC4:
 
 def _rc4_stream(signed_nonce: str) -> RC4:
     r = RC4(base64.b64decode(signed_nonce))
-    r.crypt(_RC4_DROP_BYTES)
+    r.drop(_RC4_DROP)
     return r
 
 
@@ -270,34 +298,19 @@ def _is_timeout_exc(exc: BaseException) -> bool:
 def _infer_mesh_category(model: str, urn: str) -> str:
     ml = model.lower()
     ul = urn.lower()
-    if "sensor" in ml or "occupy" in ml or "magnet" in ml or "motion" in ml or ":sensor" in ul:
+    if any(tok in ml for tok in ("sensor", "occupy", "magnet", "motion", "pir", "subm", "wleak", "flood", "smoke", "natgas")) or "-sensor:" in ul or ":sensor" in ul:
         return "sensor"
-    if (
-        "curtain" in ml
-        or "wopener" in ml
-        or ".motor." in ml
-        or ":curtain" in ul
-        or ":window-opener" in ul
-        or ":motor-controller" in ul
+    if any(tok in ml for tok in ("curtain", "wopener", ".motor.", "blind", "shutter", "airer")) or any(
+        tok in ul for tok in (":curtain", ":window-opener", ":motor-controller")
     ):
         return "curtain"
-    if (
-        "air-conditioner" in ml
-        or "aircondition" in ml
-        or "thermostat" in ml
-        or "bath-heater" in ml
-        or "ptc-bath-heater" in ml
-        or "heater" in ml
-        or ":air-conditioner" in ul
-        or ":thermostat" in ul
-        or ":bath-heater" in ul
-        or ":ptc-bath-heater" in ul
-        or ":heater" in ul
+    if any(tok in ml for tok in ("air-conditioner", "aircondition", ".airc.", "thermostat", "airrtc", "bath-heater", "ptc-bath-heater", "bhf_light", "heater")) or any(
+        tok in ul for tok in (":air-conditioner", ":thermostat", ":bath-heater", ":ptc-bath-heater", ":heater")
     ):
         return "climate"
-    if "plug" in ml or "socket" in ml or "outlet" in ml or ":outlet" in ul:
+    if any(tok in ml for tok in ("plug", "socket", "outlet", "powerstrip")) or ":outlet" in ul:
         return "plug"
-    if "light" in ml or "lamp" in ml or "bulb" in ml or "ceiling" in ml or "downlight" in ml or ":light" in ul:
+    if any(tok in ml for tok in ("light", "lamp", "bulb", "ceiling", "ceil", "downlight", "dimmer")) or ":light" in ul:
         if "mono" in ml or "dimmer" in ml or "spot" in ml:
             return "light"
         return "cct_light"
@@ -310,30 +323,38 @@ def _infer_ele_num(model: str, split_count: int = 0, model_ele_count: int = 0) -
     if model_ele_count >= 1:
         return min(16, model_ele_count)
     ml = model.lower()
-    if any(tok in ml for tok in ("sw3", "db3", "kg03", "3key", "3gang", ".v3.")):
-        return 3
-    if any(tok in ml for tok in ("sw2", "db2", "kg02", "2key", "2gang", ".v2.")):
-        return 2
+    for n, toks in (
+        (8, ("8key", "8gang")),
+        (6, ("6key", "6gang")),
+        (4, ("sw4", "db4", "kg04", "4key", "4gang", ".v4.")),
+        (3, ("sw3", "db3", "kg03", "3key", "3gang", ".v3.")),
+        (2, ("sw2", "db2", "kg02", "2key", "2gang", ".v2.")),
+    ):
+        if any(tok in ml for tok in toks):
+            return n
     return 1
 
 
 def _is_mesh_device(row: dict[str, Any]) -> bool:
     did = str(row.get("did") or "").strip()
-    if not did or did.startswith(("blt.", "miwifi.", "lumi.")):
+    if not did or did.startswith(("blt.", "miwifi.", "lumi.", "ir.")):
         return False
     pid = str(row.get("pid") or "").strip()
-    if pid in ("16", "17"):
+    if pid in ("16", "17", "21"):
         return True
     urn = str(row.get("spec_type") or row.get("urn") or "")
     if urn and _MESH_URN_RE.search(urn):
         return True
     ip = str(row.get("localip") or row.get("local_ip") or "").strip()
-    if pid == "8" and not ip:
+    has_wifi = bool(ip or row.get("bssid") or row.get("ssid"))
+    if pid == "8" and not has_wifi:
         return True
     model_low = str(row.get("model") or "").strip().lower()
-    if model_low and pid != "3" and not ip and model_low.startswith(_MESH_MODEL_PREFIXES):
-        return True
-    return False
+    if not model_low or pid == "3" or has_wifi:
+        return False
+    if model_low.startswith(("lumi.", "aqara.")) and not did.isdigit():
+        return False
+    return model_low.startswith(_MESH_MODEL_PREFIXES)
 
 
 def _is_mibeacon_device(row: dict[str, Any]) -> bool:
@@ -475,7 +496,7 @@ def _make_mibeacon_entry(mac: str, name: str, bkey: str, model: str) -> dict[str
 class _KeepAliveHostPool:
     """Thread-local HTTP/HTTPS keep-alive connection pool scoped to one bundle extraction."""
 
-    __slots__ = ("_api_base", "_scheme", "_host", "_port", "_base_path", "_use_urllib", "_ssl_ctx", "_local", "_lock", "_conns")
+    __slots__ = ("_api_base", "_base_path", "_conns", "_host", "_local", "_lock", "_port", "_scheme", "_ssl_ctx", "_use_urllib")
 
     def __init__(self, api_base: str) -> None:
         self._api_base = api_base.rstrip("/")
@@ -490,12 +511,14 @@ class _KeepAliveHostPool:
         self._ssl_ctx = ssl.create_default_context() if (self._scheme == "https" and not self._use_urllib) else None
         self._local = threading.local()
         self._lock = threading.Lock()
-        self._conns: list[http.client.HTTPConnection] = []
+        self._conns: set[http.client.HTTPConnection] = set()
 
     def _get_conn(self, timeout: float) -> http.client.HTTPConnection:
         conn: http.client.HTTPConnection | None = getattr(self._local, "conn", None)
         if conn is not None:
             conn.timeout = timeout
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
             return conn
         if self._scheme == "https":
             conn = http.client.HTTPSConnection(self._host, self._port, timeout=timeout, context=self._ssl_ctx)
@@ -503,23 +526,29 @@ class _KeepAliveHostPool:
             conn = http.client.HTTPConnection(self._host, self._port, timeout=timeout)
         self._local.conn = conn
         with self._lock:
-            self._conns.append(conn)
+            self._conns.add(conn)
         return conn
 
     def _reset_conn(self) -> None:
         conn: http.client.HTTPConnection | None = getattr(self._local, "conn", None)
         self._local.conn = None
         if conn is not None:
+            with self._lock:
+                self._conns.discard(conn)
             with contextlib.suppress(Exception):
                 conn.close()
 
+    @staticmethod
+    def _urllib_post(url: str, body: bytes, headers: dict[str, str], *, err_label: str, timeout: float) -> bytes:
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                raise MiCloudError(f"{err_label}: HTTP {resp.status}", status=int(resp.status))
+            return resp.read(_MAX_RESP_BYTES)
+
     def post(self, path: str, body: bytes, headers: dict[str, str], *, timeout: float = 12.0) -> bytes:
         if self._use_urllib:
-            req = urllib.request.Request(self._api_base + path, data=body, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                if resp.status != 200:
-                    raise MiCloudError(f"{path}: HTTP {resp.status}", status=int(resp.status))
-                return resp.read(_MAX_RESP_BYTES)
+            return self._urllib_post(self._api_base + path, body, headers, err_label=path, timeout=timeout)
 
         full_path = f"{self._base_path}{path}"
         req_headers = {**headers, "Connection": "keep-alive"}
@@ -530,7 +559,7 @@ class _KeepAliveHostPool:
                 resp = conn.getresponse()
                 status = int(resp.status)
                 raw = resp.read(_MAX_RESP_BYTES)
-                if resp.will_close:
+                if resp.will_close or not resp.isclosed():
                     self._reset_conn()
                 if status != 200:
                     raise MiCloudError(f"{path}: HTTP {status}", status=status)
@@ -653,7 +682,7 @@ class MiCloudQrManager:
                 img_bytes = self._http_get_bytes(qr_url, ua, timeout=8.0, max_bytes=_MAX_QR_BYTES, cookie_jar=cj)
                 if img_bytes:
                     qr_data_uri = "data:image/png;base64," + base64.b64encode(img_bytes).decode("ascii")
-            except Exception:  # noqa: BLE001
+            except Exception:
                 qr_data_uri = ""
 
         sess = MiCloudQrSession(
@@ -765,11 +794,9 @@ class MiCloudQrManager:
         if conn_holder is not None:
             raw = conn_holder.post(path, form_bytes, headers, timeout=timeout)
         else:
-            req = urllib.request.Request(endpoints.api_base + path, data=form_bytes, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                if resp.status != 200:
-                    raise MiCloudError(f"{path}: HTTP {resp.status}", status=int(resp.status))
-                raw = resp.read(_MAX_RESP_BYTES)
+            raw = _KeepAliveHostPool._urllib_post(
+                endpoints.api_base + path, form_bytes, headers, err_label=path, timeout=timeout
+            )
         body = decrypt_response(sn, raw)
         if not isinstance(body, dict):
             raise MiCloudError(f"{path}: 非预期返回类型")
@@ -863,7 +890,7 @@ class MiCloudQrManager:
                 appkey_map: dict[str, tuple[str, str]] = {}
                 try:
                     ctl = f_ctl.result()
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     ctl = None
                     ctl_err = str(exc)[:120]
                 if isinstance(ctl, dict):
@@ -928,7 +955,7 @@ class MiCloudQrManager:
                 try:
                     dev_res = f_devs.result()
                     _append_rows(dev_res.get("list") if isinstance(dev_res, dict) else None)
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     dev_list_err = exc
 
                 try:
@@ -970,7 +997,7 @@ class MiCloudQrManager:
                                     home_is_shared=is_shared_hm,
                                     home_name=hm_name,
                                 )
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
 
                 if not raw_rows and dev_list_err is not None and not (net_key and app_key):
@@ -1041,7 +1068,7 @@ class MiCloudQrManager:
                         if isinstance(qd, dict):
                             qdev = qd
                     qdev_results[idx] = qdev
-                    pdid = int(r.get("pdid") or 0) if str(r.get("pdid") or "").isdigit() else 0
+                    pdid = _extract_row_pdid(r)
                     if pdid <= 0 and isinstance(qdev.get("pdid"), int):
                         pdid = int(qdev["pdid"])
                     if pdid > 0:
@@ -1136,7 +1163,7 @@ class MiCloudQrManager:
                     with contextlib.suppress(Exception):
                         qm = mf.result()
                         elems = qm.get("elements") if isinstance(qm, dict) else None
-                        if isinstance(elems, list) and 1 <= len(elems) <= 8:
+                        if isinstance(elems, list) and 1 <= len(elems) <= 16:
                             model_ele_n = len(elems)
                     model_ele_cache[pdid] = model_ele_n
 
@@ -1186,7 +1213,7 @@ class MiCloudQrManager:
                     name = str(r.get("name") or "").strip()
                     urn = str(r.get("spec_type") or r.get("urn") or "").strip()
                     mac = normalize_mac(str(r.get("mac") or ""))
-                    pdid = int(r.get("pdid") or 0) if str(r.get("pdid") or "").isdigit() else 0
+                    pdid = _extract_row_pdid(r)
 
                     if idx in mesh_idx_set:
                         qdev = qdev_results.get(idx, {})
@@ -1356,12 +1383,10 @@ class MiCloudQrManager:
         except MiCloudError as exc:
             sess.last_error = str(exc)
             return {"state": "error", "error": str(exc)}
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             sess.last_error = str(exc)
             return {"state": "error", "error": f"拉取米家蓝牙 Mesh 配置失败: {exc}"}
         finally:
-            ssecurity = ""
-            service_token = ""
             sess.cookie_jar.clear()
 
     def _finish_session(self, sess: MiCloudQrSession, result: dict[str, Any]) -> None:
@@ -1415,7 +1440,7 @@ class MiCloudQrManager:
                     if sess.stop_event.wait(1.0):
                         return
                     continue
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     if _is_timeout_exc(exc):
                         consecutive_errs = 0
                         continue
@@ -1512,7 +1537,7 @@ class MiCloudQrManager:
                     self._flows.pop(flow_id, None)
                 return res
             return {"state": "pending", "warning": f"HTTP {exc.code}"}
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             if _is_timeout_exc(exc):
                 return {"state": "pending"}
             if time.monotonic() >= sess.deadline:

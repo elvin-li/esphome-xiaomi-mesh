@@ -13,7 +13,7 @@ from homeassistant.components.cover import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import DOMAIN
@@ -37,7 +37,7 @@ def _is_group_device(dev: MeshDevice) -> bool:
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: XiaomiMeshConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     coordinator = entry.runtime_data
     created: set[tuple[str, int]] = set()
@@ -151,7 +151,7 @@ class XiaomiMeshCover(XiaomiMeshEntityMixin, RestoreEntity, CoverEntity):
             try:
                 val = float(raw)  # type: ignore[arg-type]
                 if math.isfinite(val):
-                    return max(0, min(100, int(round(val))))
+                    return max(0, min(100, round(val)))
             except (ValueError, TypeError):
                 return None
         return self._restored_position
@@ -171,7 +171,7 @@ class XiaomiMeshCover(XiaomiMeshEntityMixin, RestoreEntity, CoverEntity):
             return None
         try:
             fv = float(raw)  # type: ignore[arg-type]
-            return int(round(fv)) if math.isfinite(fv) else None
+            return round(fv) if math.isfinite(fv) else None
         except (ValueError, TypeError):
             return None
 
@@ -205,7 +205,7 @@ class XiaomiMeshCover(XiaomiMeshEntityMixin, RestoreEntity, CoverEntity):
                 try:
                     fv = float(raw_pos)
                     if math.isfinite(fv):
-                        self._restored_position = max(0, min(100, int(round(fv))))
+                        self._restored_position = max(0, min(100, round(fv)))
                 except (ValueError, TypeError):
                     pass
         self._subscribe_mesh_updates()
@@ -252,5 +252,5 @@ class XiaomiMeshCover(XiaomiMeshEntityMixin, RestoreEntity, CoverEntity):
             raise HomeAssistantError(f"Invalid target position {raw_pos!r} for {self._label}") from exc
         if not math.isfinite(fv):
             raise HomeAssistantError(f"Non-finite target position {raw_pos!r} for {self._label}")
-        pos = max(0, min(100, int(round(fv))))
+        pos = max(0, min(100, round(fv)))
         await self._async_send_curtain_prop(cspec.siid, cspec.target_position_piid, pos, f"set position to {pos}%")

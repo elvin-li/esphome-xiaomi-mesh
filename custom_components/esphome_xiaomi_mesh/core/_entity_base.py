@@ -8,10 +8,10 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from ..const import CONF_DEVICES, CONF_MIBEACON_DEVICES, DOMAIN
-from ..mesh import MeshDevice, MiotSpecProperty
+from ..mesh import MeshDevice, MiotSpecProperty, infer_brand_manufacturer
 
 if TYPE_CHECKING:
     from .coordinator import XiaomiMeshCoordinator
@@ -31,22 +31,24 @@ def hub_device_info(entry_id: str) -> DeviceInfo:
 
 
 def mesh_device_info(dev: MeshDevice, *, default_model: str | None = None) -> DeviceInfo:
-    """Build Home Assistant `DeviceInfo` for a Xiaomi BLE Mesh device."""
+    """Build Home Assistant `DeviceInfo` for a BLE Mesh device."""
     return DeviceInfo(
         identifiers={(DOMAIN, dev.did)},
         name=dev.name or dev.did,
-        manufacturer="Xiaomi",
+        manufacturer=infer_brand_manufacturer(
+            dev.model, protocol=dev.proto or dev.learned_proto, is_group=dev.is_group
+        ),
         model=dev.model or default_model or f"BLE Mesh ({dev.category})",
     )
 
 
 def mibeacon_device_info(mac: str, dev_name: str, *, model: str = "") -> DeviceInfo:
-    """Build Home Assistant `DeviceInfo` for a passive MiBeacon (`0xFE95`) device."""
+    """Build Home Assistant `DeviceInfo` for a passive BLE / MiBeacon device."""
     return DeviceInfo(
         identifiers={(DOMAIN, f"ble_{mac.replace(':', '').lower()}")},
         name=dev_name,
-        manufacturer="Xiaomi",
-        model=model or "MiBeacon BLE",
+        manufacturer=infer_brand_manufacturer(model, protocol="mibeacon"),
+        model=model or "BLE Passive Sensor",
     )
 
 
@@ -159,7 +161,7 @@ def register_coordinator_listener(
 
 def async_setup_mesh_platform(
     entry: ConfigEntry[Any],
-    async_add_entities: AddEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
     collect_new: Callable[[], Sequence[Any]],
     *,
     initial_entities: Sequence[Any] = (),

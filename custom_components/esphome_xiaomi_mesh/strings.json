@@ -190,6 +190,7 @@
         "light": "Light",
         "dimmer": "Dimmer",
         "cct_light": "CCT Light",
+        "rgb_light": "RGB Light",
         "sensor": "Sensor",
         "curtain": "Curtain",
         "climate": "Climate / Thermostat"
@@ -300,7 +301,11 @@
       "lock_key_id": { "name": "Lock Key ID" },
       "lock_method": { "name": "Lock Method" },
       "no_motion_seconds": { "name": "No Motion Duration" },
-      "temperature": { "name": "Temperature" }
+      "pm10": { "name": "PM10" },
+      "pm25": { "name": "PM2.5" },
+      "pressure": { "name": "Pressure" },
+      "temperature": { "name": "Temperature" },
+      "voltage": { "name": "Voltage" }
     },
     "switch": {
       "channel": { "name": "Channel {channel}" }

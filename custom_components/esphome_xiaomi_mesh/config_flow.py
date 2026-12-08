@@ -8,14 +8,10 @@ from functools import partial
 from typing import Any
 
 from homeassistant import config_entries
+from homeassistant.config_entries import ConfigFlowResult
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import device_registry as dr, selector
 import voluptuous as vol
-
-try:
-    from homeassistant.helpers import selector as _ha_selector
-except ImportError:  # offline stubbed test runner without selector module
-    _ha_selector = None
 
 from .cloud import CLOUD_REGIONS, MiCloudError, MiCloudQrManager, MiCloudQrSession
 from .const import (
@@ -66,13 +62,13 @@ _MDNS_QUICK_TIMEOUT_S = 0.35
 _NONE_DISPLAY = "—"
 
 __all__ = [
-    "EspHomeXiaomiMeshConfigFlow",
-    "EspHomeXiaomiMeshOptionsFlow",
     "_HEX24_OR_32_RE",
     "_HEX32_RE",
     "_QR_MANAGER",
     "_VALID_CATEGORIES",
     "_VALID_PROTOS",
+    "EspHomeXiaomiMeshConfigFlow",
+    "EspHomeXiaomiMeshOptionsFlow",
     "_collect_used_unicast",
     "_fmt_unicast",
     "_has_addr_conflict",
@@ -92,17 +88,13 @@ __all__ = [
 
 
 def _password_field() -> Any:
-    if _ha_selector is not None:
-        return _ha_selector.TextSelector(
-            _ha_selector.TextSelectorConfig(type=_ha_selector.TextSelectorType.PASSWORD)
-        )
-    return str
+    return selector.TextSelector(
+        selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+    )
 
 
 def _multiline_field() -> Any:
-    if _ha_selector is not None:
-        return _ha_selector.TextSelector(_ha_selector.TextSelectorConfig(multiline=True))
-    return str
+    return selector.TextSelector(selector.TextSelectorConfig(multiline=True))
 
 
 def _select_field(
@@ -110,23 +102,21 @@ def _select_field(
     *,
     translation_key: str | None = None,
 ) -> Any:
-    if _ha_selector is not None:
-        if isinstance(options, Mapping):
-            opts: Any = [_ha_selector.SelectOptionDict(value=str(k), label=str(v)) for k, v in options.items()]
-            cfg = _ha_selector.SelectSelectorConfig(
-                options=opts,
-                mode=_ha_selector.SelectSelectorMode.DROPDOWN,
-            )
-        else:
-            cfg_kwargs: dict[str, Any] = {
-                "options": list(options),
-                "mode": _ha_selector.SelectSelectorMode.DROPDOWN,
-            }
-            if translation_key:
-                cfg_kwargs["translation_key"] = translation_key
-            cfg = _ha_selector.SelectSelectorConfig(**cfg_kwargs)
-        return _ha_selector.SelectSelector(cfg)
-    return vol.In(options if isinstance(options, Mapping) else list(options))
+    if isinstance(options, Mapping):
+        opts: Any = [selector.SelectOptionDict(value=str(k), label=str(v)) for k, v in options.items()]
+        cfg = selector.SelectSelectorConfig(
+            options=opts,
+            mode=selector.SelectSelectorMode.DROPDOWN,
+        )
+    else:
+        cfg_kwargs: dict[str, Any] = {
+            "options": list(options),
+            "mode": selector.SelectSelectorMode.DROPDOWN,
+        }
+        if translation_key:
+            cfg_kwargs["translation_key"] = translation_key
+        cfg = selector.SelectSelectorConfig(**cfg_kwargs)
+    return selector.SelectSelector(cfg)
 
 
 async def _run_blocking(hass: HomeAssistant, fn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -156,7 +146,7 @@ async def _try_start_qr_session(
     _prune_and_drop_qr_session(replace_flow_id)
     try:
         return await _run_blocking(hass, _QR_MANAGER.start_session, region), ""
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         _LOGGER.warning("Failed to start Mi Cloud QR session (%s): %s", region, exc)
         return None, str(exc)
 
@@ -169,7 +159,7 @@ async def _discover_mdns_cached(hass: HomeAssistant) -> list[Any]:
         return list(cached_items)
     try:
         found = list(await hass.async_add_executor_job(discover_esphome_mdns, _MDNS_QUICK_TIMEOUT_S))
-    except Exception:  # noqa: BLE001
+    except Exception:
         found = []
     _MDNS_CACHE = (now, found)
     return list(found)
@@ -377,7 +367,7 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._pending_proxies: list[dict[str, Any]] = []
         self._pending_auto_discover: bool = True
 
-    async def async_step_user(self, user_input: dict[str, Any] | None = None):
+    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
             raw_json = str(user_input.get(CONF_IMPORT_JSON) or "").strip()
@@ -447,7 +437,7 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except MiCloudError as exc:
                 _LOGGER.warning("Mi Cloud QR start failed (%s): %s", self._qr_region, exc)
                 errors["base"] = "cloud_sync_failed"
-            except Exception:  # noqa: BLE001
+            except Exception:
                 errors["base"] = "invalid_keys"
 
         schema = vol.Schema(
@@ -468,7 +458,7 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
         return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
 
-    async def async_step_cloud_qr(self, user_input: dict[str, Any] | None = None):
+    async def async_step_cloud_qr(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         parsed, self._qr_flow_id, self._qr_region, sess, errors, detail = await _handle_qr_step(
             self.hass,
             flow_id=self._qr_flow_id,
@@ -509,14 +499,10 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             description_placeholders=placeholders,
         )
 
-    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None):
+    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Reconfigure connection mode (auto-discover) and direct ESPHome proxy list."""
         errors: dict[str, str] = {}
-        entry = (
-            self._get_reconfigure_entry()
-            if hasattr(self, "_get_reconfigure_entry")
-            else self.hass.config_entries.async_get_known_entry(getattr(self, "_reconfigure_entry_id", ""))
-        )
+        entry = self._get_reconfigure_entry()
         cur = {**entry.data, **entry.options}
         proxies = [dict(p) for p in cur.get(CONF_PROXIES, []) if isinstance(p, dict) and p.get("host")]
 
@@ -548,7 +534,7 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         CONF_COMMAND_RETRIES: cmd_retries,
                     }
                 return self.async_update_reload_and_abort(entry, **kwargs)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 errors["base"] = "invalid_proxy"
 
         schema, placeholders = await _build_proxy_form(self.hass, cur, proxies)
@@ -558,6 +544,9 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
             description_placeholders=placeholders,
         )
+
+    async def async_remove(self) -> None:
+        _prune_and_drop_qr_session(self._qr_flow_id)
 
     @staticmethod
     @callback
@@ -588,7 +577,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         if dev_entry is not None:
             dev_reg.async_remove_device(dev_entry.id)
 
-    async def async_step_init(self, user_input: dict[str, Any] | None = None):
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         return self.async_show_menu(
             step_id="init",
             menu_options=[
@@ -744,7 +733,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                         }
                     )
                     return self.async_create_entry(title="", data={**cur, CONF_DEVICES: devices})
-            except Exception:  # noqa: BLE001
+            except Exception:
                 errors["base"] = "invalid_device"
 
         fields: dict[Any, Any] = {}
@@ -885,7 +874,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                         if not replaced:
                             existing_list.append(updated_rec)
                         return self.async_create_entry(title="", data={**cur, CONF_DEVICES: existing_list})
-            except Exception:  # noqa: BLE001
+            except Exception:
                 errors["base"] = "invalid_device"
 
         schema = vol.Schema(
@@ -911,7 +900,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
             },
         )
 
-    async def async_step_provision_sig_device(self, user_input: dict[str, Any] | None = None):
+    async def async_step_provision_sig_device(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         cur = self._current()
         coord = self._coordinator()
@@ -972,7 +961,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                             }
                         )
                         return self.async_create_entry(title="", data={**cur, CONF_DEVICES: devices})
-                except Exception:  # noqa: BLE001
+                except Exception:
                     errors["base"] = "provision_failed"
 
         schema = vol.Schema(
@@ -1046,7 +1035,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                         CONF_COMMAND_RETRIES: cmd_retries,
                     },
                 )
-            except Exception:  # noqa: BLE001
+            except Exception:
                 errors["base"] = "invalid_proxy"
 
         schema, placeholders = await _build_proxy_form(self.hass, cur, proxies)
@@ -1100,7 +1089,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                         item_mb["model"] = model
                     mb_list.append(item_mb)
                     return self.async_create_entry(title="", data={**cur, CONF_MIBEACON_DEVICES: mb_list})
-            except Exception:  # noqa: BLE001
+            except Exception:
                 errors["base"] = "invalid_mibeacon"
 
         schema = vol.Schema(
@@ -1139,7 +1128,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         schema = vol.Schema({vol.Required("mac"): _select_field(choices)})
         return self.async_show_form(step_id="remove_mibeacon", data_schema=schema)
 
-    async def async_step_rotate_controller_address(self, user_input: dict[str, Any] | None = None):
+    async def async_step_rotate_controller_address(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         cur = self._current()
         coord = self._coordinator()
         extra_used = set(coord.mesh.addr_to_dev.keys()) if coord is not None else set()
@@ -1161,7 +1150,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                     errors["base"] = "address_conflict"
                 else:
                     return self.async_create_entry(title="", data={**cur, CONF_UNICAST_ADDRESS: chosen})
-            except Exception:  # noqa: BLE001
+            except Exception:
                 errors["base"] = "invalid_keys"
 
         schema = vol.Schema({vol.Required(CONF_UNICAST_ADDRESS, default=f"0x{suggested:04X}"): str})
@@ -1175,7 +1164,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
             },
         )
 
-    async def async_step_update_keys(self, user_input: dict[str, Any] | None = None):
+    async def async_step_update_keys(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         cur = self._current()
         if user_input is not None:
@@ -1200,7 +1189,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                     updated[CONF_IV_INDEX] = iv
                     updated[CONF_UNICAST_ADDRESS] = uni
                 return self.async_create_entry(title="", data=updated)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 errors["base"] = "invalid_keys"
 
         schema = vol.Schema(
@@ -1213,3 +1202,6 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
             }
         )
         return self.async_show_form(step_id="update_keys", data_schema=schema, errors=errors)
+
+    async def async_remove(self) -> None:
+        _prune_and_drop_qr_session(self._qr_flow_id)
