@@ -177,7 +177,8 @@ def async_setup_mesh_platform(
         if added:
             async_add_entities(added)
 
-    entry.async_on_unload(coordinator.async_add_listener(_on_discover))
+    add_discovery = getattr(coordinator, "async_add_discovery_listener", coordinator.async_add_listener)
+    entry.async_on_unload(add_discovery(_on_discover))
 
 
 def collect_new_spec_entities(

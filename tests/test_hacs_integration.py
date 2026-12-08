@@ -984,12 +984,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "0.9.4")
+        self.assertEqual(manifest["version"], "0.9.5")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.9.4"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.9.4"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.9.4"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.9.5"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.9.5"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.9.5"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         web_ui_mod = importlib.import_module("xiaomi_mesh.web_ui")
         self.assertIn(f"v{manifest['version']}", web_ui_mod._INDEX_HTML)
         self.assertIn(f"const APP_VER = '{manifest['version']}';", web_ui_mod._INDEX_HTML)
@@ -2172,6 +2172,127 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attrs["mismatched_network_ids"], [other_nid])
         self.assertEqual(attrs["rx_adv_pdus"], 0)
         self.assertTrue(callable(cf_mod._handle_qr_step))
+
+    async def test_plug_centiwatt_scaling_and_mibeacon_door_lock_entities(self) -> None:
+        sn_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.sensor")
+        bs_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.binary_sensor")
+        coord_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.core.coordinator")
+        crypto = importlib.import_module("custom_components.esphome_xiaomi_mesh.mesh._mesh_crypto")
+        spec_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.mesh._miot_spec")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+        hass = _FakeHass(asyncio.get_running_loop())
+
+        # Verify Bleak seen_devices trim helper
+        from xiaomi_mesh.ble_bleak import _trim_seen_devices
+
+        fake_scanner = SimpleNamespace(
+            _backend=SimpleNamespace(seen_devices={f"m{i}": i for i in range(300)})
+        )
+        self.assertEqual(_trim_seen_devices(fake_scanner), 300)
+        self.assertEqual(fake_scanner._backend.seen_devices, {})
+
+        entry = ha_ce.ConfigEntry(
+            "entry_lock_plug",
+            {
+                "devices": [
+                    {
+                        "did": "plug1",
+                        "name": "电饭煲插座",
+                        "mac": "EC:4D:3E:CE:81:BF",
+                        "pri_address": 0x0010,
+                        "category": "plug",
+                        "model": "zimi.plug.zncz01",
+                    }
+                ],
+                "mibeacon_devices": [
+                    {
+                        "mac": "AA:11:22:33:44:55",
+                        "name": "前门锁",
+                        "beaconkey": "00112233445566778899aabbccddeeff",
+                    }
+                ],
+            },
+            options={},
+        )
+        coord = coord_mod.XiaomiMeshCoordinator(hass, entry)
+        entry.runtime_data = coord
+        hass.register_entry(entry)
+        spec = spec_mod.build_device_spec(
+            {
+                "s": [
+                    {"i": 2, "t": "outlet", "p": [{"i": 1, "t": "on", "f": "bool", "a": "rwn"}]},
+                    {
+                        "i": 3,
+                        "t": "power-consumption",
+                        "p": [
+                            {
+                                "i": 1,
+                                "t": "electric-power",
+                                "f": "uint32",
+                                "a": "rn",
+                                "u": "watt",
+                                "vr": [0, 350000, 1],
+                            }
+                        ],
+                    },
+                ]
+            },
+            model="zimi.plug.zncz01",
+        )
+        dev = coord.mesh.devices_by_did["plug1"]
+        dev.spec = spec
+        prop = spec.get_property(3, 1)
+        assert prop is not None
+        psensor = sn_mod.XiaomiMeshSpecSensor(coord, dev, prop)
+        psensor.hass = hass
+        psensor.entity_id = "sensor.plug1_electric_power"
+        psensor._mock_last_state = SimpleNamespace(state="4.65", attributes={})
+        await psensor.async_added_to_hass()
+        # Restored state must NOT be double-scaled
+        self.assertEqual(psensor.native_value, 4.65)
+        # Live raw wire value 229 -> 2.29 (not 229 or 0.0229)
+        dev.last_values[(3, 1)] = 229
+        self.assertEqual(psensor.native_value, 2.29)
+
+        # Verify dynamic MiBeacon door lock entities (sensors + binary_sensors) are registered & exposed
+        sensor_keys = {d.key for d, _ in sn_mod._DYNAMIC_MIBEACON_SENSOR_DESCRIPTIONS}
+        binary_keys = {d.key for d, _, _ in bs_mod._DYNAMIC_MIBEACON_BINARY_DESCRIPTIONS}
+        self.assertTrue({"lock_action", "lock_method", "lock_key_id"}.issubset(sensor_keys))
+        self.assertTrue({"locked", "tamper", "door_left_open", "door_stuck", "knock"}.issubset(binary_keys))
+
+        # Populate coordinator MiBeacon state as if 0x000B & 0x0007 decoded and check entity instantiation
+        mac = "AA:11:22:33:44:55"
+        coord.mibeacon_states[mac] = {
+            "locked": "ON",
+            "lock_action": 1,
+            "lock_method": 2,
+            "lock_key_id": 42,
+            "door_left_open": "ON",
+            "door_stuck": "OFF",
+            "knock": "ON",
+            "tamper": "OFF",
+        }
+        added_sensors = []
+        await sn_mod.async_setup_entry(hass, entry, added_sensors.extend)
+        added_bins = []
+        await bs_mod.async_setup_entry(hass, entry, added_bins.extend)
+        dyn_sensor_vals = {
+            getattr(getattr(e, "entity_description", None), "key", ""): e.native_value
+            for e in added_sensors
+            if getattr(getattr(e, "entity_description", None), "key", "") in ("lock_action", "lock_method", "lock_key_id")
+        }
+        dyn_bin_vals = {
+            getattr(getattr(e, "entity_description", None), "key", ""): e.is_on
+            for e in added_bins
+            if getattr(getattr(e, "entity_description", None), "key", "") in ("locked", "door_left_open", "door_stuck", "knock")
+        }
+        self.assertEqual(dyn_sensor_vals, {"lock_action": 1, "lock_method": 2, "lock_key_id": 42})
+        # "locked"="ON" has invert=True on HA LOCK device class -> is_on=False (locked!)
+        self.assertEqual(
+            dyn_bin_vals,
+            {"locked": False, "door_left_open": True, "door_stuck": False, "knock": True},
+        )
+        self.assertIsNotNone(crypto.MeshDevice)
 
 
 if __name__ == "__main__":

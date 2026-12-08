@@ -36,6 +36,7 @@ import hmac
 import logging
 import socket
 import struct
+import sys
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
@@ -115,6 +116,13 @@ _SINGLE_BYTE_VARINTS = tuple(bytes([i]) for i in range(128))
 _ST_U32_LE = struct.Struct("<I")
 _ST_NOISE_NONCE = struct.Struct("<IQ")
 _ST_NOISE_DATA_HDR = struct.Struct(">HH")
+_LARGE_BYTEARRAY_BYTES = 65536
+
+
+def _shrink_drained_bytearray(buf: object) -> None:
+    """Release excess backing storage on drained >64 KiB `bytearray` buffers."""
+    if isinstance(buf, bytearray) and not buf and sys.getsizeof(buf) > _LARGE_BYTEARRAY_BYTES:
+        buf.clear()
 
 _CLEANUPS: set[asyncio.Future[object]] = set()
 
@@ -585,20 +593,56 @@ def _parse_gatt_service(raw: bytes | memoryview) -> GattService:
 
 
 def _parse_raw_adv_msg(raw: bytes | memoryview) -> tuple[bool, ParsedBleAdv | None]:
-    """Parse one `BluetoothLERawAdvertisement` message with fast-reject for unrelated ads."""
+    """Parse one `BluetoothLERawAdvertisement` message with inlined varint decode & fast-reject."""
     addr = 0
     rssi = -75
     addr_type = 0
     data_mv: memoryview | None = None
-    for fnum, wtype, val in _pb_iter_views(raw):
-        if fnum == 1 and wtype == 0:
-            addr = int(val)  # type: ignore[arg-type]
-        elif fnum == 2 and wtype == 0:
-            rssi = pb_zigzag_decode(int(val))  # type: ignore[arg-type]
-        elif fnum == 3 and wtype == 0:
-            addr_type = int(val)  # type: ignore[arg-type]
-        elif fnum == 4 and wtype == 2:
-            data_mv = val  # type: ignore[assignment]
+    mv = raw if isinstance(raw, memoryview) else memoryview(raw)
+    pos = 0
+    n = len(mv)
+    while pos < n:
+        b = mv[pos]
+        if b < 0x80:
+            tag = b
+            pos += 1
+        else:
+            tag, pos = pb_decode_varint(mv, pos)
+        fnum = tag >> 3
+        wtype = tag & 0x07
+        if wtype == 0:
+            if pos < n and mv[pos] < 0x80:
+                val = mv[pos]
+                pos += 1
+            else:
+                val, pos = pb_decode_varint(mv, pos)
+            if fnum == 1:
+                addr = val
+            elif fnum == 2:
+                rssi = (val >> 1) ^ -(val & 1)
+            elif fnum == 3:
+                addr_type = val
+        elif wtype == 2:
+            if pos < n and mv[pos] < 0x80:
+                length = mv[pos]
+                pos += 1
+            else:
+                length, pos = pb_decode_varint(mv, pos)
+            if pos + length > n:
+                break
+            if fnum == 4:
+                data_mv = mv[pos : pos + length]
+            pos += length
+        elif wtype == 1:
+            if pos + 8 > n:
+                break
+            pos += 8
+        elif wtype == 5:
+            if pos + 4 > n:
+                break
+            pos += 4
+        else:
+            break
     if addr == 0:
         return False, None
     if data_mv is None:
@@ -900,18 +944,19 @@ class EspHomeProxyClient:
             shift += 7
         raise EspHomeApiError("plaintext varint overflow")
 
-    async def _read_packet(self) -> tuple[int, bytes]:
+    async def _read_packet(self) -> tuple[int, bytes | memoryview]:
         assert self._reader is not None
         if self._dec_cs is not None:
             ct = await self._read_noise_raw_frame()
             plain = self._dec_cs.decrypt_with_ad(b"", ct)
+            _shrink_drained_bytearray(getattr(self._reader, "_buffer", None))
             if len(plain) < 4:
                 raise EspHomeApiError("decrypted Noise frame too short")
             msg_type = (plain[0] << 8) | plain[1]
             msg_len = (plain[2] << 8) | plain[3]
             if 4 + msg_len > len(plain):
                 raise EspHomeApiError(f"truncated Noise payload ({len(plain) - 4} < {msg_len})")
-            return msg_type, plain[4 : 4 + msg_len]
+            return msg_type, memoryview(plain)[4 : 4 + msg_len]
 
         # Plaintext frames always have >= 3 bytes: [0x00][varint_len][varint_type]
         try:
@@ -938,6 +983,7 @@ class EspHomeProxyClient:
         if msg_len > 65535:
             raise EspHomeApiError(f"frame too large: {msg_len}")
         payload = await self._reader.readexactly(msg_len) if msg_len else b""
+        _shrink_drained_bytearray(getattr(self._reader, "_buffer", None))
         return msg_type, payload
 
     def _send_packet(self, msg_type: int, payload: bytes, *, allow_closing: bool = False) -> None:
@@ -949,10 +995,9 @@ class EspHomeProxyClient:
             data_hdr = _ST_NOISE_DATA_HDR.pack(msg_type & 0xFFFF, len(payload) & 0xFFFF)
             ct = self._enc_cs.encrypt_with_ad(b"", data_hdr + payload)
             hdr = bytes((0x01, (len(ct) >> 8) & 0xFF, len(ct) & 0xFF))
-            self._writer.write(hdr + ct)
+            self._writer.writelines((hdr, ct))
         else:
-            frame = b"\x00" + pb_encode_varint(len(payload)) + pb_encode_varint(msg_type) + payload
-            self._writer.write(frame)
+            self._writer.writelines((b"\x00", pb_encode_varint(len(payload)), pb_encode_varint(msg_type), payload))
 
     async def _write_and_drain(
         self,
@@ -1290,7 +1335,7 @@ class EspHomeProxyClient:
                 with contextlib.suppress(Exception):
                     writer.close()
 
-    def _dispatch_packet(self, msg_type: int, payload: bytes) -> None:
+    def _dispatch_packet(self, msg_type: int, payload: bytes | memoryview) -> None:
         if msg_type == MSG_PING_REQ:
             self._spawn_bg(self._send_control_reply(MSG_PING_RESP, b""), name=f"esphome-pong-{self.name}")
             return
@@ -1306,7 +1351,7 @@ class EspHomeProxyClient:
         if msg_type in self._pending_one:
             fut = self._pending_one.pop(msg_type)
             if not fut.done():
-                fut.set_result(payload)
+                fut.set_result(payload if isinstance(payload, bytes) else bytes(payload))
             return
 
         if msg_type == MSG_LIST_ENTITIES_SERVICE_RESP:
@@ -1327,13 +1372,44 @@ class EspHomeProxyClient:
 
         if msg_type == MSG_BLE_RAW_ADV_RESP:
             cb = self._on_raw_adv
-            for fnum, wtype, val in _pb_iter_views(payload):
-                if fnum == 1 and wtype == 2:
-                    has_addr, adv = _parse_raw_adv_msg(val)  # type: ignore[arg-type]
-                    if has_addr:
-                        self.adv_count += 1
-                        if adv is not None and cb is not None:
-                            cb(self.name, adv)
+            mv = payload if isinstance(payload, memoryview) else memoryview(payload)
+            pos = 0
+            n = len(mv)
+            while pos < n:
+                b0 = mv[pos]
+                if b0 < 0x80:
+                    tag = b0
+                    pos += 1
+                else:
+                    tag, pos = pb_decode_varint(mv, pos)
+                fnum = tag >> 3
+                wtype = tag & 0x07
+                if wtype == 2:
+                    if pos < n and mv[pos] < 0x80:
+                        length = mv[pos]
+                        pos += 1
+                    else:
+                        length, pos = pb_decode_varint(mv, pos)
+                    if pos + length > n:
+                        break
+                    if fnum == 1:
+                        has_addr, adv = _parse_raw_adv_msg(mv[pos : pos + length])
+                        if has_addr:
+                            self.adv_count += 1
+                            if adv is not None and cb is not None:
+                                cb(self.name, adv)
+                    pos += length
+                elif wtype == 0:
+                    while pos < n and (mv[pos] & 0x80):
+                        pos += 1
+                    if pos < n:
+                        pos += 1
+                elif wtype == 1:
+                    pos += 8
+                elif wtype == 5:
+                    pos += 4
+                else:
+                    break
             return
 
         if msg_type == MSG_BLE_SCANNER_STATE_RESP:

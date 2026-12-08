@@ -101,6 +101,7 @@ from ..mesh._mesh_crypto import (
 )
 from ..mesh._mibeacon import (
     MiBeaconCounterTracker,
+    _has_relevant_ble_ad,
     extract_mibeacon_frame_counter,
     parse_mesh_raw_ad,
 )
@@ -111,7 +112,7 @@ XiaomiMeshConfigEntry: TypeAlias = ConfigEntry["XiaomiMeshCoordinator"]
 
 _LOGGER = logging.getLogger(__name__)
 _SEQ_STARTUP_STRIDE = 64
-_SEQ_PERSIST_STEP = 16
+_SEQ_PERSIST_STEP = 32
 _MAX_ADV_MAC_WATCHES = 128
 _MAX_PROXY_CANDIDATES = 256
 _MAX_BACKOFF_ENTRIES = 256
@@ -234,14 +235,18 @@ class XiaomiMeshCoordinator:
         self._store: Store[dict[str, Any]] = Store(
             hass, RUNTIME_STORE_VERSION, runtime_store_key(entry.entry_id)
         )
-        # Targeted listener fan-out: global listeners + per-did + per-mac buckets
+        # Targeted listener fan-out: global listeners + discovery/hub listeners + per-did + per-mac buckets
         self._listeners: list[Callable[[], None]] = []
+        self._discovery_listeners: list[Callable[[], None]] = []
         self._did_listeners: dict[str, list[Callable[[], None]]] = {}
         self._mac_listeners: dict[str, list[Callable[[], None]]] = {}
         self._mibeacon_action_listeners: dict[str, list[Callable[[str], None]]] = {}
         self._event_listeners: list[Callable[[str, int, int, dict], None]] = []
         self._unsub_bt: Callable[[], None] | None = None
         self._adv_mac_unsubs: collections.OrderedDict[str, Callable[[], None]] = (
+            collections.OrderedDict()
+        )
+        self._last_watched_info: collections.OrderedDict[str, tuple[int, Any]] = (
             collections.OrderedDict()
         )
         self._gatt_task: asyncio.Task | None = None
@@ -298,6 +303,7 @@ class XiaomiMeshCoordinator:
         self._persisted_seq: int = 1
         self._persisted_iv: int = 0
         self._runtime_dirty: bool = False
+        self._pending_store_flush: bool = False
         self.last_gatt_error: str = ""
         self._active_repair_issues: set[str] = set()
 
@@ -601,6 +607,9 @@ class XiaomiMeshCoordinator:
             self._notify_listeners()
 
     def _serialize_runtime_state(self) -> dict[str, Any]:
+        self._pending_store_flush = False
+        self._persisted_seq = self.mesh.seq
+        self._persisted_iv = self.mesh.iv_index
         dev_meta: dict[str, dict[str, Any]] = {}
         auto_devs: list[dict[str, Any]] = []
         for dev in self.mesh.devices_by_did.values():
@@ -769,10 +778,9 @@ class XiaomiMeshCoordinator:
         iv_changed = self.mesh.iv_index != self._persisted_iv
         if not force and not iv_changed and not self._runtime_dirty and delta < _SEQ_PERSIST_STEP:
             return
-        self._persisted_seq = self.mesh.seq
-        self._persisted_iv = self.mesh.iv_index
         self._runtime_dirty = False
-        self._store.async_delay_save(self._serialize_runtime_state, delay=5.0)
+        self._pending_store_flush = True
+        self._store.async_delay_save(self._serialize_runtime_state, delay=10.0)
 
     @property
     def discovered_unsaved_devices(self) -> list[MeshDevice]:
@@ -835,6 +843,20 @@ class XiaomiMeshCoordinator:
     add_listener = async_add_listener
 
     @callback
+    def async_add_discovery_listener(
+        self,
+        update_callback: Callable[[], None],
+    ) -> Callable[[], None]:
+        """Register a hub/platform discovery callback invoked only on structural/proxy/discovery changes."""
+        self._discovery_listeners.append(update_callback)
+
+        def _remove_discovery() -> None:
+            if update_callback in self._discovery_listeners:
+                self._discovery_listeners.remove(update_callback)
+
+        return _remove_discovery
+
+    @callback
     def async_add_event_listener(
         self,
         event_callback: Callable[[str, int, int, dict], None],
@@ -891,9 +913,17 @@ class XiaomiMeshCoordinator:
         )
 
     @callback
-    def _notify_listeners(self, *, did: str | None = None, mac: str | None = None) -> None:
-        """Invoke global listeners plus matching device/MAC listeners (or all listeners on broadcast)."""
+    def _notify_listeners(
+        self,
+        *,
+        did: str | None = None,
+        mac: str | None = None,
+        discover: bool | None = None,
+    ) -> None:
+        """Invoke matching device/MAC listeners, global listeners, and discovery listeners when needed."""
         targets: list[Callable[[], None]] = list(self._listeners)
+        if discover is True or discover is None or (did is None and mac is None):
+            targets.extend(self._discovery_listeners)
         if did is not None:
             did_cbs = self._did_listeners.get(did)
             if did_cbs:
@@ -1183,6 +1213,7 @@ class XiaomiMeshCoordinator:
 
         self._write_locks.clear()
         self._coalesced_writes.clear()
+        self._last_watched_info.clear()
         self._gatt_wake = None
 
         if self.mesh.keys_ready:
@@ -1191,6 +1222,7 @@ class XiaomiMeshCoordinator:
                 self._persisted_seq = self.mesh.seq
                 self._persisted_iv = self.mesh.iv_index
                 self._runtime_dirty = False
+                self._pending_store_flush = False
 
     def _record_cand_failure(self, mac: str) -> None:
         now = time.monotonic()
@@ -1206,16 +1238,60 @@ class XiaomiMeshCoordinator:
     def _has_any_gatt(self) -> bool:
         return self._has_ha_bleak_gatt() or self.pool.has_active_gatt
 
+    def _is_relevant_ha_service_info(self, service_info: Any, mac: str) -> bool:
+        if (
+            mac in self._adv_mac_unsubs
+            or mac in self.mesh.devices_by_mac
+            or mac in self._mibeacon_keys
+        ):
+            return True
+        raw_sdata = getattr(service_info, "service_data", None)
+        if raw_sdata:
+            for k in raw_sdata:
+                kl = str(k).lower()
+                if "fe95" in kl or "1828" in kl or "1827" in kl:
+                    return True
+        raw_uuids = getattr(service_info, "service_uuids", None)
+        if raw_uuids:
+            for u in raw_uuids:
+                ul = str(u).lower()
+                if "1828" in ul or "1827" in ul:
+                    return True
+        raw_adv = getattr(service_info, "raw", None)
+        if isinstance(raw_adv, (bytes, bytearray)) and raw_adv and _has_relevant_ble_ad(memoryview(raw_adv)):
+            return True
+        return False
+
+    def _seen_watched_dispatch(self, mac: str, service_info: Any) -> bool:
+        prev = self._last_watched_info.get(mac)
+        if prev is not None and prev[1] is service_info:
+            return True
+        self._last_watched_info[mac] = (id(service_info), service_info)
+        self._last_watched_info.move_to_end(mac)
+        while len(self._last_watched_info) > _MAX_ADV_MAC_WATCHES:
+            self._last_watched_info.popitem(last=False)
+        return False
+
     @callback
     def _handle_bt_adv(
         self,
         service_info: bluetooth.BluetoothServiceInfoBleak,
         _change: bluetooth.BluetoothChange,
     ) -> None:
+        mac = str(getattr(service_info, "address", "") or "").upper()
+        if not mac or not self._is_relevant_ha_service_info(service_info, mac):
+            return
+        if mac in self._adv_mac_unsubs and self._seen_watched_dispatch(mac, service_info):
+            return
         self._ingest_ha_service_info(service_info, include_raw=True)
 
     @callback
     def _handle_raw_bt_adv(self, service_info: bluetooth.BluetoothServiceInfoBleak) -> None:
+        mac = str(getattr(service_info, "address", "") or "").upper()
+        if not mac:
+            return
+        if self._seen_watched_dispatch(mac, service_info):
+            return
         self._ingest_ha_service_info(service_info, include_raw=True)
 
     @callback
@@ -1283,19 +1359,32 @@ class XiaomiMeshCoordinator:
         if prov_bytes or _UUID_1827 in svc_uuids or "1827" in svc_uuids:
             should_watch = True
             uuid_hex = prov_bytes[:16].hex() if len(prov_bytes) >= 16 else ""
-            put_lru(
-                self.nearby_unprov_sig,
-                mac,
-                {
-                    "mac": mac,
-                    "name": str(getattr(service_info, "name", "") or "").strip(),
-                    "rssi": rssi,
-                    "uuid": uuid_hex,
-                    "device": ble_dev_obj,
-                    "last_seen": now,
-                },
-                64,
-            )
+            loc_name = str(getattr(service_info, "name", "") or "").strip()
+            prev_sig = self.nearby_unprov_sig.get(mac)
+            if prev_sig is not None:
+                prev_sig["rssi"] = rssi
+                if loc_name:
+                    prev_sig["name"] = loc_name
+                if uuid_hex:
+                    prev_sig["uuid"] = uuid_hex
+                if ble_dev_obj is not None:
+                    prev_sig["device"] = ble_dev_obj
+                prev_sig["last_seen"] = now
+                self.nearby_unprov_sig.move_to_end(mac)
+            else:
+                put_lru(
+                    self.nearby_unprov_sig,
+                    mac,
+                    {
+                        "mac": mac,
+                        "name": loc_name,
+                        "rssi": rssi,
+                        "uuid": uuid_hex,
+                        "device": ble_dev_obj,
+                        "last_seen": now,
+                    },
+                    64,
+                )
 
         # 3. Check 0xFE95 Xiaomi MiBeacon Service Data
         mb_bytes = _get_svc_bytes(svc_data, _UUID_FE95, "fe95")
@@ -1323,7 +1412,7 @@ class XiaomiMeshCoordinator:
                     if self.mesh.iv_index != prev_iv:
                         self._schedule_runtime_save(force=True)
                 if mesh_pdus:
-                    changed_dids: set[str] = set()
+                    changed_dids: dict[str, bool] = {}
                     for net_pdu in mesh_pdus:
                         for evt in self.mesh.ingest_adv_mesh_pdu(net_pdu):
                             src = evt.get("src")
@@ -1333,11 +1422,11 @@ class XiaomiMeshCoordinator:
                                 if prev_t is None or (now - prev_t[2] > 600.0) or ttl >= prev_t[0]:
                                     put_lru(self._src_best_ttl, src, (ttl, mac, now), 512)
                                     evt["adv_mac"] = mac
-                            ok_evt, did_evt = self._apply_resolved_event_did(evt, now)
+                            ok_evt, did_evt, disc_evt = self._apply_resolved_event_did_info(evt, now)
                             if ok_evt and did_evt:
-                                changed_dids.add(did_evt)
-                    for changed_did in changed_dids:
-                        self._notify_listeners(did=changed_did)
+                                changed_dids[did_evt] = changed_dids.get(did_evt, False) or disc_evt
+                    for changed_did, need_disc in changed_dids.items():
+                        self._notify_listeners(did=changed_did, discover=need_disc)
                     self._schedule_pending_segment_acks()
 
         if should_watch:
@@ -1356,10 +1445,16 @@ class XiaomiMeshCoordinator:
                 if dev_entry is not None:
                     dev_reg.async_remove_device(dev_entry.id)
 
-    def _apply_resolved_event_did(self, evt: dict, now: float) -> tuple[bool, str | None]:
+    def _apply_resolved_event_did_info(self, evt: dict, now: float) -> tuple[bool, str | None, bool]:
+        src = evt.get("src")
+        prev_entry = self.mesh.addr_to_dev.get(src) if isinstance(src, int) else None
+        prev_dev = prev_entry[0] if prev_entry is not None else None
+        had_last_event = bool(prev_dev.last_event) if prev_dev is not None else False
+        prev_val_cnt = len(prev_dev.last_values) if prev_dev is not None else 0
+
         dev, props, ev_out, meta_changed, removed_orphans = self.mesh.resolve_decoded_event_with_meta(evt, now)
         if dev is None:
-            return False, None
+            return False, None, False
 
         if removed_orphans:
             self._cleanup_stale_device_registry(removed_orphans)
@@ -1374,13 +1469,23 @@ class XiaomiMeshCoordinator:
             self._recheck_node_identity_matches()
 
         if dev.did in self.suppressed_dids:
-            return False, None
+            return False, None, False
         if ev_out is not None:
             self._notify_event_listeners(dev, ev_out)
-        return bool(props or ev_out is not None or self.is_device_exposed(dev)), dev.did
+        need_discover = (
+            meta_changed
+            or (prev_dev is not dev)
+            or (not had_last_event and bool(dev.last_event))
+            or (dev.category == "sensor" and len(dev.last_values) > prev_val_cnt)
+        )
+        return bool(props or ev_out is not None or self.is_device_exposed(dev)), dev.did, need_discover
+
+    def _apply_resolved_event_did(self, evt: dict, now: float) -> tuple[bool, str | None]:
+        ok, did, _disc = self._apply_resolved_event_did_info(evt, now)
+        return ok, did
 
     def _apply_resolved_event(self, evt: dict, now: float) -> bool:
-        ok, _did = self._apply_resolved_event_did(evt, now)
+        ok, _did, _disc = self._apply_resolved_event_did_info(evt, now)
         return ok
 
     def _handle_mibeacon(
@@ -1398,33 +1503,52 @@ class XiaomiMeshCoordinator:
             return
         if update_nearby:
             if frame.is_mesh and frame.is_unprov:
-                put_lru(
-                    self.nearby_unprov_xiaomi,
-                    frame.mac,
-                    {
-                        "mac": frame.mac,
-                        "pdid": frame.pdid,
-                        "rssi": rssi,
-                        "mesh_ver": frame.mesh_ver,
-                        "pb_type": frame.pb_type,
-                        "local_name": local_name,
-                        "last_seen": now,
-                    },
-                    64,
-                )
+                prev_ux = self.nearby_unprov_xiaomi.get(frame.mac)
+                if prev_ux is not None:
+                    prev_ux["pdid"] = frame.pdid
+                    prev_ux["rssi"] = rssi
+                    prev_ux["mesh_ver"] = frame.mesh_ver
+                    prev_ux["pb_type"] = frame.pb_type
+                    if local_name:
+                        prev_ux["local_name"] = local_name
+                    prev_ux["last_seen"] = now
+                    self.nearby_unprov_xiaomi.move_to_end(frame.mac)
+                else:
+                    put_lru(
+                        self.nearby_unprov_xiaomi,
+                        frame.mac,
+                        {
+                            "mac": frame.mac,
+                            "pdid": frame.pdid,
+                            "rssi": rssi,
+                            "mesh_ver": frame.mesh_ver,
+                            "pb_type": frame.pb_type,
+                            "local_name": local_name,
+                            "last_seen": now,
+                        },
+                        64,
+                    )
             elif not frame.is_mesh:
-                put_lru(
-                    self.nearby_mibeacon,
-                    frame.mac,
-                    {
-                        "mac": frame.mac,
-                        "pdid": frame.pdid,
-                        "rssi": rssi,
-                        "encrypted": frame.is_encrypted,
-                        "last_seen": now,
-                    },
-                    64,
-                )
+                prev_mb = self.nearby_mibeacon.get(frame.mac)
+                if prev_mb is not None:
+                    prev_mb["pdid"] = frame.pdid
+                    prev_mb["rssi"] = rssi
+                    prev_mb["encrypted"] = frame.is_encrypted
+                    prev_mb["last_seen"] = now
+                    self.nearby_mibeacon.move_to_end(frame.mac)
+                else:
+                    put_lru(
+                        self.nearby_mibeacon,
+                        frame.mac,
+                        {
+                            "mac": frame.mac,
+                            "pdid": frame.pdid,
+                            "rssi": rssi,
+                            "encrypted": frame.is_encrypted,
+                            "last_seen": now,
+                        },
+                        64,
+                    )
         if not frame.has_object:
             return
 
@@ -1456,6 +1580,8 @@ class XiaomiMeshCoordinator:
         put_lru(self.mibeacon_states, frame.mac, bucket, 512)
 
         had_action = "action" in bucket
+        had_co2 = "co2" in bucket
+        had_dist = "occupancy_distance_m" in bucket
         changed = False
         actions: list[str] = []
         for obj in parse_mibeacon_objects(plaintext):
@@ -1465,10 +1591,12 @@ class XiaomiMeshCoordinator:
                 if key == "action" and isinstance(val, str) and val:
                     actions.append(val)
         if changed:
-            if actions and not had_action:
-                # Notify global platform listeners so event.py creates the button EventEntity at once
-                self._notify_listeners()
-            self._notify_listeners(mac=frame.mac)
+            need_disc = (
+                (bool(actions) and not had_action)
+                or (not had_co2 and "co2" in bucket)
+                or (not had_dist and "occupancy_distance_m" in bucket)
+            )
+            self._notify_listeners(mac=frame.mac, discover=need_disc)
             if actions:
                 for cb in list(self._mibeacon_action_listeners.get(frame.mac, ())):
                     for act in actions:
@@ -1490,9 +1618,9 @@ class XiaomiMeshCoordinator:
         if kind == "mesh_beacon":
             self._schedule_runtime_save(force=True)
             return
-        ok, did = self._apply_resolved_event_did(evt, time.monotonic())
+        ok, did, need_disc = self._apply_resolved_event_did_info(evt, time.monotonic())
         if ok and did:
-            self._notify_listeners(did=did)
+            self._notify_listeners(did=did, discover=need_disc)
 
     @callback
     def _handle_pool_mibeacon(self, _proxy_key: str, adv: Any) -> None:
@@ -1839,7 +1967,7 @@ class XiaomiMeshCoordinator:
         if assembled is None:
             return
         mtype, payload = assembled
-        changed_dids: set[str] = set()
+        changed_dids: dict[str, bool] = {}
         now = time.monotonic()
         for evt in self.mesh.ingest_proxy_pdu(mtype, payload):
             kind = str(evt.get("kind") or "")
@@ -1847,12 +1975,12 @@ class XiaomiMeshCoordinator:
             if kind == "mesh_beacon":
                 self._schedule_runtime_save(force=True)
                 continue
-            ok, did = self._apply_resolved_event_did(evt, now)
+            ok, did, need_disc = self._apply_resolved_event_did_info(evt, now)
             if ok and did:
-                changed_dids.add(did)
+                changed_dids[did] = changed_dids.get(did, False) or need_disc
         self._schedule_pending_segment_acks()
-        for did in changed_dids:
-            self._notify_listeners(did=did)
+        for did, need_disc in changed_dids.items():
+            self._notify_listeners(did=did, discover=need_disc)
 
     async def _wait_mesh_event(self, kind: str, src: int = 0, timeout: float = 4.0) -> dict | None:
         fut: asyncio.Future[dict] = self.hass.loop.create_future()
@@ -2055,7 +2183,7 @@ class XiaomiMeshCoordinator:
         if not ok:
             return False, detail
         dev.last_values[(siid, piid)] = value
-        self._notify_listeners(did=did)
+        self._notify_listeners(did=did, discover=False)
         return True, detail
 
     async def async_set_property_detailed(
@@ -2182,7 +2310,7 @@ class XiaomiMeshCoordinator:
                         dev.last_values[(int(p_siid), int(p_piid))] = p_val
                 elif onoff is None and brightness_pct is None and color_temp_k is None and rgb_u32 is None:
                     dev.last_values[(int(siid), int(piid))] = value
-                self._notify_listeners(did=dev.did)
+                self._notify_listeners(did=dev.did, discover=False)
         return ok, detail
 
     async def async_send_group_command(

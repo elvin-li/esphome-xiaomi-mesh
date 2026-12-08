@@ -1062,27 +1062,40 @@ class EspHomeProxyPool:
                 self._bind_node_identity_mac(matched_addr, adv.mac)
             prev = self._nearby_proxies.get(adv.mac)
             keep_proxy, keep_rssi = self._prefer_stronger_proxy(prev, proxy_key, adv.rssi, now)
-            prev_raw = prev.get("_raw_svc") if prev else None
-            eff_raw = raw_svc or (prev_raw if isinstance(prev_raw, bytes) else b"")
-            if not raw_svc and prev is not None:
-                matched = bool(prev.get("matches_network"))
-                matched_addr = prev.get("matched_addr")
-            put_lru(
-                self._nearby_proxies,
-                adv.mac,
-                {
-                    "mac": adv.mac,
-                    "proxy": keep_proxy,
-                    "rssi": keep_rssi,
-                    "address_type": adv.address_type,
-                    "id_type": adv.mesh_proxy_id_type if adv.mesh_proxy_id_type is not None else (prev.get("id_type") if prev else None),
-                    "network_id": adv.mesh_proxy_network_id or (str(prev.get("network_id") or "") if prev else ""),
-                    "matches_network": bool(matched),
-                    "matched_addr": matched_addr,
-                    "last_seen": now,
-                    "_raw_svc": eff_raw,
-                },
-            )
+            if prev is not None:
+                if not raw_svc:
+                    matched = bool(prev.get("matches_network"))
+                    matched_addr = prev.get("matched_addr")
+                else:
+                    prev["_raw_svc"] = raw_svc
+                prev["proxy"] = keep_proxy
+                prev["rssi"] = keep_rssi
+                prev["address_type"] = adv.address_type
+                if adv.mesh_proxy_id_type is not None:
+                    prev["id_type"] = adv.mesh_proxy_id_type
+                if adv.mesh_proxy_network_id:
+                    prev["network_id"] = adv.mesh_proxy_network_id
+                prev["matches_network"] = bool(matched)
+                prev["matched_addr"] = matched_addr
+                prev["last_seen"] = now
+                self._nearby_proxies.move_to_end(adv.mac)
+            else:
+                put_lru(
+                    self._nearby_proxies,
+                    adv.mac,
+                    {
+                        "mac": adv.mac,
+                        "proxy": keep_proxy,
+                        "rssi": keep_rssi,
+                        "address_type": adv.address_type,
+                        "id_type": adv.mesh_proxy_id_type,
+                        "network_id": adv.mesh_proxy_network_id or "",
+                        "matches_network": bool(matched),
+                        "matched_addr": matched_addr,
+                        "last_seen": now,
+                        "_raw_svc": raw_svc,
+                    },
+                )
             if matched:
                 self._upsert_candidate(proxy_key, adv.mac, adv.address_type, adv.rssi, now, matched_addr)
 
@@ -1090,19 +1103,30 @@ class EspHomeProxyPool:
         if adv.is_sig_unprovisioned:
             prev_u = self._nearby_unprov_sig.get(adv.mac)
             keep_proxy, keep_rssi = self._prefer_stronger_proxy(prev_u, proxy_key, adv.rssi, now)
-            put_lru(
-                self._nearby_unprov_sig,
-                adv.mac,
-                {
-                    "mac": adv.mac,
-                    "proxy": keep_proxy,
-                    "rssi": keep_rssi,
-                    "address_type": adv.address_type,
-                    "uuid": adv.mesh_prov_uuid or (str(prev_u.get("uuid") or "") if prev_u else ""),
-                    "local_name": adv.local_name or (str(prev_u.get("local_name") or "") if prev_u else ""),
-                    "last_seen": now,
-                },
-            )
+            if prev_u is not None:
+                prev_u["proxy"] = keep_proxy
+                prev_u["rssi"] = keep_rssi
+                prev_u["address_type"] = adv.address_type
+                if adv.mesh_prov_uuid:
+                    prev_u["uuid"] = adv.mesh_prov_uuid
+                if adv.local_name:
+                    prev_u["local_name"] = adv.local_name
+                prev_u["last_seen"] = now
+                self._nearby_unprov_sig.move_to_end(adv.mac)
+            else:
+                put_lru(
+                    self._nearby_unprov_sig,
+                    adv.mac,
+                    {
+                        "mac": adv.mac,
+                        "proxy": keep_proxy,
+                        "rssi": keep_rssi,
+                        "address_type": adv.address_type,
+                        "uuid": adv.mesh_prov_uuid or "",
+                        "local_name": adv.local_name or "",
+                        "last_seen": now,
+                    },
+                )
 
         # 5. 0xFE95 Xiaomi MiBeacon / Unprovisioned Xiaomi Mesh advertisement
         if adv.mibeacon_raw is not None:
@@ -1110,36 +1134,59 @@ class EspHomeProxyPool:
             frame = parse_mibeacon(adv.mibeacon_raw, rssi=adv.rssi, fallback_mac=adv.mac)
             if frame is not None:
                 if frame.is_mesh and frame.is_unprov:
-                    put_lru(
-                        self._nearby_unprov_xiaomi,
-                        frame.mac,
-                        {
-                            "mac": frame.mac,
-                            "proxy": proxy_key,
-                            "rssi": adv.rssi,
-                            "pdid": frame.pdid,
-                            "mesh_ver": frame.mesh_ver,
-                            "pb_type": frame.pb_type,
-                            "local_name": adv.local_name,
-                            "last_seen": now,
-                        },
-                    )
+                    prev_ux = self._nearby_unprov_xiaomi.get(frame.mac)
+                    if prev_ux is not None:
+                        prev_ux["proxy"] = proxy_key
+                        prev_ux["rssi"] = adv.rssi
+                        prev_ux["pdid"] = frame.pdid
+                        prev_ux["mesh_ver"] = frame.mesh_ver
+                        prev_ux["pb_type"] = frame.pb_type
+                        prev_ux["local_name"] = adv.local_name
+                        prev_ux["last_seen"] = now
+                        self._nearby_unprov_xiaomi.move_to_end(frame.mac)
+                    else:
+                        put_lru(
+                            self._nearby_unprov_xiaomi,
+                            frame.mac,
+                            {
+                                "mac": frame.mac,
+                                "proxy": proxy_key,
+                                "rssi": adv.rssi,
+                                "pdid": frame.pdid,
+                                "mesh_ver": frame.mesh_ver,
+                                "pb_type": frame.pb_type,
+                                "local_name": adv.local_name,
+                                "last_seen": now,
+                            },
+                        )
                 else:
-                    put_lru(
-                        self._nearby_mibeacon,
-                        frame.mac,
-                        {
-                            "mac": frame.mac,
-                            "proxy": proxy_key,
-                            "rssi": adv.rssi,
-                            "pdid": frame.pdid,
-                            "version": frame.version,
-                            "encrypted": frame.is_encrypted,
-                            "has_object": frame.has_object,
-                            "local_name": adv.local_name,
-                            "last_seen": now,
-                        },
-                    )
+                    prev_mb = self._nearby_mibeacon.get(frame.mac)
+                    if prev_mb is not None:
+                        prev_mb["proxy"] = proxy_key
+                        prev_mb["rssi"] = adv.rssi
+                        prev_mb["pdid"] = frame.pdid
+                        prev_mb["version"] = frame.version
+                        prev_mb["encrypted"] = frame.is_encrypted
+                        prev_mb["has_object"] = frame.has_object
+                        prev_mb["local_name"] = adv.local_name
+                        prev_mb["last_seen"] = now
+                        self._nearby_mibeacon.move_to_end(frame.mac)
+                    else:
+                        put_lru(
+                            self._nearby_mibeacon,
+                            frame.mac,
+                            {
+                                "mac": frame.mac,
+                                "proxy": proxy_key,
+                                "rssi": adv.rssi,
+                                "pdid": frame.pdid,
+                                "version": frame.version,
+                                "encrypted": frame.is_encrypted,
+                                "has_object": frame.has_object,
+                                "local_name": adv.local_name,
+                                "last_seen": now,
+                            },
+                        )
             if self._on_mibeacon_adv is not None:
                 try:
                     self._on_mibeacon_adv(proxy_key, adv)
@@ -1343,33 +1390,44 @@ class EspHomeProxyPool:
 
     async def _gatt_manager_loop(self) -> None:
         wake = self._gatt_wake
+        wait_s = 0.0
         while self._running:
             try:
-                if wake is not None:
-                    wake.clear()
-                    with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(wake.wait(), timeout=2.0)
-                else:
-                    await asyncio.sleep(2.0)
+                if wait_s > 0.0:
+                    if wake is not None:
+                        wake.clear()
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(wake.wait(), timeout=wait_s)
+                    else:
+                        await asyncio.sleep(wait_s)
                 if not self._running:
                     return
                 if not self.mesh.keys_ready or self._provisioning:
+                    wait_s = 30.0
                     continue
                 if self._session is not None:
                     client = self._clients.get(self._session.proxy_key)
                     if client is None or not client.connected:
                         self._clear_session(notify=True)
                     else:
+                        wait_s = 60.0
                         continue
                 if self._external_gatt_active is not None and self._external_gatt_active():
+                    wait_s = 15.0
                     continue
                 cand = self.select_best_candidate()
                 if cand is not None:
                     await self.connect_gatt_candidate(cand, timeout=15.0)
+                    wait_s = 60.0 if self._session is not None else 1.0
+                else:
+                    now = time.monotonic()
+                    next_bo = [ra - now for _f, ra in self._cand_backoff.values() if ra > now]
+                    wait_s = max(0.5, min(30.0, min(next_bo))) if next_bo else 30.0
             except asyncio.CancelledError:
                 return
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.debug("GATT manager loop error: %s", exc)
+                wait_s = 2.0
 
     async def wait_for_gatt_ready(self, timeout: float = 12.0, *, prefer_mac: str = "") -> bool:
         """Wait for (or actively establish) a `0x1828` GATT Proxy session within `timeout`."""

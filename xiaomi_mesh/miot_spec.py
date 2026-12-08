@@ -22,6 +22,7 @@ Resolution hierarchy (zero third-party dependencies):
 """
 from __future__ import annotations
 
+import collections
 import gzip
 import json
 import logging
@@ -30,9 +31,8 @@ import os
 import re
 import tempfile
 import threading
-import urllib.parse
-import urllib.request
-from dataclasses import dataclass
+import zlib
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -808,6 +808,31 @@ def _expand_catalog_urn(raw: str, dt_table: list[str], model: str = "") -> str:
     return f"{_DEVICE_URN_PREFIX}{dt_table[di]}:" + ":".join(parts)
 
 
+def _infer_prop_scale(
+    ptype: str,
+    fmt: str,
+    raw_unit: object,
+    comment: object,
+    vr: object,
+) -> float:
+    """Detect non-unity MIoT-Spec scaling factors (notably 0.01W BLE Mesh plugs)."""
+    cmt = str(comment or "").lower()
+    unit_low = str(raw_unit or "").strip().lower()
+    if cmt and (ptype == "electric-power" or unit_low in ("w", "watt") or "power" in cmt or "功率" in cmt):
+        if "0.01w" in cmt or "0.01 w" in cmt or "100倍" in cmt:
+            return 0.01
+    if ptype == "electric-power" and fmt in _INT_FORMATS and unit_low in ("w", "watt"):
+        if isinstance(vr, (list, tuple)) and len(vr) >= 2:
+            try:
+                lo = float(vr[0])
+                hi = float(vr[1])
+                if math.isfinite(lo) and math.isfinite(hi) and lo >= 0.0 and hi >= 100000.0:
+                    return 0.01
+            except (ValueError, TypeError):
+                pass
+    return 1.0
+
+
 def compact_raw_spec(raw: dict[str, Any]) -> dict[str, Any]:
     """Normalize a full `miot-spec.org` instance JSON into our compact cache format."""
     svcs_out: list[dict[str, Any]] = []
@@ -853,6 +878,9 @@ def compact_raw_spec(raw: dict[str, Any]) -> dict[str, Any]:
             vr = p.get("value-range")
             if isinstance(vr, list) and len(vr) >= 2:
                 item["vr"] = vr[:3]
+            k_scale = _infer_prop_scale(ptype, item["f"], unit, p.get("comment"), vr)
+            if k_scale != 1.0:
+                item["k"] = k_scale
             props_out.append(item)
 
         evts_out: list[dict[str, Any]] = []
@@ -922,6 +950,16 @@ class MiotSpecProperty:
     suggested_display_precision: int | None = None
     number_mode: str = ""  # box | slider | ""
     binary_device_class: str = ""
+    scale: float = 1.0
+
+    def apply_scale(self, val: Any) -> Any:
+        if self.scale == 1.0 or isinstance(val, bool) or not isinstance(val, (int, float)):
+            return val
+        fv = float(val)
+        if not math.isfinite(fv):
+            return val
+        dec = self.suggested_display_precision if isinstance(self.suggested_display_precision, int) else 4
+        return round(fv * self.scale, max(2, dec))
 
     def option_labels(self) -> list[str]:
         return [lbl for _, lbl in _disambiguate_value_list(self.value_list)]
@@ -1257,16 +1295,26 @@ class MiotDeviceSpec:
     events: dict[tuple[int, int], MiotSpecEvent]
     event_groups: tuple[MiotEventGroup, ...]
     queryable_extended_props: tuple[tuple[int, int], ...]
+    _cache: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     @property
     def device_type(self) -> str:
         """Short MIoT-Spec device type parsed from `urn` (e.g. `switch`, `outlet`, `curtain`)."""
-        return _short_urn_type(self.urn) if self.urn else ""
+        cached = self._cache.get("device_type")
+        if cached is not None:
+            return cached
+        val = _short_urn_type(self.urn) if self.urn else ""
+        self._cache["device_type"] = val
+        return val
 
     @property
     def is_outlet(self) -> bool:
         """Return True when the device URN or lowest primary service is an `outlet`."""
+        cached = self._cache.get("is_outlet")
+        if cached is not None:
+            return cached
         if self.device_type == "outlet":
+            self._cache["is_outlet"] = True
             return True
         svc_siids = [
             siid
@@ -1274,13 +1322,16 @@ class MiotDeviceSpec:
             if prop.service_type and prop.service_type not in _SKIP_SERVICE_TYPES
         ]
         if not svc_siids:
+            self._cache["is_outlet"] = False
             return False
         min_siid = min(svc_siids)
-        return any(
+        res = any(
             prop.service_type == "outlet"
             for (siid, _piid), prop in self.properties.items()
             if siid == min_siid
         )
+        self._cache["is_outlet"] = res
+        return res
 
     def _build_curtain_spec(
         self,
@@ -1334,11 +1385,15 @@ class MiotDeviceSpec:
 
     def curtain_specs(self) -> tuple[MiotCurtainSpec, ...]:
         """Return normalized `MiotCurtainSpec` entries sorted by ascending `siid`."""
+        cached = self._cache.get("curtain_specs")
+        if cached is not None:
+            return cached
         by_siid: dict[int, list[MiotSpecProperty]] = {}
         for prop in self.properties.values():
             if prop.service_type in _CURTAIN_SERVICE_TYPES:
                 by_siid.setdefault(prop.siid, []).append(prop)
         if not by_siid:
+            self._cache["curtain_specs"] = ()
             return ()
         with_primary = [
             siid
@@ -1346,10 +1401,12 @@ class MiotDeviceSpec:
             if any(p.prop_type in _CURTAIN_PRIMARY_PROPS for p in plist)
         ]
         target_siids = sorted(with_primary) if with_primary else sorted(by_siid)
-        return tuple(
+        res = tuple(
             self._build_curtain_spec(siid, sorted(by_siid[siid], key=lambda p: p.piid))
             for siid in target_siids
         )
+        self._cache["curtain_specs"] = res
+        return res
 
     def curtain_spec(self) -> MiotCurtainSpec | None:
         """Return normalized `MiotCurtainSpec` for the primary curtain/window-opener/motor service."""
@@ -1358,11 +1415,15 @@ class MiotDeviceSpec:
 
     def light_specs(self) -> tuple[MiotLightSpec, ...]:
         """Return normalized `MiotLightSpec` entries sorted by ascending `siid`."""
+        cached = self._cache.get("light_specs")
+        if cached is not None:
+            return cached
         by_siid: dict[int, list[MiotSpecProperty]] = {}
         for prop in self.properties.values():
             if prop.service_type == "light":
                 by_siid.setdefault(prop.siid, []).append(prop)
         if not by_siid:
+            self._cache["light_specs"] = ()
             return ()
         multi = len(by_siid) > 1
         out: list[MiotLightSpec] = []
@@ -1423,7 +1484,9 @@ class MiotDeviceSpec:
                     description=desc,
                 )
             )
-        return tuple(out)
+        res = tuple(out)
+        self._cache["light_specs"] = res
+        return res
 
     def light_spec(self) -> MiotLightSpec | None:
         """Return normalized `MiotLightSpec` for the primary light service."""
@@ -1432,6 +1495,9 @@ class MiotDeviceSpec:
 
     def climate_specs(self) -> tuple[MiotClimateSpec, ...]:
         """Return normalized `MiotClimateSpec` entries sorted by ascending `siid`."""
+        cached = self._cache.get("climate_specs")
+        if cached is not None:
+            return cached
         by_siid: dict[int, list[MiotSpecProperty]] = {}
         env_temps: list[MiotSpecProperty] = []
         fan_ctrls: list[MiotSpecProperty] = []
@@ -1443,6 +1509,7 @@ class MiotDeviceSpec:
             elif prop.service_type == "fan-control" and prop.prop_type in ("fan-level", "soft-wind"):
                 fan_ctrls.append(prop)
         if not by_siid:
+            self._cache["climate_specs"] = ()
             return ()
 
         multi = len(by_siid) > 1
@@ -1518,7 +1585,9 @@ class MiotDeviceSpec:
                     fan_siid=eff_fan_siid,
                 )
             )
-        return tuple(out)
+        res = tuple(out)
+        self._cache["climate_specs"] = res
+        return res
 
     def climate_spec(self) -> MiotClimateSpec | None:
         """Return normalized `MiotClimateSpec` for the primary climate service."""
@@ -1527,7 +1596,12 @@ class MiotDeviceSpec:
 
     def infer_category(self) -> str:
         """Infer high-level BLE Mesh category (`switch`/`plug`/`light`/`cct_light`/`sensor`/`curtain`/`climate`)."""
-        return infer_category(model=self.model, urn=self.urn, spec=self)
+        cached = self._cache.get("category")
+        if cached is not None:
+            return cached
+        val = infer_category(model=self.model, urn=self.urn, spec=self)
+        self._cache["category"] = val
+        return val
 
     @property
     def category(self) -> str:
@@ -1541,9 +1615,14 @@ class MiotDeviceSpec:
         return self.events.get((siid, eiid))
 
     def light_brightness_range(self) -> tuple[int, int]:
+        cached = self._cache.get("brightness_range")
+        if cached is not None:
+            return cached
         lspec = self.light_spec()
         if lspec is not None:
+            self._cache["brightness_range"] = lspec.brightness_range
             return lspec.brightness_range
+        res = (1, 100)
         prop = self.get_property(2, 2)
         if prop is not None and prop.value_range is not None:
             lo, hi, _ = prop.value_range
@@ -1552,13 +1631,19 @@ class MiotDeviceSpec:
                     lo, hi = hi, lo
                 ilo, ihi = int(round(lo)), int(round(hi))
                 if ihi > ilo and ihi >= 1:
-                    return (ilo, ihi)
-        return (1, 100)
+                    res = (ilo, ihi)
+        self._cache["brightness_range"] = res
+        return res
 
     def light_color_temp_range(self) -> tuple[int, int]:
+        cached = self._cache.get("color_temp_range")
+        if cached is not None:
+            return cached
         lspec = self.light_spec()
         if lspec is not None:
+            self._cache["color_temp_range"] = lspec.color_temp_range
             return lspec.color_temp_range
+        res = (2700, 6500)
         prop = self.get_property(2, 3)
         if prop is not None and prop.value_range is not None:
             lo, hi, _ = prop.value_range
@@ -1567,8 +1652,9 @@ class MiotDeviceSpec:
                     lo, hi = hi, lo
                 ilo, ihi = int(round(lo)), int(round(hi))
                 if ihi > ilo:
-                    return (ilo, ihi)
-        return (2700, 6500)
+                    res = (ilo, ihi)
+        self._cache["color_temp_range"] = res
+        return res
 
     def to_ui_summary(self, values: dict[tuple[int, int], object]) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -1710,6 +1796,12 @@ def default_query_props(
 ) -> list[tuple[int, int]]:
     """Return ordered `(siid, piid)` properties to query for a device category and optional spec."""
     cat = str(category or "").strip().lower()
+    ch = max(1, min(16, int(channels or 1)))
+    if spec is not None:
+        cache_key = f"qprops:{cat}:{ch}"
+        cached = spec._cache.get(cache_key)
+        if cached is not None:
+            return list(cached)
     props: list[tuple[int, int]] = []
     if cat in ("light", "dimmer", "cct_light"):
         if spec is not None and spec.light_specs():
@@ -1732,8 +1824,7 @@ def default_query_props(
         if spec is not None and spec.switch_siids:
             props = [(siid, 1) for siid in spec.switch_siids]
         else:
-            count = max(1, min(16, int(channels or 1)))
-            props = [(2 + i, 1) for i in range(count)]
+            props = [(2 + i, 1) for i in range(ch)]
 
     if spec is not None:
         seen = set(props)
@@ -1748,6 +1839,7 @@ def default_query_props(
                 if item not in seen:
                     seen.add(item)
                     props.append(item)
+        spec._cache[f"qprops:{cat}:{ch}"] = tuple(props)
     return props
 
 
@@ -1895,9 +1987,21 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
                 else:
                     state_class = "measurement"
 
+            scale = 1.0
+            raw_k = p.get("k")
+            if isinstance(raw_k, (int, float)) and not isinstance(raw_k, bool):
+                fk = float(raw_k)
+                if math.isfinite(fk) and fk > 0.0:
+                    scale = fk
+            if scale == 1.0:
+                scale = _infer_prop_scale(ptype, fmt, p.get("u"), p.get("comment"), vr)
+
             precision: int | None = None
             if kind in ("sensor", "number") and not vl and vr is not None:
                 precision = _step_precision(vr[2], ptype)
+            if scale != 1.0 and kind == "sensor":
+                scale_dec = 2 if scale >= 0.01 else 3
+                precision = max(precision or 0, scale_dec)
 
             number_mode = _infer_number_mode(vr) if kind == "number" else ""
             entity_cat = _infer_entity_category(
@@ -1935,6 +2039,7 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
                 suggested_display_precision=precision,
                 number_mode=number_mode,
                 binary_device_class=binary_dc,
+                scale=scale,
             )
             props_map[(siid, piid)] = prop
             if kind and kind != "primary" and len(ext_props) < _MAX_EXTENDED_PROPS:
@@ -2018,6 +2123,52 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
     )
 
 
+_MAX_COMPILED_SPECS = 128
+_MAX_DECODED_TEMPLATES = 32
+
+
+def _extract_catalog_templates(raw: bytes) -> tuple[list[bytes], bytes] | None:
+    """Slice & zlib-compress `"templates":[...]` entries without decoding them into Python dicts."""
+    marker = b'"templates":['
+    pos = raw.find(marker)
+    if pos < 0:
+        return None
+    arr_start = pos + len(marker) - 1
+    i = arr_start + 1
+    n = len(raw)
+    blobs: list[bytes] = []
+    in_str = False
+    esc = False
+    depth = 0
+    obj_start = -1
+    while i < n:
+        c = raw[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == 92:  # '\\'
+                esc = True
+            elif c == 34:  # '"'
+                in_str = False
+        else:
+            if c == 34:
+                in_str = True
+            elif c == 123:  # '{'
+                if depth == 0:
+                    obj_start = i
+                depth += 1
+            elif c == 125:  # '}'
+                depth -= 1
+                if depth == 0 and obj_start >= 0:
+                    blobs.append(zlib.compress(raw[obj_start : i + 1], 6))
+                    obj_start = -1
+            elif c == 93 and depth == 0:  # ']'
+                stripped = raw[:arr_start] + b"[]" + raw[i + 1 :]
+                return blobs, stripped
+        i += 1
+    return None
+
+
 class MiotSpecRegistry:
     """Thread-safe MIoT-Spec catalog + live fetcher + persistent offline cache."""
 
@@ -2026,10 +2177,11 @@ class MiotSpecRegistry:
         self._lock = threading.RLock()
         self._catalog_loaded = False
         self._models_to_urn: dict[str, str] = {}
-        self._bundled_templates: list[dict[str, Any]] = []
+        self._bundled_template_blobs: list[bytes] = []
+        self._template_lru: collections.OrderedDict[int, dict[str, Any]] = collections.OrderedDict()
         self._bundled_urn_tpl: dict[str, int] = {}
         self._cached_compact: dict[str, dict[str, Any]] = {}  # urn -> compact dict
-        self._compiled: dict[tuple[str, str], MiotDeviceSpec] = {}
+        self._compiled: collections.OrderedDict[tuple[str, str], MiotDeviceSpec] = collections.OrderedDict()
         self._remote_instances_loaded = False
         self._dirty = False
 
@@ -2043,7 +2195,16 @@ class MiotSpecRegistry:
             if cand.is_file():
                 try:
                     raw = gzip.decompress(cand.read_bytes())
-                    data = json.loads(raw.decode("utf-8"))
+                    extracted = _extract_catalog_templates(raw)
+                    if extracted is not None:
+                        blobs, stripped = extracted
+                        del raw
+                        data = json.loads(stripped.decode("utf-8"))
+                        del stripped
+                    else:
+                        blobs = []
+                        data = json.loads(raw.decode("utf-8"))
+                        del raw
                     if isinstance(data, dict):
                         dt_raw = data.get("dt")
                         dt_table = [str(x) for x in dt_raw] if isinstance(dt_raw, list) else []
@@ -2052,9 +2213,18 @@ class MiotSpecRegistry:
                             for k, v in models.items():
                                 mk = str(k).lower()
                                 self._models_to_urn[mk] = _expand_catalog_urn(str(v), dt_table, mk)
-                        tpls = data.get("templates")
-                        if isinstance(tpls, list):
-                            self._bundled_templates = tpls
+                        if blobs:
+                            self._bundled_template_blobs = blobs
+                        else:
+                            tpls = data.get("templates")
+                            if isinstance(tpls, list):
+                                self._bundled_template_blobs = [
+                                    zlib.compress(
+                                        json.dumps(t, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
+                                        6,
+                                    )
+                                    for t in tpls
+                                ]
                         ut = data.get("urn_tpl")
                         if isinstance(ut, dict):
                             self._bundled_urn_tpl = {
@@ -2064,6 +2234,22 @@ class MiotSpecRegistry:
                 except Exception as exc:  # noqa: BLE001
                     _LOGGER.debug("Failed loading bundled MIoT catalog %s: %s", cand.name, exc)
                 break
+
+    def _get_bundled_template(self, tpl_idx: int) -> dict[str, Any] | None:
+        if not (0 <= tpl_idx < len(self._bundled_template_blobs)):
+            return None
+        cached = self._template_lru.get(tpl_idx)
+        if cached is not None:
+            self._template_lru.move_to_end(tpl_idx)
+            return cached
+        comp = json.loads(zlib.decompress(self._bundled_template_blobs[tpl_idx]).decode("utf-8"))
+        if isinstance(comp, dict):
+            self._template_lru[tpl_idx] = comp
+            self._template_lru.move_to_end(tpl_idx)
+            while len(self._template_lru) > _MAX_DECODED_TEMPLATES:
+                self._template_lru.popitem(last=False)
+            return comp
+        return None
 
     def preload_catalog(self) -> None:
         """Load the bundled offline MIoT catalog into memory (safe to run in an executor thread)."""
@@ -2171,19 +2357,25 @@ class MiotSpecRegistry:
                 return None
             cache_key = (eff_urn, m_low)
             if cache_key in self._compiled:
+                self._compiled.move_to_end(cache_key)
                 return self._compiled[cache_key]
             comp = self._cached_compact.get(eff_urn)
             if comp is None:
                 tpl_idx = self._bundled_urn_tpl.get(eff_urn)
-                if tpl_idx is not None and 0 <= tpl_idx < len(self._bundled_templates):
-                    comp = self._bundled_templates[tpl_idx]
+                if tpl_idx is not None:
+                    comp = self._get_bundled_template(tpl_idx)
             if comp is None:
                 return None
             spec = build_device_spec(comp, urn=eff_urn, model=model or m_low)
             self._compiled[cache_key] = spec
+            self._compiled.move_to_end(cache_key)
+            while len(self._compiled) > _MAX_COMPILED_SPECS:
+                self._compiled.popitem(last=False)
             return spec
 
     def _http_get_json(self, url: str, *, timeout: float = 10.0, max_bytes: int = _MAX_SPEC_BYTES) -> dict[str, Any]:
+        import urllib.request
+
         req = urllib.request.Request(url, headers={"User-Agent": _user_agent()})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:
@@ -2255,6 +2447,8 @@ class MiotSpecRegistry:
             return cached
 
         try:
+            import urllib.parse
+
             q = urllib.parse.urlencode({"type": eff_urn})
             raw = self._http_get_json(f"{self._base_url}/instance?{q}", timeout=timeout)
             comp = compact_raw_spec(raw)
@@ -2267,6 +2461,10 @@ class MiotSpecRegistry:
             self._cached_compact[eff_urn] = comp
             if m_low:
                 self._models_to_urn[m_low] = eff_urn
-            self._compiled[(eff_urn, m_low)] = spec
+            cache_key = (eff_urn, m_low)
+            self._compiled[cache_key] = spec
+            self._compiled.move_to_end(cache_key)
+            while len(self._compiled) > _MAX_COMPILED_SPECS:
+                self._compiled.popitem(last=False)
             self._dirty = True
         return spec

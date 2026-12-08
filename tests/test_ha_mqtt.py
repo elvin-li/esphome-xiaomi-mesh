@@ -578,6 +578,57 @@ class TestHaMqttBridge(unittest.TestCase):
             list(bridge._queue),
         )
 
+    def test_plug_centiwatt_power_scaled_when_publishing_mesh_state(self) -> None:
+        from xiaomi_mesh.miot_spec import build_device_spec
+
+        spec = build_device_spec(
+            {
+                "s": [
+                    {"i": 2, "t": "outlet", "p": [{"i": 1, "t": "on", "f": "bool", "a": "rwn"}]},
+                    {
+                        "i": 3,
+                        "t": "power-consumption",
+                        "p": [
+                            {
+                                "i": 1,
+                                "t": "electric-power",
+                                "f": "uint32",
+                                "a": "rn",
+                                "u": "watt",
+                                "vr": [0, 350000, 1],
+                            }
+                        ],
+                    },
+                ]
+            },
+            model="zimi.plug.zncz01",
+        )
+        dev = MeshDevice(
+            did="plug1",
+            name="Rice Cooker Plug",
+            mac="EC:4D:3E:CE:81:BF",
+            pri_address=0x0010,
+            category="plug",
+            model="zimi.plug.zncz01",
+            saved=True,
+            spec=spec,
+        )
+        bridge = HaMqttBridge(
+            {
+                "enabled": True,
+                "host": "192.0.2.22",
+                "port": 1883,
+                "discovery_prefix": "homeassistant",
+                "topic_prefix": "exm",
+            }
+        )
+        bridge.publish_mesh_state(dev, 3, 1, 465)
+        node = node_id_for_did("plug1")
+        self.assertIn(
+            (f"exm/mesh/{node}/p_3_1/state", b"4.65", True),
+            list(bridge._queue),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

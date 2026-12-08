@@ -40,7 +40,7 @@ else
 fi
 
 if [ -n "${BLE_ADAPTER}" ]; then
-  exec python3 -m xiaomi_mesh --config /data/config.json --web-port "${WEB_PORT}" --log-level "${LOG_LEVEL}" "${BLE_FLAG}" --ble-adapter "${BLE_ADAPTER}"
+  exec python3 -OO -m xiaomi_mesh --config /data/config.json --web-port "${WEB_PORT}" --log-level "${LOG_LEVEL}" "${BLE_FLAG}" --ble-adapter "${BLE_ADAPTER}"
 fi
 
-exec python3 -m xiaomi_mesh --config /data/config.json --web-port "${WEB_PORT}" --log-level "${LOG_LEVEL}" "${BLE_FLAG}"
+exec python3 -OO -m xiaomi_mesh --config /data/config.json --web-port "${WEB_PORT}" --log-level "${LOG_LEVEL}" "${BLE_FLAG}"

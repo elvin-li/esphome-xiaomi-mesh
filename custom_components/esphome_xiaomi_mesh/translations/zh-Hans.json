@@ -265,7 +265,10 @@
   },
   "entity": {
     "binary_sensor": {
+      "door_left_open": { "name": "门未关好" },
+      "door_stuck": { "name": "门卡住/虚掩" },
       "gas": { "name": "燃气" },
+      "knock": { "name": "敲门" },
       "light": { "name": "光照" },
       "lock": { "name": "门锁" },
       "moisture": { "name": "水浸" },
@@ -287,6 +290,9 @@
       "event": { "name": "事件" },
       "humidity": { "name": "湿度" },
       "illuminance": { "name": "光照度" },
+      "lock_action": { "name": "门锁动作" },
+      "lock_key_id": { "name": "开锁钥匙 ID" },
+      "lock_method": { "name": "开锁方式" },
       "no_motion_seconds": { "name": "无人时长" },
       "temperature": { "name": "温度" }
     },

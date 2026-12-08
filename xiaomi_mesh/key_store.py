@@ -435,9 +435,9 @@ class KeyStore:
             self._mb_cache = None
             return self.config
 
-    def save(self) -> None:
+    def save(self, *, fsync: bool = True) -> None:
         with self._lock:
-            atomic_write_json(self.path, self.config)
+            atomic_write_json(self.path, self.config, fsync=fsync)
 
     def generate_offline_mesh(self) -> dict:
         with self._lock:

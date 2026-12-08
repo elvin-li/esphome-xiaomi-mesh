@@ -304,7 +304,13 @@ def _verify_beacon_cached(beacon22: bytes, network_id: bytes, beacon_key: bytes)
 
 def verify_secure_network_beacon(beacon: bytes, network_id: bytes, beacon_key: bytes) -> dict | None:
     """Verify a 22-byte Secure Network Beacon (`0x01 | flags | net_id[8] | iv_index[4] | auth[8]`)."""
-    if len(beacon) < 22 or beacon[0] != 0x01 or len(beacon_key) != 16:
+    if (
+        len(beacon) < 22
+        or beacon[0] != 0x01
+        or len(beacon_key) != 16
+        or len(network_id) != 8
+        or not hmac.compare_digest(beacon[2:10], network_id)
+    ):
         return None
     verified = _verify_beacon_cached(beacon[:22], network_id, beacon_key)
     if verified is None:
@@ -482,21 +488,20 @@ def decrypt_network_pdu(
     if len(enc_payload) < 7:
         return None
     ecb = (priv_ecb if priv_ecb is not None else _ecb_cipher(priv_key)).encryptor()
-    pec = ecb.update(b"\x00\x00\x00\x00\x00" + iv_b + enc_payload[:7]) + ecb.finalize()
+    pec = ecb.update(b"\x00\x00\x00\x00\x00" + iv_b + enc_payload[:7])
+    ecb.finalize()
     hdr6 = _xor6(obf6, pec[:6])
     ctl_ttl = hdr6[0]
     ctl = bool(ctl_ttl & 0x80)
     ttl = ctl_ttl & 0x7F
-    seq_b = hdr6[1:4]
-    src_b = hdr6[4:6]
-    seq = _unpack_u24(seq_b)
-    src = _ST_U16_BE.unpack(src_b)[0]
+    seq = _unpack_u24(hdr6[1:4])
+    src = _ST_U16_BE.unpack_from(hdr6, 4)[0]
 
     if is_proxy_config:
-        nonce = b"\x03\x00" + seq_b + src_b + b"\x00\x00" + iv_b
+        nonce = b"\x03\x00" + hdr6[1:6] + b"\x00\x00" + iv_b
         tag_len = 8
     else:
-        nonce = bytes([0x00, ctl_ttl]) + seq_b + src_b + b"\x00\x00" + iv_b
+        nonce = bytes([0x00, ctl_ttl]) + hdr6[1:6] + b"\x00\x00" + iv_b
         tag_len = 8 if ctl else 4
     if len(enc_payload) < 2 + tag_len:
         return None
@@ -593,15 +598,20 @@ def is_group_address(addr: int) -> bool:
     return MESH_GROUP_ADDR_MIN <= val <= MESH_GROUP_ADDR_MAX
 
 
+@functools.lru_cache(maxsize=256)
+def _normalize_mac_cached(text: str) -> str:
+    clean = _MAC_SEP_RE.sub("", text).upper()
+    if not _HEX12_RE.fullmatch(clean):
+        return ""
+    return ":".join(clean[i : i + 2] for i in range(0, 12, 2))
+
+
 def normalize_mac(raw: str) -> str:
     """Normalize a BLE MAC address to `AA:BB:CC:DD:EE:FF`, or return `""` if invalid."""
     text = str(raw or "").strip()
     if not text:
         return ""
-    clean = _MAC_SEP_RE.sub("", text).upper()
-    if not _HEX12_RE.fullmatch(clean):
-        return ""
-    return ":".join(clean[i : i + 2] for i in range(0, 12, 2))
+    return _normalize_mac_cached(text)
 
 
 def parse_mesh_address(raw: object, *, allow_group: bool = False) -> int:
@@ -1288,6 +1298,7 @@ class MeshEngine:
         self._tx_segs: collections.OrderedDict[tuple[int, int], _TxSegSession] = collections.OrderedDict()
         self._pending_seg_acks: collections.deque[bytes] = collections.deque(maxlen=64)
         self._net_dedup: collections.OrderedDict[tuple[int, int, int, bytes], None] = collections.OrderedDict()
+        self._raw_adv_dedup: collections.OrderedDict[bytes, None] = collections.OrderedDict()
         self._replay: collections.OrderedDict[int, tuple[int, int]] = collections.OrderedDict()  # src -> (iv_index, max_seq_auth)
         self._registered_spans: dict[str, tuple[int, int, str]] = {}  # did -> (pri_address, ele_num, mac)
         self.devices_by_did: dict[str, MeshDevice] = {}
@@ -1296,6 +1307,7 @@ class MeshEngine:
         self.dev_keys_by_addr: dict[int, bytes] = {}
         self.rules_by_pdid: dict[int, dict[tuple[int, int], MeshSpecRule]] = {}
         self.rules_by_notify: dict[tuple[int, int, str], MeshSpecRule] = {}
+        self._derived_rule_cache: dict[tuple, MeshSpecRule] = {}
 
     @property
     def controller_addr(self) -> int:
@@ -1363,10 +1375,12 @@ class MeshEngine:
             self.seq = new_seq
         self._replay.clear()
         self._net_dedup.clear()
+        self._raw_adv_dedup.clear()
         self._segs.clear()
         self._tx_segs.clear()
         self._pending_seg_acks.clear()
         self._sar.reset()
+        self._derived_rule_cache.clear()
         self.keys_ready = True
         self.last_error = ""
         return True
@@ -1397,6 +1411,7 @@ class MeshEngine:
         raw = bytes.fromhex(dev_key.strip()) if isinstance(dev_key, str) else bytes(dev_key)
         if len(raw) == 16:
             self.dev_keys_by_addr[pri_address] = raw
+            self._raw_adv_dedup.clear()
 
     def suggest_next_unicast_address(self, start: int = 0x0010, ele_num: int = 1) -> int:
         """Find the lowest unused contiguous unicast block of `ele_num` addresses."""
@@ -1485,6 +1500,53 @@ class MeshEngine:
         if rule is not None:
             return rule
         sp = dev.spec.get_property(siid, piid) if dev.spec is not None else None
+        # Explicit user override takes priority over auto-learning; per-property learned rule check
+        lrule = dev.learned_rules.get((siid, piid))
+        if lrule is not None and not (
+            sp is not None
+            and (
+                sp.entity_kind != "primary"
+                or dev.category in ("curtain", "climate")
+                or sp.service_type
+                in (
+                    "curtain",
+                    "window-opener",
+                    "motor-controller",
+                    "air-conditioner",
+                    "thermostat",
+                    "heater",
+                    "ptc-bath-heater",
+                    "bath-heater",
+                )
+                or sp.prop_type == "color"
+                or (sp.service_type == "light" and siid != 2)
+            )
+        ):
+            if dev.proto == "miot":
+                if sp is None or not sp.fmt:
+                    if lrule.notify.upper() == "C5":
+                        return lrule
+            elif dev.proto == "sig":
+                if lrule.notify.upper() != "C5":
+                    return lrule
+            else:
+                if lrule.notify.upper() == "C5" and sp is not None and sp.fmt and lrule.fmt != sp.fmt:
+                    return MeshSpecRule(
+                        siid=siid,
+                        piid=piid,
+                        fmt=sp.fmt,
+                        index=lrule.index,
+                        notify="C5",
+                        name=sp.name or lrule.name,
+                    )
+                return lrule
+
+        cache_key = (id(dev.spec), dev.pdid, dev.category, dev.proto, dev.learned_proto, dev.ele_num, siid, piid)
+        cached = self._derived_rule_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        resolved: MeshSpecRule | None = None
         # Extended MIoT-Spec properties, climate/curtain/RGB color, and non-siid=2 lights
         # use Xiaomi 0x038F (C5) with their exact MIoT-Spec wire format.
         if sp is not None and (
@@ -1504,54 +1566,45 @@ class MeshEngine:
             or sp.prop_type == "color"
             or (sp.service_type == "light" and siid != 2)
         ):
-            return MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
-        # Explicit user override takes priority over auto-learning
-        if dev.proto == "miot":
+            resolved = MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
+        elif dev.proto == "miot":
             if sp is not None and sp.fmt:
-                return MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
-            lrule = dev.learned_rules.get((siid, piid))
-            if lrule is not None and lrule.notify.upper() == "C5":
-                return lrule
-            if dev.category == "curtain":
-                fmt = "uint8"
+                resolved = MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
             else:
-                fmt = "bool" if piid == 1 else ("uint16" if piid == 3 else "uint8")
-            return MeshSpecRule(siid=siid, piid=piid, fmt=fmt, index=0, notify="C5")
-        if dev.proto == "sig":
-            lrule = dev.learned_rules.get((siid, piid))
-            if lrule is not None and lrule.notify.upper() != "C5":
-                return lrule
-        else:
-            # auto mode: per-property learned rule wins first (supports hybrid SIG + MIoT multi-gang switches)
-            lrule = dev.learned_rules.get((siid, piid))
-            if lrule is not None:
-                if lrule.notify.upper() == "C5" and sp is not None and sp.fmt and lrule.fmt != sp.fmt:
-                    return MeshSpecRule(
-                        siid=siid,
-                        piid=piid,
-                        fmt=sp.fmt,
-                        index=lrule.index,
-                        notify="C5",
-                        name=sp.name or lrule.name,
-                    )
-                return lrule
+                fmt = "uint8" if dev.category == "curtain" else ("bool" if piid == 1 else ("uint16" if piid == 3 else "uint8"))
+                resolved = MeshSpecRule(siid=siid, piid=piid, fmt=fmt, index=0, notify="C5")
+        elif dev.proto != "sig":
             if dev.learned_proto == "miot":
                 if sp is not None and sp.fmt:
-                    return MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
-                if dev.category == "curtain":
-                    fmt = "uint8"
+                    resolved = MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
                 else:
-                    fmt = "bool" if piid == 1 else ("uint16" if piid == 3 else "uint8")
-                return MeshSpecRule(siid=siid, piid=piid, fmt=fmt, index=0, notify="C5")
-        # Multi-gang switches & plugs: siid 2..(2+ele_num-1) map to element index 0..(ele_num-1) with SIG OnOff 8204
-        if dev.category in ("switch", "plug") and piid == 1 and 2 <= siid < 2 + max(1, dev.ele_num):
-            return MeshSpecRule(siid=siid, piid=1, fmt="bool", index=siid - 2, notify="8204", name="on")
-        for r in CATEGORY_DEFAULT_RULES.get(dev.category, ()):
-            if r.siid == siid and r.piid == piid:
-                return r
-        if sp is not None and sp.fmt:
-            return MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
-        return None
+                    fmt = "uint8" if dev.category == "curtain" else ("bool" if piid == 1 else ("uint16" if piid == 3 else "uint8"))
+                    resolved = MeshSpecRule(siid=siid, piid=piid, fmt=fmt, index=0, notify="C5")
+            elif dev.category in ("switch", "plug") and piid == 1 and 2 <= siid < 2 + max(1, dev.ele_num):
+                resolved = MeshSpecRule(siid=siid, piid=1, fmt="bool", index=siid - 2, notify="8204", name="on")
+            else:
+                for r in CATEGORY_DEFAULT_RULES.get(dev.category, ()):
+                    if r.siid == siid and r.piid == piid:
+                        resolved = r
+                        break
+                if resolved is None and sp is not None and sp.fmt:
+                    resolved = MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
+        else:
+            if dev.category in ("switch", "plug") and piid == 1 and 2 <= siid < 2 + max(1, dev.ele_num):
+                resolved = MeshSpecRule(siid=siid, piid=1, fmt="bool", index=siid - 2, notify="8204", name="on")
+            else:
+                for r in CATEGORY_DEFAULT_RULES.get(dev.category, ()):
+                    if r.siid == siid and r.piid == piid:
+                        resolved = r
+                        break
+                if resolved is None and sp is not None and sp.fmt:
+                    resolved = MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
+
+        if resolved is not None:
+            if len(self._derived_rule_cache) >= 1024:
+                self._derived_rule_cache.clear()
+            self._derived_rule_cache[cache_key] = resolved
+        return resolved
 
     def bind_node_identity_mac(self, matched_addr: int | None, mac: str) -> bool:
         """Bind `mac` to the registered device owning `matched_addr` when its MAC is empty."""
@@ -2185,7 +2238,17 @@ class MeshEngine:
         if not self.keys_ready or not net_pdu:
             return []
         self.rx_adv_pdus += 1
-        return self._process_network_pdu(net_pdu, source_bearer="adv_0x2a")
+        if len(net_pdu) < 14 or (net_pdu[0] & 0x7F) != (self.nid & 0x7F):
+            self.rx_adv_unmatched += 1
+            return []
+        raw_key = bytes(net_pdu)
+        if raw_key in self._raw_adv_dedup:
+            self._raw_adv_dedup.move_to_end(raw_key)
+            return []
+        self._raw_adv_dedup[raw_key] = None
+        if len(self._raw_adv_dedup) > 512:
+            self._raw_adv_dedup.popitem(last=False)
+        return self._process_network_pdu(raw_key, source_bearer="adv_0x2a")
 
     def ingest_adv_beacon(self, beacon: bytes) -> dict | None:
         """Process a passive `AD Type 0x2B` Secure Network Beacon to track IV Index & IV Update state."""
@@ -2202,6 +2265,7 @@ class MeshEngine:
         if new_iv > self.iv_index:
             self.iv_index = new_iv
             self.iv_update_in_progress = iv_upd
+            self._raw_adv_dedup.clear()
             if not iv_upd:
                 self.seq = 1
         elif self.iv_update_in_progress and not iv_upd:

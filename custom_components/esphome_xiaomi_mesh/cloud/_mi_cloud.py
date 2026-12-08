@@ -1290,6 +1290,8 @@ class MiCloudQrManager:
         sess.status = str(result.get("state") or "error")
         if result.get("error"):
             sess.last_error = str(result["error"])
+        sess.qr_data_uri = ""
+        sess.cookie_jar.clear()
         sess.done_result = result
         sess.ready_event.set()
 
@@ -1361,6 +1363,16 @@ class MiCloudQrManager:
                 if sess.stop_event.wait(0.8):
                     return
         finally:
+            sess.qr_data_uri = ""
+            sess.cookie_jar.clear()
+            if (
+                sess.stop_event.is_set()
+                or (sess.done_result is not None and sess.done_result.get("state") == "expired")
+                or time.monotonic() >= sess.deadline
+            ):
+                with self._lock:
+                    if self._flows.get(sess.flow_id) is sess:
+                        self._flows.pop(sess.flow_id, None)
             sess.bg_active = False
             sess.ready_event.set()
 

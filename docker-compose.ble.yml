@@ -14,3 +14,10 @@ services:
       - EXM_LOCAL_BLE=true
       # Optional: pin a specific BlueZ adapter such as hci0
       # - EXM_BLE_ADAPTER=hci0
+    mem_limit: 192m
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"

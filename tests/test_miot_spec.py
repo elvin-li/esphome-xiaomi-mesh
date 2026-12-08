@@ -853,6 +853,85 @@ class TestMiotSpecMqttAndWebUi(unittest.IsolatedAsyncioTestCase):
         self.assertIn((18, 2), q168)
         self.assertEqual(default_query_props("climate", 1, spec=None), [(2, 1), (2, 2), (2, 4)])
 
+    def test_plug_centiwatt_electric_power_scaling_without_affecting_1w_switches(self) -> None:
+        from xiaomi_mesh.miot_spec import build_device_spec, compact_raw_spec
+
+        raw_plug = {
+            "type": "urn:miot-spec-v2:device:outlet:0000A002:zimi-zncz01:2",
+            "services": [
+                {
+                    "iid": 2,
+                    "type": "urn:miot-spec-v2:service:switch:0000780C:zimi-zncz01:1",
+                    "properties": [
+                        {
+                            "iid": 1,
+                            "type": "urn:miot-spec-v2:property:on:00000006:zimi-zncz01:1",
+                            "format": "bool",
+                            "access": ["read", "write", "notify"],
+                        }
+                    ],
+                },
+                {
+                    "iid": 3,
+                    "type": "urn:miot-spec-v2:service:power-consumption:0000780E:zimi-zncz01:1",
+                    "properties": [
+                        {
+                            "iid": 1,
+                            "type": "urn:miot-spec-v2:property:electric-power:00000066:zimi-zncz01:1",
+                            "description": "Electric Power",
+                            "format": "uint32",
+                            "access": ["read", "notify"],
+                            "unit": "watt",
+                            "value-range": [0, 350000, 1],
+                            "comment": "电功率，单位为0.01w，即上报值为实际功率的100倍",
+                        }
+                    ],
+                },
+            ],
+        }
+        compact_with_comment = compact_raw_spec(raw_plug)
+        spec_comment = build_device_spec(compact_with_comment, model="zimi.plug.zncz01")
+        p_comment = spec_comment.get_property(3, 1)
+        assert p_comment is not None
+        self.assertEqual(p_comment.scale, 0.01)
+        self.assertEqual(p_comment.suggested_display_precision, 2)
+        self.assertEqual(p_comment.apply_scale(465), 4.65)
+        self.assertEqual(p_comment.apply_scale(229), 2.29)
+
+        # Cached/compact spec without comment or explicit "k" still infers 0.01W from int uint32 vr=[0, 350000, 1]
+        raw_plug_nocomment = json.loads(json.dumps(raw_plug))
+        del raw_plug_nocomment["services"][1]["properties"][0]["comment"]
+        spec_vr = build_device_spec(compact_raw_spec(raw_plug_nocomment), model="zimi.plug.zncz01")
+        p_vr = spec_vr.get_property(3, 1)
+        assert p_vr is not None
+        self.assertEqual(p_vr.scale, 0.01)
+        self.assertEqual(p_vr.apply_scale(465), 4.65)
+
+        # Normal 1W wall switch (vr=[0, 10000, 1]) MUST NOT be scaled
+        compact_switch = {
+            "s": [
+                {
+                    "i": 3,
+                    "t": "power-consumption",
+                    "p": [
+                        {
+                            "i": 1,
+                            "t": "electric-power",
+                            "f": "uint16",
+                            "a": "rn",
+                            "u": "watt",
+                            "vr": [0, 10000, 1],
+                        }
+                    ],
+                }
+            ]
+        }
+        spec_sw = build_device_spec(compact_switch, model="linp.switch.sw01")
+        p_sw = spec_sw.get_property(3, 1)
+        assert p_sw is not None
+        self.assertEqual(p_sw.scale, 1.0)
+        self.assertEqual(p_sw.apply_scale(465), 465)
+
 
 if __name__ == "__main__":
     unittest.main()

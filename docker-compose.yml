@@ -10,3 +10,10 @@ services:
     environment:
       - EXM_CONFIG=/data/config.json
       - EXM_WEB_PORT=18090
+    mem_limit: 128m
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"

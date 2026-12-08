@@ -265,7 +265,10 @@
   },
   "entity": {
     "binary_sensor": {
+      "door_left_open": { "name": "Door Left Open" },
+      "door_stuck": { "name": "Door Stuck" },
       "gas": { "name": "Gas" },
+      "knock": { "name": "Knock" },
       "light": { "name": "Light" },
       "lock": { "name": "Lock" },
       "moisture": { "name": "Moisture" },
@@ -287,6 +290,9 @@
       "event": { "name": "Event" },
       "humidity": { "name": "Humidity" },
       "illuminance": { "name": "Illuminance" },
+      "lock_action": { "name": "Lock Action" },
+      "lock_key_id": { "name": "Lock Key ID" },
+      "lock_method": { "name": "Lock Method" },
       "no_motion_seconds": { "name": "No Motion Duration" },
       "temperature": { "name": "Temperature" }
     },

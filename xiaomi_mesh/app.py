@@ -13,6 +13,10 @@ import time
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .mi_cloud import MiCloudQrManager
 
 from . import __version__
 from .ble_bleak import LocalBleakBackend, has_bleak
@@ -28,7 +32,6 @@ from .ha_mqtt import (
 from .key_store import KeyStore, atomic_write_json, normalize_mac, parse_address
 from .mesh_crypto import MeshDevice, MeshEngine, is_group_address
 from .mesh_provisioner import ProvisioningError, configure_provisioned_node
-from .mi_cloud import MiCloudQrManager
 from .mibeacon import (
     MiBeaconCounterTracker,
     ParsedBleAdv,
@@ -144,7 +147,7 @@ class BridgeApp:
         self._load_mesh_state()
         self.local_ble: LocalBleakBackend | None = None
         self.local_ble_error: str = ""
-        self.cloud_qr = MiCloudQrManager()
+        self._cloud_qr: MiCloudQrManager | None = None
         self.mqtt = HaMqttBridge(
             self.store.config["mqtt"],
             on_mesh_command=self._on_mqtt_command,
@@ -157,6 +160,7 @@ class BridgeApp:
         self._last_net_id: bytes = b""
         self._persisted_seq: int = int(self.store.config["mesh"].get("seq", 1))
         self._persisted_iv: int = int(self.store.config["mesh"].get("iv_index", 0))
+        self._last_persist_ts: float = 0.0
         self._sync_task: asyncio.Task | None = None
         self._spec_task: asyncio.Task | None = None
         self._learn_until: float = 0.0
@@ -171,6 +175,14 @@ class BridgeApp:
             self._persisted_seq = self.store.advance_seq_stride(_SEQ_STARTUP_STRIDE)
 
         self.reload_mesh_config()
+
+    @property
+    def cloud_qr(self) -> MiCloudQrManager:
+        if self._cloud_qr is None:
+            from .mi_cloud import MiCloudQrManager
+
+            self._cloud_qr = MiCloudQrManager()
+        return self._cloud_qr
 
     def bump_rev(self) -> int:
         self._rev += 1
@@ -202,7 +214,7 @@ class BridgeApp:
                 with contextlib.suppress(Exception):
                     imp_fn(seeds)
 
-    def _save_mesh_state(self) -> None:
+    def _save_mesh_state(self, *, fsync: bool = True) -> None:
         exp_fn = getattr(self.pool, "export_health_seeds", None)
         if not callable(exp_fn):
             return
@@ -213,25 +225,30 @@ class BridgeApp:
         if not isinstance(seeds, dict) or not seeds:
             return
         with contextlib.suppress(OSError):
-            atomic_write_json(self._mesh_state_path, {"proxy_seeds": seeds}, mode=0o600)
+            atomic_write_json(self._mesh_state_path, {"proxy_seeds": seeds}, mode=0o600, fsync=fsync)
 
     def _maybe_persist_mesh_state(self, *, force: bool = False) -> None:
+        now = time.monotonic()
         if force:
-            self._save_mesh_state()
+            self._save_mesh_state(fsync=True)
         if not self.mesh.keys_ready:
             return
         seq_delta = (self.mesh.seq - self._persisted_seq) & 0xFFFFFF
         iv_changed = self.mesh.iv_index != self._persisted_iv
-        if not force and not iv_changed and seq_delta < _SEQ_PERSIST_STEP:
-            return
+        if not force and not iv_changed:
+            if seq_delta < _SEQ_PERSIST_STEP:
+                return
+            if seq_delta < (_SEQ_PERSIST_STEP * 2) and (now - self._last_persist_ts) < 10.0:
+                return
         self.store.config["mesh"]["seq"] = self.mesh.seq
         self.store.config["mesh"]["iv_index"] = self.mesh.iv_index
         with contextlib.suppress(OSError):
-            self.store.save()
+            self.store.save(fsync=force)
             self._persisted_seq = self.mesh.seq
             self._persisted_iv = self.mesh.iv_index
+            self._last_persist_ts = now
         if not force:
-            self._save_mesh_state()
+            self._save_mesh_state(fsync=False)
 
     def _republish_all_mqtt(self) -> None:
         for dev in list(self.mesh.devices_by_did.values()):
@@ -1292,7 +1309,6 @@ class BridgeApp:
                 bool(c and c.connected),
                 c.connections_free if c else 0,
                 c.last_error if c else "",
-                c.adv_count if c else 0,
                 bool(getattr(c, "subscription_conflict", False)) if c else False,
             )
             for key, c in ((k, pool._clients.get(k)) for k in pool._configs)
@@ -1331,7 +1347,6 @@ class BridgeApp:
             len(pool._candidates),
             pool.last_gatt_error,
             pool._provisioning,
-            pool.adv_total,
             pool.mesh_adv_total,
             pool.mesh_gatt_rx_total,
             pool.mesh_tx_total,
@@ -1369,25 +1384,26 @@ class BridgeApp:
 
     def status_snapshot(self) -> dict:
         pool_snap = self.pool.snapshot()
-        status_by_key: dict[str, dict] = {}
-        proxy_status_fn = getattr(self.pool, "proxy_status", None)
-        if callable(proxy_status_fn):
-            raw_ps = proxy_status_fn()
-            if isinstance(raw_ps, list):
-                for item in raw_ps:
-                    if isinstance(item, dict) and item.get("key"):
-                        status_by_key[str(item["key"])] = item
-            elif isinstance(raw_ps, dict):
-                for k, item in raw_ps.items():
-                    if isinstance(item, dict):
-                        status_by_key[str(k)] = item
-        for p in pool_snap.get("proxies") or []:
-            if not isinstance(p, dict):
-                continue
-            pkey = str(p.get("key") or "")
-            ps_item = status_by_key.get(pkey)
-            client = self.pool._clients.get(pkey)
-            if "subscription_conflict" not in p:
+        proxies_list = pool_snap.get("proxies") or []
+        if any(isinstance(p, dict) and "subscription_conflict" not in p for p in proxies_list):
+            status_by_key: dict[str, dict] = {}
+            proxy_status_fn = getattr(self.pool, "proxy_status", None)
+            if callable(proxy_status_fn):
+                raw_ps = proxy_status_fn()
+                if isinstance(raw_ps, list):
+                    for item in raw_ps:
+                        if isinstance(item, dict) and item.get("key"):
+                            status_by_key[str(item["key"])] = item
+                elif isinstance(raw_ps, dict):
+                    for k, item in raw_ps.items():
+                        if isinstance(item, dict):
+                            status_by_key[str(k)] = item
+            for p in proxies_list:
+                if not isinstance(p, dict) or "subscription_conflict" in p:
+                    continue
+                pkey = str(p.get("key") or "")
+                ps_item = status_by_key.get(pkey)
+                client = self.pool._clients.get(pkey)
                 if ps_item is not None and "subscription_conflict" in ps_item:
                     p["subscription_conflict"] = bool(ps_item["subscription_conflict"])
                 else:
@@ -1664,7 +1680,8 @@ class BridgeApp:
                 with contextlib.suppress(Exception):
                     await ble.stop()
             with contextlib.suppress(Exception):
-                self.cloud_qr.clear()
+                if self._cloud_qr is not None:
+                    self._cloud_qr.clear()
                 await self.pool.stop()
         finally:
             self._maybe_persist_mesh_state(force=True)

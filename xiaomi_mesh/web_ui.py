@@ -2432,6 +2432,8 @@ refresh();
 _INDEX_CACHE_LOCK = threading.Lock()
 _INDEX_HTML_GZIP: bytes | None = None
 _INDEX_HTML_ETAG: str = ""
+_STATUS_GZIP_LOCK = threading.Lock()
+_STATUS_GZIP_CACHE: tuple[str, bytes] | None = None
 
 
 def _get_index_gzip_and_etag() -> tuple[bytes, str]:
@@ -2692,10 +2694,24 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     if raw is None:
                         self._send_not_modified(etag)
                     else:
+                        gz_status: bytes | None = None
+                        if _accepts_gzip(str(self.headers.get("Accept-Encoding") or "")) and len(raw) >= 1024:
+                            global _STATUS_GZIP_CACHE
+                            with _STATUS_GZIP_LOCK:
+                                cached_st = _STATUS_GZIP_CACHE
+                                if cached_st is not None and cached_st[0] == etag:
+                                    gz_status = cached_st[1]
+                            if gz_status is None:
+                                comp = gzip.compress(raw, compresslevel=5)
+                                if len(comp) < len(raw):
+                                    gz_status = comp
+                                    with _STATUS_GZIP_LOCK:
+                                        _STATUS_GZIP_CACHE = (etag, comp)
                         self._send_bytes(
                             200,
                             "application/json; charset=utf-8",
                             raw,
+                            gzip_bytes=gz_status,
                             etag=etag,
                             cache_control="no-cache",
                         )

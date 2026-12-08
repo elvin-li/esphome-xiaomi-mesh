@@ -90,6 +90,33 @@ _DYNAMIC_MIBEACON_BINARY_DESCRIPTIONS: tuple[tuple[BinarySensorEntityDescription
         "close_range",
         False,
     ),
+    (
+        BinarySensorEntityDescription(
+            key="door_left_open",
+            translation_key="door_left_open",
+            device_class=BinarySensorDeviceClass.PROBLEM,
+        ),
+        "door_left_open",
+        False,
+    ),
+    (
+        BinarySensorEntityDescription(
+            key="door_stuck",
+            translation_key="door_stuck",
+            device_class=BinarySensorDeviceClass.PROBLEM,
+        ),
+        "door_stuck",
+        False,
+    ),
+    (
+        BinarySensorEntityDescription(
+            key="knock",
+            translation_key="knock",
+            device_class=BinarySensorDeviceClass.VIBRATION,
+        ),
+        "knock",
+        False,
+    ),
 )
 
 

@@ -149,9 +149,23 @@ class ParsedBleAdv:
         return any(len(b) >= 17 and b[0] == 0x00 for b in self.mesh_beacons)
 
 
+@functools.lru_cache(maxsize=256)
+def _mac_int_to_str_cached(address: int) -> str:
+    return address.to_bytes(6, "big").hex(":").upper()
+
+
 def mac_int_to_str(address: int) -> str:
     """Convert ESPHome uint64 BLE address to `AA:BB:CC:DD:EE:FF`."""
-    return int(address).to_bytes(6, "big").hex(":").upper()
+    return _mac_int_to_str_cached(int(address))
+
+
+@functools.lru_cache(maxsize=256)
+def _fallback_mac_pair(text: str) -> tuple[str, bytes] | None:
+    s = text.strip()
+    if not s or not _MAC_RE.fullmatch(s):
+        return None
+    mac = s.upper()
+    return mac, bytes.fromhex(mac.replace(":", ""))[::-1]
 
 
 def mac_str_to_int(mac: str) -> int:
@@ -370,9 +384,11 @@ def parse_mibeacon(raw: bytes, rssi: int = -70, fallback_mac: str = "") -> MiBea
         mac_le = raw[pos : pos + 6]
         mac = mac_le[::-1].hex(":").upper()
         pos += 6
-    elif fallback_mac and _MAC_RE.fullmatch(fallback_mac.strip()):
-        mac = fallback_mac.strip().upper()
-        mac_le = bytes.fromhex(mac.replace(":", ""))[::-1]
+    elif fallback_mac:
+        pair = _fallback_mac_pair(fallback_mac)
+        if pair is None:
+            return None
+        mac, mac_le = pair
     else:
         return None
 
@@ -643,7 +659,7 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
         bat = min(100, max(0, int(edata[0])))
         out.append(("battery", bat, "sensor", _META_BAT))
     elif eid == 0x1007 and n >= 3:
-        lux = int.from_bytes(edata[:3], "little")
+        lux = edata[0] | (edata[1] << 8) | (edata[2] << 16)
         out.append(("illuminance", lux, "sensor", _META_LUX))
     elif eid == 0x1018 and n >= 1:
         out.append(("light", "ON" if edata[0] != 0 else "OFF", "binary_sensor", _META_LIGHT))
@@ -723,14 +739,14 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
         out.append(("occupancy", "ON", "binary_sensor", _META_OCC))
     elif eid == 0x000F and n >= 3:
         # Motion detected with 24-bit LE lux (edata[0] == 0 can occur at lux=0 or multiples of 256)
-        lux = int.from_bytes(edata[:3], "little")
+        lux = edata[0] | (edata[1] << 8) | (edata[2] << 16)
         out.append(("occupancy", "ON", "binary_sensor", _META_OCC))
         out.append(("illuminance", lux, "sensor", _META_LUX))
     elif eid in (0x100F, 0x4A01) and n >= 1:
         occ = edata[0] != 0
         out.append(("occupancy", "ON" if occ else "OFF", "binary_sensor", _META_OCC))
         if eid == 0x100F and n >= 4:
-            lux = int.from_bytes(edata[1:4], "little")
+            lux = edata[1] | (edata[2] << 8) | (edata[3] << 16)
             out.append(("illuminance", lux, "sensor", _META_LUX))
     elif eid == 0x4818 and n >= 2:
         idle_s = _ST_U32_LE.unpack_from(edata, 0)[0] if n >= 4 else _ST_U16_LE.unpack_from(edata, 0)[0]

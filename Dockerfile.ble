@@ -2,6 +2,8 @@ FROM alpine:3.20
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    PYTHONOPTIMIZE=2 \
+    MALLOC_ARENA_MAX=2 \
     EXM_CONFIG=/data/config.json \
     EXM_WEB_HOST=0.0.0.0 \
     EXM_WEB_PORT=18090 \
@@ -9,18 +11,22 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Standalone Bluetooth-mounted variant: adds D-Bus + bleak for host/box BLE adapters alongside ESPHome proxies
-RUN apk add --no-cache python3 py3-cryptography dbus \
+# Standalone Bluetooth-mounted variant: talks to host BlueZ over /run/dbus via pure-Python dbus_fast + bleak
+RUN apk add --no-cache python3 py3-cryptography \
  && apk add --no-cache --virtual .build-deps py3-pip \
  && SKIP_CYTHON=1 PIP_BREAK_SYSTEM_PACKAGES=1 pip3 install --no-cache-dir --no-binary dbus-fast "bleak>=0.21.0" \
  && apk del .build-deps \
  && rm -rf /root/.cache \
- && python3 -c "from cryptography.hazmat.primitives.ciphers.aead import AESCCM, ChaCha20Poly1305; import bleak, dbus_fast"
+    /usr/lib/python3.*/test /usr/lib/python3.*/unittest /usr/lib/python3.*/idlelib /usr/lib/python3.*/tkinter /usr/lib/python3.*/pydoc_data /usr/lib/python3.*/ensurepip /usr/lib/python3.*/lib2to3 \
+    /usr/lib/python3.*/site-packages/bleak/backends/winrt /usr/lib/python3.*/site-packages/bleak/backends/corebluetooth /usr/lib/python3.*/site-packages/bleak/backends/p4a \
+ && find /usr/lib/python3.* -type d -name '__pycache__' -exec rm -rf {} + \
+ && python3 -OO -c "from cryptography.hazmat.primitives.ciphers.aead import AESCCM, ChaCha20Poly1305; import bleak, dbus_fast"
 
 COPY xiaomi_mesh /app/xiaomi_mesh
 
-RUN mkdir -p /data
+RUN mkdir -p /data \
+ && PYTHONDONTWRITEBYTECODE= python3 -OO -m compileall -q -f /app/xiaomi_mesh
 
 EXPOSE 18090
 
-ENTRYPOINT ["python3", "-m", "xiaomi_mesh"]
+ENTRYPOINT ["python3", "-OO", "-m", "xiaomi_mesh"]

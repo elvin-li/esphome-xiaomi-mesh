@@ -108,6 +108,27 @@ _DYNAMIC_MIBEACON_SENSOR_DESCRIPTIONS: tuple[tuple[SensorEntityDescription, str]
         ),
         "distance",
     ),
+    (
+        SensorEntityDescription(
+            key="lock_action",
+            translation_key="lock_action",
+        ),
+        "lock_action",
+    ),
+    (
+        SensorEntityDescription(
+            key="lock_method",
+            translation_key="lock_method",
+        ),
+        "lock_method",
+    ),
+    (
+        SensorEntityDescription(
+            key="lock_key_id",
+            translation_key="lock_key_id",
+        ),
+        "lock_key_id",
+    ),
 )
 
 _DEFAULT_MESH_SENSOR_PROPS: tuple[tuple[int, int, str], ...] = (
@@ -247,12 +268,24 @@ class XiaomiMeshEventSensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
             attrs["full_value"] = raw
         return attrs
 
+    def _state_snapshot(self) -> tuple[bool, str | None]:
+        return (self.available, self.native_value)
+
+    @callback
+    def _on_mesh_event(self, did: str, _siid: int, _eiid: int, _evt: dict) -> None:
+        if did == self._did:
+            self._last_snapshot = self._state_snapshot()
+            self.async_write_ha_state()
+
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         last = await self.async_get_last_state()
         if last is not None and last.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
             self._restored = str(last.attributes.get("full_value") or last.state)
         self._subscribe_mesh_updates()
+        add_ev = getattr(self._coordinator, "async_add_event_listener", None)
+        if callable(add_ev):
+            self.async_on_remove(add_ev(self._on_mesh_event))
 
 
 class XiaomiMeshPropertySensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
@@ -366,8 +399,9 @@ class XiaomiMeshSpecSensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
             return self._prop.label_for_value(raw)
         if isinstance(raw, float) and not math.isfinite(raw):
             return None
+        scaled = self._prop.apply_scale(raw)
         cleaned = clean_float(
-            raw,
+            scaled,
             precision=self._prop.suggested_display_precision,
             device_class=self._prop.device_class,
         )
@@ -463,7 +497,6 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
             len(self._coordinator.discovered_unsaved_devices),
             len(self._coordinator.all_nearby_unprov_xiaomi),
             tuple(sorted(self._coordinator.all_mismatched_network_ids)[:6]),
-            mesh.rx_adv_pdus,
             last_err,
         )
 
@@ -477,7 +510,12 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
 
     async def async_added_to_hass(self) -> None:
         self._last_snapshot = self._snapshot()
-        self.async_on_remove(self._coordinator.async_add_listener(self._on_update))
+        add_disc = getattr(
+            self._coordinator,
+            "async_add_discovery_listener",
+            self._coordinator.async_add_listener,
+        )
+        self.async_on_remove(add_disc(self._on_update))
 
 
 class XiaomiMiBeaconSensor(XiaomiMiBeaconEntityMixin, RestoreEntity, SensorEntity):
