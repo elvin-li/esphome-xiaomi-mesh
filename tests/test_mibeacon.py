@@ -292,6 +292,106 @@ class TestMiBeaconAndRawAdv(unittest.TestCase):
         lock_away = bytes([0x08]) + struct.pack("<II", 0, 1700000011)  # action=8 (lock away)
         self.assertEqual({k: v for k, v, _, _ in decode_mibeacon_eid(0x000B, lock_away)}["locked"], "ON")
 
+    def test_v0101_modern_ht_and_miot_eids(self) -> None:
+        # 1. End-to-end decrypt + parse + decode of real MiBeacon v5 HT sensor packets
+        real_cases = [
+            # MJWSD06MMC (0x55B5, has_mac=False): 0x4801 -> temperature=25.2
+            (
+                b"HY\xb5U:\x86\x99\xbd\xa0SD\x8f\x12\x00\x00[\x04mj",
+                "A4:C1:38:80:15:07",
+                "4d8f1373fb4d3bab557d0ebd1c78f8c4",
+                {"temperature": 25.2},
+            ),
+            # MJWSD06MMC 2025 hw batch (0x5BEA, has_mac=False): 0x4801 -> temperature=25.2
+            (
+                b"HY\xea[:\xe4\xda\x12\xe2\xb1\xfb\xf5\x12\x00\x00B\xb2\x9fP",
+                "A4:C1:38:80:15:07",
+                "4d8f1373fb4d3bab557d0ebd1c78f8c4",
+                {"temperature": 25.2},
+            ),
+            # MJWSD06MMC (0x55B5, has_mac=True): 0x4802 -> humidity=39.0
+            (
+                b"XY\xb5U4\x07\x15\x808\xc1\xa4\xbc\xc72\x98\x0e\x00\x00f\x96\x0f\x10",
+                "A4:C1:38:80:15:07",
+                "4d8f1373fb4d3bab557d0ebd1c78f8c4",
+                {"humidity": 39.0},
+            ),
+            # XMWSDJ04MMC (0x1203, has_mac=False): 0x4C08 -> humidity=45.0
+            (
+                b"HY\x03\x12\xa4\x1bwn|\x96\xad\xd7\x00\x00\x00\xf2\xbfT[",
+                "2C:11:65:25:70:04",
+                "b2cf9a553d53571b5657defd582d676e",
+                {"humidity": 45.0},
+            ),
+            # LYWSD02MMC v2 (0x2542): 0x4C01 -> temperature=26.1, 0x4C02 -> humidity=38.0
+            (
+                b'HXB%) -\x8czv\xb7V\xa8*\x00x\xb8"N',
+                "A4:C1:38:0E:FD:78",
+                "19b1c678ab0a8bc3dc77765f059188d4",
+                {"temperature": 26.1},
+            ),
+            (
+                b"XXB%\x88x\xfd\x0e8\xc1\xa4\x05\xf6S\x8a\xa7*\x00b\xb1\xa9f",
+                "A4:C1:38:0E:FD:78",
+                "19b1c678ab0a8bc3dc77765f059188d4",
+                {"humidity": 38.0},
+            ),
+        ]
+        for raw, mac, bk_hex, expected in real_cases:
+            frame = parse_mibeacon(raw, fallback_mac=mac)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            dec = decrypt_mibeacon(frame, bytes.fromhex(bk_hex))
+            self.assertIsNotNone(dec)
+            assert dec is not None
+            vals = {
+                k: v
+                for obj in parse_mibeacon_objects(dec[0])
+                for k, v, _comp, _meta in decode_mibeacon_eid(obj.eid, obj.edata)
+            }
+            self.assertEqual(vals, expected)
+
+        # 2. 0x4808 float32 humidity + NaN/Inf/out-of-range guards for new float32 EIDs
+        self.assertEqual(decode_mibeacon_eid(0x4808, struct.pack("<f", 54.36))[0][:2], ("humidity", 54.4))
+        for bad_f in (float("nan"), float("inf"), float("-inf")):
+            raw_f = struct.pack("<f", bad_f)
+            for eid in (0x4801, 0x4802, 0x4808, 0x4C08, 0x4805):
+                self.assertEqual(decode_mibeacon_eid(eid, raw_f), [])
+        self.assertEqual(decode_mibeacon_eid(0x4801, struct.pack("<f", 130.0)), [])
+        self.assertEqual(decode_mibeacon_eid(0x4802, struct.pack("<f", 105.0)), [])
+        self.assertEqual(decode_mibeacon_eid(0x4808, struct.pack("<f", -1.0)), [])
+        self.assertEqual(decode_mibeacon_eid(0x4C08, struct.pack("<f", 101.0)), [])
+        self.assertEqual(decode_mibeacon_eid(0x4805, struct.pack("<f", -2.0)), [])
+
+        # 3. Battery (0x5003), illuminance (0x4805), door/tamper, moisture, occupancy & actions
+        self.assertEqual(decode_mibeacon_eid(0x5003, bytes([91]))[0][:2], ("battery", 91))
+        self.assertEqual(decode_mibeacon_eid(0x4805, struct.pack("<f", 345.67))[0][:2], ("illuminance", 345.7))
+        self.assertEqual({k: v for k, v, _, _ in decode_mibeacon_eid(0x4804, b"\x01")}, {"opening": "ON"})
+        self.assertEqual(
+            {k: v for k, v, _, _ in decode_mibeacon_eid(0x4804, b"\x02")},
+            {"opening": "OFF", "door_left_open": "OFF", "tamper": "OFF"},
+        )
+        self.assertEqual(decode_mibeacon_eid(0x4804, b"\x09"), [])
+        self.assertEqual(decode_mibeacon_eid(0x480C, b"\x00")[0][:2], ("opening", "ON"))
+        self.assertEqual(decode_mibeacon_eid(0x480C, b"\x01")[0][:2], ("opening", "OFF"))
+        self.assertEqual(decode_mibeacon_eid(0x480C, b"\x03"), [])
+        self.assertEqual(
+            {k: v for k, v, _, _ in decode_mibeacon_eid(0x4A0F, b"\x01")},
+            {"opening": "ON", "tamper": "ON"},
+        )
+        self.assertEqual(
+            {k: v for k, v, _, _ in decode_mibeacon_eid(0x4A1A, b"\x01")},
+            {"opening": "ON", "door_left_open": "ON"},
+        )
+        self.assertEqual(decode_mibeacon_eid(0x4806, b"\x01")[0][:2], ("moisture", "ON"))
+        self.assertEqual(decode_mibeacon_eid(0x487B, b"\x00")[0][:2], ("moisture", "OFF"))
+        self.assertEqual(decode_mibeacon_eid(0x483C, b"\x01")[0][:2], ("occupancy", "ON"))
+        self.assertEqual(decode_mibeacon_eid(0x483C, b"\x00")[0][:2], ("occupancy", "OFF"))
+        self.assertEqual(decode_mibeacon_eid(0x5412, b"\x01")[0][:2], ("occupancy_close_range", "ON"))
+        self.assertEqual(decode_mibeacon_eid(0x560C, b"\x00")[0][:2], ("action", "single"))
+        self.assertEqual(decode_mibeacon_eid(0x560D, b"\x00")[0][:2], ("action", "double"))
+        self.assertEqual(decode_mibeacon_eid(0x560E, b"\x00")[0][:2], ("action", "long"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,6 +29,9 @@ _ACTION_EID_MAP = {
     0x4A0C: "single",
     0x4A0D: "double",
     0x4A0E: "long",
+    0x560C: "single",
+    0x560D: "double",
+    0x560E: "long",
 }
 _RELEVANT_SVC_UUIDS = frozenset((0xFE95, 0x1828, 0x1827))
 _RELEVANT_LIST_UUIDS = frozenset((0x1828, 0x1827))
@@ -650,7 +653,7 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
         temp = round(_ST_I16_LE.unpack_from(edata, 0)[0] / 10.0, 1)
         if -60.0 <= temp <= 125.0:
             out.append(("temperature", temp, "sensor", _META_TEMP))
-    elif eid == 0x4C01 and n >= 4:
+    elif eid in (0x4801, 0x4C01) and n >= 4:
         raw_t = _ST_F32_LE.unpack_from(edata, 0)[0]
         if math.isfinite(raw_t):
             temp = round(raw_t, 1)
@@ -660,10 +663,16 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
         hum = round(_ST_U16_LE.unpack_from(edata, 0)[0] / 10.0, 1)
         if 0.0 <= hum <= 100.0:
             out.append(("humidity", hum, "sensor", _META_HUM))
-    elif eid == 0x4C02 and n in (1, 4):
+    elif eid in (0x4802, 0x4C02) and n in (1, 4):
         raw_h = float(edata[0]) if n == 1 else _ST_F32_LE.unpack_from(edata, 0)[0]
         if math.isfinite(raw_h):
             hum = raw_h if n == 1 else round(raw_h, 1)
+            if 0.0 <= hum <= 100.0:
+                out.append(("humidity", hum, "sensor", _META_HUM))
+    elif eid in (0x4808, 0x4C08) and n >= 4:
+        raw_h = _ST_F32_LE.unpack_from(edata, 0)[0]
+        if math.isfinite(raw_h):
+            hum = round(raw_h, 1)
             if 0.0 <= hum <= 100.0:
                 out.append(("humidity", hum, "sensor", _META_HUM))
     elif eid == 0x100D and n >= 4:
@@ -674,7 +683,7 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
             out.append(("temperature", temp, "sensor", _META_TEMP))
         if 0.0 <= hum <= 100.0:
             out.append(("humidity", hum, "sensor", _META_HUM))
-    elif eid in (0x100A, 0x4803, 0x4C03) and n >= 1:
+    elif eid in (0x100A, 0x4803, 0x4C03, 0x5003) and n >= 1:
         bat = min(100, max(0, int(edata[0])))
         out.append(("battery", bat, "sensor", _META_BAT))
     elif eid == 0x1007 and n >= 3:
@@ -682,7 +691,7 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
         out.append(("illuminance", lux, "sensor", _META_LUX))
     elif eid == 0x1018 and n >= 1:
         out.append(("light", "ON" if edata[0] != 0 else "OFF", "binary_sensor", _META_LIGHT))
-    elif eid == 0x4807 and n >= 4:
+    elif eid in (0x4805, 0x4807) and n >= 4:
         raw_l = _ST_F32_LE.unpack_from(edata, 0)[0]
         if math.isfinite(raw_l):
             lux_f = round(raw_l, 1)
@@ -697,6 +706,28 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
             out.append(("opening", "OFF", "binary_sensor", _META_DOOR))
             out.append(("door_left_open", "OFF", "binary_sensor", _META_PROBLEM))
         elif code == 2:
+            out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+            out.append(("door_left_open", "ON", "binary_sensor", _META_PROBLEM))
+    elif eid == 0x4804 and n >= 1:
+        code = edata[0]
+        if code == 1:
+            out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+        elif code == 2:
+            out.append(("opening", "OFF", "binary_sensor", _META_DOOR))
+            out.append(("door_left_open", "OFF", "binary_sensor", _META_PROBLEM))
+            out.append(("tamper", "OFF", "binary_sensor", _META_TAMPER))
+    elif eid == 0x480C and n >= 1:
+        code = edata[0]
+        if code == 0:
+            out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+        elif code == 1:
+            out.append(("opening", "OFF", "binary_sensor", _META_DOOR))
+    elif eid == 0x4A0F and n >= 1:
+        if edata[0] == 1:
+            out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+            out.append(("tamper", "ON", "binary_sensor", _META_TAMPER))
+    elif eid == 0x4A1A and n >= 1:
+        if edata[0] == 1:
             out.append(("opening", "ON", "binary_sensor", _META_DOOR))
             out.append(("door_left_open", "ON", "binary_sensor", _META_PROBLEM))
     elif eid == 0x0006 and n >= 5:
@@ -745,7 +776,9 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
             dist_m = round((low_bit + 1) * 0.75, 2)
             if math.isfinite(dist_m) and 0.0 < dist_m <= 10.0:
                 out.append(("occupancy_distance_m", dist_m, "sensor", _META_DIST))
-    elif eid == 0x5413 and n >= 1:
+    elif eid == 0x483C and n >= 1:
+        out.append(("occupancy", "ON" if edata[0] > 0 else "OFF", "binary_sensor", _META_OCC))
+    elif eid in (0x5412, 0x5413) and n >= 1:
         out.append(("occupancy_close_range", "ON" if edata[0] > 0 else "OFF", "binary_sensor", _META_OCC))
     elif eid == 0x4C1D and n >= 2:
         co2 = _ST_U16_LE.unpack_from(edata, 0)[0]
@@ -789,7 +822,7 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
         out.append(("occupancy", "ON" if occ else "OFF", "binary_sensor", _META_OCC))
     elif eid == 0x4E17:
         out.append(("occupancy", "OFF", "binary_sensor", _META_OCC))
-    elif eid in (0x1014, 0x4A12) and n >= 1:
+    elif eid in (0x1014, 0x4A12, 0x4806, 0x487B) and n >= 1:
         out.append(("moisture", "ON" if edata[0] != 0 else "OFF", "binary_sensor", _META_MOISTURE))
     elif eid == 0x1015 and n >= 1:
         out.append(("smoke", "ON" if edata[0] != 0 else "OFF", "binary_sensor", _META_SMOKE))

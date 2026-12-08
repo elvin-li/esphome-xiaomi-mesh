@@ -301,6 +301,9 @@ class XiaomiMeshCoordinator:
             collections.OrderedDict()
         )
         self.mibeacon_seen_keys: dict[str, set[str]] = {}
+        self._mibeacon_unhandled_eids: collections.OrderedDict[str, dict[str, str]] = (
+            collections.OrderedDict()
+        )
         self._mibeacon_dynamic_migrated: bool = False
 
         self._scope_fingerprint: str = ""
@@ -560,6 +563,7 @@ class XiaomiMeshCoordinator:
                 "last_cnt": self._mibeacon_last_cnt.get(norm),
                 "state": dict(self.mibeacon_states.get(norm, {})),
                 "seen_keys": sorted(self.mibeacon_seen_keys.get(norm, ())),
+                "unhandled_eids": dict(self._mibeacon_unhandled_eids.get(norm, {})),
             }
         else:
             snapshot["devices"] = [
@@ -590,6 +594,7 @@ class XiaomiMeshCoordinator:
                     "placeholder_beaconkey": mac in self._mibeacon_placeholder_macs,
                     "state_keys": sorted(self.mibeacon_states.get(mac, {}).keys()),
                     "seen_keys": sorted(self.mibeacon_seen_keys.get(mac, ())),
+                    "unhandled_eids": sorted(self._mibeacon_unhandled_eids.get(mac, {}).keys()),
                 }
                 for mac, meta in sorted(self._mibeacon_keys.items())
             ]
@@ -1647,7 +1652,25 @@ class XiaomiMeshCoordinator:
         actions: list[str] = []
         new_keys: set[str] = set()
         for obj in parse_mibeacon_objects(plaintext):
-            for key, val, _comp, _m in decode_mibeacon_eid(obj.eid, obj.edata):
+            decoded = decode_mibeacon_eid(obj.eid, obj.edata)
+            if not decoded:
+                eid_hex = f"0x{obj.eid:04X}"
+                unhandled = self._mibeacon_unhandled_eids.get(frame.mac)
+                if unhandled is None:
+                    unhandled = {}
+                put_lru(self._mibeacon_unhandled_eids, frame.mac, unhandled, 256)
+                first_for_mac = eid_hex not in unhandled
+                if eid_hex in unhandled or len(unhandled) < 16:
+                    unhandled[eid_hex] = obj.edata[:8].hex()
+                if first_for_mac:
+                    _LOGGER.debug(
+                        "Unhandled MiBeacon EID %s (len=%d) from ...%s",
+                        eid_hex,
+                        len(obj.edata),
+                        frame.mac[-5:],
+                    )
+                continue
+            for key, val, _comp, _m in decoded:
                 bucket[key] = val
                 changed = True
                 if key not in prev_bucket_keys or not prev_seen or key not in prev_seen:

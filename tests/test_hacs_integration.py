@@ -997,12 +997,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "0.10.0")
+        self.assertEqual(manifest["version"], "0.10.1")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.10.0"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.10.0"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.10.0"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.10.1"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.10.1"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.10.1"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         web_ui_mod = importlib.import_module("xiaomi_mesh.web_ui")
         self.assertIn(f"v{manifest['version']}", web_ui_mod._INDEX_HTML)
         self.assertIn(f"const APP_VER = '{manifest['version']}';", web_ui_mod._INDEX_HTML)
@@ -2539,6 +2539,81 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         raw_bat = struct.pack("<HHB", 0x5050, 0x055B, 2) + mac2_le + struct.pack("<HBB", 0x100A, 1, 88)
         entry_mig.runtime_data._handle_mibeacon(mac2, -51, raw_bat, time.monotonic())
         self.assertIn(f"{const.DOMAIN}_{mac2_flat}_battery", {e._attr_unique_id for e in mig_sensors})
+
+    async def test_v0101_mibeacon_ht_48xx_4c08_and_unhandled_eid_diagnostics(self) -> None:
+        from cryptography.hazmat.primitives.ciphers.aead import AESCCM
+
+        cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
+        const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+        diag_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.diagnostics")
+        sn_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.sensor")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+        hass = _FakeHass(asyncio.get_running_loop())
+
+        mac_mj = "A4:C1:38:80:15:07"
+        bk_mj = "4d8f1373fb4d3bab557d0ebd1c78f8c4"
+        mac_xm = "2C:11:65:25:70:04"
+        bk_xm = "b2cf9a553d53571b5657defd582d676e"
+
+        entry = ha_ce.ConfigEntry(
+            "entry_ht_v5",
+            {
+                const.CONF_MIBEACON_DEVICES: [
+                    {"mac": mac_mj, "name": "卧室温湿度计", "model": "miaomiaoce.sensor_ht.t9", "beaconkey": bk_mj},
+                    {"mac": mac_xm, "name": "客厅温湿度计", "model": "miaomiaoce.sensor_ht.t6", "beaconkey": bk_xm},
+                ]
+            },
+            options={},
+        )
+        self.assertTrue(await cc.async_setup_entry(hass, entry))
+        sensors: list[Any] = []
+        await sn_mod.async_setup_entry(hass, entry, sensors.extend)
+        coord = entry.runtime_data
+
+        # 1. MJWSD06MMC: encrypted 0x4803 battery (100%) creates only battery entity first
+        mac_mj_le = bytes(int(x, 16) for x in mac_mj.split(":"))[::-1]
+        nonce_bat = mac_mj_le + struct.pack("<HB", 0x55B5, 1) + b"\x00\x00\x00"
+        ct_bat = AESCCM(bytes.fromhex(bk_mj), tag_length=4).encrypt(
+            nonce_bat, struct.pack("<HBB", 0x4803, 1, 100), b"\x11"
+        )
+        raw_bat = struct.pack("<HHB", 0x5858, 0x55B5, 1) + mac_mj_le + ct_bat[:-4] + b"\x00\x00\x00" + ct_bat[-4:]
+        coord._handle_mibeacon(mac_mj, -55, raw_bat, time.monotonic())
+        mj_keys = {e.entity_description.key for e in sensors if getattr(e, "_mac", None) == mac_mj}
+        self.assertEqual(mj_keys, {"battery"})
+
+        # 2. Feeding real MJWSD06MMC encrypted 0x4802 hum (39%, cnt=3636) + 0x4801 temp (25.2°C, cnt=4666) creates both
+        raw_mj_hum = b"XY\xb5U4\x07\x15\x808\xc1\xa4\xbc\xc72\x98\x0e\x00\x00f\x96\x0f\x10"
+        raw_mj_temp = b"HY\xb5U:\x86\x99\xbd\xa0SD\x8f\x12\x00\x00[\x04mj"
+        coord._handle_mibeacon(mac_mj, -53, raw_mj_hum, time.monotonic())
+        coord._handle_mibeacon(mac_mj, -54, raw_mj_temp, time.monotonic())
+        mj_ents = {e.entity_description.key: e for e in sensors if getattr(e, "_mac", None) == mac_mj}
+        self.assertEqual(set(mj_ents), {"battery", "temperature", "humidity"})
+        self.assertEqual(mj_ents["temperature"].native_value, 25.2)
+        self.assertEqual(mj_ents["humidity"].native_value, 39.0)
+        self.assertEqual(coord.mibeacon_seen_keys[mac_mj], {"battery", "temperature", "humidity"})
+
+        # 3. XMWSDJ04MMC: real encrypted 0x4C08 hum (45.0%) dynamically creates humidity entity
+        raw_xm_hum = b"HY\x03\x12\xa4\x1bwn|\x96\xad\xd7\x00\x00\x00\xf2\xbfT["
+        coord._handle_mibeacon(mac_xm, -50, raw_xm_hum, time.monotonic())
+        xm_ents = {e.entity_description.key: e for e in sensors if getattr(e, "_mac", None) == mac_xm}
+        self.assertEqual(set(xm_ents), {"humidity"})
+        self.assertEqual(xm_ents["humidity"].native_value, 45.0)
+
+        # 4. Unknown EID (0x4C99) is recorded in diagnostics snapshot & survives redaction
+        mac_xm_le = bytes(int(x, 16) for x in mac_xm.split(":"))[::-1]
+        nonce_unk = mac_xm_le + struct.pack("<HB", 0x1203, 1) + b"\x01\x00\x00"
+        ct_unk = AESCCM(bytes.fromhex(bk_xm), tag_length=4).encrypt(
+            nonce_unk, struct.pack("<HB", 0x4C99, 2) + b"\x01\x02", b"\x11"
+        )
+        raw_unk = struct.pack("<HHB", 0x5848, 0x1203, 1) + ct_unk[:-4] + b"\x01\x00\x00" + ct_unk[-4:]
+        coord._handle_mibeacon(mac_xm, -50, raw_unk, time.monotonic())
+        snap = coord.get_diagnostics_snapshot(mibeacon_mac=mac_xm)
+        self.assertEqual(snap["mibeacon_device"]["unhandled_eids"], {"0x4C99": "0102"})
+        redacted = diag_mod._redact_layered(snap)
+        self.assertEqual(redacted["mibeacon_device"]["unhandled_eids"], {"0x4C99": "0102"})
+        entry_snap = coord.get_diagnostics_snapshot()
+        xm_item = next(d for d in entry_snap["mibeacon_devices"] if d["mac"] == mac_xm)
+        self.assertEqual(xm_item["unhandled_eids"], ["0x4C99"])
 
 
 if __name__ == "__main__":
