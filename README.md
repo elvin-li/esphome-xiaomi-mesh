@@ -126,6 +126,22 @@ flowchart LR
 
 2. 安装并启动 **ESPHome Xiaomi BLE Mesh**（默认已开启 `host_dbus: true` 与 `local_ble: true`，安装即默认勾选使用 HAOS 盒子自带 / USB 蓝牙；如无本机蓝牙或仅用 ESP32 代理，会自动安静回退或在加载项选项中关闭 `local_ble`），点击 **打开 Web UI** 完成配置。
 
+### 方式 D：N1 盒子 / 树莓派 / Armbian Linux 纯蓝牙代理模式（对接 HA HACS 集成，`docker-compose.proxy.yml`）
+
+如果你有一台自带蓝牙或插有 USB 蓝牙的 N1 盒子 / 树莓派（和 HA 不在同一台机器，或 HA 跑在无蓝牙的虚拟机上），只想让它像一台 **ESP32 ESPHome Bluetooth Proxy** 那样通过局域网给 **Home Assistant HACS 原生集成** 或 **HA 官方 ESPHome 集成** 提供远程蓝牙收发（**完全不开启控制器和 Web UI，彻底避免双控制器 SEQ 冲突**）：
+
+```bash
+docker compose -f docker-compose.proxy.yml up -d
+```
+
+（直接 Python 运行可执行 `esphome-xiaomi-mesh --proxy-only --proxy-port 6053`。）
+
+- 暴露标准 ESPHome Native API（端口 `:6053`，支持明文与 Noise `NNpsk0` 加密，支持 mDNS 自动发现），同时支持主动 GATT 建链代理、`0xFE95` MiBeacon 广播转发；
+- 当授予 `NET_RAW` + `NET_ADMIN` 能力时（`docker-compose.proxy.yml` 默认已带），还会自动启用 Linux Raw HCI **`0x2A` 广播接收 + `send_mesh_pdu` 广播发送**——即使家里单火开关附近没有 `0x1828` 常电节点，也能直接用 N1 本机蓝牙跨网控制全屋开关；
+- HA 侧接入方式（二选一，不要重复添加）：
+  1. 在 HACS `esphome_xiaomi_mesh` 集成「配置 → ESPHome 蓝牙代理与自动发现」填入 `<N1_IP>:6053`；
+  2. 或直接在 HA **设置 → 设备与服务 → ESPHome** 中添加 `<N1_IP>:6053`（HACS 集成会自动复用它，此时 HACS 直连列表保持为空即可）。
+
 ---
 
 ## ESPHome 配置示例

@@ -11,6 +11,16 @@ import sys
 
 from . import __version__
 from .app import BridgeApp
+from .ble_proxy_server import run_ble_proxy_server
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return default
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -39,6 +49,51 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Local Bluetooth adapter name, e.g. hci0 (default: $EXM_BLE_ADAPTER or auto)",
     )
     p.add_argument(
+        "--proxy-only",
+        action="store_true",
+        default=os.environ.get("EXM_MODE", "").strip().lower() in ("proxy", "proxy-only", "ble-proxy"),
+        help="Run as a stateless ESPHome-compatible Bluetooth Proxy (:6053) instead of a Mesh controller (env: EXM_MODE=proxy)",
+    )
+    p.add_argument(
+        "--proxy-host",
+        default=os.environ.get("EXM_PROXY_HOST", "0.0.0.0"),
+        help="Bind host for --proxy-only ESPHome API server (default: $EXM_PROXY_HOST or 0.0.0.0)",
+    )
+    p.add_argument(
+        "--proxy-port",
+        type=int,
+        default=int(os.environ.get("EXM_PROXY_PORT") or "6053"),
+        help="Bind port for --proxy-only ESPHome API server (default: $EXM_PROXY_PORT or 6053)",
+    )
+    p.add_argument(
+        "--proxy-name",
+        default=os.environ.get("EXM_PROXY_NAME", ""),
+        help="Advertised ESPHome node name in --proxy-only mode (default: $EXM_PROXY_NAME or hostname)",
+    )
+    p.add_argument(
+        "--proxy-psk",
+        default=os.environ.get("EXM_PROXY_PSK", ""),
+        help="Optional 32-byte Base64 Noise NNpsk0 key for --proxy-only mode (default: $EXM_PROXY_PSK)",
+    )
+    p.add_argument(
+        "--proxy-raw-hci",
+        default=(os.environ.get("EXM_PROXY_RAW_HCI") or "auto").strip().lower(),
+        choices=["auto", "true", "false"],
+        help="Linux raw HCI 0x2A Mesh ADV RX/TX mode in --proxy-only (default: $EXM_PROXY_RAW_HCI or auto)",
+    )
+    p.add_argument(
+        "--proxy-tx-ms",
+        type=int,
+        default=int(os.environ.get("EXM_PROXY_TX_MS") or "120"),
+        help="Raw HCI 0x2A transmit dwell in milliseconds (20..500, default: $EXM_PROXY_TX_MS or 120)",
+    )
+    p.add_argument(
+        "--no-mdns",
+        action="store_true",
+        default=not _env_bool("EXM_PROXY_MDNS", True),
+        help="Disable _esphomelib._tcp.local. mDNS announcement in --proxy-only mode",
+    )
+    p.add_argument(
         "--log-level",
         default=(os.environ.get("EXM_LOG_LEVEL") or "info").lower(),
         choices=["debug", "info", "warning", "error"],
@@ -50,6 +105,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 async def _run(args: argparse.Namespace) -> None:
+    stop_evt = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(sig, stop_evt.set)
+
+    if args.proxy_only:
+        await run_ble_proxy_server(
+            host=args.proxy_host,
+            port=args.proxy_port,
+            name=args.proxy_name,
+            noise_psk=args.proxy_psk,
+            adapter=args.ble_adapter,
+            raw_hci_mode=args.proxy_raw_hci,
+            tx_duration_ms=args.proxy_tx_ms,
+            advertise_mdns=not args.no_mdns,
+            stop_event=stop_evt,
+        )
+        return
+
     app = BridgeApp(args.config)
     if args.web_host:
         app.store.config["web"]["host"] = args.web_host
@@ -64,12 +139,6 @@ async def _run(args: argparse.Namespace) -> None:
             enable_local_ble = False
     if args.ble_adapter:
         app.store.config.setdefault("local_ble", {})["adapter"] = str(args.ble_adapter).strip()
-
-    stop_evt = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        with contextlib.suppress(NotImplementedError):
-            loop.add_signal_handler(sig, stop_evt.set)
 
     await app.start(enable_web=not args.no_web, enable_local_ble=enable_local_ble)
     try:

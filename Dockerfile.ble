@@ -27,6 +27,6 @@ COPY xiaomi_mesh /app/xiaomi_mesh
 RUN mkdir -p /data \
  && PYTHONDONTWRITEBYTECODE= python3 -OO -m compileall -q -f /app/xiaomi_mesh
 
-EXPOSE 18090
+EXPOSE 18090 6053
 
 ENTRYPOINT ["python3", "-OO", "-m", "xiaomi_mesh"]

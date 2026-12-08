@@ -1,0 +1,30 @@
+services:
+  esphome-xiaomi-mesh-proxy:
+    image: ghcr.io/elvin-li/esphome-xiaomi-mesh:ble
+    container_name: esphome-xiaomi-mesh-proxy
+    restart: unless-stopped
+    # Host network + host D-Bus allow BlueZ access and direct :6053 ESPHome API / mDNS
+    network_mode: host
+    volumes:
+      - /run/dbus:/run/dbus:ro
+    # Grants Linux raw HCI access for 0x2A Mesh ADV RX + active `send_mesh_pdu` TX
+    # (for switches without a nearby 0x1828 GATT Proxy). Safe to remove for GATT/MiBeacon-only use.
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    environment:
+      - EXM_MODE=proxy
+      - EXM_PROXY_HOST=0.0.0.0
+      - EXM_PROXY_PORT=6053
+      - EXM_PROXY_NAME=linux-ble-proxy
+      # Optional: pin adapter (hci0), Noise encryption PSK (32-byte Base64), or disable raw HCI 0x2A
+      # - EXM_BLE_ADAPTER=hci0
+      # - EXM_PROXY_PSK=your_32_byte_base64_noise_psk=
+      # - EXM_PROXY_RAW_HCI=auto
+    mem_limit: 128m
+    pids_limit: 48
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
