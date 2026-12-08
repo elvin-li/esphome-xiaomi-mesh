@@ -997,12 +997,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "0.10.1")
+        self.assertEqual(manifest["version"], "0.10.2")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.10.1"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.10.1"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.10.1"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.10.2"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.10.2"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.10.2"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         web_ui_mod = importlib.import_module("xiaomi_mesh.web_ui")
         self.assertIn(f"v{manifest['version']}", web_ui_mod._INDEX_HTML)
         self.assertIn(f"const APP_VER = '{manifest['version']}';", web_ui_mod._INDEX_HTML)
@@ -2614,6 +2614,182 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         entry_snap = coord.get_diagnostics_snapshot()
         xm_item = next(d for d in entry_snap["mibeacon_devices"] if d["mac"] == mac_xm)
         self.assertEqual(xm_item["unhandled_eids"], ["0x4C99"])
+
+    async def test_v0102_command_verify_retry_fallback_query_and_options(self) -> None:
+        cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
+        cf_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.config_flow")
+        const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+        crypto = importlib.import_module("custom_components.esphome_xiaomi_mesh.mesh._mesh_crypto")
+        sw_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.switch")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+        hass = _FakeHass(asyncio.get_running_loop())
+
+        nk = "00112233445566778899aabbccddeeff"
+        ak = "ffeeddccbbaa99887766554433221100"
+        entry = ha_ce.ConfigEntry(
+            "entry_cmd_verify",
+            {
+                const.CONF_NET_KEY: nk,
+                const.CONF_APP_KEY: ak,
+                const.CONF_UNICAST_ADDRESS: 1,
+                const.CONF_DEVICES: [
+                    {
+                        "did": "sw_v102",
+                        "name": "走廊灯",
+                        "pri_address": 0x0022,
+                        "ele_num": 1,
+                        "category": "switch",
+                        "proto": "sig",
+                    }
+                ],
+            },
+            options={},
+        )
+        self.assertTrue(await cc.async_setup_entry(hass, entry))
+        coord = entry.runtime_data
+        coord._cmd_verify_wait_s = 0.03
+        coord._cmd_verify_get_wait_s = 0.03
+        switches: list[Any] = []
+        await sw_mod.async_setup_entry(hass, entry, switches.extend)
+        sw = switches[0]
+        sw.hass = hass
+        await sw.async_added_to_hass()
+        dev = coord.mesh.devices_by_did["sw_v102"]
+
+        node_eng = crypto.MeshEngine()
+        node_eng.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x0022)
+        sent_ops: list[tuple[str, object]] = []
+        scenario = "immediate_ack"
+        set_call_num = 0
+        physical_state = True
+
+        def _emit_status(onoff: bool) -> None:
+            status_pdu = node_eng.build_network_pdus_for_access(
+                0xFFFF, crypto.OP_GEN_ONOFF_STATUS + bytes([1 if onoff else 0])
+            )[0]
+            for evt in coord.mesh.ingest_proxy_pdu(crypto.PROXY_MSG_NETWORK, status_pdu):
+                ok_e, did_e, disc_e = coord._apply_resolved_event_did_info(evt, time.monotonic())
+                if ok_e and did_e:
+                    coord._notify_listeners(did=did_e, discover=disc_e)
+
+        async def _mock_send(pdus: list[bytes], *, prefer_mac: str = "", allow_on_demand: bool = True):
+            nonlocal set_call_num, physical_state
+            for pdu in pdus:
+                dec = crypto.decrypt_network_pdu(
+                    pdu,
+                    nid=node_eng.nid,
+                    enc_key=node_eng.enc_key,
+                    priv_key=node_eng.priv_key,
+                    iv_index=node_eng.iv_index,
+                )
+                self.assertIsNotNone(dec)
+                assert dec is not None
+                acc = crypto.decrypt_access_payload(
+                    app_key=node_eng.app_key,
+                    iv_index=dec.iv_index,
+                    seq=dec.seq,
+                    src=dec.src,
+                    dst=dec.dst,
+                    enc_access=dec.transport_pdu[1:],
+                    aszmic=0,
+                    is_dev_key=False,
+                )
+                assert acc is not None
+                if acc[:2] == crypto.OP_GEN_ONOFF_SET:
+                    target = bool(acc[2])
+                    sent_ops.append(("SET", target))
+                    set_call_num += 1
+                    if scenario == "immediate_ack":
+                        physical_state = target
+                        _emit_status(physical_state)
+                    elif scenario == "recover_on_retry" and set_call_num >= 2:
+                        physical_state = target
+                        _emit_status(physical_state)
+                elif acc[:2] == crypto.OP_GEN_ONOFF_GET:
+                    sent_ops.append(("GET", None))
+                    if scenario == "persistent_drop":
+                        _emit_status(physical_state)
+            return True, "mock_gatt"
+
+        coord._send_any_mesh_pdus = _mock_send  # type: ignore[method-assign]
+
+        # 1. Happy path: immediate ACK -> 0 retries, 0 GETs
+        dev.last_values[(2, 1)] = True
+        await sw.async_turn_off()
+        await asyncio.sleep(0.05)
+        self.assertEqual(sent_ops, [("SET", False)])
+        self.assertFalse(sw.is_on)
+        self.assertEqual(coord._cmd_verify_stats["retries"], 0)
+        self.assertEqual(coord._cmd_verify_stats["queries"], 0)
+        self.assertEqual(coord._cmd_verify_stats["confirmed"], 1)
+
+        # 2. Dropped SET recovers cleanly on retry #1 without GET
+        sent_ops.clear()
+        set_call_num = 0
+        physical_state = True
+        dev.last_values[(2, 1)] = True
+        scenario = "recover_on_retry"
+        await sw.async_turn_off()
+        self.assertFalse(sw.is_on)  # non-blocking UI update
+        await asyncio.sleep(0.12)
+        self.assertEqual(sent_ops, [("SET", False), ("SET", False)])
+        self.assertEqual(coord._cmd_verify_stats["retries"], 1)
+        self.assertEqual(coord._cmd_verify_stats["recovered"], 1)
+        self.assertEqual(coord._cmd_verify_stats["queries"], 0)
+
+        # 3. Persistent drop -> 2 retries + fallback GET syncs HA UI back to real ON state
+        sent_ops.clear()
+        set_call_num = 0
+        physical_state = True
+        dev.last_values[(2, 1)] = True
+        scenario = "persistent_drop"
+        await sw.async_turn_off()
+        self.assertFalse(sw.is_on)
+        await asyncio.sleep(0.22)
+        self.assertEqual(sent_ops, [("SET", False), ("SET", False), ("SET", False), ("GET", None)])
+        self.assertTrue(sw.is_on)
+        self.assertEqual(dev.last_values[(2, 1)], True)
+        self.assertEqual(coord._cmd_verify_stats["retries"], 3)
+        self.assertEqual(coord._cmd_verify_stats["queries"], 1)
+        self.assertEqual(coord._cmd_verify_stats["mismatches"], 1)
+
+        # 4. Superseded user toggle cancels prior verify so no stale retry fires
+        sent_ops.clear()
+        set_call_num = 0
+        scenario = "drop_all"
+        await sw.async_turn_off()
+        scenario = "immediate_ack"
+        await sw.async_turn_on()
+        await asyncio.sleep(0.12)
+        self.assertEqual(sent_ops, [("SET", False), ("SET", True)])
+        self.assertTrue(sw.is_on)
+
+        # 5. OptionsFlow & reconfigure persist CONF_COMMAND_VERIFY / CONF_COMMAND_RETRIES cleanly
+        entry.runtime_data = coord
+        hass.register_entry(entry)
+        opt = cf_mod.EspHomeXiaomiMeshConfigFlow.async_get_options_flow(entry)
+        opt.hass = hass
+        opt.handler = entry.entry_id
+        res_opt = await opt.async_step_manage_proxies(
+            {const.CONF_AUTO_DISCOVER: True, const.CONF_COMMAND_VERIFY: False, const.CONF_COMMAND_RETRIES: 1}
+        )
+        self.assertEqual(res_opt["type"], "create_entry")
+        self.assertFalse(res_opt["data"][const.CONF_COMMAND_VERIFY])
+        self.assertEqual(res_opt["data"][const.CONF_COMMAND_RETRIES], 1)
+
+        flow = cf_mod.EspHomeXiaomiMeshConfigFlow()
+        flow.hass = hass
+        flow._reconfigure_entry_id = entry.entry_id
+        res_reconf = await flow.async_step_reconfigure(
+            {const.CONF_AUTO_DISCOVER: True, const.CONF_COMMAND_VERIFY: True, const.CONF_COMMAND_RETRIES: 3}
+        )
+        self.assertEqual(res_reconf["type"], "abort")
+        self.assertTrue(entry.data[const.CONF_COMMAND_VERIFY])
+        self.assertEqual(entry.data[const.CONF_COMMAND_RETRIES], 3)
+        snap = coord.get_diagnostics_snapshot()
+        self.assertTrue(snap["mesh_stats"]["command_verify"])
+        self.assertIn("mismatches", snap["mesh_stats"]["command_verify_stats"])
+        await cc.async_unload_entry(hass, entry)
 
 
 if __name__ == "__main__":

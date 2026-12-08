@@ -15,6 +15,8 @@ CONF_MIBEACON_DEVICES = "mibeacon_devices"
 CONF_IMPORT_JSON = "import_json"
 CONF_PROXIES = "proxies"
 CONF_AUTO_DISCOVER = "auto_discover"
+CONF_COMMAND_VERIFY = "command_verify"
+CONF_COMMAND_RETRIES = "command_retries"
 
 SERVICE_SEND_GROUP_COMMAND = "send_group_command"
 

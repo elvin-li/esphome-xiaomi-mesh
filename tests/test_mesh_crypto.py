@@ -42,6 +42,7 @@ from xiaomi_mesh.mesh_crypto import (
     k3,
     k4,
     match_proxy_service_data,
+    mesh_values_match,
     s1,
     sar_encode,
 )
@@ -768,6 +769,49 @@ class TestMeshEngineRoundtrip(unittest.TestCase):
         self.assertEqual(params[0:2], bytes([2, 1]))
         self.assertEqual(params[2:6], b"\x01\x00\x00\x00")
         self.assertEqual(params[7], MIOT_TYPE_BOOL)
+
+    def test_v0102_mesh_values_match_and_gen_onoff_fade(self) -> None:
+        # 1. mesh_values_match checks bool, brightness/Kelvin tolerances, enums & NaN/Inf
+        self.assertTrue(mesh_values_match(True, True))
+        self.assertTrue(mesh_values_match(0, False))
+        self.assertTrue(mesh_values_match(1, True))
+        self.assertFalse(mesh_values_match(True, False))
+        self.assertFalse(mesh_values_match(None, False))
+
+        self.assertTrue(mesh_values_match(99, 100, category="light", piid=2))
+        self.assertFalse(mesh_values_match(95, 100, category="light", piid=2))
+        self.assertTrue(mesh_values_match(4020, 4000, category="cct_light", piid=3))
+        self.assertFalse(mesh_values_match(4200, 4000, category="cct_light", piid=3))
+        self.assertTrue(mesh_values_match(24.05, 24.0, category="climate", piid=1))
+        self.assertFalse(mesh_values_match(2, 1, category="switch", piid=1))
+        self.assertFalse(mesh_values_match(float("nan"), 50.0, category="light", piid=2))
+        self.assertFalse(mesh_values_match(float("inf"), 50.0, category="light", piid=2))
+
+        # 2. 3-byte OP_GEN_ONOFF_STATUS (present=1, target=0, remaining_time=10 vs 0)
+        ctrl = MeshEngine()
+        node = MeshEngine()
+        nk = "00112233445566778899aabbccddeeff"
+        ak = "ffeeddccbbaa99887766554433221100"
+        ctrl.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x0001)
+        node.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x0022)
+        dev = MeshDevice(did="fade_sw", name="Fade Light", pri_address=0x0022, ele_num=1, category="switch", saved=True)
+        ctrl.register_device(dev)
+
+        pdu_fading = node.build_network_pdus_for_access(0xFFFF, OP_GEN_ONOFF_STATUS + bytes([1, 0, 10]))[0]
+        evt_fading = ctrl.ingest_adv_mesh_pdu(pdu_fading)[0]
+        self.assertEqual(evt_fading["present_onoff"], 1)
+        self.assertEqual(evt_fading["target_onoff"], 0)
+        self.assertEqual(evt_fading["remaining_time"], 10)
+        _, props_fading, _ = ctrl.resolve_decoded_event(evt_fading, 100.0)
+        self.assertFalse(props_fading[0]["value"])
+        self.assertFalse(dev.last_values[(2, 1)])
+
+        # remaining_time == 0 means transition complete -> uses present_onoff (1 -> True)
+        pdu_done = node.build_network_pdus_for_access(0xFFFF, OP_GEN_ONOFF_STATUS + bytes([1, 0, 0]))[0]
+        evt_done = ctrl.ingest_adv_mesh_pdu(pdu_done)[0]
+        _, props_done, _ = ctrl.resolve_decoded_event(evt_done, 101.0)
+        self.assertTrue(props_done[0]["value"])
+        self.assertTrue(dev.last_values[(2, 1)])
 
 
 if __name__ == "__main__":

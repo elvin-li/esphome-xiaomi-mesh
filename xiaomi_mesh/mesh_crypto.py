@@ -177,6 +177,42 @@ def has_crypto() -> bool:
     return _crypto() is not None
 
 
+def mesh_values_match(
+    reported: object,
+    target: object,
+    *,
+    category: str = "",
+    piid: int = 0,
+) -> bool:
+    """Return True when a reported Mesh property state satisfies a target write."""
+    if reported is None:
+        return False
+    if isinstance(target, bool):
+        if isinstance(reported, bool):
+            return reported is target
+        if isinstance(reported, (int, float)) and not isinstance(reported, bool) and reported in (0, 1):
+            return bool(reported) is target
+        return False
+    if isinstance(target, (int, float)) and not isinstance(target, bool):
+        if isinstance(reported, bool) or not isinstance(reported, (int, float)):
+            return False
+        tf = float(target)
+        rf = float(reported)
+        if not (math.isfinite(tf) and math.isfinite(rf)):
+            return False
+        if rf == tf:
+            return True
+        if category in ("light", "dimmer", "cct_light"):
+            if piid == 2:
+                return abs(rf - tf) <= 2.0
+            if piid == 3:
+                return abs(rf - tf) <= 50.0
+        if isinstance(target, float) or isinstance(reported, float):
+            return abs(rf - tf) <= 0.1
+        return False
+    return reported == target
+
+
 @functools.lru_cache(maxsize=64)
 def _ecb_cipher(key: bytes):
     mod = _crypto()
@@ -1150,13 +1186,17 @@ def decode_access_message(src: int, dst: int, access: bytes) -> dict | None:
         if op2 == OP_CFG_NODE_RESET_STATUS:
             return {"kind": "cfg_node_reset_status", "src": src, "dst": dst}
         if op2 == OP_GEN_ONOFF_STATUS and len(params) >= 1:
-            return {
+            out_onoff: dict = {
                 "kind": "gen_onoff_status",
                 "notify": "8204",
                 "src": src,
                 "dst": dst,
                 "present_onoff": int(params[0] != 0),
             }
+            if len(params) >= 3:
+                out_onoff["target_onoff"] = int(params[1] != 0)
+                out_onoff["remaining_time"] = params[2]
+            return out_onoff
         if op2 == OP_GEN_LEVEL_STATUS and len(params) >= 2:
             return {
                 "kind": "gen_level_status",
@@ -2563,7 +2603,10 @@ class MeshEngine:
                     (siid, piid),
                     MeshSpecRule(siid=siid, piid=piid, fmt="bool", index=elem_idx, notify="8204", name="on"),
                 )
-            val = bool(evt.get("present_onoff"))
+            if (int(evt.get("remaining_time") or 0) & 0x3F) > 0 and "target_onoff" in evt:
+                val = bool(evt["target_onoff"])
+            else:
+                val = bool(evt.get("present_onoff"))
             dev.last_values[(siid, piid)] = val
             props.append({"did": dev.did, "siid": siid, "piid": piid, "value": val, "src": src})
         elif kind == "lightness_status":

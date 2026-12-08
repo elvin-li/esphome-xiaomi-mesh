@@ -21,6 +21,8 @@ from .cloud import CLOUD_REGIONS, MiCloudError, MiCloudQrManager, MiCloudQrSessi
 from .const import (
     CONF_APP_KEY,
     CONF_AUTO_DISCOVER,
+    CONF_COMMAND_RETRIES,
+    CONF_COMMAND_VERIFY,
     CONF_DEVICES,
     CONF_IMPORT_JSON,
     CONF_IV_INDEX,
@@ -200,6 +202,17 @@ def _apply_proxy_form_input(
     return updated, auto_discover
 
 
+def _parse_command_options(cur: Mapping[str, Any], user_input: Mapping[str, Any]) -> tuple[bool, int]:
+    """Parse post-command ACK verification flag and clamped retry count (0..3)."""
+    cmd_verify = bool(user_input.get(CONF_COMMAND_VERIFY, cur.get(CONF_COMMAND_VERIFY, True)))
+    raw_retries = user_input.get(CONF_COMMAND_RETRIES, cur.get(CONF_COMMAND_RETRIES, 2))
+    try:
+        cmd_retries = int(raw_retries)
+    except (ValueError, TypeError):
+        cmd_retries = 2
+    return cmd_verify, max(0, min(3, cmd_retries))
+
+
 async def _build_proxy_form(
     hass: HomeAssistant,
     cur: dict[str, Any],
@@ -218,8 +231,11 @@ async def _build_proxy_form(
         else _NONE_DISPLAY
     )
     suggested_proxy = f"{mdns_found[0].host}:{mdns_found[0].port}" if (not proxies and mdns_found) else ""
+    _, default_retries = _parse_command_options(cur, {})
     fields: dict[Any, Any] = {
         vol.Optional(CONF_AUTO_DISCOVER, default=bool(cur.get(CONF_AUTO_DISCOVER, True))): bool,
+        vol.Optional(CONF_COMMAND_VERIFY, default=bool(cur.get(CONF_COMMAND_VERIFY, True))): bool,
+        vol.Optional(CONF_COMMAND_RETRIES, default=default_retries): int,
         vol.Optional("esphome_proxy", default=suggested_proxy): str,
         vol.Optional("noise_psk", default=""): _password_field(),
     }
@@ -511,17 +527,25 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     user_input,
                     default_auto_discover=bool(cur.get(CONF_AUTO_DISCOVER, True)),
                 )
+                cmd_verify, cmd_retries = _parse_command_options(cur, user_input)
                 kwargs: dict[str, Any] = {
                     "data_updates": {
                         CONF_PROXIES: updated_proxies,
                         CONF_AUTO_DISCOVER: auto_discover,
+                        CONF_COMMAND_VERIFY: cmd_verify,
+                        CONF_COMMAND_RETRIES: cmd_retries,
                     }
                 }
-                if CONF_PROXIES in entry.options or CONF_AUTO_DISCOVER in entry.options:
+                if any(
+                    k in entry.options
+                    for k in (CONF_PROXIES, CONF_AUTO_DISCOVER, CONF_COMMAND_VERIFY, CONF_COMMAND_RETRIES)
+                ):
                     kwargs["options"] = {
                         **entry.options,
                         CONF_PROXIES: updated_proxies,
                         CONF_AUTO_DISCOVER: auto_discover,
+                        CONF_COMMAND_VERIFY: cmd_verify,
+                        CONF_COMMAND_RETRIES: cmd_retries,
                     }
                 return self.async_update_reload_and_abort(entry, **kwargs)
             except Exception:  # noqa: BLE001
@@ -1011,9 +1035,16 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                     user_input,
                     default_auto_discover=bool(cur.get(CONF_AUTO_DISCOVER, True)),
                 )
+                cmd_verify, cmd_retries = _parse_command_options(cur, user_input)
                 return self.async_create_entry(
                     title="",
-                    data={**cur, CONF_PROXIES: proxies, CONF_AUTO_DISCOVER: auto_discover},
+                    data={
+                        **cur,
+                        CONF_PROXIES: proxies,
+                        CONF_AUTO_DISCOVER: auto_discover,
+                        CONF_COMMAND_VERIFY: cmd_verify,
+                        CONF_COMMAND_RETRIES: cmd_retries,
+                    },
                 )
             except Exception:  # noqa: BLE001
                 errors["base"] = "invalid_proxy"

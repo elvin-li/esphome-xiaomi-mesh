@@ -29,6 +29,8 @@
         "description": "修改自动发现开关或直连 `:6053` ESPHome 蓝牙代理列表（不会影响已有 Mesh 密钥与设备）。\n\n已配置直连代理：{configured_proxies}\nmDNS 扫描到的局域网代理：{mdns_proxies}",
         "data": {
           "auto_discover": "开启 Mesh 设备自动发现并生成实体",
+          "command_verify": "开关/灯控兜底校验（未收到回执时自动重试并回查真实状态）",
+          "command_retries": "控制未确认自动重试次数（0–3 次；0 = 仅超时后回查一次状态）",
           "esphome_proxy": "新增 / 更新直连 ESPHome 代理（IP 或 IP:6053）",
           "noise_psk": "ESPHome API 加密密钥 Noise PSK（可选）",
           "remove_proxy": "删除已保存的直连代理（选 — 则不删除）"
@@ -113,6 +115,8 @@
         "description": "除自动复用 Home Assistant 蓝牙集成外，也可直接添加 ESPHome 蓝牙代理 IP（:6053，支持局域网 mDNS 自动发现；不填直连代理将自动复用 HA 蓝牙代理）。开启自动发现后，同网 Mesh 开关/灯/传感器无需手动添加即可自动生成实体。\n\n已配置直连代理：{configured_proxies}\nmDNS 扫描到的局域网代理：{mdns_proxies}",
         "data": {
           "auto_discover": "开启 Mesh 设备自动发现并生成实体",
+          "command_verify": "开关/灯控兜底校验（未收到回执时自动重试并回查真实状态）",
+          "command_retries": "控制未确认自动重试次数（0–3 次；0 = 仅超时后回查一次状态）",
           "esphome_proxy": "新增 / 更新直连 ESPHome 代理（IP 或 IP:6053）",
           "noise_psk": "ESPHome API 加密密钥 Noise PSK（可选）",
           "remove_proxy": "删除已保存的直连代理（选 — 则不删除）"

@@ -10,6 +10,7 @@ import logging
 import os
 import sys
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,7 +31,7 @@ from .ha_mqtt import (
     _light_specs_for_dev,
 )
 from .key_store import KeyStore, atomic_write_json, normalize_mac, parse_address
-from .mesh_crypto import MeshDevice, MeshEngine, is_group_address
+from .mesh_crypto import MeshDevice, MeshEngine, is_group_address, mesh_values_match
 from .mesh_provisioner import ProvisioningError, configure_provisioned_node
 from .mibeacon import (
     MiBeaconCounterTracker,
@@ -48,6 +49,20 @@ from .web_ui import create_web_server, start_web_thread
 _LOGGER = logging.getLogger(__name__)
 _SEQ_PERSIST_STEP = 32
 _SEQ_STARTUP_STRIDE = 64
+
+
+@dataclass(slots=True)
+class _PendingBridgeVerify:
+    did: str
+    siid: int
+    piid: int
+    target: object
+    category: str
+    event: asyncio.Event
+    matched: bool = False
+    received_any: bool = False
+    last_reported: object = None
+    task: asyncio.Task | None = None
 
 
 def _query_props_for_device(dev: MeshDevice) -> list[tuple[int, int]]:
@@ -170,6 +185,19 @@ class BridgeApp:
         self._rev: int = 1
         self._event_seq: int = 0
         self._status_cache: tuple[tuple, str, bytes] | None = None
+        self._cmd_verify_enabled: bool = True
+        self._cmd_verify_retries: int = 2
+        self._cmd_verify_wait_s: float = 1.2
+        self._cmd_verify_get_wait_s: float = 1.2
+        self._pending_cmd_verify: dict[tuple[str, int, int], _PendingBridgeVerify] = {}
+        self._cmd_verify_tasks: set[asyncio.Task] = set()
+        self._cmd_verify_stats: dict[str, int] = {
+            "confirmed": 0,
+            "retries": 0,
+            "recovered": 0,
+            "queries": 0,
+            "mismatches": 0,
+        }
 
         # Crash-safe startup SEQ stride bump so an abrupt reboot never triggers SIG Mesh replay drops
         if self.store.config["mesh"].get("net_key") and self.store.config["mesh"].get("app_key"):
@@ -270,6 +298,11 @@ class BridgeApp:
 
     def reload_mesh_config(self, *, force_mqtt: bool = False) -> bool:
         m = self.store.config["mesh"]
+        self._cmd_verify_enabled = bool(m.get("command_verify", True))
+        try:
+            self._cmd_verify_retries = max(0, min(3, int(m.get("command_retries", 2))))
+        except (ValueError, TypeError):
+            self._cmd_verify_retries = 2
         prev_unsaved = [d for d in self.mesh.devices_by_did.values() if not d.saved]
         prev_state = {
             did: (dict(d.last_values), d.last_seen, d.last_event, d.learned_proto, dict(d.learned_rules))
@@ -612,11 +645,21 @@ class BridgeApp:
                         _LOGGER.debug("learn target bind failed: %s", exc)
 
         for prop in props:
+            p_siid = int(prop["siid"])
+            p_piid = int(prop["piid"])
+            p_val = prop["value"]
+            pending = self._pending_cmd_verify.get((dev.did, p_siid, p_piid))
+            if pending is not None:
+                pending.received_any = True
+                pending.last_reported = p_val
+                if mesh_values_match(p_val, pending.target, category=pending.category, piid=pending.piid):
+                    pending.matched = True
+                    pending.event.set()
             if dev.saved:
-                self.mqtt.publish_mesh_state(dev, int(prop["siid"]), int(prop["piid"]), prop["value"])
+                self.mqtt.publish_mesh_state(dev, p_siid, p_piid, p_val)
             self._log_event(
                 bearer,
-                f"{dev.name} ({dev.mac or f'0x{dev.pri_address:04X}'}) {prop['siid']}:{prop['piid']}={prop['value']} via {proxy}",
+                f"{dev.name} ({dev.mac or f'0x{dev.pri_address:04X}'}) {p_siid}:{p_piid}={p_val} via {proxy}",
             )
         if ev_out is not None:
             ev_siid = int(ev_out["siid"])
@@ -857,6 +900,118 @@ class BridgeApp:
             "pdu_count": len(pdus),
         }
 
+    def _cancel_pending_verify(self, key: tuple[str, int, int]) -> None:
+        pending = self._pending_cmd_verify.pop(key, None)
+        if pending is not None and pending.task is not None and not pending.task.done():
+            pending.task.cancel()
+
+    async def _send_pdus_any_bearer(self, pdus: list[bytes]) -> tuple[bool, str, str]:
+        sent, bearer, detail = await self.pool.send_mesh_pdus_detailed(pdus)
+        if not sent and self.local_ble is not None:
+            if await self.local_ble.send_mesh_pdus(pdus):
+                sent, bearer, detail = True, "local_ble", "Local Bleak GATT Proxy"
+        return sent, bearer, detail
+
+    async def _async_verify_command(self, pending: _PendingBridgeVerify) -> None:
+        key = (pending.did, pending.siid, pending.piid)
+
+        def _still_active() -> bool:
+            return self._pending_cmd_verify.get(key) is pending
+
+        try:
+            if not _still_active():
+                return
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(pending.event.wait(), timeout=self._cmd_verify_wait_s)
+            if pending.matched:
+                self._cmd_verify_stats["confirmed"] += 1
+                return
+            if not _still_active():
+                return
+
+            retried_any = False
+            for attempt in range(1, self._cmd_verify_retries + 1):
+                if not _still_active() or pending.matched:
+                    break
+                dev = self.mesh.devices_by_did.get(pending.did)
+                if dev is None or dev.pri_address <= 0 or dev.is_group:
+                    return
+                pdus = self.mesh.build_set_property_pdus(
+                    pending.did, pending.siid, pending.piid, pending.target, ack=True, dual_fallback=True
+                )
+                if not pdus:
+                    break
+                pending.received_any = False
+                ok, bearer, _detail = await self._send_pdus_any_bearer(pdus)
+                if ok:
+                    retried_any = True
+                    self._cmd_verify_stats["retries"] += 1
+                    self._maybe_persist_mesh_state()
+                    self._log_event(
+                        "tx_retry",
+                        f"未收到回执，自动补发 ({attempt}/{self._cmd_verify_retries}) "
+                        f"{dev.name} {pending.siid}:{pending.piid}={pending.target} via {bearer}",
+                    )
+                if pending.matched:
+                    self._cmd_verify_stats["confirmed"] += 1
+                    self._cmd_verify_stats["recovered"] += 1
+                    return
+                if not _still_active():
+                    return
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(pending.event.wait(), timeout=self._cmd_verify_wait_s)
+                if pending.matched:
+                    self._cmd_verify_stats["confirmed"] += 1
+                    self._cmd_verify_stats["recovered"] += 1
+                    return
+
+            if not _still_active() or pending.matched:
+                return
+
+            dev = self.mesh.devices_by_did.get(pending.did)
+            if dev is None or dev.pri_address <= 0 or dev.is_group:
+                return
+            get_pdus = self.mesh.build_get_property_pdus(
+                pending.did, pending.siid, pending.piid, dual_fallback=True
+            )
+            if get_pdus:
+                pending.received_any = False
+                q_ok, _q_bearer, _q_detail = await self._send_pdus_any_bearer(get_pdus)
+                if q_ok:
+                    self._cmd_verify_stats["queries"] += 1
+                    self._maybe_persist_mesh_state()
+
+            if pending.matched:
+                self._cmd_verify_stats["confirmed"] += 1
+                if retried_any:
+                    self._cmd_verify_stats["recovered"] += 1
+                return
+            if not _still_active():
+                return
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(pending.event.wait(), timeout=self._cmd_verify_get_wait_s)
+            if pending.matched:
+                self._cmd_verify_stats["confirmed"] += 1
+                if retried_any:
+                    self._cmd_verify_stats["recovered"] += 1
+            elif pending.received_any and _still_active():
+                self._cmd_verify_stats["mismatches"] += 1
+                dev = self.mesh.devices_by_did.get(pending.did)
+                if dev is not None:
+                    dev.last_values[(pending.siid, pending.piid)] = pending.last_reported
+                    if dev.saved:
+                        self.mqtt.publish_mesh_state(dev, pending.siid, pending.piid, pending.last_reported)
+                self._log_event(
+                    "tx_warn",
+                    f"状态回查不一致: {dev.name if dev is not None else pending.did} "
+                    f"{pending.siid}:{pending.piid} 目标={pending.target}，实际返回={pending.last_reported}",
+                )
+        except asyncio.CancelledError:
+            return
+        finally:
+            if self._pending_cmd_verify.get(key) is pending:
+                self._pending_cmd_verify.pop(key, None)
+
     async def send_mesh_property_detailed(self, did: str, siid: int, piid: int, value: object) -> dict:
         """Send a Mesh SET command (auto-learning SIG/MIoT + dual-protocol fallback or group multicast)."""
         if not self.mesh.keys_ready:
@@ -870,6 +1025,9 @@ class BridgeApp:
                 "bearer": "none",
                 "detail": "该设备尚未绑定底层单播地址，请先按一下实体开关或点「按键绑定」",
             }
+        key = (did, siid, piid)
+        self._cancel_pending_verify(key)
+        pending: _PendingBridgeVerify | None = None
         if dev.is_group:
             onoff_arg: bool | None = None
             bri_arg: int | None = None
@@ -901,6 +1059,16 @@ class BridgeApp:
             )
             proto_label = "GROUP-UNACK"
         else:
+            if self._cmd_verify_enabled:
+                pending = _PendingBridgeVerify(
+                    did=did,
+                    siid=siid,
+                    piid=piid,
+                    target=value,
+                    category=dev.category,
+                    event=asyncio.Event(),
+                )
+                self._pending_cmd_verify[key] = pending
             pdus = self.mesh.build_set_property_pdus(did, siid, piid, value, ack=True, dual_fallback=True)
             if dev.proto in ("sig", "miot"):
                 proto_label = dev.proto.upper()
@@ -910,24 +1078,38 @@ class BridgeApp:
                 proto_label = "SIG+MIoT 双协议"
 
         if not pdus:
+            if pending is not None and self._pending_cmd_verify.get(key) is pending:
+                self._pending_cmd_verify.pop(key, None)
             return {"sent": False, "bearer": "none", "detail": f"无法编码控制指令 ({siid}:{piid}={value})"}
 
-        sent, bearer, detail = await self.pool.send_mesh_pdus_detailed(pdus)
-        if not sent and self.local_ble is not None:
-            if await self.local_ble.send_mesh_pdus(pdus):
-                sent, bearer, detail = True, "local_ble", "Local Bleak GATT Proxy"
+        sent, bearer, detail = await self._send_pdus_any_bearer(pdus)
 
         last_seq = max(1, (self.mesh.seq - 1) & 0xFFFFFF)
         if sent:
             self._maybe_persist_mesh_state()
-            dev.last_values[(siid, piid)] = value
-            self.mqtt.publish_mesh_state(dev, siid, piid, value)
+            if pending is not None and pending.matched:
+                if self._pending_cmd_verify.get(key) is pending:
+                    self._pending_cmd_verify.pop(key, None)
+                self._cmd_verify_stats["confirmed"] += 1
+            else:
+                dev.last_values[(siid, piid)] = value
+                self.mqtt.publish_mesh_state(dev, siid, piid, value)
+                if pending is not None:
+                    vtask = asyncio.get_running_loop().create_task(
+                        self._async_verify_command(pending),
+                        name=f"bridge_cmd_verify_{did}_{siid}_{piid}",
+                    )
+                    pending.task = vtask
+                    self._cmd_verify_tasks.add(vtask)
+                    vtask.add_done_callback(self._cmd_verify_tasks.discard)
             self._log_event(
                 "tx",
                 f"set {dev.name} (0x{dev.pri_address:04X}) {siid}:{piid}={value} "
                 f"[{proto_label}] via {bearer} (src=0x{self.mesh.unicast_address:04X} seq={last_seq})",
             )
         else:
+            if pending is not None and self._pending_cmd_verify.get(key) is pending:
+                self._pending_cmd_verify.pop(key, None)
             self._log_event("tx_err", f"下发失败 {dev.name} (0x{dev.pri_address:04X}): {detail}")
 
         return {
@@ -1543,6 +1725,9 @@ class BridgeApp:
                 "seq": self.mesh.seq,
                 "next_free_address": next_addr,
                 "next_free_address_hex": f"0x{next_addr:04X}",
+                "command_verify": self._cmd_verify_enabled,
+                "command_retries": self._cmd_verify_retries,
+                "command_verify_stats": dict(self._cmd_verify_stats),
                 "learn": self.learn_snapshot(),
                 "devices": mesh_devs_out,
             },
@@ -1660,6 +1845,13 @@ class BridgeApp:
 
     async def stop(self) -> None:
         try:
+            self._pending_cmd_verify.clear()
+            for vtask in list(self._cmd_verify_tasks):
+                if not vtask.done():
+                    vtask.cancel()
+            if self._cmd_verify_tasks:
+                await asyncio.gather(*list(self._cmd_verify_tasks), return_exceptions=True)
+                self._cmd_verify_tasks.clear()
             for task_attr in ("_spec_task", "_sync_task"):
                 task = getattr(self, task_attr, None)
                 if task is not None:

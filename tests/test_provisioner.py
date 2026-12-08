@@ -19,6 +19,7 @@ from xiaomi_mesh.mesh_crypto import (
     OP_CFG_COMPOSITION_DATA_STATUS,
     OP_CFG_MODEL_APP_BIND,
     OP_CFG_MODEL_APP_STATUS,
+    OP_GEN_ONOFF_GET,
     OP_GEN_ONOFF_SET,
     OP_GEN_ONOFF_STATUS,
     OP_MIOT_STATUS,
@@ -575,6 +576,80 @@ class TestProvisionerAndDiagnostics(unittest.IsolatedAsyncioTestCase):
             snap3 = app.status_snapshot()
             self.assertEqual(snap3["pool"]["mismatched_network_ids"], [])
             self.assertGreaterEqual(snap3["pool"]["candidates"], 1)
+
+    async def test_v0102_bridge_app_command_verify_retry_and_get_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            nk = "00112233445566778899aabbccddeeff"
+            ak = "ffeeddccbbaa99887766554433221100"
+            app = BridgeApp(Path(td) / "config.json")
+            app.store.import_bundle(
+                {
+                    "net_key": nk,
+                    "app_key": ak,
+                    "devices": [
+                        {
+                            "did": "bridge_sw",
+                            "name": "玄关灯",
+                            "pri_address": 0x0024,
+                            "ele_num": 1,
+                            "category": "switch",
+                            "proto": "sig",
+                        }
+                    ],
+                }
+            )
+            app.reload_mesh_config()
+            app._cmd_verify_wait_s = 0.03
+            app._cmd_verify_get_wait_s = 0.03
+            dev = app.mesh.devices_by_did["bridge_sw"]
+            dev.last_values[(2, 1)] = True
+
+            node = MeshEngine()
+            node.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x0024)
+            sent_ops: list[str] = []
+
+            async def _mock_send_pdus(pdus: list[bytes]) -> tuple[bool, str, str]:
+                for pdu in pdus:
+                    dec = decrypt_network_pdu(
+                        pdu, nid=node.nid, enc_key=node.enc_key, priv_key=node.priv_key, iv_index=node.iv_index
+                    )
+                    assert dec is not None
+                    acc = decrypt_access_payload(
+                        app_key=node.app_key,
+                        iv_index=dec.iv_index,
+                        seq=dec.seq,
+                        src=dec.src,
+                        dst=dec.dst,
+                        enc_access=dec.transport_pdu[1:],
+                        aszmic=0,
+                        is_dev_key=False,
+                    )
+                    assert acc is not None
+                    if acc[:2] == OP_GEN_ONOFF_SET:
+                        sent_ops.append("SET")
+                    elif acc[:2] == OP_GEN_ONOFF_GET:
+                        sent_ops.append("GET")
+                        st_pdu = node.build_network_pdus_for_access(0xFFFF, OP_GEN_ONOFF_STATUS + b"\x01")[0]
+                        for evt in app.mesh.ingest_proxy_pdu(PROXY_MSG_NETWORK, st_pdu):
+                            app._on_mesh_event(evt)
+                return True, "mock_pool", "ok"
+
+            app._send_pdus_any_bearer = _mock_send_pdus  # type: ignore[method-assign]
+            try:
+                res = await app.send_mesh_property_detailed("bridge_sw", 2, 1, False)
+                self.assertTrue(res["sent"])
+                self.assertFalse(dev.last_values[(2, 1)])
+                await asyncio.sleep(0.22)
+                self.assertEqual(sent_ops, ["SET", "SET", "SET", "GET"])
+                self.assertTrue(dev.last_values[(2, 1)])
+                snap = app.status_snapshot()
+                self.assertTrue(snap["mesh"]["command_verify"])
+                self.assertEqual(snap["mesh"]["command_retries"], 2)
+                self.assertEqual(snap["mesh"]["command_verify_stats"]["retries"], 2)
+                self.assertEqual(snap["mesh"]["command_verify_stats"]["queries"], 1)
+                self.assertEqual(snap["mesh"]["command_verify_stats"]["mismatches"], 1)
+            finally:
+                await app.stop()
 
 
 if __name__ == "__main__":

@@ -29,6 +29,8 @@
         "description": "Update Auto-Discovery or manage direct `:6053` ESPHome Bluetooth Proxies without removing your Mesh keys or devices.\n\nConfigured direct proxies: {configured_proxies}\nmDNS discovered proxies: {mdns_proxies}",
         "data": {
           "auto_discover": "Auto-Discover Mesh Devices & Create Entities",
+          "command_verify": "Verify & Retry Mesh Commands (query real status if unacknowledged)",
+          "command_retries": "Command Auto-Retries (0–3; 0 = query status once after timeout)",
           "esphome_proxy": "Add / Update Direct ESPHome Proxy (host or host:6053)",
           "noise_psk": "ESPHome API Noise Encryption PSK (optional)",
           "remove_proxy": "Remove Direct ESPHome Proxy (leave — to keep all)"
@@ -113,6 +115,8 @@
         "description": "Use Home Assistant's Bluetooth integration or connect directly to ESPHome Bluetooth Proxies over `:6053` (mDNS supported; leave manual list empty to auto-reuse HA Bluetooth proxies). Enable Auto-Discover to expose switches, lights, and sensors automatically without manual adding.\n\nConfigured direct proxies: {configured_proxies}\nmDNS discovered proxies: {mdns_proxies}",
         "data": {
           "auto_discover": "Auto-Discover Mesh Devices & Create Entities",
+          "command_verify": "Verify & Retry Mesh Commands (query real status if unacknowledged)",
+          "command_retries": "Command Auto-Retries (0–3; 0 = query status once after timeout)",
           "esphome_proxy": "Add / Update Direct ESPHome Proxy (host or host:6053)",
           "noise_psk": "ESPHome API Noise Encryption PSK (optional)",
           "remove_proxy": "Remove Direct ESPHome Proxy (leave — to keep all)"

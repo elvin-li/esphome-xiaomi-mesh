@@ -26,6 +26,7 @@ import hashlib
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, TypeAlias
 
 import bleak_retry_connector
@@ -53,6 +54,8 @@ except ImportError:  # minimal stubbed test runners without issue_registry
 from ..const import (
     CONF_APP_KEY,
     CONF_AUTO_DISCOVER,
+    CONF_COMMAND_RETRIES,
+    CONF_COMMAND_VERIFY,
     CONF_DEVICES,
     CONF_IV_INDEX,
     CONF_MIBEACON_DEVICES,
@@ -97,6 +100,7 @@ from ..mesh import (
 from ..mesh._mesh_crypto import (
     PROXY_FILTER_BLACKLIST,
     is_group_address,
+    mesh_values_match,
     normalize_mac,
     parse_mesh_address,
 )
@@ -225,6 +229,21 @@ def _parse_proxy_configs(raw_list: Any) -> list[ProxyConfig]:
     return out
 
 
+@dataclass(slots=True)
+class _PendingCommandVerify:
+    token: int
+    did: str
+    siid: int
+    piid: int
+    target: Any
+    category: str
+    event: asyncio.Event
+    matched: bool = False
+    received_any: bool = False
+    last_reported: Any = None
+    task: asyncio.Task | None = None
+
+
 class XiaomiMeshCoordinator:
     """Bridges HA Bluetooth + optional direct ESPHome `:6053` proxies with `MeshEngine`."""
 
@@ -285,6 +304,21 @@ class XiaomiMeshCoordinator:
         self.suppressed_dids: set[str] = set()
         self._proxy_configs: list[ProxyConfig] = []
 
+        # Post-command ACK verification, retry & fallback GET state sync
+        self.command_verify: bool = True
+        self.command_retries: int = 2
+        self._cmd_verify_wait_s: float = 1.2
+        self._cmd_verify_get_wait_s: float = 1.2
+        self._cmd_verify_token: int = 0
+        self._pending_cmd_verify: dict[tuple[str, int, int], _PendingCommandVerify] = {}
+        self._cmd_verify_stats: dict[str, int] = {
+            "confirmed": 0,
+            "retries": 0,
+            "recovered": 0,
+            "queries": 0,
+            "mismatches": 0,
+        }
+
         # Live nearby discovery & diagnostics (for sensor attributes + OptionsFlow UI)
         self.nearby_mismatched_network_ids: set[str] = set()
         self.nearby_unprov_sig: collections.OrderedDict[str, dict] = collections.OrderedDict()
@@ -340,6 +374,11 @@ class XiaomiMeshCoordinator:
     def _load_config(self) -> None:
         data = self._merged_entry_config()
         self.auto_discover = bool(data.get(CONF_AUTO_DISCOVER, True))
+        self.command_verify = bool(data.get(CONF_COMMAND_VERIFY, True))
+        try:
+            self.command_retries = max(0, min(3, int(data.get(CONF_COMMAND_RETRIES, 2))))
+        except (ValueError, TypeError):
+            self.command_retries = 2
         self._proxy_configs = _parse_proxy_configs(data.get(CONF_PROXIES))
         if self._proxy_configs:
             self.pool.set_proxies(self._proxy_configs)
@@ -538,6 +577,9 @@ class XiaomiMeshCoordinator:
                 "placeholder_beaconkey_count": len(self._mibeacon_placeholder_macs),
                 "spec_cache_size": len(getattr(self.spec_registry, "_cached_compact", ())),
                 "catalog_loaded": bool(getattr(self.spec_registry, "_catalog_loaded", False)),
+                "command_verify": self.command_verify,
+                "command_retries": self.command_retries,
+                "command_verify_stats": dict(self._cmd_verify_stats),
             },
             "mismatched_network_ids": mismatched,
             "own_device_mismatched_network_ids": own_mismatched,
@@ -1246,6 +1288,11 @@ class XiaomiMeshCoordinator:
         self._adv_mac_unsubs.clear()
 
         to_cancel: list[asyncio.Task] = []
+        for pending in list(self._pending_cmd_verify.values()):
+            if pending.task is not None and not pending.task.done():
+                pending.task.cancel()
+                to_cancel.append(pending.task)
+        self._pending_cmd_verify.clear()
         for task_attr in ("_spec_task", "_mdns_task", "_sync_task", "_gatt_task"):
             task = getattr(self, task_attr, None)
             if task is not None:
@@ -1537,6 +1584,22 @@ class XiaomiMeshCoordinator:
 
         if dev.did in self.suppressed_dids:
             return False, None, False
+        for p in props:
+            p_siid = p.get("siid")
+            p_piid = p.get("piid")
+            if isinstance(p_siid, int) and isinstance(p_piid, int):
+                pending = self._pending_cmd_verify.get((dev.did, p_siid, p_piid))
+                if pending is not None:
+                    pending.received_any = True
+                    pending.last_reported = p.get("value")
+                    if mesh_values_match(
+                        p.get("value"),
+                        pending.target,
+                        category=pending.category,
+                        piid=pending.piid,
+                    ):
+                        pending.matched = True
+                        pending.event.set()
         if ev_out is not None:
             self._notify_event_listeners(dev, ev_out)
         need_discover = (
@@ -2256,6 +2319,138 @@ class XiaomiMeshCoordinator:
         self._schedule_runtime_save()
         return True
 
+    def _cancel_pending_verify(self, key: tuple[str, int, int]) -> None:
+        pending = self._pending_cmd_verify.pop(key, None)
+        if pending is not None and pending.task is not None and not pending.task.done():
+            pending.task.cancel()
+
+    def _cancel_device_verifies(self, did: str) -> None:
+        for key in [k for k in self._pending_cmd_verify if k[0] == did]:
+            self._cancel_pending_verify(key)
+
+    async def _async_verify_command(self, pending: _PendingCommandVerify) -> None:
+        key = (pending.did, pending.siid, pending.piid)
+
+        def _still_active() -> bool:
+            return (
+                self._running
+                and self._pending_cmd_verify.get(key) is pending
+                and key not in self._coalesced_writes
+            )
+
+        try:
+            if not _still_active():
+                return
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(pending.event.wait(), timeout=self._cmd_verify_wait_s)
+            if pending.matched:
+                self._cmd_verify_stats["confirmed"] += 1
+                return
+            if not _still_active():
+                return
+
+            retried_any = False
+            for attempt in range(1, self.command_retries + 1):
+                if not _still_active() or pending.matched:
+                    break
+                lock = self._write_locks.setdefault(pending.did, asyncio.Lock())
+                async with lock:
+                    if not _still_active() or pending.matched:
+                        break
+                    dev = self.mesh.devices_by_did.get(pending.did)
+                    if dev is None or dev.pri_address <= 0 or dev.is_group:
+                        return
+                    pdus = self.mesh.build_set_property_pdus(
+                        pending.did, pending.siid, pending.piid, pending.target, ack=True, dual_fallback=True
+                    )
+                    if not pdus:
+                        break
+                    pending.received_any = False
+                    ok, detail = await self._send_any_mesh_pdus(
+                        pdus, prefer_mac=dev.mac, allow_on_demand=True
+                    )
+                    if ok:
+                        retried_any = True
+                        self._cmd_verify_stats["retries"] += 1
+                        _LOGGER.debug(
+                            "Mesh command verify retry %d/%d for %s (%d:%d=%r) via %s",
+                            attempt,
+                            self.command_retries,
+                            dev.name or pending.did,
+                            pending.siid,
+                            pending.piid,
+                            pending.target,
+                            detail,
+                        )
+                if pending.matched:
+                    self._cmd_verify_stats["confirmed"] += 1
+                    self._cmd_verify_stats["recovered"] += 1
+                    return
+                if not _still_active():
+                    return
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(pending.event.wait(), timeout=self._cmd_verify_wait_s)
+                if pending.matched:
+                    self._cmd_verify_stats["confirmed"] += 1
+                    self._cmd_verify_stats["recovered"] += 1
+                    return
+
+            if not _still_active() or pending.matched:
+                return
+
+            # Final fallback GET query to reconcile true device state
+            lock = self._write_locks.setdefault(pending.did, asyncio.Lock())
+            async with lock:
+                if not _still_active() or pending.matched:
+                    return
+                dev = self.mesh.devices_by_did.get(pending.did)
+                if dev is None or dev.pri_address <= 0 or dev.is_group:
+                    return
+                get_pdus = self.mesh.build_get_property_pdus(
+                    pending.did, pending.siid, pending.piid, dual_fallback=True
+                )
+                if get_pdus:
+                    pending.received_any = False
+                    q_ok, _q_detail = await self._send_any_mesh_pdus(
+                        get_pdus, prefer_mac=dev.mac, allow_on_demand=False
+                    )
+                    if q_ok:
+                        self._cmd_verify_stats["queries"] += 1
+
+            if pending.matched:
+                self._cmd_verify_stats["confirmed"] += 1
+                if retried_any:
+                    self._cmd_verify_stats["recovered"] += 1
+                return
+            if not _still_active():
+                return
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(pending.event.wait(), timeout=self._cmd_verify_get_wait_s)
+            if pending.matched:
+                self._cmd_verify_stats["confirmed"] += 1
+                if retried_any:
+                    self._cmd_verify_stats["recovered"] += 1
+            elif pending.received_any and _still_active():
+                self._cmd_verify_stats["mismatches"] += 1
+                dev = self.mesh.devices_by_did.get(pending.did)
+                if dev is not None:
+                    dev.last_values[(pending.siid, pending.piid)] = pending.last_reported
+                    self._notify_listeners(did=pending.did, discover=False)
+                _LOGGER.warning(
+                    "Mesh command %s (%d:%d=%r) unconfirmed after %d retries; device reported %r",
+                    dev.name if dev is not None else pending.did,
+                    pending.siid,
+                    pending.piid,
+                    pending.target,
+                    self.command_retries,
+                    pending.last_reported,
+                )
+        except asyncio.CancelledError:
+            return
+        finally:
+            if self._pending_cmd_verify.get(key) is pending:
+                self._pending_cmd_verify.pop(key, None)
+
     async def _exec_set_property_detailed(
         self, did: str, siid: int, piid: int, value: object
     ) -> tuple[bool, str]:
@@ -2263,6 +2458,21 @@ class XiaomiMeshCoordinator:
         if dev is None:
             return False, f"device {did} not registered"
         is_grp = dev.is_group
+        key = (did, siid, piid)
+        self._cancel_pending_verify(key)
+        pending: _PendingCommandVerify | None = None
+        if self.command_verify and not is_grp and self._running:
+            self._cmd_verify_token += 1
+            pending = _PendingCommandVerify(
+                token=self._cmd_verify_token,
+                did=did,
+                siid=siid,
+                piid=piid,
+                target=value,
+                category=dev.category,
+                event=asyncio.Event(),
+            )
+            self._pending_cmd_verify[key] = pending
         pdus = self.mesh.build_set_property_pdus(
             did, siid, piid, value, ack=not is_grp, dual_fallback=True
         )
@@ -2270,9 +2480,23 @@ class XiaomiMeshCoordinator:
             pdus, prefer_mac="" if is_grp else dev.mac, allow_on_demand=True
         )
         if not ok:
+            if pending is not None and self._pending_cmd_verify.get(key) is pending:
+                self._pending_cmd_verify.pop(key, None)
             return False, detail
+        if pending is not None and pending.matched:
+            if self._pending_cmd_verify.get(key) is pending:
+                self._pending_cmd_verify.pop(key, None)
+            self._cmd_verify_stats["confirmed"] += 1
+            return True, detail
         dev.last_values[(siid, piid)] = value
         self._notify_listeners(did=did, discover=False)
+        if pending is not None and self._running:
+            pending.task = self._spawn_bg_task(
+                self._async_verify_command(pending),
+                name=f"esphome_xiaomi_mesh_verify_{did}_{siid}_{piid}",
+            )
+        elif pending is not None and self._pending_cmd_verify.get(key) is pending:
+            self._pending_cmd_verify.pop(key, None)
         return True, detail
 
     async def async_set_property_detailed(
@@ -2465,6 +2689,7 @@ class XiaomiMeshCoordinator:
         mibeacon_ids = {ident.lower() for ident in identifiers if ident.startswith("ble_")}
 
         for did in mesh_dids:
+            self._cancel_device_verifies(did)
             self.mesh.remove_device(did)
             self.suppressed_dids.add(did)
             self._write_locks.pop(did, None)
