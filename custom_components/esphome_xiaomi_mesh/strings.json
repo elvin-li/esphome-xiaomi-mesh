@@ -166,6 +166,7 @@
       "provision_failed": "PB-GATT provisioning failed. Ensure the device is in standard 0x1827 unprovisioned mode and in range of an ESPHome Bluetooth Proxy.",
       "xiaomi_unprov_not_sig": "This MAC is broadcasting Xiaomi proprietary 0xFE95 unprovisioned Mesh (e.g. brand-new Linptech/Xiaomi switch), not standard SIG 0x1827 PB-GATT. Pair it once with the Mi Home app, then import your home's NetKey/AppKey for 100% local control.",
       "invalid_mibeacon": "Invalid MAC address or BeaconKey (must be 24 or 32 hex chars).",
+      "placeholder_beaconkey": "Placeholder BeaconKey (all 0s or all Fs) cannot decrypt MiBeacon frames. Leave blank or enter the real 24/32-hex key.",
       "invalid_keys": "Invalid NetKey/AppKey, unicast address, or malformed JSON bundle.",
       "invalid_proxy": "Invalid ESPHome proxy host or port.",
       "qr_pending": "Login confirmation not detected yet — approve on your phone or via the browser confirmation link, then click Submit.",
@@ -265,6 +266,7 @@
   },
   "entity": {
     "binary_sensor": {
+      "armed": { "name": "Armed" },
       "door_left_open": { "name": "Door Left Open" },
       "door_stuck": { "name": "Door Stuck" },
       "gas": { "name": "Gas" },

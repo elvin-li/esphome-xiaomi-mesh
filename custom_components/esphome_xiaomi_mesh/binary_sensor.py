@@ -117,6 +117,14 @@ _DYNAMIC_MIBEACON_BINARY_DESCRIPTIONS: tuple[tuple[BinarySensorEntityDescription
         "knock",
         False,
     ),
+    (
+        BinarySensorEntityDescription(
+            key="armed",
+            translation_key="armed",
+        ),
+        "armed",
+        False,
+    ),
 )
 
 

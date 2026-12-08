@@ -12,6 +12,7 @@ from homeassistant.helpers import device_registry as dr
 
 from .const import DOMAIN
 from .core import XiaomiMeshConfigEntry, XiaomiMeshCoordinator
+from .mesh import is_placeholder_beaconkey
 
 TO_REDACT: frozenset[str] = frozenset(
     {
@@ -207,7 +208,8 @@ def _fallback_runtime_snapshot(coordinator: XiaomiMeshCoordinator) -> dict[str, 
                 "mac": mac,
                 "name": str(meta.get("name") or ""),
                 "model": str(meta.get("model") or ""),
-                "has_beaconkey": bool(meta.get("beaconkey")),
+                "has_beaconkey": bool(meta.get("beaconkey")) and not is_placeholder_beaconkey(meta.get("beaconkey")),
+                "placeholder_beaconkey": is_placeholder_beaconkey(meta.get("beaconkey")),
                 "state_keys": sorted(coordinator.mibeacon_states.get(mac, {}).keys()),
             }
             for mac, meta in sorted(coordinator.mibeacon_keys.items())
@@ -276,7 +278,9 @@ async def async_get_device_diagnostics(
                             "mac": mac,
                             "name": str(meta.get("name") or ""),
                             "model": str(meta.get("model") or ""),
-                            "has_beaconkey": bool(meta.get("beaconkey")),
+                            "has_beaconkey": bool(meta.get("beaconkey"))
+                            and not is_placeholder_beaconkey(meta.get("beaconkey")),
+                            "placeholder_beaconkey": is_placeholder_beaconkey(meta.get("beaconkey")),
                             "states": dict(coordinator.mibeacon_states.get(mac, {})),
                         }
                         break

@@ -166,6 +166,7 @@
       "provision_failed": "PB-GATT 离线配网失败：请确认设备支持标准 0x1827 且处于待配网状态并靠近 ESPHome 蓝牙代理。",
       "xiaomi_unprov_not_sig": "检测到该设备为小米原厂 0xFE95 未配网蓝牙 Mesh 设备（如全新领普/小米开关），不支持标准 SIG 0x1827 离线直连入网。请先用米家 App 完成一次首次入网，再导出并导入家庭 NetKey/AppKey 即可通过 ESPHome 蓝牙代理纯本地控制。",
       "invalid_mibeacon": "MAC 地址或 BeaconKey 格式错误（密钥需为 24 或 32 位十六进制）。",
+      "placeholder_beaconkey": "全 0 或全 f 为云端占位符密钥，无法解密 MiBeacon 加密广播；请留空或填入真实 24/32 位十六进制 BeaconKey。",
       "invalid_keys": "NetKey/AppKey、单播地址格式错误或导入 JSON 无法解析。",
       "invalid_proxy": "ESPHome 代理地址或端口格式无效。",
       "qr_pending": "尚未检测到手机/浏览器确认登录；请先点击确认登录（或点击上方确认链接）后再点提交。",
@@ -265,6 +266,7 @@
   },
   "entity": {
     "binary_sensor": {
+      "armed": { "name": "离家布防" },
       "door_left_open": { "name": "门未关好" },
       "door_stuck": { "name": "门卡住/虚掩" },
       "gas": { "name": "燃气" },

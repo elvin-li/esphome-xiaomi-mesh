@@ -15,6 +15,7 @@ from ..const import (
     CONF_PROXIES,
     CONF_UNICAST_ADDRESS,
 )
+from ..mesh import is_placeholder_beaconkey
 from ..mesh._mesh_crypto import (
     is_group_address,
     normalize_mac as _mc_normalize_mac,
@@ -300,6 +301,8 @@ def parse_bundle_dict(obj: Any) -> dict[str, Any]:
             bkey = str(item.get("beaconkey") or item.get("bindkey") or item.get("key") or "").strip().lower()
             if bkey and not HEX24_OR_32_RE.fullmatch(bkey):
                 raise ValueError("invalid beaconkey")
+            if is_placeholder_beaconkey(bkey):
+                bkey = ""
             parsed_mb.append(
                 {
                     "mac": mac,
@@ -399,8 +402,12 @@ def merge_parsed_bundle(updated: dict[str, Any], parsed: dict[str, Any]) -> dict
         for d in parsed["mibeacon"]:
             d_copy = dict(d)
             prev_mb = by_mac.get(d_copy["mac"])
-            if prev_mb is not None and not d_copy.get("beaconkey") and prev_mb.get("beaconkey"):
-                d_copy["beaconkey"] = str(prev_mb["beaconkey"]).strip().lower()
+            if prev_mb is not None:
+                prev_bk = str(prev_mb.get("beaconkey") or "").strip().lower()
+                if not d_copy.get("beaconkey") and prev_bk and not is_placeholder_beaconkey(prev_bk):
+                    d_copy["beaconkey"] = prev_bk
+                if not d_copy.get("model") and prev_mb.get("model"):
+                    d_copy["model"] = str(prev_mb["model"]).strip()[:64]
             by_mac[d_copy["mac"]] = d_copy
         out[CONF_MIBEACON_DEVICES] = list(by_mac.values())
     if "proxies" in parsed:

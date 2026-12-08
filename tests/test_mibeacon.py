@@ -15,6 +15,7 @@ from xiaomi_mesh.mibeacon import (
     decode_mibeacon_eid,
     decrypt_mibeacon,
     extract_mibeacon_frame_counter,
+    is_placeholder_beaconkey,
     mac_int_to_str,
     mac_str_to_int,
     parse_mibeacon,
@@ -254,6 +255,42 @@ class TestMiBeaconAndRawAdv(unittest.TestCase):
         self.assertEqual(decode_mibeacon_eid(0x1001, bytes([2, 0, 4]))[0][:2], ("action", "button_2_rotate"))
         self.assertEqual(decode_mibeacon_eid(0x1001, bytes([1, 0, 99])), [])
         self.assertEqual(decode_mibeacon_eid(0x1001, bytes([17, 0, 0])), [])
+
+    def test_v096_placeholder_key_and_door_lock_eids(self) -> None:
+        self.assertTrue(is_placeholder_beaconkey("f" * 32))
+        self.assertTrue(is_placeholder_beaconkey("F" * 24))
+        self.assertTrue(is_placeholder_beaconkey("0" * 32))
+        self.assertTrue(is_placeholder_beaconkey(b"\xff" * 16))
+        self.assertTrue(is_placeholder_beaconkey(b"\x00" * 12))
+        self.assertFalse(is_placeholder_beaconkey("0123456789abcdef0123456789abcdef"))
+        self.assertFalse(is_placeholder_beaconkey("f" * 31))
+        self.assertFalse(is_placeholder_beaconkey(None))
+
+        # Encrypted frame rejected cleanly if key is placeholder
+        mac = "F6:19:6F:8C:61:DB"
+        mac_le = bytes(int(x, 16) for x in mac.split(":"))[::-1]
+        nonce = mac_le + struct.pack("<HB", 0x0762, 1) + b"\x00\x00\x00"
+        ct_mic = AESCCM(b"\xff" * 16, tag_length=4).encrypt(nonce, b"\x08\x00\x01\x00", b"\x11")
+        raw_svc = struct.pack("<HHB", 0x5058, 0x0762, 1) + mac_le + ct_mic[:-4] + b"\x00\x00\x00" + ct_mic[-4:]
+        frame = parse_mibeacon(raw_svc, rssi=-50)
+        assert frame is not None
+        self.assertIsNone(decrypt_mibeacon(frame, b"\xff" * 16))
+        self.assertIsNone(decrypt_mibeacon(frame, b"\x00" * 16))
+
+        # 0x0008 armed, 0x100E locked bitmask, 0x0006 fingerprint match/fail, 0x000B inside unlock / lock away
+        self.assertEqual(decode_mibeacon_eid(0x0008, b"\x00")[0][:2], ("armed", "ON"))
+        self.assertEqual(decode_mibeacon_eid(0x0008, b"\x01")[0][:2], ("armed", "OFF"))
+        self.assertEqual(decode_mibeacon_eid(0x100E, b"\x01")[0][:2], ("locked", "ON"))
+        self.assertEqual(decode_mibeacon_eid(0x100E, b"\x00")[0][:2], ("locked", "OFF"))
+        self.assertEqual(
+            {k: v for k, v, _, _ in decode_mibeacon_eid(0x0006, struct.pack("<IB", 99, 0))},
+            {"lock_key_id": 99, "lock_method": 1},
+        )
+        self.assertEqual(decode_mibeacon_eid(0x0006, struct.pack("<IB", 99, 1)), [])
+        unlock_in = bytes([0x14]) + struct.pack("<II", 5, 1700000010)  # action=4 (inside unlock)
+        self.assertEqual({k: v for k, v, _, _ in decode_mibeacon_eid(0x000B, unlock_in)}["locked"], "OFF")
+        lock_away = bytes([0x08]) + struct.pack("<II", 0, 1700000011)  # action=8 (lock away)
+        self.assertEqual({k: v for k, v, _, _ in decode_mibeacon_eid(0x000B, lock_away)}["locked"], "ON")
 
 
 if __name__ == "__main__":

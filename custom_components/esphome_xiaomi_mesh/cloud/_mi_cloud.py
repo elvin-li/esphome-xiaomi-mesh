@@ -113,6 +113,25 @@ def _parse_hex_key(raw: Any, pat: re.Pattern[str]) -> str:
     return s if pat.fullmatch(s) else ""
 
 
+def _is_placeholder_hex_key(raw: Any) -> bool:
+    s = str(raw or "").strip().lower()
+    return bool(s) and _HEX24_OR_32_RE.fullmatch(s) is not None and (s[0] in ("0", "f") and all(ch == s[0] for ch in s))
+
+
+def _extract_row_pdid(row: dict[str, Any]) -> int:
+    for cand in (
+        row.get("pdid"),
+        row.get("extra", {}).get("pdid") if isinstance(row.get("extra"), dict) else None,
+    ):
+        if isinstance(cand, int) and cand > 0:
+            return cand
+        if isinstance(cand, str) and cand.strip().isdigit():
+            val = int(cand.strip())
+            if val > 0:
+                return val
+    return 0
+
+
 def _parse_iv_index(raw: Any) -> int:
     if raw is None or isinstance(raw, bool):
         return 0
@@ -983,13 +1002,24 @@ class MiCloudQrManager:
                 # 3. Classify Mesh & MiBeacon rows and fan out per-device detail RPCs concurrently
                 mesh_work: list[tuple[int, dict[str, Any], str]] = []
                 mibeacon_work: list[tuple[int, dict[str, Any], str, str]] = []
+                placeholder_bkey_idx: set[int] = set()
                 for idx, r in enumerate(real_rows):
                     did = str(r.get("did") or "").strip()
                     mac = normalize_mac(str(r.get("mac") or ""))
                     if _is_mesh_device(r) and len(mesh_work) < _MAX_DEVICES_DETAIL:
                         mesh_work.append((idx, r, did))
                     elif _is_mibeacon_device(r) and mac and len(mibeacon_work) < _MAX_DEVICES_DETAIL:
-                        bkey = _parse_hex_key(r.get("beaconkey") or r.get("bindkey"), _HEX24_OR_32_RE)
+                        extra = r.get("extra") if isinstance(r.get("extra"), dict) else {}
+                        raw_cand = (
+                            r.get("beaconkey")
+                            or r.get("bindkey")
+                            or extra.get("beaconkey")
+                            or extra.get("bindkey")
+                        )
+                        bkey = _parse_hex_key(raw_cand, _HEX24_OR_32_RE)
+                        if _is_placeholder_hex_key(bkey):
+                            placeholder_bkey_idx.add(idx)
+                            bkey = ""
                         mibeacon_work.append((idx, r, did, bkey))
 
                 qdev_futs: dict[int, concurrent.futures.Future[Any]] = {
@@ -1116,14 +1146,39 @@ class MiCloudQrManager:
                     with contextlib.suppress(Exception):
                         bk = bf.result()
                         if isinstance(bk, dict):
-                            fetched = _parse_hex_key(bk.get("beaconkey"), _HEX24_OR_32_RE)
+                            raw_bk = _parse_hex_key(bk.get("beaconkey"), _HEX24_OR_32_RE)
+                            if _is_placeholder_hex_key(raw_bk):
+                                placeholder_bkey_idx.add(idx)
+                            else:
+                                fetched = raw_bk
                     bkey_results[idx] = fetched
+
+                retry_bkey_futs: dict[int, concurrent.futures.Future[Any]] = {}
+                for idx, r, did, init_bk in mibeacon_work:
+                    if init_bk or bkey_results.get(idx):
+                        continue
+                    row_pdid = _extract_row_pdid(r)
+                    if row_pdid > 1:
+                        retry_bkey_futs[idx] = pool.submit(
+                            _call, "/v2/device/blt_get_beaconkey", {"did": did, "pdid": row_pdid}
+                        )
+                for idx, rf in retry_bkey_futs.items():
+                    with contextlib.suppress(Exception):
+                        bk = rf.result()
+                        if isinstance(bk, dict):
+                            raw_bk = _parse_hex_key(bk.get("beaconkey"), _HEX24_OR_32_RE)
+                            if _is_placeholder_hex_key(raw_bk):
+                                placeholder_bkey_idx.add(idx)
+                            elif raw_bk:
+                                bkey_results[idx] = raw_bk
+                                placeholder_bkey_idx.discard(idx)
 
                 mesh_idx_set = {idx for idx, _r, _did in mesh_work}
                 mibeacon_init = {idx: bkey for idx, _r, _did, bkey in mibeacon_work}
 
                 mesh_devices: list[dict[str, Any]] = []
                 mibeacon_devices: list[dict[str, Any]] = []
+                placeholder_bkey_labels: list[str] = []
 
                 for idx, r in enumerate(real_rows):
                     did = str(r.get("did") or "").strip()
@@ -1167,12 +1222,20 @@ class MiCloudQrManager:
                                     "dev_key": dkey,
                                 }
                             )
-                            # Dual-mode Mesh + MiBeacon sensor (if beaconkey returned)
+                            # Dual-mode Mesh + MiBeacon sensor (if non-placeholder beaconkey returned)
                             bkey = _parse_hex_key(qdev.get("beaconkey") or r.get("beaconkey"), _HEX24_OR_32_RE)
-                            if bkey and mac and len(mibeacon_devices) < _MAX_DEVICES_DETAIL:
+                            if bkey and not _is_placeholder_hex_key(bkey) and mac and len(mibeacon_devices) < _MAX_DEVICES_DETAIL:
                                 mibeacon_devices.append(_make_mibeacon_entry(mac, name, bkey, model))
                     elif idx in mibeacon_init and mac and len(mibeacon_devices) < _MAX_DEVICES_DETAIL:
                         bkey = mibeacon_init[idx] or bkey_results.get(idx, "")
+                        if _is_placeholder_hex_key(bkey):
+                            placeholder_bkey_idx.add(idx)
+                            bkey = ""
+                        if not bkey and idx in placeholder_bkey_idx:
+                            label = name or mac
+                            if model:
+                                label = f"{label} ({model})"
+                            placeholder_bkey_labels.append(label)
                         mibeacon_devices.append(_make_mibeacon_entry(mac, name, bkey, model))
         finally:
             conn_pool.close_all()
@@ -1232,6 +1295,21 @@ class MiCloudQrManager:
                 f"其中 {mesh_shared_cnt} 台 Mesh 设备来自他人共享家庭（仅家庭创建者账号可提取该共享家庭的 NetKey/AppKey），"
                 f"本账号自身 {mesh_own_cnt} 台设备不受影响"
             )
+
+        if placeholder_bkey_labels:
+            summary["placeholder_beaconkey_devices"] = placeholder_bkey_labels
+            preview = "、".join(placeholder_bkey_labels[:4])
+            if len(placeholder_bkey_labels) > 4:
+                preview += f" 等 {len(placeholder_bkey_labels)} 台"
+            mb_warn = (
+                f"云端对 {preview} 返回了全 f 占位符 BeaconKey（常见于部分高安全蓝牙门锁或共享设备），已自动置空；"
+                "请从已绑定的多模网关本地缓存、抓包工具或房主账号获取真实 32 位 Hex 密钥后，在 MiBeacon 设备配置中手动填入"
+                "（后续重新扫码同步会自动保留已填入的真实密钥）"
+            )
+            if summary.get("warning"):
+                summary["warning"] = f"{summary['warning']}；{mb_warn}"
+            else:
+                summary["warning"] = mb_warn
         return bundle, summary
 
     def _complete_from_lp_body(self, sess: MiCloudQrSession, body: dict[str, Any]) -> dict[str, Any] | None:

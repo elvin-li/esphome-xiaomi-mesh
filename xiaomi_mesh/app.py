@@ -38,6 +38,7 @@ from .mibeacon import (
     decode_mibeacon_eid,
     decrypt_mibeacon,
     extract_mibeacon_frame_counter,
+    is_placeholder_beaconkey,
     parse_mibeacon,
     parse_mibeacon_objects,
 )
@@ -1456,8 +1457,10 @@ class BridgeApp:
         for nb in pool_snap.get("nearby", {}).get("mibeacon", []):
             mac = str(nb.get("mac") or "")
             meta = saved_mb.get(mac)
+            raw_bk = meta.get("beaconkey") if meta else ""
             nb["saved"] = meta is not None
-            nb["has_beaconkey"] = bool(meta and meta.get("beaconkey"))
+            nb["has_beaconkey"] = bool(raw_bk) and not is_placeholder_beaconkey(raw_bk)
+            nb["placeholder_beaconkey"] = is_placeholder_beaconkey(raw_bk)
             nb["saved_name"] = str(meta.get("name") or "") if meta else ""
             nb["readings"] = dict(self._mb_readings.get(mac, {}))
 

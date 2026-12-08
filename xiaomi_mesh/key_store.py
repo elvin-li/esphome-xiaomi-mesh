@@ -32,6 +32,7 @@ from typing import Any
 
 from . import mesh_crypto as _mesh_crypto
 from .mesh_crypto import MeshDevice, generate_local_mesh_keys, is_group_address
+from .mibeacon import is_placeholder_beaconkey
 
 _LOGGER = logging.getLogger(__name__)
 _MAX_CONFIG_BYTES = 256 * 1024
@@ -382,14 +383,16 @@ def parse_import_bundle(payload: dict) -> dict:
         mac = normalize_mac(str(item.get("mac") or ""))
         if not mac:
             continue
-        key = str(item.get("beaconkey") or item.get("bindkey") or item.get("key") or "").strip()
+        key = str(item.get("beaconkey") or item.get("bindkey") or item.get("key") or "").strip().lower()
         if key and not _HEX24_OR_32_RE.fullmatch(key):
             raise ValueError(f"invalid beaconkey for {mac}: expected 24 or 32 hex chars")
+        if is_placeholder_beaconkey(key):
+            key = ""
         parsed_mb.append(
             {
                 "mac": mac,
                 "name": str(item.get("name") or f"MiBeacon {mac[-5:]}").strip()[:64],
-                "beaconkey": key.lower(),
+                "beaconkey": key,
                 "did": str(item.get("did") or f"ble_{mac.replace(':', '').lower()}").strip(),
                 "model": str(item.get("model") or "").strip()[:64],
             }
@@ -506,9 +509,13 @@ class KeyStore:
                 for dev in parsed["mibeacon"]["devices"]:
                     dev_copy = dict(dev)
                     prev_mb = by_mac.get(dev_copy["mac"])
-                    # Preserve existing beaconkey when re-importing a redacted export
-                    if prev_mb is not None and not dev_copy.get("beaconkey") and prev_mb.get("beaconkey"):
-                        dev_copy["beaconkey"] = str(prev_mb["beaconkey"]).strip().lower()
+                    # Preserve existing non-placeholder beaconkey & model when re-importing
+                    if prev_mb is not None:
+                        prev_bk = str(prev_mb.get("beaconkey") or "").strip().lower()
+                        if not dev_copy.get("beaconkey") and prev_bk and not is_placeholder_beaconkey(prev_bk):
+                            dev_copy["beaconkey"] = prev_bk
+                        if not dev_copy.get("model") and prev_mb.get("model"):
+                            dev_copy["model"] = str(prev_mb["model"]).strip()[:64]
                     by_mac[dev_copy["mac"]] = dev_copy
                 self.config["mibeacon"]["devices"] = list(by_mac.values())
                 self._mb_cache = None
@@ -862,7 +869,7 @@ class KeyStore:
                     "name": d.get("name", ""),
                     "model": d.get("model", ""),
                 }
-                if include_secrets and d.get("beaconkey"):
+                if include_secrets and d.get("beaconkey") and not is_placeholder_beaconkey(d.get("beaconkey")):
                     mb_item["beaconkey"] = d["beaconkey"]
                 mb_devs.append(mb_item)
 
@@ -876,6 +883,8 @@ class KeyStore:
             key = beaconkey.strip().lower()
             if key and not _HEX24_OR_32_RE.fullmatch(key):
                 raise ValueError("beaconkey must be 24 or 32 hex chars")
+            if is_placeholder_beaconkey(key):
+                raise ValueError("beaconkey cannot be a placeholder (all 0s or all Fs)")
             devs = [d for d in self.config["mibeacon"].get("devices", []) if isinstance(d, dict)]
             existing = next((d for d in devs if normalize_mac(d.get("mac", "")) == norm), None)
             if existing is not None:
@@ -883,6 +892,8 @@ class KeyStore:
                     existing["name"] = name.strip()[:64]
                 if key:
                     existing["beaconkey"] = key
+                elif is_placeholder_beaconkey(existing.get("beaconkey")):
+                    existing["beaconkey"] = ""
                 if model.strip():
                     existing["model"] = model.strip()[:64]
                 rec = existing
@@ -937,7 +948,7 @@ class KeyStore:
                 continue
             bkey = b""
             raw_key = str(d.get("beaconkey") or "").strip()
-            if raw_key:
+            if raw_key and not is_placeholder_beaconkey(raw_key):
                 with contextlib.suppress(ValueError):
                     bkey = bytes.fromhex(raw_key)
             cache[mac] = (dict(d), bkey)
@@ -994,7 +1005,8 @@ class KeyStore:
                             "did": d.get("did", ""),
                             "name": d.get("name", ""),
                             "model": d.get("model", ""),
-                            "has_beaconkey": bool(d.get("beaconkey")),
+                            "has_beaconkey": bool(d.get("beaconkey")) and not is_placeholder_beaconkey(d.get("beaconkey")),
+                            "placeholder_beaconkey": is_placeholder_beaconkey(d.get("beaconkey")),
                         }
                         for d in cfg["mibeacon"].get("devices", [])
                         if isinstance(d, dict)

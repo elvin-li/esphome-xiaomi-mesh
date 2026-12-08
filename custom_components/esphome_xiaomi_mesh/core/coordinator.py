@@ -88,6 +88,7 @@ from ..mesh import (
     decode_mibeacon_eid,
     decrypt_mibeacon,
     frame_prov_pdu,
+    is_placeholder_beaconkey,
     make_prov_sar_assembler,
     parse_mibeacon,
     parse_mibeacon_objects,
@@ -118,6 +119,23 @@ _MAX_PROXY_CANDIDATES = 256
 _MAX_BACKOFF_ENTRIES = 256
 _PROXY_CAND_TTL_S = 60.0
 _GATT_WRITE_TIMEOUT_S = 6.0
+_DYNAMIC_MIBEACON_DISCOVERY_KEYS: frozenset[str] = frozenset(
+    {
+        "action",
+        "co2",
+        "occupancy_distance_m",
+        "tamper",
+        "locked",
+        "occupancy_close_range",
+        "door_left_open",
+        "door_stuck",
+        "knock",
+        "lock_action",
+        "lock_method",
+        "lock_key_id",
+        "armed",
+    }
+)
 _DISCONNECT_TIMEOUT_S = 4.0
 RUNTIME_STORE_VERSION = 1
 
@@ -293,6 +311,7 @@ class XiaomiMeshCoordinator:
         # MiBeacon keys (cached decoded bytes), reboot-safe replay tracker, and state map
         self._mibeacon_keys: dict[str, dict] = {}
         self._mibeacon_key_bytes: dict[str, bytes] = {}
+        self._mibeacon_placeholder_macs: set[str] = set()
         self._mibeacon_counters = MiBeaconCounterTracker(max_entries=512)
         self._mibeacon_last_cnt: collections.OrderedDict[str, int] = collections.OrderedDict()
         self.mibeacon_states: collections.OrderedDict[str, dict[str, object]] = (
@@ -386,12 +405,23 @@ class XiaomiMeshCoordinator:
                 saved=True,
             )
             self.mesh.register_device(dev_obj)
+        self._mibeacon_placeholder_macs.clear()
         for mb in data.get(CONF_MIBEACON_DEVICES, []):
             if isinstance(mb, dict) and mb.get("mac"):
                 mac = str(mb["mac"]).strip().upper()
                 self._mibeacon_keys[mac] = mb
                 raw_bk = str(mb.get("beaconkey") or "").strip()
-                if raw_bk:
+                if is_placeholder_beaconkey(raw_bk):
+                    self._mibeacon_placeholder_macs.add(mac)
+                    _LOGGER.warning(
+                        "MiBeacon device %s (%s, %s) has placeholder beaconkey (%s); "
+                        "ignoring placeholder key — enter the real 32-hex key in Options to decrypt encrypted frames",
+                        str(mb.get("name") or mac),
+                        str(mb.get("model") or "unknown"),
+                        f"...{mac[-5:]}",
+                        f"{raw_bk[:4]}...{raw_bk[-4:]}",
+                    )
+                elif raw_bk:
                     with contextlib.suppress(ValueError):
                         self._mibeacon_key_bytes[mac] = bytes.fromhex(raw_bk)
 
@@ -517,6 +547,7 @@ class XiaomiMeshCoordinator:
                 "unsaved_device_count": unsaved_count,
                 "suppressed_dids_count": len(self.suppressed_dids),
                 "mibeacon_count": len(self._mibeacon_keys),
+                "placeholder_beaconkey_count": len(self._mibeacon_placeholder_macs),
                 "spec_cache_size": len(getattr(self.spec_registry, "_cached_compact", ())),
                 "catalog_loaded": bool(getattr(self.spec_registry, "_catalog_loaded", False)),
             },
@@ -540,6 +571,7 @@ class XiaomiMeshCoordinator:
                 "name": str(meta.get("name") or "") if isinstance(meta, dict) else "",
                 "model": str(meta.get("model") or "") if isinstance(meta, dict) else "",
                 "has_beaconkey": norm in self._mibeacon_key_bytes,
+                "placeholder_beaconkey": norm in self._mibeacon_placeholder_macs,
                 "last_cnt": self._mibeacon_last_cnt.get(norm),
                 "state": dict(self.mibeacon_states.get(norm, {})),
             }
@@ -562,6 +594,17 @@ class XiaomiMeshCoordinator:
                     "values_count": len(d.last_values),
                 }
                 for d in all_devs
+            ]
+            snapshot["mibeacon_devices"] = [
+                {
+                    "mac": mac,
+                    "name": str(meta.get("name") or "") if isinstance(meta, dict) else "",
+                    "model": str(meta.get("model") or "") if isinstance(meta, dict) else "",
+                    "has_beaconkey": mac in self._mibeacon_key_bytes,
+                    "placeholder_beaconkey": mac in self._mibeacon_placeholder_macs,
+                    "state_keys": sorted(self.mibeacon_states.get(mac, {}).keys()),
+                }
+                for mac, meta in sorted(self._mibeacon_keys.items())
             ]
         return snapshot
 
@@ -1579,9 +1622,7 @@ class XiaomiMeshCoordinator:
             bucket = {}
         put_lru(self.mibeacon_states, frame.mac, bucket, 512)
 
-        had_action = "action" in bucket
-        had_co2 = "co2" in bucket
-        had_dist = "occupancy_distance_m" in bucket
+        prev_dyn = bucket.keys() & _DYNAMIC_MIBEACON_DISCOVERY_KEYS
         changed = False
         actions: list[str] = []
         for obj in parse_mibeacon_objects(plaintext):
@@ -1591,11 +1632,7 @@ class XiaomiMeshCoordinator:
                 if key == "action" and isinstance(val, str) and val:
                     actions.append(val)
         if changed:
-            need_disc = (
-                (bool(actions) and not had_action)
-                or (not had_co2 and "co2" in bucket)
-                or (not had_dist and "occupancy_distance_m" in bucket)
-            )
+            need_disc = bool((bucket.keys() & _DYNAMIC_MIBEACON_DISCOVERY_KEYS) - prev_dyn)
             self._notify_listeners(mac=frame.mac, discover=need_disc)
             if actions:
                 for cb in list(self._mibeacon_action_listeners.get(frame.mac, ())):
@@ -2389,6 +2426,7 @@ class XiaomiMeshCoordinator:
         for mac in removed_macs:
             self._mibeacon_keys.pop(mac, None)
             self._mibeacon_key_bytes.pop(mac, None)
+            self._mibeacon_placeholder_macs.discard(mac)
             self._mibeacon_counters.discard(mac)
             self.mibeacon_states.pop(mac, None)
             self._mibeacon_last_cnt.pop(mac, None)

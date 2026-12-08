@@ -174,6 +174,20 @@ def _make_fake_mi_cloud_server(state: dict[str, Any]) -> tuple[ThreadingHTTPServ
                             "pid": 6,
                             "pdid": 19999,
                         },
+                        *(
+                            [
+                                {
+                                    "did": "blt.3.lockd100",
+                                    "name": "门锁",
+                                    "model": "lumi.lock.bacn01",
+                                    "mac": "f6:19:6f:8c:61:db",
+                                    "pid": 6,
+                                    "pdid": 1890,
+                                }
+                            ]
+                            if state.get("include_lock")
+                            else []
+                        ),
                         {
                             "did": "123456",
                             "name": "WiFi Router",
@@ -218,11 +232,19 @@ def _make_fake_mi_cloud_server(state: dict[str, Any]) -> tuple[ThreadingHTTPServ
                     qd_res["appkey_id_list"] = [{"net_id": "01", "app_id": "0000000000000001"}]
                 resp_obj = {"code": 0, "result": qd_res}
             elif api_path == "/v2/device/blt_get_beaconkey":
+                did_req = req_data.get("did")
+                pdid_req = int(req_data.get("pdid") or 1)
+                bk_val = "0123456789abcdef0123456789abcdef"
+                if did_req == "blt.3.lockd100":
+                    if state.get("lock_retry_real_pdid") and pdid_req == 1890:
+                        bk_val = "fedcba9876543210fedcba9876543210"
+                    else:
+                        bk_val = "ffffffffffffffffffffffffffffffff"
                 resp_obj = {
                     "code": 0,
                     "result": {
-                        "did": req_data.get("did"),
-                        "beaconkey": "0123456789abcdef0123456789abcdef",
+                        "did": did_req,
+                        "beaconkey": bk_val,
                     },
                 }
             else:
@@ -441,6 +463,34 @@ class TestMiCloudQrExtractor(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("共享家庭", err_shared["description_placeholders"]["qr_markdown"])
                     state.pop("shared_home_only", None)
                     state.pop("omit_ctl_keys", None)
+
+                    # Placeholder all-f beaconkey retry with row pdid + fallback clearing & warning
+                    state["include_lock"] = True
+                    state["lp_calls"] = 0
+                    state["confirm_on_call"] = 1
+                    sess_lock = cf_mod._QR_MANAGER.start_session("cn")
+                    res_lock = await asyncio.to_thread(cf_mod._QR_MANAGER.poll_and_extract, sess_lock.flow_id, poll_timeout=4.0)
+                    self.assertEqual(res_lock["state"], "done")
+                    lock_entry = next(
+                        d for d in res_lock["bundle"]["mibeacon"]["devices"] if d["mac"] == "F6:19:6F:8C:61:DB"
+                    )
+                    self.assertEqual(lock_entry["beaconkey"], "")
+                    self.assertEqual(res_lock["summary"]["placeholder_beaconkey_devices"], ["门锁 (lumi.lock.bacn01)"])
+                    self.assertIn("全 f 占位符", res_lock["summary"]["warning"])
+
+                    # Retry with real row pdid=1890 recovers non-placeholder key when cloud returns it
+                    state["lock_retry_real_pdid"] = True
+                    state["lp_calls"] = 0
+                    state["confirm_on_call"] = 1
+                    sess_lock2 = cf_mod._QR_MANAGER.start_session("cn")
+                    res_lock2 = await asyncio.to_thread(cf_mod._QR_MANAGER.poll_and_extract, sess_lock2.flow_id, poll_timeout=4.0)
+                    lock_entry2 = next(
+                        d for d in res_lock2["bundle"]["mibeacon"]["devices"] if d["mac"] == "F6:19:6F:8C:61:DB"
+                    )
+                    self.assertEqual(lock_entry2["beaconkey"], "fedcba9876543210fedcba9876543210")
+                    self.assertNotIn("placeholder_beaconkey_devices", res_lock2["summary"])
+                    state.pop("include_lock", None)
+                    state.pop("lock_retry_real_pdid", None)
                 cf_mod._QR_MANAGER.clear()
             finally:
                 _restore_modules(saved_mods)

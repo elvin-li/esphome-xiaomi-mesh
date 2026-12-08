@@ -54,7 +54,7 @@ from .core._bundle import (
     pick_rotated_controller_addr as _pick_rotated_controller_addr,
 )
 from .esphome import discover_esphome_mdns
-from .mesh import generate_local_mesh_keys
+from .mesh import generate_local_mesh_keys, is_placeholder_beaconkey
 
 _LOGGER = logging.getLogger(__name__)
 _QR_MANAGER = MiCloudQrManager()
@@ -1050,18 +1050,25 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 bkey = str(user_input.get("beaconkey") or "").strip().lower()
                 if bkey and not _HEX24_OR_32_RE.fullmatch(bkey):
                     raise ValueError("invalid beaconkey")
-                if not bkey and existing is not None:
-                    bkey = str(existing.get("beaconkey") or "").strip().lower()
-                mb_list = [d for d in existing_list if str(d.get("mac") or "").upper() != mac]
-                mb_list.append(
-                    {
+                if is_placeholder_beaconkey(bkey):
+                    errors["base"] = "placeholder_beaconkey"
+                else:
+                    if not bkey and existing is not None:
+                        prev_bk = str(existing.get("beaconkey") or "").strip().lower()
+                        if prev_bk and not is_placeholder_beaconkey(prev_bk):
+                            bkey = prev_bk
+                    model = str(existing.get("model") or "").strip()[:64] if existing is not None else ""
+                    mb_list = [d for d in existing_list if str(d.get("mac") or "").upper() != mac]
+                    item_mb: dict[str, Any] = {
                         "mac": mac,
                         "did": f"ble_{mac.replace(':', '').lower()}",
                         "name": name,
                         "beaconkey": bkey,
                     }
-                )
-                return self.async_create_entry(title="", data={**cur, CONF_MIBEACON_DEVICES: mb_list})
+                    if model:
+                        item_mb["model"] = model
+                    mb_list.append(item_mb)
+                    return self.async_create_entry(title="", data={**cur, CONF_MIBEACON_DEVICES: mb_list})
             except Exception:  # noqa: BLE001
                 errors["base"] = "invalid_mibeacon"
 

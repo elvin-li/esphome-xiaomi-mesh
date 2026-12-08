@@ -548,6 +548,25 @@ class MiBeaconCounterTracker:
         self._entries.pop(mac, None)
 
 
+def is_placeholder_beaconkey(raw: str | bytes | bytearray | memoryview | None) -> bool:
+    """Return True if `raw` is a known Xiaomi Cloud all-zero or all-F placeholder beaconkey."""
+    if raw is None:
+        return False
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        b = bytes(raw)
+        if len(b) not in (12, 16):
+            return False
+        first = b[0]
+        return first in (0x00, 0xFF) and all(x == first for x in b)
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if len(s) not in (24, 32):
+            return False
+        first_c = s[0]
+        return first_c in ("0", "f") and all(ch == first_c for ch in s)
+    return False
+
+
 def decrypt_mibeacon(frame: MiBeaconFrame, beaconkey: bytes) -> tuple[bytes, int] | None:
     """Decrypt MiBeacon v2-v5 payload. Returns `(plaintext, full_frame_cnt)` or None."""
     payload = frame.payload
@@ -555,7 +574,7 @@ def decrypt_mibeacon(frame: MiBeaconFrame, beaconkey: bytes) -> tuple[bytes, int
         return b"", frame.frame_cnt
     if not frame.is_encrypted:
         return payload, frame.frame_cnt
-    if len(beaconkey) not in (12, 16):
+    if len(beaconkey) not in (12, 16) or is_placeholder_beaconkey(beaconkey):
         return None
     mod = _mb_crypto()
     if mod is None:
@@ -680,6 +699,10 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
         elif code == 2:
             out.append(("opening", "ON", "binary_sensor", _META_DOOR))
             out.append(("door_left_open", "ON", "binary_sensor", _META_PROBLEM))
+    elif eid == 0x0006 and n >= 5:
+        if edata[4] == 0x00:
+            out.append(("lock_key_id", _ST_U32_LE.unpack_from(edata, 0)[0], "sensor", _META_LOCK_INFO))
+            out.append(("lock_method", 1, "sensor", _META_LOCK_INFO))
     elif eid == 0x0007 and n >= 1:
         code = edata[0]
         if code == 0x00:
@@ -698,6 +721,8 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
             out.append(("tamper", "ON", "binary_sensor", _META_TAMPER))
         elif code == 0x05:
             out.append(("door_stuck", "ON", "binary_sensor", _META_PROBLEM))
+    elif eid == 0x0008 and n >= 1:
+        out.append(("armed", "ON" if edata[0] == 0 else "OFF", "binary_sensor", _META_LOCK_INFO))
     elif eid == 0x000B and n >= 9:
         action = edata[0] & 0x0F
         method = (edata[0] >> 4) & 0x0F
@@ -705,10 +730,12 @@ def decode_mibeacon_eid(eid: int, edata: bytes) -> list[tuple[str, object, str, 
         out.append(("lock_action", action, "sensor", _META_LOCK_INFO))
         out.append(("lock_method", method, "sensor", _META_LOCK_INFO))
         out.append(("lock_key_id", key_id, "sensor", _META_LOCK_INFO))
-        if action == 0x00:
+        if action in (0x00, 0x04):
             out.append(("locked", "OFF", "binary_sensor", _META_LOCK))
-        elif action in (0x01, 0x02, 0x05, 0x06, 0x07):
+        elif action in (0x01, 0x02, 0x05, 0x06, 0x07, 0x08):
             out.append(("locked", "ON", "binary_sensor", _META_LOCK))
+    elif eid == 0x100E and n >= 1:
+        out.append(("locked", "ON" if (edata[0] & 0x01) else "OFF", "binary_sensor", _META_LOCK))
     elif eid == 0x484E and n >= 1:
         mask = edata[0]
         out.append(("occupancy", "ON" if mask > 0 else "OFF", "binary_sensor", _META_OCC))

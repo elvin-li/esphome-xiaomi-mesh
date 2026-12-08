@@ -1,6 +1,7 @@
 """Unit tests for KeyStore 0600 atomic persistence, JSON import, and secret redaction."""
 from __future__ import annotations
 
+import json
 import os
 import stat
 import tempfile
@@ -224,6 +225,60 @@ class TestKeyStore(unittest.TestCase):
             ks2 = KeyStore(cfg_path)
             self.assertFalse(ks2.config["local_ble"]["enabled"])
             self.assertEqual(ks2.config["local_ble"]["adapter"], "hci0rm-rf")
+
+    def test_v096_placeholder_beaconkey_rejected_and_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            # Legacy config holding an all-f placeholder on disk must decode b"" and flag placeholder_beaconkey
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "mibeacon": {
+                            "devices": [
+                                {
+                                    "mac": "F6:19:6F:8C:61:DB",
+                                    "name": "门锁",
+                                    "model": "lumi.lock.bacn01",
+                                    "beaconkey": "f" * 32,
+                                }
+                            ]
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ks = KeyStore(cfg_path)
+            entry = ks.mibeacon_entry_for_mac("F6:19:6F:8C:61:DB")
+            assert entry is not None
+            self.assertEqual(entry[1], b"")
+            red = ks.redacted_config()["mibeacon"]["devices"][0]
+            self.assertFalse(red["has_beaconkey"])
+            self.assertTrue(red["placeholder_beaconkey"])
+
+            with self.assertRaises(ValueError):
+                ks.upsert_mibeacon_device("F6:19:6F:8C:61:DB", beaconkey="f" * 32)
+            with self.assertRaises(ValueError):
+                ks.upsert_mibeacon_device("F6:19:6F:8C:61:DB", beaconkey="0" * 24)
+
+            real_key = "0123456789abcdef0123456789abcdef"
+            ks.upsert_mibeacon_device("F6:19:6F:8C:61:DB", beaconkey=real_key)
+            parsed = parse_import_bundle(
+                {
+                    "mibeacon": [
+                        {
+                            "mac": "F6:19:6F:8C:61:DB",
+                            "name": "门锁",
+                            "model": "lumi.lock.bacn01",
+                            "beaconkey": "f" * 32,
+                        }
+                    ]
+                }
+            )
+            self.assertEqual(parsed["mibeacon"]["devices"][0]["beaconkey"], "")
+            ks.import_bundle(parsed)
+            kept = ks.mibeacon_entry_for_mac("F6:19:6F:8C:61:DB")
+            assert kept is not None
+            self.assertEqual(kept[1], bytes.fromhex(real_key))
 
 
 if __name__ == "__main__":

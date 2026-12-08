@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import struct
 import sys
 import time
 import types
@@ -984,12 +985,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "0.9.5")
+        self.assertEqual(manifest["version"], "0.9.6")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.9.5"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.9.5"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.9.5"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.9.6"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.9.6"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.9.6"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         web_ui_mod = importlib.import_module("xiaomi_mesh.web_ui")
         self.assertIn(f"v{manifest['version']}", web_ui_mod._INDEX_HTML)
         self.assertIn(f"const APP_VER = '{manifest['version']}';", web_ui_mod._INDEX_HTML)
@@ -2293,6 +2294,114 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
             {"locked": False, "door_left_open": True, "door_stuck": False, "knock": True},
         )
         self.assertIsNotNone(crypto.MeshDevice)
+
+    async def test_placeholder_beaconkey_and_runtime_lock_discovery(self) -> None:
+        from cryptography.hazmat.primitives.ciphers.aead import AESCCM
+
+        cf_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.config_flow")
+        bundle_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.core._bundle")
+        coord_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.core.coordinator")
+        sn_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.sensor")
+        bs_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.binary_sensor")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+        hass = _FakeHass(asyncio.get_running_loop())
+
+        mac = "F6:19:6F:8C:61:DB"
+        real_hex = "0123456789abcdef0123456789abcdef"
+
+        # 1. Bundle parser strips all-f placeholder and merge preserves any existing real key
+        parsed = bundle_mod.parse_bundle_dict(
+            {
+                "mibeacon": {
+                    "devices": [
+                        {
+                            "mac": mac,
+                            "name": "门锁",
+                            "model": "lumi.lock.bacn01",
+                            "beaconkey": "f" * 32,
+                        }
+                    ]
+                }
+            }
+        )
+        self.assertEqual(parsed["mibeacon"][0]["beaconkey"], "")
+        merged = bundle_mod.merge_parsed_bundle(
+            {
+                "mibeacon_devices": [
+                    {"mac": mac, "did": "ble_f6196f8c61db", "name": "门锁", "beaconkey": real_hex}
+                ]
+            },
+            parsed,
+        )
+        self.assertEqual(merged["mibeacon_devices"][0]["beaconkey"], real_hex)
+        self.assertEqual(merged["mibeacon_devices"][0]["model"], "lumi.lock.bacn01")
+
+        # 2. Coordinator ignores legacy all-f key on load and reports placeholder in diagnostics
+        entry_ph = ha_ce.ConfigEntry(
+            "entry_ph",
+            {
+                "mibeacon_devices": [
+                    {"mac": mac, "name": "门锁", "model": "lumi.lock.bacn01", "beaconkey": "f" * 32}
+                ]
+            },
+            options={},
+        )
+        coord_ph = coord_mod.XiaomiMeshCoordinator(hass, entry_ph)
+        self.assertNotIn(mac, coord_ph._mibeacon_key_bytes)
+        self.assertIn(mac, coord_ph._mibeacon_placeholder_macs)
+        snap = coord_ph.get_diagnostics_snapshot(mibeacon_mac=mac)
+        self.assertFalse(snap["mibeacon_device"]["has_beaconkey"])
+        self.assertTrue(snap["mibeacon_device"]["placeholder_beaconkey"])
+
+        # 3. OptionsFlow add_mibeacon rejects placeholder key input with specific error
+        entry_ph.runtime_data = coord_ph
+        hass.register_entry(entry_ph)
+        opt = cf_mod.EspHomeXiaomiMeshConfigFlow.async_get_options_flow(entry_ph)
+        opt.hass = hass
+        opt.handler = entry_ph.entry_id
+        res_err = await opt.async_step_add_mibeacon({"mac": mac, "device_name": "门锁", "beaconkey": "f" * 32})
+        self.assertEqual(res_err["type"], "form")
+        self.assertEqual(res_err["errors"]["base"], "placeholder_beaconkey")
+
+        # 4. Runtime _handle_mibeacon receiving 0x000B + 0x0008 + 0x0007 triggers dynamic discovery
+        entry_dyn = ha_ce.ConfigEntry(
+            "entry_lock_dyn",
+            {
+                "mibeacon_devices": [
+                    {"mac": mac, "name": "门锁", "model": "lumi.lock.bacn01", "beaconkey": real_hex}
+                ]
+            },
+            options={},
+        )
+        coord_dyn = coord_mod.XiaomiMeshCoordinator(hass, entry_dyn)
+        entry_dyn.runtime_data = coord_dyn
+        hass.register_entry(entry_dyn)
+
+        dyn_sensors: list[Any] = []
+        dyn_bins: list[Any] = []
+        await sn_mod.async_setup_entry(hass, entry_dyn, dyn_sensors.extend)
+        await bs_mod.async_setup_entry(hass, entry_dyn, dyn_bins.extend)
+
+        mac_le = bytes(int(x, 16) for x in mac.split(":"))[::-1]
+        pdid = 1890
+        fcnt = 1
+        ext_cnt = b"\x00\x00\x00"
+        plain = (
+            struct.pack("<HB", 0x000B, 9) + bytes([0x10]) + struct.pack("<II", 3, 1700000100)
+            + struct.pack("<HBB", 0x0008, 1, 0)
+            + struct.pack("<HBB", 0x0007, 1, 2)
+        )
+        nonce = mac_le + struct.pack("<HB", pdid, fcnt) + ext_cnt
+        ct_mic = AESCCM(bytes.fromhex(real_hex), tag_length=4).encrypt(nonce, plain, b"\x11")
+        raw_svc = struct.pack("<HHB", 0x5058, pdid, fcnt) + mac_le + ct_mic[:-4] + ext_cnt + ct_mic[-4:]
+        coord_dyn._handle_mibeacon(mac, -52, raw_svc, time.monotonic())
+
+        s_keys = {getattr(getattr(e, "entity_description", None), "key", "") for e in dyn_sensors}
+        b_keys = {getattr(getattr(e, "entity_description", None), "key", "") for e in dyn_bins}
+        self.assertTrue({"lock_action", "lock_method", "lock_key_id"}.issubset(s_keys))
+        self.assertTrue({"locked", "armed", "door_left_open"}.issubset(b_keys))
+        armed_ent = next(e for e in dyn_bins if getattr(getattr(e, "entity_description", None), "key", "") == "armed")
+        self.assertTrue(armed_ent.is_on)
 
 
 if __name__ == "__main__":
