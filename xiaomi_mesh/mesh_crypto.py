@@ -210,7 +210,7 @@ def mesh_values_match(
             return True
         if category in ("light", "dimmer", "cct_light", "rgb_light"):
             if piid == 2:
-                return abs(rf - tf) <= 2.0
+                return abs(rf - tf) <= max(2.0, abs(tf) * 0.02)
             if piid == 3:
                 return abs(rf - tf) <= 50.0
             if piid == 4:
@@ -1388,6 +1388,145 @@ def _requires_miot_c5_rule(dev: MeshDevice, sp: Any, siid: int) -> bool:
     )
 
 
+_SINGLE_LIGHT_SIG_NOTIFIES = frozenset({"824E", "8260", "8266", "8278"})
+
+
+def _single_light_sig_target(dev: MeshDevice, notify: str, default_piid: int) -> tuple[int, int] | None:
+    """Return `(siid, piid)` when a SIG lighting opcode maps onto a single exposed light service."""
+    notify_u = notify.upper()
+    if notify_u not in _SINGLE_LIGHT_SIG_NOTIFIES:
+        return None
+    if dev.spec is not None:
+        lspecs = dev.spec.light_specs()
+        if len(lspecs) != 1:
+            return None
+        ls0 = lspecs[0]
+        if notify_u == "824E":
+            p_id = ls0.brightness_piid or default_piid
+        elif notify_u in ("8260", "8266"):
+            p_id = ls0.color_temp_piid or default_piid
+        else:
+            p_id = ls0.color_piid or default_piid
+        return (ls0.siid, p_id)
+    if dev.category in ("light", "dimmer", "cct_light", "rgb_light"):
+        return (2, default_piid)
+    return None
+
+
+def normalize_single_light_sig_rules(dev: MeshDevice) -> bool:
+    """Relocate single-light sub-element SIG rules onto the primary light service property."""
+    learned_rules = getattr(dev, "learned_rules", None)
+    if not isinstance(learned_rules, dict) or not learned_rules:
+        return False
+    changed = False
+    for old_key, r in list(learned_rules.items()):
+        target_key = _single_light_sig_target(dev, r.notify, r.piid)
+        if target_key is None or target_key == old_key:
+            continue
+        dev.learned_rules.pop(old_key, None)
+        existing = dev.learned_rules.get(target_key)
+        if existing is None or (existing.index == 0 and r.index > 0):
+            dev.learned_rules[target_key] = MeshSpecRule(
+                siid=target_key[0],
+                piid=target_key[1],
+                fmt=r.fmt,
+                index=r.index,
+                notify=r.notify,
+                name=r.name,
+            )
+        if old_key in dev.last_values:
+            old_val = dev.last_values.pop(old_key)
+            dev.last_values.setdefault(target_key, old_val)
+        changed = True
+    return changed
+
+
+def _resolve_device_rule(
+    dev: MeshDevice,
+    siid: int,
+    piid: int,
+    *,
+    rules_by_pdid: dict[int, dict[tuple[int, int], MeshSpecRule]] | None = None,
+    derived_cache: dict[tuple, MeshSpecRule] | None = None,
+) -> MeshSpecRule | None:
+    if rules_by_pdid is not None:
+        rule = rules_by_pdid.get(dev.pdid, {}).get((siid, piid))
+        if rule is not None:
+            return rule
+    sp = dev.spec.get_property(siid, piid) if dev.spec is not None else None
+    needs_c5 = _requires_miot_c5_rule(dev, sp, siid)
+    # Use auto-learned rule unless MIoT-Spec requires C5 wire format.
+    lrule = dev.learned_rules.get((siid, piid))
+    if lrule is not None and not needs_c5:
+        if dev.proto == "miot":
+            if (sp is None or not sp.fmt) and lrule.notify.upper() == "C5":
+                return lrule
+        elif dev.proto == "sig":
+            if lrule.notify.upper() != "C5":
+                return lrule
+        else:
+            if lrule.notify.upper() == "C5" and sp is not None and sp.fmt and lrule.fmt != sp.fmt:
+                return MeshSpecRule(
+                    siid=siid,
+                    piid=piid,
+                    fmt=sp.fmt,
+                    index=lrule.index,
+                    notify="C5",
+                    name=sp.name or lrule.name,
+                )
+            return lrule
+
+    cache_key: tuple | None = None
+    if derived_cache is not None:
+        spec_key = (getattr(dev.spec, "urn", "") or id(dev.spec)) if dev.spec is not None else None
+        cache_key = (spec_key, dev.pdid, dev.category, dev.proto, dev.learned_proto, dev.ele_num, siid, piid)
+        cached = derived_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+    resolved: MeshSpecRule | None = None
+    if needs_c5:
+        resolved = MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
+    elif dev.proto == "miot" or (dev.proto != "sig" and dev.learned_proto == "miot"):
+        if sp is not None and sp.fmt:
+            resolved = MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
+        else:
+            fmt = "uint8" if dev.category == "curtain" else ("bool" if piid == 1 else ("uint16" if piid == 3 else "uint8"))
+            resolved = MeshSpecRule(siid=siid, piid=piid, fmt=fmt, index=0, notify="C5")
+    elif dev.category in ("switch", "plug") and piid == 1 and 2 <= siid < 2 + max(1, dev.ele_num):
+        resolved = MeshSpecRule(siid=siid, piid=1, fmt="bool", index=siid - 2, notify="8204", name="on")
+    else:
+        for r in CATEGORY_DEFAULT_RULES.get(dev.category, ()):
+            if r.siid == siid and r.piid == piid:
+                resolved = r
+                break
+        if resolved is None and sp is not None and sp.fmt:
+            resolved = MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
+
+    if resolved is not None and derived_cache is not None and cache_key is not None:
+        if len(derived_cache) >= 1024:
+            derived_cache.pop(next(iter(derived_cache)), None)
+        derived_cache[cache_key] = resolved
+    return resolved
+
+
+def effective_brightness_range_for_device(
+    dev: MeshDevice,
+    siid: int = 2,
+    piid: int | None = 2,
+    spec_range: tuple[int, int] = (1, 100),
+    *,
+    rule: MeshSpecRule | None = None,
+) -> tuple[int, int]:
+    """Return the active `(min, max)` brightness scale for `dev` based on its transport rule."""
+    if piid is None:
+        return spec_range
+    resolved = rule if rule is not None else _resolve_device_rule(dev, siid, piid)
+    if resolved is not None and resolved.notify.upper() == "824E" and resolved.fmt in ("uint8", ""):
+        return (1, 100)
+    return spec_range
+
+
 class MeshEngine:
     """Unified SIG BLE Mesh 1.0 / Xiaomi Mesh 2.0 cryptographic & state engine.
 
@@ -1614,6 +1753,7 @@ class MeshEngine:
             elif preserved_dev_key:
                 self.dev_keys_by_addr[dev.pri_address] = preserved_dev_key
         self._registered_spans[dev.did] = (dev.pri_address, eff_ele, dev.mac)
+        normalize_single_light_sig_rules(dev)
         return dev
 
     def remove_device(self, did: str) -> bool:
@@ -1631,62 +1771,31 @@ class MeshEngine:
             self.rules_by_notify[(pdid, rule.index, rule.notify.upper())] = rule
 
     def get_rule(self, dev: MeshDevice, siid: int, piid: int) -> MeshSpecRule | None:
-        rule = self.rules_by_pdid.get(dev.pdid, {}).get((siid, piid))
-        if rule is not None:
-            return rule
-        sp = dev.spec.get_property(siid, piid) if dev.spec is not None else None
-        needs_c5 = _requires_miot_c5_rule(dev, sp, siid)
-        # Use auto-learned rule unless MIoT-Spec requires C5 wire format.
-        lrule = dev.learned_rules.get((siid, piid))
-        if lrule is not None and not needs_c5:
-            if dev.proto == "miot":
-                if (sp is None or not sp.fmt) and lrule.notify.upper() == "C5":
-                    return lrule
-            elif dev.proto == "sig":
-                if lrule.notify.upper() != "C5":
-                    return lrule
-            else:
-                if lrule.notify.upper() == "C5" and sp is not None and sp.fmt and lrule.fmt != sp.fmt:
-                    return MeshSpecRule(
-                        siid=siid,
-                        piid=piid,
-                        fmt=sp.fmt,
-                        index=lrule.index,
-                        notify="C5",
-                        name=sp.name or lrule.name,
-                    )
-                return lrule
+        return _resolve_device_rule(
+            dev,
+            siid,
+            piid,
+            rules_by_pdid=self.rules_by_pdid,
+            derived_cache=self._derived_rule_cache,
+        )
 
-        spec_key = (getattr(dev.spec, "urn", "") or id(dev.spec)) if dev.spec is not None else None
-        cache_key = (spec_key, dev.pdid, dev.category, dev.proto, dev.learned_proto, dev.ele_num, siid, piid)
-        cached = self._derived_rule_cache.get(cache_key)
-        if cached is not None:
-            return cached
-
-        resolved: MeshSpecRule | None = None
-        if needs_c5:
-            resolved = MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
-        elif dev.proto == "miot" or (dev.proto != "sig" and dev.learned_proto == "miot"):
-            if sp is not None and sp.fmt:
-                resolved = MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
-            else:
-                fmt = "uint8" if dev.category == "curtain" else ("bool" if piid == 1 else ("uint16" if piid == 3 else "uint8"))
-                resolved = MeshSpecRule(siid=siid, piid=piid, fmt=fmt, index=0, notify="C5")
-        elif dev.category in ("switch", "plug") and piid == 1 and 2 <= siid < 2 + max(1, dev.ele_num):
-            resolved = MeshSpecRule(siid=siid, piid=1, fmt="bool", index=siid - 2, notify="8204", name="on")
-        else:
-            for r in CATEGORY_DEFAULT_RULES.get(dev.category, ()):
-                if r.siid == siid and r.piid == piid:
-                    resolved = r
-                    break
-            if resolved is None and sp is not None and sp.fmt:
-                resolved = MeshSpecRule(siid=siid, piid=piid, fmt=sp.fmt, index=0, notify="C5", name=sp.name)
-
-        if resolved is not None:
-            if len(self._derived_rule_cache) >= 1024:
-                self._derived_rule_cache.pop(next(iter(self._derived_rule_cache)), None)
-            self._derived_rule_cache[cache_key] = resolved
-        return resolved
+    def effective_brightness_range(
+        self,
+        dev: MeshDevice,
+        siid: int = 2,
+        piid: int | None = 2,
+        spec_range: tuple[int, int] = (1, 100),
+    ) -> tuple[int, int]:
+        """Return `(min, max)` brightness scale matching the engine rule for `(dev, siid, piid)`."""
+        if piid is None:
+            return spec_range
+        return effective_brightness_range_for_device(
+            dev,
+            siid,
+            piid,
+            spec_range,
+            rule=self.get_rule(dev, siid, piid),
+        )
 
     def bind_node_identity_mac(self, matched_addr: int | None, mac: str) -> bool:
         """Bind `mac` to the registered device owning `matched_addr` when its MAC is empty."""
@@ -2003,8 +2112,39 @@ class MeshEngine:
             return []
         eff_ack = False if dev.is_group else ack
         pdus: list[bytes] = []
-        for rule, dst in self._iter_property_targets(dev, siid, piid, dual_fallback=dual_fallback):
-            access = encode_property_set(rule, siid, piid, value, self.next_tid(), ack=eff_ack)
+        targets = self._iter_property_targets(dev, siid, piid, dual_fallback=dual_fallback)
+        primary_rule = targets[0][0] if targets else None
+        scale_c5_bri = bool(
+            primary_rule is not None
+            and primary_rule.notify.upper() == "824E"
+            and primary_rule.fmt in ("uint8", "")
+            and dev.spec is not None
+            and (sp := dev.spec.get_property(siid, piid)) is not None
+            and sp.prop_type == "brightness"
+            and sp.value_range is not None
+            and sp.value_range[1] > 100
+        )
+        for idx, (rule, dst) in enumerate(targets):
+            val_for_pdu = value
+            if (
+                idx > 0
+                and scale_c5_bri
+                and rule is not None
+                and rule.notify.upper() == "C5"
+                and isinstance(value, (int, float))
+                and not isinstance(value, bool)
+            ):
+                sp_range = dev.spec.get_property(siid, piid).value_range  # type: ignore[union-attr]
+                lo = round(sp_range[0])
+                hi = round(sp_range[1])
+                pct = max(0.0, min(100.0, float(value)))
+                if pct <= 0.0:
+                    val_for_pdu = 0
+                elif lo >= 1:
+                    val_for_pdu = max(lo, min(hi, round(lo + (pct - 1.0) * (hi - lo) / 99.0)))
+                else:
+                    val_for_pdu = max(0, min(hi, round(pct * hi / 100.0)))
+            access = encode_property_set(rule, siid, piid, val_for_pdu, self.next_tid(), ack=eff_ack)
             if access:
                 pdus.extend(self.build_network_pdus_for_access(dst, access, ttl=ttl))
         return pdus
@@ -2619,9 +2759,24 @@ class MeshEngine:
             rule = self.rules_by_notify.get((dev.pdid, elem_idx, notify))
             if rule is None and alt_notify:
                 rule = self.rules_by_notify.get((dev.pdid, elem_idx, alt_notify))
-            s_id = rule.siid if rule is not None else (2 + elem_idx)
-            p_id = rule.piid if rule is not None else default_piid
-            if rule is None:
+            if rule is not None:
+                s_id = rule.siid
+                p_id = rule.piid
+            elif (sig_target := _single_light_sig_target(dev, notify, default_piid)) is not None:
+                s_id, p_id = sig_target
+                stale_key = (2 + elem_idx, default_piid)
+                if stale_key != (s_id, p_id):
+                    if stale_key in dev.learned_rules:
+                        dev.learned_rules.pop(stale_key, None)
+                        meta_changed = True
+                    dev.last_values.pop(stale_key, None)
+                _set_learned_rule(
+                    (s_id, p_id),
+                    MeshSpecRule(siid=s_id, piid=p_id, fmt=fmt, index=elem_idx, notify=notify, name=name),
+                )
+            else:
+                s_id = 2 + elem_idx
+                p_id = default_piid
                 _set_learned_rule(
                     (s_id, p_id),
                     MeshSpecRule(siid=s_id, piid=p_id, fmt=fmt, index=elem_idx, notify=notify, name=name),

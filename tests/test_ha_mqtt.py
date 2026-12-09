@@ -212,6 +212,19 @@ class TestHaMqttBridge(unittest.TestCase):
         self.assertEqual(light_doc["min_kelvin"], 2000)
         self.assertEqual(light_doc["max_kelvin"], 7000)
 
+        # Once SIG 824E transport is active on the same spec, MQTT discovery switches to 1..100
+        dev_sig = MeshDevice(
+            did="demo_l1_sig",
+            name="Demo Lamp SIG",
+            pri_address=0x0026,
+            category="cct_light",
+            spec=spec,
+            learned_proto="sig",
+        )
+        bridge.register_mesh_device(dev_sig, force=True)
+        light_sig_doc = _doc(f"light/{node_id_for_did('demo_l1_sig')}/light")
+        self.assertEqual(light_sig_doc["brightness_scale"], 100)
+
         energy_doc = _doc(f"sensor/{node}/spec_sensor_3_1")
         self.assertEqual(energy_doc["device_class"], "energy")
         self.assertEqual(energy_doc["state_class"], "total_increasing")

@@ -23,7 +23,9 @@ from ._mesh_crypto import (
     PendingCommandVerify,
     ProxySarAssembler,
     decode_access_message,
+    effective_brightness_range_for_device,
     generate_local_mesh_keys,
+    normalize_single_light_sig_rules,
     sar_encode,
 )
 from ._mesh_provisioner import (
@@ -93,6 +95,7 @@ __all__ = [
     "decode_mibeacon_eid",
     "decode_multi_brand_passive_adv",
     "decrypt_mibeacon",
+    "effective_brightness_range_for_device",
     "frame_prov_pdu",
     "generate_local_mesh_keys",
     "infer_brand_manufacturer",
@@ -100,6 +103,7 @@ __all__ = [
     "mac_int_to_str",
     "mac_str_to_int",
     "make_prov_sar_assembler",
+    "normalize_single_light_sig_rules",
     "parse_mibeacon",
     "parse_mibeacon_objects",
     "parse_raw_ble_adv",

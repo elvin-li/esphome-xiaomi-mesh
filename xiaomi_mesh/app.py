@@ -36,6 +36,7 @@ from .mesh_crypto import (
     MeshEngine,
     PendingCommandVerify,
     is_group_address,
+    normalize_single_light_sig_rules,
 )
 from .mesh_provisioner import ProvisioningError, configure_provisioned_node
 from .mibeacon import (
@@ -342,6 +343,7 @@ class BridgeApp:
                 sp = None
             if sp is not None:
                 dev.spec = sp
+                normalize_single_light_sig_rules(dev)
                 if not dev.urn and sp.urn:
                     dev.urn = sp.urn
                 if dev.saved:
@@ -489,7 +491,7 @@ class BridgeApp:
         prev_mac_pri = pending_mac_dev.pri_address if pending_mac_dev is not None else 0
         prev_mac_ele = pending_mac_dev.ele_num if pending_mac_dev is not None else 0
 
-        dev, props, ev_out = self.mesh.resolve_decoded_event(evt, now)
+        dev, props, ev_out, meta_changed, _ = self.mesh.resolve_decoded_event_with_meta(evt, now)
         if dev is None:
             return
 
@@ -524,6 +526,8 @@ class BridgeApp:
             except Exception as exc:
                 _LOGGER.debug("auto-bind persist failed: %s", exc)
             self.pool.recheck_node_identity_matches()
+        elif meta_changed and dev.saved:
+            self.mqtt.register_mesh_device(dev, force=True)
         elif not existed:
             mac_txt = f" MAC={dev.mac}" if dev.mac else ""
             proto_txt = f", {dev.learned_proto.upper()}" if dev.learned_proto else ""

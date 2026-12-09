@@ -99,6 +99,7 @@ from ..mesh._mesh_crypto import (
     PendingCommandVerify,
     is_group_address,
     normalize_mac,
+    normalize_single_light_sig_rules,
     parse_mesh_address,
 )
 from ..mesh._mibeacon import (
@@ -204,6 +205,7 @@ def _restore_learned_rules(dev: MeshDevice, raw_rules: Any) -> None:
             )
         except (ValueError, TypeError):
             continue
+    normalize_single_light_sig_rules(dev)
 
 
 def _parse_proxy_configs(raw_list: Any) -> list[ProxyConfig]:
@@ -635,6 +637,8 @@ class XiaomiMeshCoordinator:
         if spec is None:
             return False
         dev.spec = spec
+        if normalize_single_light_sig_rules(dev):
+            self._runtime_dirty = True
         if not dev.urn and spec.urn:
             dev.urn = spec.urn
         return True
@@ -661,6 +665,7 @@ class XiaomiMeshCoordinator:
                 spec = None
             if spec is not None:
                 dev.spec = spec
+                normalize_single_light_sig_rules(dev)
                 if not dev.urn and spec.urn:
                     dev.urn = spec.urn
                 updated = True

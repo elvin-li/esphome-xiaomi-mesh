@@ -178,7 +178,6 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
             self._attr_name = ch_name
             self._label = f"{dev.name or dev.did} {ch_name}"
 
-        self._bri_min, self._bri_max = self._lspec.brightness_range
         self._ct_mode = "kelvin"
         self._ct_raw_range: tuple[int, int] = (2700, 6500)
         self._attr_min_color_temp_kelvin = 2700
@@ -317,6 +316,17 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
             return None
         return bool(dev.last_values[key])
 
+    def _brightness_range(self, dev: MeshDevice | None = None) -> tuple[int, int]:
+        d = dev if dev is not None else self._dev
+        if d is None:
+            return self._lspec.brightness_range
+        return self._coordinator.mesh.effective_brightness_range(
+            d,
+            self._siid,
+            self._lspec.brightness_piid,
+            self._lspec.brightness_range,
+        )
+
     @property
     def brightness(self) -> int | None:
         dev = self._dev
@@ -331,7 +341,8 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
             return None
         if not math.isfinite(raw):
             return None
-        return _to_ha_brightness(raw, self._bri_min, self._bri_max)
+        bri_min, bri_max = self._brightness_range(dev)
+        return _to_ha_brightness(raw, bri_min, bri_max)
 
     @property
     def color_temp_kelvin(self) -> int | None:
@@ -411,9 +422,10 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
                     if need_bri and bri_piid is not None:
                         bri = last.attributes.get(ATTR_BRIGHTNESS)
                         if bri is not None:
+                            bri_min, bri_max = self._brightness_range(dev)
                             with contextlib.suppress(ValueError, TypeError):
                                 dev.last_values[(self._siid, bri_piid)] = _from_ha_brightness(
-                                    float(bri), self._bri_min, self._bri_max
+                                    float(bri), bri_min, bri_max
                                 )
                     if need_ct and ct_piid is not None:
                         ct = last.attributes.get(ATTR_COLOR_TEMP_KELVIN)
@@ -442,7 +454,8 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
     async def async_turn_on(self, **kwargs: Any) -> None:
         sent_attr = False
         if ATTR_BRIGHTNESS in kwargs and self._lspec.brightness_piid is not None:
-            raw_bri = _from_ha_brightness(float(kwargs[ATTR_BRIGHTNESS]), self._bri_min, self._bri_max)
+            bri_min, bri_max = self._brightness_range()
+            raw_bri = _from_ha_brightness(float(kwargs[ATTR_BRIGHTNESS]), bri_min, bri_max)
             ok, reason = await self._coordinator.async_set_property_detailed(
                 self._did, self._siid, self._lspec.brightness_piid, raw_bri
             )

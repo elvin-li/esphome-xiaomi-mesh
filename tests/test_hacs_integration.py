@@ -1036,12 +1036,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "0.11.0")
+        self.assertEqual(manifest["version"], "0.11.1")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.11.0"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.11.0"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.11.0"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.11.1"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.11.1"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.11.1"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         web_ui_mod = importlib.import_module("xiaomi_mesh.web_ui")
         self.assertIn(f"v{manifest['version']}", web_ui_mod._INDEX_HTML)
         self.assertIn(f"const APP_VER = '{manifest['version']}';", web_ui_mod._INDEX_HTML)
@@ -2954,6 +2954,149 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(by_uid[f"{const.DOMAIN}_{qp_id}_pm25"].native_value, 14)
         self.assertEqual(by_uid[f"{const.DOMAIN}_{qp_id}_pm10"].native_value, 21)
         self.assertEqual(by_uid[f"{const.DOMAIN}_{pvvx_id}_voltage"].native_value, 2.95)
+        await cc.async_unload_entry(hass, entry)
+
+    async def test_yeelink_light3_brightness_scale_and_subelement_ctl_temp_hacs(self) -> None:
+        cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
+        const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+        crypto = importlib.import_module("custom_components.esphome_xiaomi_mesh.mesh._mesh_crypto")
+        mspec = importlib.import_module("custom_components.esphome_xiaomi_mesh.mesh._miot_spec")
+        lt_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.light")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+        ha_lt = sys.modules["homeassistant.components.light"]
+        hass = _FakeHass(asyncio.get_running_loop())
+
+        nk = "00112233445566778899aabbccddeeff"
+        ak = "ffeeddccbbaa99887766554433221100"
+        spec = mspec.build_device_spec(
+            {
+                "s": [
+                    {
+                        "i": 2,
+                        "t": "light",
+                        "p": [
+                            {"i": 1, "t": "on", "f": "bool", "a": "rwn"},
+                            {"i": 2, "t": "brightness", "f": "uint16", "u": "percentage", "a": "rwn", "vr": [1, 65535, 1]},
+                            {"i": 3, "t": "color-temperature", "f": "uint16", "u": "kelvin", "a": "rwn", "vr": [2700, 6500, 1]},
+                        ],
+                    }
+                ]
+            },
+            urn="urn:miot-spec-v2:device:light:0000A001:yeelink-light3:1:0000C802",
+            model="yeelink.light.light3",
+        )
+        assert spec is not None
+
+        entry = ha_ce.ConfigEntry(
+            "entry_light3",
+            {
+                const.CONF_NET_KEY: nk,
+                const.CONF_APP_KEY: ak,
+                const.CONF_UNICAST_ADDRESS: 1,
+                const.CONF_DEVICES: [
+                    {
+                        "did": "light3_did",
+                        "name": "米家LED筒灯",
+                        "pri_address": 0x0060,
+                        "ele_num": 2,
+                        "category": "cct_light",
+                        "proto": "auto",
+                        "model": "yeelink.light.light3",
+                    }
+                ],
+            },
+            options={},
+        )
+        self.assertTrue(await cc.async_setup_entry(hass, entry))
+        coord = entry.runtime_data
+        coord._cmd_verify_wait_s = 0.03
+        coord._cmd_verify_get_wait_s = 0.03
+        dev = coord.mesh.devices_by_did["light3_did"]
+        dev.spec = spec
+        dev.learned_proto = "sig"
+        # Legacy persisted 3:3 rule self-heals on _restore_learned_rules
+        from custom_components.esphome_xiaomi_mesh.core.coordinator import _restore_learned_rules
+
+        _restore_learned_rules(
+            dev,
+            {
+                "2:2": {"siid": 2, "piid": 2, "fmt": "uint8", "index": 0, "notify": "824E", "name": "brightness"},
+                "3:3": {"siid": 3, "piid": 3, "fmt": "uint16", "index": 1, "notify": "8266", "name": "color_temperature"},
+            },
+        )
+        self.assertNotIn((3, 3), dev.learned_rules)
+        self.assertIn((2, 3), dev.learned_rules)
+
+        lights: list[Any] = []
+        await lt_mod.async_setup_entry(hass, entry, lights.extend)
+        lamp = lights[0]
+        lamp.hass = hass
+        await lamp.async_added_to_hass()
+
+        elem0 = crypto.MeshEngine()
+        elem1 = crypto.MeshEngine()
+        elem0.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x0060)
+        elem1.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x0061)
+        sent_lightness: list[int] = []
+
+        async def _mock_send(pdus: list[bytes], **_kw: Any) -> tuple[bool, str]:
+            for pdu in pdus:
+                dec = crypto.decrypt_network_pdu(
+                    pdu, nid=elem0.nid, enc_key=elem0.enc_key, priv_key=elem0.priv_key, iv_index=0
+                )
+                assert dec is not None
+                acc = crypto.decrypt_access_payload(
+                    app_key=elem0.app_key,
+                    iv_index=0,
+                    seq=dec.seq,
+                    src=dec.src,
+                    dst=dec.dst,
+                    enc_access=dec.transport_pdu[1:],
+                )
+                assert acc is not None
+                if acc[:2] == crypto.OP_LIGHTNESS_SET:
+                    u16 = struct.unpack_from("<H", acc, 2)[0]
+                    sent_lightness.append(u16)
+                    st = elem0.build_network_pdus_for_access(
+                        0xFFFF, crypto.OP_LIGHTNESS_STATUS + struct.pack("<H", u16)
+                    )[0]
+                    for evt in coord.mesh.ingest_proxy_pdu(crypto.PROXY_MSG_NETWORK, st):
+                        coord._apply_resolved_event_did_info(evt, time.monotonic())
+                elif acc[:2] == crypto.OP_CTL_TEMP_SET:
+                    k_val = struct.unpack_from("<H", acc, 2)[0]
+                    st = elem1.build_network_pdus_for_access(
+                        0xFFFF, crypto.OP_CTL_TEMP_STATUS + struct.pack("<HH", k_val, 0)
+                    )[0]
+                    for evt in coord.mesh.ingest_proxy_pdu(crypto.PROXY_MSG_NETWORK, st):
+                        coord._apply_resolved_event_did_info(evt, time.monotonic())
+            return True, "mock"
+
+        coord._send_any_mesh_pdus = _mock_send  # type: ignore[method-assign]
+        dev.last_values[(2, 1)] = True
+
+        # 25% -> HA 64; 50% -> HA 128; 100% -> HA 255 (never 1 or 65535 mismatch)
+        await lamp.async_turn_on(**{ha_lt.ATTR_BRIGHTNESS: 64})
+        self.assertAlmostEqual(sent_lightness[-1], 16384, delta=700)
+        self.assertEqual(dev.last_values[(2, 2)], 25)
+        self.assertEqual(lamp.brightness, 64)
+
+        await lamp.async_turn_on(**{ha_lt.ATTR_BRIGHTNESS: 128})
+        self.assertAlmostEqual(sent_lightness[-1], 32768, delta=700)
+        self.assertEqual(dev.last_values[(2, 2)], 50)
+        self.assertEqual(lamp.brightness, 128)
+
+        # Element 1 CTL Temp status updates lamp color_temp_kelvin & confirms verifier
+        await lamp.async_turn_on(**{ha_lt.ATTR_COLOR_TEMP_KELVIN: 4000})
+        await asyncio.sleep(0.05)
+        self.assertEqual(lamp.color_temp_kelvin, 4000)
+        self.assertEqual(coord._cmd_verify_stats["retries"], 0)
+        self.assertEqual(coord._cmd_verify_stats["mismatches"], 0)
+
+        # Dynamic runtime switch to MIoT uses spec range (1, 65535) without recreating entity
+        dev.learned_rules.pop((2, 2), None)
+        dev.learned_proto = "miot"
+        dev.last_values[(2, 2)] = 32768
+        self.assertAlmostEqual(lamp.brightness or 0, 128, delta=1)
         await cc.async_unload_entry(hass, entry)
 
 

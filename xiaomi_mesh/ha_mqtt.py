@@ -26,7 +26,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from .mesh_crypto import MeshDevice, is_group_address
+from .mesh_crypto import MeshDevice, effective_brightness_range_for_device, is_group_address
 from .miot_spec import infer_brand_manufacturer
 
 _LOGGER = logging.getLogger(__name__)
@@ -353,6 +353,23 @@ def _curtain_specs_for_dev(dev: MeshDevice) -> list[dict[str, Any]]:
     return [_curtain_spec_for_dev(dev)]
 
 
+def _mqtt_brightness_range(
+    dev: MeshDevice, siid: int, piid: int | None, raw_range: tuple[int, int]
+) -> tuple[int, int]:
+    """Return MQTT brightness_scale once SIG 824E transport is active or configured."""
+    if piid is None:
+        return raw_range
+    learned_rule = dev.learned_rules.get((siid, piid))
+    sig_active = (
+        dev.proto == "sig"
+        or dev.learned_proto == "sig"
+        or (learned_rule is not None and learned_rule.notify.upper() == "824E")
+    )
+    if not sig_active:
+        return raw_range
+    return effective_brightness_range_for_device(dev, siid, piid, raw_range)
+
+
 def _light_specs_for_dev(dev: MeshDevice) -> list[dict[str, Any]]:
     spec = dev.spec
     if spec is not None:
@@ -362,11 +379,16 @@ def _light_specs_for_dev(dev: MeshDevice) -> list[dict[str, Any]]:
             if items:
                 out: list[dict[str, Any]] = []
                 for ls in items:
+                    ls_siid = int(getattr(ls, "siid", 2))
+                    bri_piid = getattr(ls, "brightness_piid", None)
                     br = getattr(ls, "brightness_range", None)
-                    bri_range = (
+                    raw_bri_range = (
                         (max(0, int(br[0])), max(1, int(br[1])))
                         if isinstance(br, (list, tuple)) and len(br) >= 2 and int(br[1]) >= 1
                         else (1, 100)
+                    )
+                    bri_range = _mqtt_brightness_range(
+                        dev, ls_siid, int(bri_piid) if bri_piid is not None else None, raw_bri_range
                     )
                     cr = getattr(ls, "color_temp_range", None)
                     ct_range = (
@@ -376,9 +398,9 @@ def _light_specs_for_dev(dev: MeshDevice) -> list[dict[str, Any]]:
                     )
                     out.append(
                         {
-                            "siid": int(getattr(ls, "siid", 2)),
+                            "siid": ls_siid,
                             "on_piid": getattr(ls, "on_piid", 1),
-                            "brightness_piid": getattr(ls, "brightness_piid", None),
+                            "brightness_piid": bri_piid,
                             "color_temp_piid": getattr(ls, "color_temp_piid", None),
                             "color_piid": getattr(ls, "color_piid", None),
                             "mode_piid": getattr(ls, "mode_piid", None),
@@ -500,7 +522,7 @@ def _light_ranges(dev: MeshDevice) -> tuple[int, int, int, int]:
     ct_lo, ct_hi = 2700, 6500
     spec = dev.spec
     if spec is None:
-        return bri_lo, bri_hi, ct_lo, ct_hi
+        return *_mqtt_brightness_range(dev, 2, 2, (bri_lo, bri_hi)), ct_lo, ct_hi
     bri_fn = getattr(spec, "light_brightness_range", None)
     if callable(bri_fn):
         try:
@@ -513,6 +535,8 @@ def _light_ranges(dev: MeshDevice) -> tuple[int, int, int, int]:
         bprop = spec.get_property(2, 2)
         if bprop is not None and bprop.value_range is not None and bprop.value_range[1] >= 1:
             bri_lo, bri_hi = max(0, round(bprop.value_range[0])), round(bprop.value_range[1])
+
+    bri_lo, bri_hi = _mqtt_brightness_range(dev, 2, 2, (bri_lo, bri_hi))
 
     ct_fn = getattr(spec, "light_color_temp_range", None)
     if callable(ct_fn):

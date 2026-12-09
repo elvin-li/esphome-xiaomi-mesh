@@ -938,6 +938,102 @@ class TestAsyncCommandVerifier(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(verifier.stats["mismatches"], 1)
         verifier.clear()
 
+    def test_yeelink_light3_scale_and_subelement_ctl_temp(self) -> None:
+        from xiaomi_mesh.mesh_crypto import (
+            OP_CTL_TEMP_STATUS,
+            OP_LIGHTNESS_SET,
+            OP_MIOT_SET,
+            MeshDevice,
+            MeshEngine,
+            MeshSpecRule,
+            decrypt_access_payload,
+            decrypt_network_pdu,
+            mesh_values_match,
+            normalize_single_light_sig_rules,
+        )
+        from xiaomi_mesh.miot_spec import build_device_spec
+
+        spec = build_device_spec(
+            {
+                "s": [
+                    {
+                        "i": 2,
+                        "t": "light",
+                        "p": [
+                            {"i": 1, "t": "on", "f": "bool", "a": "rwn"},
+                            {"i": 2, "t": "brightness", "f": "uint16", "u": "percentage", "a": "rwn", "vr": [1, 65535, 1]},
+                            {"i": 3, "t": "color-temperature", "f": "uint16", "u": "kelvin", "a": "rwn", "vr": [2700, 6500, 1]},
+                        ],
+                    }
+                ]
+            },
+            urn="urn:miot-spec-v2:device:light:0000A001:yeelink-light3:1:0000C802",
+            model="yeelink.light.light3",
+        )
+        assert spec is not None
+
+        nk = "00112233445566778899aabbccddeeff"
+        ak = "ffeeddccbbaa99887766554433221100"
+        ctrl = MeshEngine()
+        elem0 = MeshEngine()
+        elem1 = MeshEngine()
+        ctrl.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x0001)
+        elem0.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x0050)
+        elem1.configure(net_key_hex=nk, app_key_hex=ak, iv_index=0, unicast_address=0x0051)
+
+        dev = MeshDevice(
+            did="light3",
+            name="Yeelight Downlight",
+            pri_address=0x0050,
+            ele_num=2,
+            category="cct_light",
+            proto="auto",
+            model="yeelink.light.light3",
+            spec=spec,
+            saved=True,
+        )
+        # Simulate legacy 3:3 rule persisted prior to migration
+        dev.learned_rules[(3, 3)] = MeshSpecRule(siid=3, piid=3, fmt="uint16", index=1, notify="8266", name="color_temp")
+        dev.last_values[(3, 3)] = 3500
+        ctrl.register_device(dev)
+
+        # Persisted 3:3 migrates onto 2:3 with last_values preserved
+        self.assertNotIn((3, 3), dev.learned_rules)
+        self.assertIn((2, 3), dev.learned_rules)
+        self.assertEqual(dev.last_values[(2, 3)], 3500)
+
+        # SIG 824E uint8 active -> effective brightness scale is (1, 100)
+        self.assertEqual(ctrl.effective_brightness_range(dev, 2, 2, (1, 65535)), (1, 100))
+
+        # Dual-fallback TX at 25% emits ~16384 for SIG 824E AND proportionally scaled C5 fallback
+        pdus = ctrl.build_set_property_pdus("light3", 2, 2, 25, ack=True, dual_fallback=True)
+        self.assertEqual(len(pdus), 2)
+        ops = []
+        for p in pdus:
+            d = decrypt_network_pdu(p, nid=ctrl.nid, enc_key=ctrl.enc_key, priv_key=ctrl.priv_key, iv_index=0)
+            assert d is not None
+            ops.append(decrypt_access_payload(app_key=ctrl.app_key, iv_index=0, seq=d.seq, src=d.src, dst=d.dst, enc_access=d.transport_pdu[1:]))
+        assert ops[0] is not None and ops[1] is not None
+        self.assertTrue(ops[0].startswith(OP_LIGHTNESS_SET))
+        self.assertEqual(struct.unpack_from("<H", ops[0], 2)[0], 16384)
+        self.assertTrue(ops[1].startswith(OP_MIOT_SET))
+        self.assertEqual(struct.unpack_from("<I", ops[1], 5)[0], 15888)
+
+        # Inbound CTL Temp Status from element 1 (0x0051) updates (2, 3), never creates 3:3
+        ct_pdu = elem1.build_network_pdus_for_access(0xFFFF, OP_CTL_TEMP_STATUS + struct.pack("<HH", 4100, 0))[0]
+        evt = ctrl.ingest_adv_mesh_pdu(ct_pdu)[0]
+        _, props, _ = ctrl.resolve_decoded_event(evt, 100.0)
+        self.assertEqual(props[0]["siid"], 2)
+        self.assertEqual(props[0]["piid"], 3)
+        self.assertEqual(dev.last_values[(2, 3)], 4100)
+        self.assertNotIn((3, 3), dev.learned_rules)
+
+        # Runtime switch to MIoT restores spec range (1, 65535) and relative match tolerance works
+        dev.learned_proto = "miot"
+        self.assertEqual(ctrl.effective_brightness_range(dev, 2, 2, (1, 65535)), (1, 65535))
+        self.assertTrue(mesh_values_match(32768, 32896, category="cct_light", piid=2))
+        self.assertFalse(normalize_single_light_sig_rules(dev))
+
 
 if __name__ == "__main__":
     unittest.main()
