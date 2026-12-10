@@ -41,17 +41,14 @@ from .mibeacon import is_placeholder_beaconkey
 
 _LOGGER = logging.getLogger(__name__)
 _MAX_CONFIG_BYTES = 256 * 1024
+_HEX8_RE = re.compile(r"^[0-9a-fA-F]{8}$")
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _HEX24_OR_32_RE = re.compile(r"^[0-9a-fA-F]{24}$|^[0-9a-fA-F]{32}$")
 VALID_CATEGORIES = frozenset(
     {"switch", "plug", "light", "dimmer", "cct_light", "rgb_light", "sensor", "curtain", "climate"}
 )
-_VALID_CATEGORIES = VALID_CATEGORIES
 _VALID_PROTOS = frozenset({"auto", "sig", "miot"})
-
-
-def _is_valid_device_address(addr: int) -> bool:
-    return (1 <= addr <= 0x7FFF) or is_group_address(addr)
+_ZERO_ADDR_STRS = frozenset({"0", "0x0", "0x00", "0x000", "0x0000"})
 
 
 def default_config() -> dict:
@@ -114,22 +111,14 @@ def _read_json_capped(path: Path, max_bytes: int = _MAX_CONFIG_BYTES) -> dict | 
     return obj if isinstance(obj, dict) else None
 
 
-def atomic_write_json(
-    path: str | os.PathLike[str],
+def _serialize_json_bytes(
     payload: Any,
     *,
-    mode: int = 0o600,
     indent: int | None = 2,
     ensure_ascii: bool = False,
     sort_keys: bool = True,
-    fsync: bool = True,
     separators: tuple[str, str] | None = None,
-) -> Path:
-    """Atomically write *payload* as UTF-8 JSON (`0o600` temp file + `fsync` + `os.replace`)."""
-    target = Path(path)
-    if target.is_symlink():
-        raise OSError(f"refusing to write symlink: {target.name}")
-    target.parent.mkdir(parents=True, exist_ok=True)
+) -> bytes:
     text = json.dumps(
         payload,
         indent=indent,
@@ -137,7 +126,20 @@ def atomic_write_json(
         sort_keys=sort_keys,
         separators=separators,
     )
-    raw = (text + "\n").encode("utf-8")
+    return (text + "\n").encode("utf-8")
+
+
+def _atomic_write_bytes(
+    path: str | os.PathLike[str],
+    raw: bytes,
+    *,
+    mode: int = 0o600,
+    fsync: bool = True,
+) -> Path:
+    target = Path(path)
+    if target.is_symlink():
+        raise OSError(f"refusing to write symlink: {target.name}")
+    target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{target.name}-", suffix=".tmp", dir=str(target.parent))
     fd_owned = True
     try:
@@ -166,8 +168,26 @@ def atomic_write_json(
     return target
 
 
-def _atomic_write_0600(path: Path, payload: dict) -> None:
-    atomic_write_json(path, payload)
+def atomic_write_json(
+    path: str | os.PathLike[str],
+    payload: Any,
+    *,
+    mode: int = 0o600,
+    indent: int | None = 2,
+    ensure_ascii: bool = False,
+    sort_keys: bool = True,
+    fsync: bool = True,
+    separators: tuple[str, str] | None = None,
+) -> Path:
+    """Atomically write *payload* as UTF-8 JSON (`0o600` temp file + `fsync` + `os.replace`)."""
+    raw = _serialize_json_bytes(
+        payload,
+        indent=indent,
+        ensure_ascii=ensure_ascii,
+        sort_keys=sort_keys,
+        separators=separators,
+    )
+    return _atomic_write_bytes(path, raw, mode=mode, fsync=fsync)
 
 
 def _clamp_ele_num(val: object, default: int = 1) -> int:
@@ -176,9 +196,50 @@ def _clamp_ele_num(val: object, default: int = 1) -> int:
     return max(1, min(16, int(val)))  # type: ignore[arg-type]
 
 
+def _safe_nonneg_int(val: object, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return max(0, val)
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            return max(0, int(s))
+    return default
+
+
+def _norm_split_names(raw: object) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        ks = str(k).strip()
+        vs = str(v or "").strip()[:64]
+        if ks.isdigit() and int(ks) >= 1 and vs:
+            out[str(int(ks))] = vs
+    return out
+
+
+def _parse_iv_index(raw: object) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid iv_index: {raw!r}")
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            raise ValueError(f"invalid iv_index: {raw!r}")
+        iv_val = int(s, 16) if (s.lower().startswith("0x") or _HEX8_RE.fullmatch(s)) else int(s, 10)
+    elif isinstance(raw, int):
+        iv_val = raw
+    else:
+        raise ValueError(f"invalid iv_index: {raw!r}")
+    if not (0 <= iv_val <= 0xFFFFFFFF):
+        raise ValueError("iv_index must be in 0..0xFFFFFFFF")
+    return iv_val
+
+
 def _norm_category(val: object, default: str = "switch") -> str:
     cat = str(val or default).strip().lower()
-    return cat if cat in _VALID_CATEGORIES else "switch"
+    return cat if cat in VALID_CATEGORIES else "switch"
 
 
 def _norm_proto(val: object, default: str = "auto") -> str:
@@ -218,18 +279,26 @@ def parse_address(val: object, *, allow_group: bool = True) -> int:
 def _extract_bundle_key(src: dict, obj_key: str, str_keys: tuple[str, ...], list_key: str) -> str:
     obj = src.get(obj_key)
     if isinstance(obj, dict):
-        return str(obj.get("key") or "").strip()
+        val = str(obj.get("key") or "").strip()
+        if val:
+            return val
     for key_name in str_keys:
-        val = src.get(key_name)
-        if isinstance(val, str):
-            return val.strip()
+        raw = src.get(key_name)
+        if isinstance(raw, str):
+            val = raw.strip()
+            if val:
+                return val
     lst = src.get(list_key)
-    if isinstance(lst, list) and lst:
-        first = lst[0]
-        if isinstance(first, dict):
-            return str(first.get("key") or "").strip()
-        if isinstance(first, str):
-            return first.strip()
+    if isinstance(lst, list):
+        for item in lst:
+            if isinstance(item, dict):
+                val = str(item.get("key") or "").strip()
+                if val:
+                    return val
+            elif isinstance(item, str):
+                val = item.strip()
+                if val:
+                    return val
     return ""
 
 
@@ -261,17 +330,7 @@ def parse_import_bundle(payload: dict) -> dict:
         mesh_out["app_key"] = ak.lower()
 
     if "iv_index" in src_mesh and src_mesh["iv_index"] is not None:
-        iv_raw = src_mesh["iv_index"]
-        if isinstance(iv_raw, str):
-            s = iv_raw.strip()
-            iv_val = int(s, 16) if (s.lower().startswith("0x") or len(s) == 8) else int(s)
-        elif isinstance(iv_raw, int) and not isinstance(iv_raw, bool):
-            iv_val = iv_raw
-        else:
-            raise ValueError(f"invalid iv_index: {iv_raw!r}")
-        if not (0 <= iv_val <= 0xFFFFFFFF):
-            raise ValueError("iv_index must be in 0..0xFFFFFFFF")
-        mesh_out["iv_index"] = iv_val
+        mesh_out["iv_index"] = _parse_iv_index(src_mesh["iv_index"])
 
     for uni_key in ("unicast_address", "uni_address"):
         if uni_key in src_mesh and src_mesh[uni_key] is not None:
@@ -293,19 +352,19 @@ def parse_import_bundle(payload: dict) -> dict:
             if item.get(k_addr) is not None:
                 addr_raw = item.get(k_addr)
                 break
-        pri = 0
-        if addr_raw is not None and not (isinstance(addr_raw, str) and not addr_raw.strip()):
-            if addr_raw == 0 or (
-                isinstance(addr_raw, str) and addr_raw.strip().lower() in ("0", "0x0", "0x00", "0x000", "0x0000")
-            ):
-                pri = 0
-            else:
-                try:
-                    pri = parse_address(addr_raw, allow_group=True)
-                except ValueError:
-                    continue
-        if pri != 0 and not _is_valid_device_address(pri):
+        if (
+            addr_raw is None
+            or (isinstance(addr_raw, str) and not addr_raw.strip())
+            or (addr_raw == 0 and not isinstance(addr_raw, bool))
+            or (isinstance(addr_raw, str) and addr_raw.strip().lower() in _ZERO_ADDR_STRS)
+        ):
+            pri = 0
+        elif isinstance(addr_raw, bool):
             continue
+        else:
+            pri = parse_address(addr_raw, allow_group=True)
+            if pri == 0:
+                continue
         if pri == 0 and not mac:
             continue
         is_grp = is_group_address(pri)
@@ -317,27 +376,29 @@ def parse_import_bundle(payload: dict) -> dict:
         ele_num = 1 if is_grp else _clamp_ele_num(item.get("ele_num"), 1)
         if not is_grp and pri > 0 and pri + ele_num - 1 > 0x7FFF:
             continue
-        pdid = int(item.get("pdid") or 0)
+        pdid = _safe_nonneg_int(item.get("pdid"))
         dkey = str(item.get("dev_key") or item.get("device_key") or "").strip().lower()
         if dkey and not _HEX32_RE.fullmatch(dkey):
             dkey = ""
         proto = _norm_proto(item.get("proto"))
-        parsed_mesh_devs.append(
-            {
-                "did": did,
-                "name": name,
-                "mac": mac,
-                "pdid": pdid,
-                "model": str(item.get("model") or "").strip()[:64],
-                "urn": str(item.get("urn") or item.get("spec_type") or "").strip()[:128],
-                "pri_address": pri,
-                "ele_num": ele_num,
-                "mesh_type": int(item.get("mesh_type") or 0),
-                "category": cat,
-                "proto": proto,
-                "dev_key": dkey,
-            }
-        )
+        rec: dict[str, Any] = {
+            "did": did,
+            "name": name,
+            "mac": mac,
+            "pdid": pdid,
+            "model": str(item.get("model") or "").strip()[:64],
+            "urn": str(item.get("urn") or item.get("spec_type") or "").strip()[:128],
+            "pri_address": pri,
+            "ele_num": ele_num,
+            "mesh_type": _safe_nonneg_int(item.get("mesh_type")),
+            "category": cat,
+            "proto": proto,
+            "dev_key": dkey,
+        }
+        s_names = _norm_split_names(item.get("split_names"))
+        if s_names:
+            rec["split_names"] = s_names
+        parsed_mesh_devs.append(rec)
     if parsed_mesh_devs:
         mesh_out["devices"] = parsed_mesh_devs
 
@@ -386,12 +447,17 @@ class KeyStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._lock = threading.RLock()
+        self._write_lock = threading.Lock()
+        self._last_saved_raw: bytes | None = None
         self.config: dict = default_config()
         self._mb_cache: dict[str, tuple[dict, bytes]] | None = None
         self.load()
 
+    def _backup_path(self) -> Path:
+        return self.path.with_name(f"{self.path.name}.bak")
+
     def load(self) -> dict:
-        with self._lock:
+        with self._write_lock, self._lock:
             base = default_config()
             raw = _read_json_capped(self.path)
             if raw is not None:
@@ -410,90 +476,291 @@ class KeyStore:
                     _LOGGER.warning("Config file %s could not be parsed and backup failed: %s", self.path, exc)
             self.config = base
             self._mb_cache = None
+            self._last_saved_raw = None
             return self.config
 
     def save(self, *, fsync: bool = True) -> None:
-        with self._lock:
-            atomic_write_json(self.path, self.config, fsync=fsync)
+        with self._write_lock:
+            with self._lock:
+                raw_bytes = _serialize_json_bytes(self.config)
+            if self._last_saved_raw == raw_bytes and self.path.exists():
+                return
+            _atomic_write_bytes(self.path, raw_bytes, mode=0o600, fsync=fsync)
+            self._last_saved_raw = raw_bytes
 
-    def generate_offline_mesh(self) -> dict:
-        with self._lock:
-            keys = generate_local_mesh_keys()
-            self.config["mesh"]["net_key"] = keys["net_key"]
-            self.config["mesh"]["app_key"] = keys["app_key"]
-            self.config["mesh"]["iv_index"] = keys["iv_index"]
-            self.config["mesh"]["unicast_address"] = keys["unicast_address"]
-            self.config["mesh"]["seq"] = 1
-            self.save()
+    def generate_offline_mesh(self, *, force: bool = False) -> dict:
+        with self._write_lock:
+            bak_bytes: bytes | None = None
+            with self._lock:
+                m = self.config["mesh"]
+                cur_nk = str(m.get("net_key") or "").strip().lower()
+                cur_ak = str(m.get("app_key") or "").strip().lower()
+                has_dev_key = any(
+                    isinstance(d, dict) and bool(str(d.get("dev_key") or "").strip())
+                    for d in m.get("devices", [])
+                )
+                if (cur_nk or cur_ak or has_dev_key) and not force:
+                    raise ValueError(
+                        "已有 Mesh 密钥或已配网设备（含 dev_key），重新生成会覆盖当前网络；请确认后传入 force=True"
+                    )
+                if cur_nk and cur_ak:
+                    bak_bytes = _serialize_json_bytes(self.config)
+                keys = generate_local_mesh_keys()
+                used = self._collect_used_unicast_locked(include_gateway=False)
+                if 1 in used:
+                    chosen = 0x7E88
+                    if chosen in used:
+                        chosen = next((cand for cand in range(0x7E00, 0x7EFF) if cand not in used), 0)
+                    if chosen == 0:
+                        chosen = next((cand for cand in range(2, 0x8000) if cand not in used), 0x7EFE)
+                    keys["unicast_address"] = chosen
+                m["net_key"] = keys["net_key"]
+                m["app_key"] = keys["app_key"]
+                m["iv_index"] = keys["iv_index"]
+                m["unicast_address"] = keys["unicast_address"]
+                m["seq"] = 1
+                raw_bytes = _serialize_json_bytes(self.config)
+            if bak_bytes is not None:
+                _atomic_write_bytes(self._backup_path(), bak_bytes, mode=0o600, fsync=True)
+            _atomic_write_bytes(self.path, raw_bytes, mode=0o600, fsync=True)
+            self._last_saved_raw = raw_bytes
             return keys
 
-    def import_bundle(self, payload: dict) -> dict:
-        with self._lock:
-            parsed = parse_import_bundle(payload)
-            if "mesh" in parsed:
-                m = parsed["mesh"]
-                new_uni = int(m.get("unicast_address", self.config["mesh"].get("unicast_address") or 1))
-                # Pre-check gateway unicast conflict against existing or incoming devices
-                existing_list = [d for d in self.config["mesh"].get("devices", []) if isinstance(d, dict) and d.get("did")]
-                by_did: dict[str, dict] = {str(d["did"]): dict(d) for d in existing_list}
-                if "devices" in m:
-                    for dev in m["devices"]:
-                        dev_copy = dict(dev)
-                        prev = by_did.get(dev_copy["did"]) or _find_mesh_dev(
-                            by_did.values(),
-                            mac=dev_copy.get("mac", ""),
-                            pri=int(dev_copy.get("pri_address") or 0),
-                        )
-                        if prev is not None:
-                            # Preserve existing secret dev_key & learned addressing when merging cloud/export rows
-                            if not dev_copy.get("dev_key") and prev.get("dev_key"):
-                                dev_copy["dev_key"] = str(prev["dev_key"]).strip().lower()
-                            if not dev_copy.get("model") and prev.get("model"):
-                                dev_copy["model"] = str(prev["model"]).strip()[:64]
-                            if not dev_copy.get("urn") and prev.get("urn"):
-                                dev_copy["urn"] = str(prev["urn"]).strip()[:128]
-                            if int(dev_copy.get("pri_address") or 0) == 0 and int(prev.get("pri_address") or 0) > 0:
-                                dev_copy["pri_address"] = int(prev["pri_address"])
-                            if int(dev_copy.get("ele_num") or 1) < int(prev.get("ele_num") or 1):
-                                dev_copy["ele_num"] = int(prev["ele_num"])
-                            if prev["did"] != dev_copy["did"]:
-                                by_did.pop(prev["did"], None)
-                        by_did[dev_copy["did"]] = dev_copy
-                if "unicast_address" in m:
-                    for d in by_did.values():
+    def set_mesh_keys(
+        self,
+        net_key: str | None = None,
+        app_key: str | None = None,
+        *,
+        iv_index: int | str | None = None,
+        unicast_address: int | str | None = None,
+        seq: int | None = None,
+    ) -> dict[str, Any]:
+        """Validate and persist explicit UI edits to Mesh keys, IV index, and controller unicast."""
+        with self._write_lock:
+            bak_bytes: bytes | None = None
+            with self._lock:
+                m = self.config["mesh"]
+                cur_nk = str(m.get("net_key") or "").strip().lower()
+                cur_ak = str(m.get("app_key") or "").strip().lower()
+                nk = str(net_key).strip().lower() if (net_key is not None and str(net_key).strip()) else cur_nk
+                ak = str(app_key).strip().lower() if (app_key is not None and str(app_key).strip()) else cur_ak
+                if not nk or not ak:
+                    raise ValueError("net_key 和 app_key 均不能为空")
+                if not _HEX32_RE.fullmatch(nk):
+                    raise ValueError("net_key must be 32 hex characters (16 bytes)")
+                if not _HEX32_RE.fullmatch(ak):
+                    raise ValueError("app_key must be 32 hex characters (16 bytes)")
+                iv_val = _parse_iv_index(iv_index) if iv_index is not None else int(m.get("iv_index", 0))
+                if unicast_address is not None:
+                    uni_val = parse_address(unicast_address, allow_group=False)
+                    if not (1 <= uni_val <= 0x7FFF):
+                        raise ValueError("unicast_address must be in 0x0001..0x7FFF")
+                    for d in m.get("devices", []):
+                        if not isinstance(d, dict):
+                            continue
                         p = int(d.get("pri_address") or 0)
                         if not (1 <= p <= 0x7FFF):
                             continue
                         n = max(1, min(16, int(d.get("ele_num") or 1)))
-                        if p <= new_uni <= p + n - 1:
+                        if p <= uni_val <= p + n - 1:
                             raise ValueError(
-                                f"网关单播地址 0x{new_uni:04X} 与设备「{d.get('name') or d.get('did')}」(0x{p:04X}) 冲突"
+                                f"网关单播地址 0x{uni_val:04X} 与设备「{d.get('name') or d.get('did')}」(0x{p:04X}) 冲突"
                             )
-                for k in ("net_key", "app_key", "iv_index", "unicast_address"):
-                    if k in m:
-                        self.config["mesh"][k] = m[k]
-                if "devices" in m:
-                    self.config["mesh"]["devices"] = list(by_did.values())
-            if "mibeacon" in parsed:
-                by_mac = {
-                    normalize_mac(d.get("mac", "")): dict(d)
-                    for d in self.config["mibeacon"].get("devices", [])
-                    if isinstance(d, dict) and normalize_mac(d.get("mac", ""))
+                else:
+                    uni_val = int(m.get("unicast_address") or 1)
+                seq_val = max(1, min(0xFFFFFF, int(seq))) if seq is not None else max(1, int(m.get("seq") or 1))
+                if cur_nk and cur_ak and (nk != cur_nk or ak != cur_ak):
+                    bak_bytes = _serialize_json_bytes(self.config)
+                m["net_key"] = nk
+                m["app_key"] = ak
+                m["iv_index"] = iv_val
+                m["unicast_address"] = uni_val
+                m["seq"] = seq_val
+                raw_bytes = _serialize_json_bytes(self.config)
+                result = {
+                    "net_key": nk,
+                    "app_key": ak,
+                    "iv_index": iv_val,
+                    "unicast_address": uni_val,
+                    "seq": seq_val,
                 }
-                for dev in parsed["mibeacon"]["devices"]:
-                    dev_copy = dict(dev)
-                    prev_mb = by_mac.get(dev_copy["mac"])
-                    # Preserve existing non-placeholder beaconkey & model when re-importing
-                    if prev_mb is not None:
-                        prev_bk = str(prev_mb.get("beaconkey") or "").strip().lower()
-                        if not dev_copy.get("beaconkey") and prev_bk and not is_placeholder_beaconkey(prev_bk):
-                            dev_copy["beaconkey"] = prev_bk
-                        if not dev_copy.get("model") and prev_mb.get("model"):
-                            dev_copy["model"] = str(prev_mb["model"]).strip()[:64]
-                    by_mac[dev_copy["mac"]] = dev_copy
-                self.config["mibeacon"]["devices"] = list(by_mac.values())
-                self._mb_cache = None
-            self.save()
+            if bak_bytes is not None:
+                _atomic_write_bytes(self._backup_path(), bak_bytes, mode=0o600, fsync=True)
+            if self._last_saved_raw != raw_bytes or not self.path.exists():
+                _atomic_write_bytes(self.path, raw_bytes, mode=0o600, fsync=True)
+                self._last_saved_raw = raw_bytes
+            return result
+
+    def persist_seq_iv(self, seq: int, iv_index: int, *, fsync: bool = False) -> None:
+        """Update persisted SEQ and IV index under store lock and flush outside `_lock`."""
+        s_val = max(1, min(0xFFFFFF, int(seq)))
+        iv_val = max(0, min(0xFFFFFFFF, int(iv_index)))
+        with self._lock:
+            m = self.config["mesh"]
+            if int(m.get("seq", 1)) == s_val and int(m.get("iv_index", 0)) == iv_val and not fsync:
+                return
+            m["seq"] = s_val
+            m["iv_index"] = iv_val
+        self.save(fsync=fsync)
+
+    def set_mqtt(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        """Validate, update, and persist MQTT bridge settings."""
+        if not isinstance(cfg, dict):
+            raise ValueError("mqtt config must be a JSON object")
+        with self._lock:
+            new_mq = dict(self.config["mqtt"])
+            new_mq["enabled"] = bool(cfg.get("enabled", new_mq.get("enabled", False)))
+            if "host" in cfg:
+                new_mq["host"] = str(cfg["host"] or "").strip()
+            if "port" in cfg:
+                port_val = int(cfg["port"] or 1883)
+                if not (1 <= port_val <= 65535):
+                    raise ValueError("MQTT 端口必须在 1..65535 之间")
+                new_mq["port"] = port_val
+            if "tls" in cfg:
+                new_mq["tls"] = bool(cfg["tls"])
+            if "username" in cfg:
+                new_mq["username"] = str(cfg["username"] or "").strip()
+            if str(cfg.get("password") or ""):
+                new_mq["password"] = str(cfg["password"])
+            if "discovery_prefix" in cfg and str(cfg["discovery_prefix"]).strip():
+                new_mq["discovery_prefix"] = str(cfg["discovery_prefix"]).strip()
+            if "topic_prefix" in cfg and str(cfg["topic_prefix"]).strip():
+                new_mq["topic_prefix"] = str(cfg["topic_prefix"]).strip()
+            if new_mq["enabled"] and not new_mq.get("host"):
+                raise ValueError("启用 MQTT 时必须填写 Broker 地址")
+            self.config["mqtt"] = new_mq
+            out = dict(new_mq)
+        self.save()
+        return out
+
+    def import_bundle(self, payload: dict) -> dict:
+        parsed = parse_import_bundle(payload)
+        with self._write_lock:
+            bak_bytes: bytes | None = None
+            with self._lock:
+                if "mesh" in parsed:
+                    m = parsed["mesh"]
+                    cur_mesh = self.config["mesh"]
+                    cur_nk = str(cur_mesh.get("net_key") or "").strip().lower()
+                    cur_ak = str(cur_mesh.get("app_key") or "").strip().lower()
+                    cur_uni = int(cur_mesh.get("unicast_address") or 1)
+                    keep_cur_uni = cur_uni != 1
+                    new_uni = cur_uni if keep_cur_uni else int(m.get("unicast_address", cur_uni))
+
+                    existing_list = [
+                        d for d in cur_mesh.get("devices", []) if isinstance(d, dict) and d.get("did")
+                    ]
+                    by_did: dict[str, dict] = {}
+                    did_by_mac: dict[str, str] = {}
+                    did_by_pri: dict[int, str] = {}
+                    for d in existing_list:
+                        d_id = str(d["did"])
+                        d_copy = dict(d)
+                        by_did[d_id] = d_copy
+                        d_mac = normalize_mac(str(d_copy.get("mac") or ""))
+                        if d_mac:
+                            did_by_mac.setdefault(d_mac, d_id)
+                        d_pri = int(d_copy.get("pri_address") or 0)
+                        if d_pri > 0:
+                            did_by_pri.setdefault(d_pri, d_id)
+
+                    if "devices" in m:
+                        for dev in m["devices"]:
+                            dev_copy = dict(dev)
+                            prev_did = dev_copy["did"] if dev_copy["did"] in by_did else ""
+                            if not prev_did and dev_copy.get("mac"):
+                                prev_did = did_by_mac.get(dev_copy["mac"], "")
+                            if not prev_did and int(dev_copy.get("pri_address") or 0) > 0:
+                                prev_did = did_by_pri.get(int(dev_copy["pri_address"]), "")
+                            prev = by_did.get(prev_did) if prev_did else None
+                            if prev is not None:
+                                # Preserve existing secret dev_key & learned attributes when merging cloud/export rows
+                                if not dev_copy.get("dev_key") and prev.get("dev_key"):
+                                    dev_copy["dev_key"] = str(prev["dev_key"]).strip().lower()
+                                if not dev_copy.get("model") and prev.get("model"):
+                                    dev_copy["model"] = str(prev["model"]).strip()[:64]
+                                if not dev_copy.get("urn") and prev.get("urn"):
+                                    dev_copy["urn"] = str(prev["urn"]).strip()[:128]
+                                if int(dev_copy.get("pri_address") or 0) == 0 and int(prev.get("pri_address") or 0) > 0:
+                                    dev_copy["pri_address"] = int(prev["pri_address"])
+                                if int(dev_copy.get("ele_num") or 1) < int(prev.get("ele_num") or 1):
+                                    dev_copy["ele_num"] = int(prev["ele_num"])
+                                if int(dev_copy.get("pdid") or 0) <= 0 and int(prev.get("pdid") or 0) > 0:
+                                    dev_copy["pdid"] = int(prev["pdid"])
+                                if int(dev_copy.get("mesh_type") or 0) == 0 and int(prev.get("mesh_type") or 0) != 0:
+                                    dev_copy["mesh_type"] = int(prev["mesh_type"])
+                                if dev_copy.get("proto") == "auto" and prev.get("proto") in ("miot", "sig"):
+                                    dev_copy["proto"] = str(prev["proto"])
+                                prev_sn = _norm_split_names(prev.get("split_names"))
+                                new_sn = _norm_split_names(dev_copy.get("split_names"))
+                                merged_sn = {**prev_sn, **new_sn}
+                                if merged_sn:
+                                    dev_copy["split_names"] = merged_sn
+                                old_mac = normalize_mac(str(prev.get("mac") or ""))
+                                if old_mac and did_by_mac.get(old_mac) == prev["did"]:
+                                    did_by_mac.pop(old_mac, None)
+                                old_pri = int(prev.get("pri_address") or 0)
+                                if old_pri > 0 and did_by_pri.get(old_pri) == prev["did"]:
+                                    did_by_pri.pop(old_pri, None)
+                                if prev["did"] != dev_copy["did"]:
+                                    by_did.pop(prev["did"], None)
+                            by_did[dev_copy["did"]] = dev_copy
+                            new_mac = normalize_mac(str(dev_copy.get("mac") or ""))
+                            if new_mac:
+                                did_by_mac[new_mac] = dev_copy["did"]
+                            new_pri = int(dev_copy.get("pri_address") or 0)
+                            if new_pri > 0:
+                                did_by_pri[new_pri] = dev_copy["did"]
+
+                    if "unicast_address" in m and not keep_cur_uni:
+                        for d in by_did.values():
+                            p = int(d.get("pri_address") or 0)
+                            if not (1 <= p <= 0x7FFF):
+                                continue
+                            n = max(1, min(16, int(d.get("ele_num") or 1)))
+                            if p <= new_uni <= p + n - 1:
+                                raise ValueError(
+                                    f"网关单播地址 0x{new_uni:04X} 与设备「{d.get('name') or d.get('did')}」(0x{p:04X}) 冲突"
+                                )
+
+                    new_nk = str(m.get("net_key") or cur_nk).strip().lower()
+                    new_ak = str(m.get("app_key") or cur_ak).strip().lower()
+                    if cur_nk and cur_ak and (new_nk != cur_nk or new_ak != cur_ak):
+                        bak_bytes = _serialize_json_bytes(self.config)
+
+                    for k in ("net_key", "app_key", "iv_index"):
+                        if k in m:
+                            cur_mesh[k] = m[k]
+                    if "unicast_address" in m and not keep_cur_uni:
+                        cur_mesh["unicast_address"] = m["unicast_address"]
+                    if "devices" in m:
+                        cur_mesh["devices"] = list(by_did.values())
+                if "mibeacon" in parsed:
+                    by_mac = {
+                        normalize_mac(d.get("mac", "")): dict(d)
+                        for d in self.config["mibeacon"].get("devices", [])
+                        if isinstance(d, dict) and normalize_mac(d.get("mac", ""))
+                    }
+                    for dev in parsed["mibeacon"]["devices"]:
+                        dev_copy = dict(dev)
+                        prev_mb = by_mac.get(dev_copy["mac"])
+                        # Preserve existing non-placeholder beaconkey & model when re-importing
+                        if prev_mb is not None:
+                            prev_bk = str(prev_mb.get("beaconkey") or "").strip().lower()
+                            if not dev_copy.get("beaconkey") and prev_bk and not is_placeholder_beaconkey(prev_bk):
+                                dev_copy["beaconkey"] = prev_bk
+                            if not dev_copy.get("model") and prev_mb.get("model"):
+                                dev_copy["model"] = str(prev_mb["model"]).strip()[:64]
+                        by_mac[dev_copy["mac"]] = dev_copy
+                    self.config["mibeacon"]["devices"] = list(by_mac.values())
+                    self._mb_cache = None
+                raw_bytes = _serialize_json_bytes(self.config)
+            if bak_bytes is not None:
+                _atomic_write_bytes(self._backup_path(), bak_bytes, mode=0o600, fsync=True)
+            if self._last_saved_raw != raw_bytes or not self.path.exists():
+                _atomic_write_bytes(self.path, raw_bytes, mode=0o600, fsync=True)
+                self._last_saved_raw = raw_bytes
             return parsed
 
     def upsert_proxy(self, host: str, port: int = 6053, *, noise_psk: str = "", name: str = "", enabled: bool = True) -> dict:
@@ -522,8 +789,8 @@ class KeyStore:
                 }
                 proxies.append(entry)
             self.config["proxies"] = proxies
-            self.save()
-            return entry
+        self.save()
+        return entry
 
     def remove_proxy(self, host: str, port: int = 6053) -> bool:
         with self._lock:
@@ -534,23 +801,27 @@ class KeyStore:
                 if not (isinstance(x, dict) and x.get("host") == host.strip() and int(x.get("port", 6053)) == int(port))
             ]
             changed = len(self.config["proxies"]) != before
-            if changed:
-                self.save()
-            return changed
+        if changed:
+            self.save()
+        return changed
 
     def advance_seq_stride(self, stride: int = 64) -> int:
         """Advance persisted SEQ by a safety stride so unclean restarts never trigger replay drops."""
         with self._lock:
             m = self.config["mesh"]
             cur = max(1, int(m.get("seq") or 1))
-            if m.get("net_key") and m.get("app_key"):
+            changed = bool(m.get("net_key") and m.get("app_key"))
+            if changed:
                 bumped = (cur + max(1, int(stride))) & 0xFFFFFF
                 if bumped == 0:
                     bumped = 1
                 m["seq"] = bumped
-                self.save()
-                return bumped
-            return cur
+                res = bumped
+            else:
+                res = cur
+        if changed:
+            self.save()
+        return res
 
     def _collect_used_unicast_locked(
         self,
@@ -614,8 +885,8 @@ class KeyStore:
 
             self.config["mesh"]["unicast_address"] = chosen
             self.config["mesh"]["seq"] = 1
-            self.save()
-            return chosen
+        self.save()
+        return chosen
 
     def next_free_unicast_address(
         self,
@@ -690,18 +961,25 @@ class KeyStore:
                     return f"单播地址与已有设备「{other_name}」({span}) 冲突"
             return None
 
-    def upsert_mesh_device(self, dev: dict) -> dict:
+    def upsert_mesh_device(self, dev: dict, *, fsync: bool = True) -> dict:
         with self._lock:
             raw_mac = str(dev.get("mac") or "").strip()
             mac = normalize_mac(raw_mac)
             if raw_mac and not mac:
                 raise ValueError("MAC 地址格式无效（应为 AA:BB:CC:DD:EE:FF）")
             pri_raw = dev.get("pri_address")
-            if pri_raw is None or (isinstance(pri_raw, str) and not pri_raw.strip()) or pri_raw == 0:
+            if isinstance(pri_raw, bool):
+                raise ValueError("pri_address must be in 0x0001..0x7FFF or 0xC000..0xFEFF")
+            if (
+                pri_raw is None
+                or (isinstance(pri_raw, str) and not pri_raw.strip())
+                or pri_raw == 0
+                or (isinstance(pri_raw, str) and pri_raw.strip().lower() in _ZERO_ADDR_STRS)
+            ):
                 pri = 0
             else:
                 pri = parse_address(pri_raw)
-                if not _is_valid_device_address(pri):
+                if pri == 0:
                     raise ValueError("pri_address must be in 0x0001..0x7FFF or 0xC000..0xFEFF")
             if pri == 0 and not mac:
                 raise ValueError("请填写设备 MAC 地址（或展开高级选项填写单播 / 组控地址）")
@@ -747,20 +1025,28 @@ class KeyStore:
             if not dkey and existing is not None:
                 dkey = str(existing.get("dev_key") or "").strip().lower()
             default_name = f"Mesh {mac[-5:]}" if mac else (f"Group 0x{pri:04X}" if is_grp else f"Mesh 0x{pri:04X}")
-            rec = {
+            rec: dict[str, Any] = {
                 "did": did,
                 "name": str(dev.get("name") or (existing.get("name") if existing else "") or default_name).strip()[:64],
                 "mac": mac or (normalize_mac(str(existing.get("mac") or "")) if existing else ""),
-                "pdid": int(dev.get("pdid") or (existing.get("pdid") if existing else 0) or 0),
+                "pdid": _safe_nonneg_int(dev.get("pdid"), int(existing.get("pdid") or 0) if existing else 0),
                 "model": str(dev.get("model") or (existing.get("model") if existing else "") or "").strip()[:64],
                 "urn": str(dev.get("urn") or dev.get("spec_type") or (existing.get("urn") if existing else "") or "").strip()[:128],
                 "pri_address": pri,
                 "ele_num": ele_num,
-                "mesh_type": int(dev.get("mesh_type") or (existing.get("mesh_type") if existing else 0) or 0),
+                "mesh_type": _safe_nonneg_int(dev.get("mesh_type"), int(existing.get("mesh_type") or 0) if existing else 0),
                 "category": cat,
                 "proto": proto,
                 "dev_key": dkey,
             }
+            if "split_names" in dev:
+                s_names = _norm_split_names(dev.get("split_names"))
+            elif existing is not None:
+                s_names = _norm_split_names(existing.get("split_names"))
+            else:
+                s_names = {}
+            if s_names:
+                rec["split_names"] = s_names
             devs = [
                 d
                 for d in self.config["mesh"].get("devices", [])
@@ -768,8 +1054,8 @@ class KeyStore:
             ]
             devs.append(rec)
             self.config["mesh"]["devices"] = devs
-            self.save()
-            return rec
+        self.save(fsync=fsync)
+        return rec
 
     def remove_mesh_device(self, did: str) -> bool:
         with self._lock:
@@ -778,9 +1064,9 @@ class KeyStore:
                 d for d in self.config["mesh"].get("devices", []) if not (isinstance(d, dict) and d.get("did") == did)
             ]
             changed = len(self.config["mesh"]["devices"]) != before
-            if changed:
-                self.save()
-            return changed
+        if changed:
+            self.save()
+        return changed
 
     def remove_mibeacon_device(self, mac: str) -> bool:
         with self._lock:
@@ -796,8 +1082,9 @@ class KeyStore:
             changed = len(self.config["mibeacon"]["devices"]) != before
             if changed:
                 self._mb_cache = None
-                self.save()
-            return changed
+        if changed:
+            self.save()
+        return changed
 
     def export_bundle(self, *, include_secrets: bool = False) -> dict:
         """Export a portable JSON bundle compatible with HACS `import_json`, backups & nRF Mesh."""
@@ -807,7 +1094,7 @@ class KeyStore:
             for d in m.get("devices", []):
                 if not isinstance(d, dict):
                     continue
-                item = {
+                item: dict[str, Any] = {
                     "did": d.get("did", ""),
                     "name": d.get("name", ""),
                     "mac": d.get("mac", ""),
@@ -820,6 +1107,9 @@ class KeyStore:
                     "category": d.get("category", "switch"),
                     "proto": str(d.get("proto") or "auto"),
                 }
+                s_names = _norm_split_names(d.get("split_names"))
+                if s_names:
+                    item["split_names"] = s_names
                 if include_secrets and d.get("dev_key"):
                     item["dev_key"] = d["dev_key"]
                 mesh_devs.append(item)
@@ -882,8 +1172,8 @@ class KeyStore:
                 devs.append(rec)
             self.config["mibeacon"]["devices"] = devs
             self._mb_cache = None
-            self.save()
-            return rec
+        self.save()
+        return rec
 
     def mesh_devices(self) -> list[MeshDevice]:
         with self._lock:
@@ -1010,5 +1300,6 @@ class KeyStore:
                 "enabled": bool(enabled),
                 "adapter": clean_adapter,
             }
-            self.save()
-            return dict(self.config["local_ble"])
+            res = dict(self.config["local_ble"])
+        self.save()
+        return res

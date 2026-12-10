@@ -10,8 +10,10 @@ from types import SimpleNamespace
 
 from xiaomi_mesh.__main__ import parse_args
 from xiaomi_mesh.ble_proxy_server import (
+    SEND_MESH_PDU_SERVICE_KEY,
     BleProxyError,
     EspHomeProxyServer,
+    LinuxRawHciMeshTransport,
     ProxyGattCharacteristic,
     ProxyGattDescriptor,
     ProxyGattService,
@@ -23,9 +25,15 @@ from xiaomi_mesh.ble_proxy_server import (
     raw_ad_has_mesh_ad,
 )
 from xiaomi_mesh.esphome_api import (
+    MSG_EXECUTE_SERVICE_REQ,
     EspHomeApiError,
     EspHomeProxyClient,
     pb_decode_varint,
+    pb_field_bytes,
+    pb_field_fixed32,
+    pb_field_sint32,
+    pb_field_str,
+    pb_field_varint,
 )
 from xiaomi_mesh.esphome_pool import EspHomeProxyPool, ProxyConfig
 from xiaomi_mesh.mesh_crypto import (
@@ -404,6 +412,111 @@ class TestBleProxyServer(unittest.IsolatedAsyncioTestCase):
             await pool.stop()
             await asyncio.sleep(0.05)
             self.assertEqual(backend.allocated_addresses, [])
+            await srv.stop()
+
+    async def test_non_subscribing_client_disconnect_closes_socket_cleanly(self) -> None:
+        backend = _FakeBleBackend(supports_adv_tx=False)
+        srv = EspHomeProxyServer(backend, host="127.0.0.1", port=0, name="n1-clean-close", advertise_mdns=False)
+        port = await srv.start()
+        client = EspHomeProxyClient("127.0.0.1", port)
+        try:
+            await client.connect(timeout=3.0)
+            await asyncio.sleep(0.03)
+            self.assertEqual(len(srv._sessions), 1)
+            sess = next(iter(srv._sessions))
+            self.assertFalse(sess.sub_adv)
+            self.assertFalse(sess._closed)
+
+            await client.close()
+            for _ in range(30):
+                if sess._closed and not srv._sessions:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertTrue(sess._closed)
+            self.assertTrue(sess.writer.is_closing())
+            self.assertEqual(len(srv._sessions), 0)
+        finally:
+            await client.close()
+            await srv.stop()
+
+    async def test_linux_raw_hci_disables_adv_when_send_cancelled_mid_tx(self) -> None:
+        loop = asyncio.get_running_loop()
+        sent_cmds: list[bytes] = []
+        adv_enabled_ev = asyncio.Event()
+
+        class _FakeHciSocket:
+            def send(self, data: bytes) -> int:
+                sent_cmds.append(bytes(data))
+                return len(data)
+
+            def close(self) -> None:
+                return None
+
+            def fileno(self) -> int:
+                return -1
+
+        class _FakeLoopProxy:
+            async def sock_sendall(self, _sock, data: bytes) -> None:
+                sent_cmds.append(bytes(data))
+                if data == b"\x01\x0a\x20\x01\x01":
+                    adv_enabled_ev.set()
+
+            def remove_reader(self, _fd: int) -> None:
+                return None
+
+        tr = LinuxRawHciMeshTransport(adapter="hci0", tx_duration_ms=250)
+        tr._sock = _FakeHciSocket()  # type: ignore[assignment]
+        tr._loop = _FakeLoopProxy()  # type: ignore[assignment]
+        tr.available = True
+
+        pdu = bytes(range(14, 32))
+        task = loop.create_task(tr.send_mesh_pdu(pdu, duration_ms=250, repeats=1))
+        await asyncio.wait_for(adv_enabled_ev.wait(), timeout=1.0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        self.assertIn(b"\x01\x0a\x20\x01\x01", sent_cmds)
+        self.assertEqual(sent_cmds[-1], b"\x01\x0a\x20\x01\x00")
+        tr.stop()
+
+    async def test_multi_arg_send_mesh_pdu_batch_parsing(self) -> None:
+        calls: list[tuple[bytes, int | None, int]] = []
+
+        class _MultiArgBackend(_FakeBleBackend):
+            async def send_mesh_pdu(  # type: ignore[override]
+                self,
+                net_pdu: bytes,
+                *,
+                duration_ms: int | None = None,
+                repeats: int = 1,
+            ) -> bool:
+                calls.append((bytes(net_pdu), duration_ms, repeats))
+                return True
+
+        backend = _MultiArgBackend(supports_adv_tx=True)
+        srv = EspHomeProxyServer(backend, host="127.0.0.1", port=0, name="n1-batch-tx", advertise_mdns=False)
+        port = await srv.start()
+        client = EspHomeProxyClient("127.0.0.1", port)
+        try:
+            await client.connect(timeout=3.0)
+            pdu1 = bytes(range(14, 32))
+            pdu2 = bytes(range(30, 48))
+            batch_hex = f"{pdu1.hex()}, not_hex; {pdu2.hex()} dead"
+            req_pb = (
+                pb_field_fixed32(1, SEND_MESH_PDU_SERVICE_KEY, force=True)
+                + pb_field_bytes(2, pb_field_str(4, batch_hex, force=True))
+                + pb_field_bytes(2, pb_field_varint(2, 160, force=True) + pb_field_sint32(9, 160, force=True))
+                + pb_field_bytes(2, pb_field_varint(2, 3, force=True) + pb_field_sint32(9, 3, force=True))
+            )
+            await client._write_and_drain([(MSG_EXECUTE_SERVICE_REQ, req_pb)], timeout=3.0)
+            for _ in range(30):
+                if len(calls) >= 2:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertEqual(calls, [(pdu1, 160, 3), (pdu2, 160, 3)])
+        finally:
+            await client.close()
             await srv.stop()
 
 

@@ -16,7 +16,6 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 
 try:
     from .mesh_crypto import (
@@ -29,6 +28,7 @@ try:
         SIG_MODEL_LIGHT_LIGHTNESS_SERVER,
         MeshEngine,
         ProxySarAssembler,
+        _aesccm_cipher,
         aes_cmac,
         encode_config_appkey_add,
         encode_config_composition_data_get,
@@ -49,6 +49,7 @@ except ImportError:  # pragma: no cover - HACS bundled copy uses `_mesh_crypto`
         SIG_MODEL_LIGHT_LIGHTNESS_SERVER,
         MeshEngine,
         ProxySarAssembler,
+        _aesccm_cipher,
         aes_cmac,
         encode_config_appkey_add,
         encode_config_composition_data_get,
@@ -116,9 +117,6 @@ class ProvisioningResult:
     net_key_index: int = 0
     iv_index: int = 0
     capabilities: ProvisioningCapabilities | None = None
-    configured: bool = False
-    inferred_category: str = ""
-    models_bound: list[str] = field(default_factory=list)
     steps: list[str] = field(default_factory=list)
 
 
@@ -145,11 +143,11 @@ def _p256_ecdh(priv: ec.EllipticCurvePrivateKey, peer_pub_xy: bytes) -> bytes:
 
 
 def _aes_ccm_encrypt_8(key: bytes, nonce13: bytes, plaintext: bytes) -> bytes:
-    return AESCCM(key, tag_length=8).encrypt(nonce13, plaintext, b"")
+    return _aesccm_cipher(key, 8).encrypt(nonce13, plaintext, b"")
 
 
 def _aes_ccm_decrypt_8(key: bytes, nonce13: bytes, ciphertext: bytes) -> bytes:
-    return AESCCM(key, tag_length=8).decrypt(nonce13, ciphertext, b"")
+    return _aesccm_cipher(key, 8).decrypt(nonce13, ciphertext, b"")
 
 
 def parse_capabilities(params: bytes) -> ProvisioningCapabilities:
@@ -261,6 +259,19 @@ def decrypt_provisioning_data(session_key: bytes, session_nonce: bytes, enc_data
 
 class PbGattProvisioner:
     """Async SIG Mesh v1.0.1 PB-GATT (`0x1827`) Provisioning initiator (No OOB)."""
+
+    __slots__ = (
+        "_ephemeral_priv",
+        "_rand_p",
+        "_resolve_address",
+        "attention_duration",
+        "flags",
+        "iv_index",
+        "net_key",
+        "net_key_index",
+        "pri_address",
+        "step_timeout",
+    )
 
     def __init__(
         self,

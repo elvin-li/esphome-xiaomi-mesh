@@ -8,12 +8,14 @@ import hashlib
 import json
 import logging
 import os
+import queue
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .mi_cloud import MiCloudQrManager
@@ -23,13 +25,21 @@ from .ble_bleak import LocalBleakBackend, has_bleak
 from .esphome_pool import ActiveGattSession, EspHomeProxyPool, ProxyConfig, discover_esphome_mdns
 from .ha_mqtt import (
     HaMqttBridge,
-    _climate_specs_for_dev,
-    _curtain_spec_for_dev,
-    _curtain_specs_for_dev,
-    _light_ranges,
-    _light_specs_for_dev,
+    climate_specs_for_dev,
+    curtain_spec_for_dev,
+    curtain_specs_for_dev,
+    light_ranges,
+    light_specs_for_dev,
 )
-from .key_store import KeyStore, atomic_write_json, normalize_mac, parse_address
+from .key_store import (
+    KeyStore,
+    _clamp_ele_num,
+    _norm_category,
+    _norm_proto,
+    atomic_write_json,
+    normalize_mac,
+    parse_address,
+)
 from .mesh_crypto import (
     AsyncCommandVerifier,
     MeshDevice,
@@ -56,6 +66,7 @@ from .web_ui import create_web_server, start_web_thread
 _LOGGER = logging.getLogger(__name__)
 _SEQ_PERSIST_STEP = 32
 _SEQ_STARTUP_STRIDE = 64
+_MISSING = object()
 
 
 def _etag_matches(header_val: str, etag: str) -> bool:
@@ -120,12 +131,16 @@ class BridgeApp:
         self._recent_events: collections.deque[dict] = collections.deque(maxlen=80)
         self._mb_counter = MiBeaconCounterTracker(max_entries=512)
         self._mb_readings: collections.OrderedDict[str, dict[str, object]] = collections.OrderedDict()
+        self._mb_meta: dict[str, dict[str, Any]] = {}
         self._last_net_id: bytes = b""
         self._persisted_seq: int = int(self.store.config["mesh"].get("seq", 1))
         self._persisted_iv: int = int(self.store.config["mesh"].get("iv_index", 0))
         self._last_persist_ts: float = 0.0
         self._sync_task: asyncio.Task | None = None
         self._spec_task: asyncio.Task | None = None
+        self._trim_handle: asyncio.TimerHandle | None = None
+        self._sse_lock = threading.Lock()
+        self._sse_subs: set[queue.Queue[tuple[str, dict[str, Any]] | None]] = set()
         self._learn_until: float = 0.0
         self._learn_target_did: str = ""
         self._learn_hits: collections.deque[dict] = collections.deque(maxlen=200)
@@ -153,15 +168,56 @@ class BridgeApp:
             self._cloud_qr = MiCloudQrManager()
         return self._cloud_qr
 
+    def subscribe_sse(self) -> queue.Queue[tuple[str, dict[str, Any]]]:
+        """Register and return a bounded queue for real-time SSE updates."""
+        q: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(maxsize=64)
+        with self._sse_lock:
+            self._sse_subs.add(q)
+        return q  # type: ignore[return-value]
+
+    def unsubscribe_sse(self, q: queue.Queue[tuple[str, dict[str, Any]]]) -> None:
+        """Remove an SSE subscriber queue."""
+        with self._sse_lock:
+            self._sse_subs.discard(q)  # type: ignore[arg-type]
+
+    def _broadcast_sse(self, ev_name: str, payload: dict[str, Any]) -> None:
+        with self._sse_lock:
+            subs = list(self._sse_subs)
+        if not subs:
+            return
+        msg = (ev_name, payload)
+        for q in subs:
+            if ev_name == "status_dirty":
+                replaced = False
+                with q.mutex:
+                    for idx in range(len(q.queue) - 1, -1, -1):
+                        queued = q.queue[idx]
+                        if queued is not None and isinstance(queued, tuple) and queued[0] == "status_dirty":
+                            q.queue[idx] = msg
+                            replaced = True
+                            break
+                if replaced:
+                    continue
+            try:
+                q.put_nowait(msg)
+            except queue.Full:
+                with contextlib.suppress(queue.Empty):
+                    q.get_nowait()
+                with contextlib.suppress(queue.Full):
+                    q.put_nowait(msg)
+
     def bump_rev(self) -> int:
         self._rev += 1
         self._status_cache = None
+        self._broadcast_sse("status_dirty", {"rev": self._rev})
         return self._rev
 
     def _log_event(self, kind: str, summary: str) -> None:
         self._event_seq += 1
         ts = datetime.now().strftime("%H:%M:%S")
-        self._recent_events.append({"id": self._event_seq, "ts": ts, "kind": kind, "summary": summary})
+        evt_dict = {"id": self._event_seq, "ts": ts, "kind": kind, "summary": summary}
+        self._recent_events.append(evt_dict)
+        self._broadcast_sse("event", evt_dict)
         self.bump_rev()
 
     def _load_mesh_state(self) -> None:
@@ -209,15 +265,24 @@ class BridgeApp:
                 return
             if seq_delta < (_SEQ_PERSIST_STEP * 2) and (now - self._last_persist_ts) < 10.0:
                 return
-        self.store.config["mesh"]["seq"] = self.mesh.seq
-        self.store.config["mesh"]["iv_index"] = self.mesh.iv_index
         with contextlib.suppress(OSError):
-            self.store.save(fsync=force)
+            self.store.persist_seq_iv(self.mesh.seq, self.mesh.iv_index, fsync=force)
             self._persisted_seq = self.mesh.seq
             self._persisted_iv = self.mesh.iv_index
             self._last_persist_ts = now
         if not force:
             self._save_mesh_state(fsync=False)
+
+    def update_mqtt_config(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        """Validate, persist, and apply updated MQTT bridge settings."""
+        new_mq = self.store.set_mqtt(cfg)
+        self.mqtt.update_config(new_mq)
+        for dev in list(self.mesh.devices_by_did.values()):
+            if dev.saved:
+                self.mqtt.register_mesh_device(dev, force=True)
+        self._republish_all_mqtt()
+        self.bump_rev()
+        return new_mq
 
     def _republish_all_mqtt(self) -> None:
         for dev in list(self.mesh.devices_by_did.values()):
@@ -226,6 +291,27 @@ class BridgeApp:
             self.mqtt.register_mesh_device(dev, force=False)
             for (siid, piid), val in list(dev.last_values.items()):
                 self.mqtt.publish_mesh_state(dev, siid, piid, val)
+        saved_mb = self.store.mibeacon_keys_by_mac()
+        for mac, bucket in list(self._mb_readings.items()):
+            if not bucket:
+                continue
+            meta_rec = self._mb_meta.get(mac) or {}
+            saved_row = saved_mb.get(mac)
+            did = (
+                str(saved_row.get("did") or "") if saved_row else ""
+            ) or str(meta_rec.get("did") or f"ble_{mac.replace(':', '').lower()}")
+            name = (
+                str(saved_row.get("name") or "") if saved_row else ""
+            ) or str(meta_rec.get("name") or f"MiBeacon {mac[-5:]}")
+            model = (
+                str(saved_row.get("model") or "") if saved_row else ""
+            ) or str(meta_rec.get("model") or "Xiaomi MiBeacon")
+            key_specs = meta_rec.get("key_specs") or {}
+            for key, val in list(bucket.items()):
+                if key == "action":
+                    continue
+                comp, meta = key_specs.get(key, ("sensor", {}))
+                self.mqtt.publish_mibeacon_reading(did, name, key, val, comp, meta, model=model)
 
     def _on_mqtt_connect(self) -> None:
         if self._loop is not None and self._loop.is_running():
@@ -245,7 +331,16 @@ class BridgeApp:
             self._cmd_verify_retries = 2
         prev_unsaved = [d for d in self.mesh.devices_by_did.values() if not d.saved]
         prev_state = {
-            did: (dict(d.last_values), d.last_seen, d.last_event, d.learned_proto, dict(d.learned_rules))
+            did: (
+                dict(d.last_values),
+                d.last_seen,
+                d.last_event,
+                d.learned_proto,
+                dict(d.learned_rules),
+                d.last_rssi,
+                d.last_bearer,
+                d.last_proxy,
+            )
             for did, d in self.mesh.devices_by_did.items()
         }
         prev_net_id = self._last_net_id
@@ -283,6 +378,9 @@ class BridgeApp:
                     dev.last_event,
                     dev.learned_proto,
                     dev.learned_rules,
+                    dev.last_rssi,
+                    dev.last_bearer,
+                    dev.last_proxy,
                 ) = prev_state[dev.did]
             if dev.model or dev.urn:
                 sp = self.spec_registry.get_cached_spec(model=dev.model, urn=dev.urn)
@@ -463,18 +561,26 @@ class BridgeApp:
                     "proto": proto,
                     "channels_seen": [f"0x{s:04X}" for s in cluster],
                 }
+        candidates = self.mesh.recent_onboarding_candidates(now)
         return {
             "active": active,
             "remaining_s": round(rem, 1),
             "target_did": self._learn_target_did,
             "hits": list(self._learn_hits)[-20:],
             "suggested": suggested,
+            "candidates": candidates,
         }
 
     def _on_mesh_event(self, evt: dict) -> None:
         kind = str(evt.get("kind") or "")
         bearer = str(evt.get("bearer") or "mesh")
-        proxy = str(evt.get("proxy") or "")
+        proxy = str(evt.get("proxy") or evt.get("proxy_key") or "")
+        if not proxy and bearer == "gatt_proxy":
+            sess = self.pool.active_session
+            if sess is not None:
+                proxy = sess.proxy_key
+        if proxy and not evt.get("proxy"):
+            evt["proxy"] = proxy
         if kind in ("mesh_beacon", "proxy_filter_status"):
             self._maybe_persist_mesh_state()
             self._log_event("mesh", f"{kind} via {proxy}: {evt}")
@@ -513,7 +619,8 @@ class BridgeApp:
                         "ele_num": dev.ele_num,
                         "category": dev.category,
                         "proto": dev.proto,
-                    }
+                    },
+                    fsync=False,
                 )
                 self.mqtt.register_mesh_device(dev)
                 if was_pending_mac:
@@ -594,15 +701,18 @@ class BridgeApp:
                         _LOGGER.debug("learn target bind failed: %s", exc)
 
         self._cmd_verifier.observe_properties(dev.did, props)
+        prop_parts: list[str] = []
         for prop in props:
             p_siid = int(prop["siid"])
             p_piid = int(prop["piid"])
             p_val = prop["value"]
             if dev.saved:
                 self.mqtt.publish_mesh_state(dev, p_siid, p_piid, p_val)
+            prop_parts.append(f"{p_siid}:{p_piid}={p_val}")
+        if prop_parts:
             self._log_event(
                 bearer,
-                f"{dev.name} ({dev.mac or f'0x{dev.pri_address:04X}'}) {p_siid}:{p_piid}={p_val} via {proxy}",
+                f"{dev.name} ({dev.mac or f'0x{dev.pri_address:04X}'}) {', '.join(prop_parts)} via {proxy}",
             )
         if ev_out is not None:
             ev_siid = int(ev_out["siid"])
@@ -629,7 +739,46 @@ class BridgeApp:
 
     def discard_mibeacon_state(self, mac: str) -> None:
         self._mb_readings.pop(mac, None)
+        self._mb_meta.pop(mac, None)
         self._mb_counter.discard(mac)
+
+    def _update_mb_meta(
+        self,
+        mac: str,
+        *,
+        did: str = "",
+        name: str = "",
+        model: str = "",
+        brand: str = "",
+        protocol: str = "",
+        encrypted: bool | None = None,
+        local_name: str = "",
+        rssi: int | None = None,
+        proxy: str = "",
+        now: float = 0.0,
+    ) -> dict[str, Any]:
+        meta_rec = self._mb_meta.setdefault(mac, {})
+        if did:
+            meta_rec["did"] = did
+        if name:
+            meta_rec["name"] = name
+        if model:
+            meta_rec["model"] = model
+        if brand:
+            meta_rec["brand"] = brand
+        if protocol:
+            meta_rec["protocol"] = protocol
+        if encrypted is not None:
+            meta_rec["encrypted"] = bool(encrypted)
+        if local_name:
+            meta_rec["local_name"] = local_name
+        if isinstance(rssi, int):
+            meta_rec["rssi"] = rssi
+        if proxy:
+            meta_rec["proxy"] = proxy
+        if now > 0.0:
+            meta_rec["last_seen"] = now
+        return meta_rec
 
     def _record_passive_items(
         self,
@@ -638,8 +787,13 @@ class BridgeApp:
         name: str,
         mac: str,
         model: str,
+        brand: str = "",
         proxy_key: str,
         protocol: str,
+        encrypted: bool = False,
+        local_name: str = "",
+        rssi: int = -75,
+        now: float = 0.0,
         items: list[tuple[str, object, str, dict]],
     ) -> None:
         bucket = self._mb_readings.get(mac)
@@ -648,83 +802,145 @@ class BridgeApp:
             self._mb_readings[mac] = bucket
         self._mb_readings.move_to_end(mac)
         while len(self._mb_readings) > 512:
-            self._mb_readings.popitem(last=False)
+            evicted_mac, _ = self._mb_readings.popitem(last=False)
+            self._mb_meta.pop(evicted_mac, None)
+
+        meta_rec = self._update_mb_meta(
+            mac,
+            did=did,
+            name=name,
+            model=model,
+            brand=brand,
+            protocol=protocol,
+            encrypted=encrypted,
+            local_name=local_name,
+            rssi=rssi,
+            proxy=proxy_key,
+            now=now or time.monotonic(),
+        )
+        key_specs: dict[str, tuple[str, Any]] = meta_rec.setdefault("key_specs", {})
+
+        changed_parts: list[str] = []
         for key, val, comp, meta in items:
+            prev_val = bucket.get(key, _MISSING)
+            unchanged = (
+                key != "action"
+                and prev_val is not _MISSING
+                and type(prev_val) is type(val)
+                and prev_val == val
+            )
             bucket[key] = val
+            key_specs[key] = (comp, meta)
             self.mqtt.publish_mibeacon_reading(did, name, key, val, comp, meta, model=model)
-            self._log_event("mibeacon", f"{name} ({mac}) {protocol} {key}={val} via {proxy_key}")
+            if not unchanged:
+                changed_parts.append(f"{key}={val}")
+        if changed_parts:
+            self._log_event("mibeacon", f"{name} ({mac}) {protocol} {' '.join(changed_parts)} via {proxy_key}")
 
     def _on_mibeacon_adv(self, proxy_key: str, adv: ParsedBleAdv) -> None:
         if not adv.has_passive_ble:
             return
         now = time.monotonic()
+
         if adv.mibeacon_raw is not None:
             frame = parse_mibeacon(adv.mibeacon_raw, rssi=adv.rssi, fallback_mac=adv.mac)
-            if frame is None or not frame.has_object:
-                return
-            entry = self.store.mibeacon_entry_for_mac(frame.mac)
+            if frame is not None:
+                entry = self.store.mibeacon_entry_for_mac(frame.mac)
+                known = entry[0] if entry is not None else None
+                bkey = entry[1] if entry is not None else b""
+                name = str(known.get("name")) if known else f"MiBeacon {frame.mac[-5:]}"
+                did = str(known.get("did")) if known else f"ble_{frame.mac.replace(':', '').lower()}"
+                model = str(known.get("model", "")) if known else f"pdid_{frame.pdid}"
+                self._update_mb_meta(
+                    frame.mac,
+                    did=did,
+                    name=name,
+                    model=model,
+                    brand="Xiaomi",
+                    protocol="mibeacon",
+                    encrypted=bool(frame.is_encrypted),
+                    local_name=adv.local_name,
+                    rssi=adv.rssi,
+                    proxy=proxy_key,
+                    now=now,
+                )
+                if frame.has_object and not ((frame.is_encrypted and not bkey) or (not frame.is_encrypted and bkey)):
+                    strict_v4 = bool(frame.is_encrypted and frame.version >= 4)
+                    peek_cnt = extract_mibeacon_frame_counter(frame)
+                    if peek_cnt is not None and self._mb_counter.should_decrypt(
+                        frame.mac, peek_cnt, now, strict_v4=strict_v4
+                    ):
+                        dec = decrypt_mibeacon(frame, bkey)
+                        if dec is not None:
+                            plaintext, full_cnt = dec
+                            if self._mb_counter.commit(frame.mac, full_cnt, now, strict_v4=strict_v4):
+                                objs = parse_mibeacon_objects(plaintext)
+                                if objs:
+                                    items: list[tuple[str, object, str, dict]] = []
+                                    for obj in objs:
+                                        decoded = decode_mibeacon_eid(obj.eid, obj.edata)
+                                        if not decoded:
+                                            self._log_event(
+                                                "mibeacon",
+                                                f"{name} ({frame.mac}) raw eid=0x{obj.eid:04X} data={obj.edata.hex()} via {proxy_key}",
+                                            )
+                                            continue
+                                        items.extend(decoded)
+                                    if items:
+                                        self._record_passive_items(
+                                            did=did,
+                                            name=name,
+                                            mac=frame.mac,
+                                            model=model,
+                                            brand="Xiaomi",
+                                            proxy_key=proxy_key,
+                                            protocol="mibeacon",
+                                            encrypted=bool(frame.is_encrypted),
+                                            local_name=adv.local_name,
+                                            rssi=adv.rssi,
+                                            now=now,
+                                            items=items,
+                                        )
+
+        if adv.passive_ble_raw is not None:
+            norm_mac = normalize_mac(adv.mac)
+            entry = self.store.mibeacon_entry_for_mac(norm_mac) if norm_mac else None
             known = entry[0] if entry is not None else None
             bkey = entry[1] if entry is not None else b""
-            if (frame.is_encrypted and not bkey) or (not frame.is_encrypted and bkey):
+            res = decode_multi_brand_passive_adv(adv, bindkey=bkey, counter_tracker=self._mb_counter, now=now)
+            if res is None:
                 return
-            strict_v4 = bool(frame.is_encrypted and frame.version >= 4)
-            peek_cnt = extract_mibeacon_frame_counter(frame)
-            if peek_cnt is None or not self._mb_counter.should_decrypt(frame.mac, peek_cnt, now, strict_v4=strict_v4):
-                return
-            dec = decrypt_mibeacon(frame, bkey)
-            if dec is None:
-                return
-            plaintext, full_cnt = dec
-            if not self._mb_counter.commit(frame.mac, full_cnt, now, strict_v4=strict_v4):
-                return
-
-            objs = parse_mibeacon_objects(plaintext)
-            if not objs:
-                return
-            name = str(known.get("name")) if known else f"MiBeacon {frame.mac[-5:]}"
-            did = str(known.get("did")) if known else f"ble_{frame.mac.replace(':', '').lower()}"
-            model = str(known.get("model", "")) if known else f"pdid_{frame.pdid}"
-            items: list[tuple[str, object, str, dict]] = []
-            for obj in objs:
-                decoded = decode_mibeacon_eid(obj.eid, obj.edata)
-                if not decoded:
-                    self._log_event(
-                        "mibeacon",
-                        f"{name} ({frame.mac}) raw eid=0x{obj.eid:04X} data={obj.edata.hex()} via {proxy_key}",
-                    )
-                    continue
-                items.extend(decoded)
-            if items:
+            name = str(known.get("name")) if known else f"{res.brand} {res.mac[-5:]}"
+            did = str(known.get("did")) if known else f"ble_{res.mac.replace(':', '').lower()}"
+            model = str(known.get("model", "")) if known else res.model
+            self._update_mb_meta(
+                res.mac,
+                did=did,
+                name=name,
+                model=model,
+                brand=res.brand,
+                protocol=res.protocol,
+                encrypted=bool(res.encrypted),
+                local_name=adv.local_name,
+                rssi=adv.rssi,
+                proxy=proxy_key,
+                now=now,
+            )
+            if res.items:
                 self._record_passive_items(
                     did=did,
                     name=name,
-                    mac=frame.mac,
+                    mac=res.mac,
                     model=model,
+                    brand=res.brand,
                     proxy_key=proxy_key,
-                    protocol="mibeacon",
-                    items=items,
+                    protocol=res.protocol,
+                    encrypted=bool(res.encrypted),
+                    local_name=adv.local_name,
+                    rssi=adv.rssi,
+                    now=now,
+                    items=res.items,
                 )
-            return
-
-        norm_mac = normalize_mac(adv.mac)
-        entry = self.store.mibeacon_entry_for_mac(norm_mac) if norm_mac else None
-        known = entry[0] if entry is not None else None
-        bkey = entry[1] if entry is not None else b""
-        res = decode_multi_brand_passive_adv(adv, bindkey=bkey, counter_tracker=self._mb_counter, now=now)
-        if res is None or not res.items:
-            return
-        name = str(known.get("name")) if known else f"{res.brand} {res.mac[-5:]}"
-        did = str(known.get("did")) if known else f"ble_{res.mac.replace(':', '').lower()}"
-        model = str(known.get("model", "")) if known else res.model
-        self._record_passive_items(
-            did=did,
-            name=name,
-            mac=res.mac,
-            model=model,
-            proxy_key=proxy_key,
-            protocol=res.protocol,
-            items=res.items,
-        )
 
     async def start_cloud_qr(self, region: str = "cn", *, account_base: str | None = None, api_base: str | None = None) -> dict:
         """Start a one-time Mi Home QR login flow (tokens stay in RAM only)."""
@@ -829,30 +1045,44 @@ class BridgeApp:
                 "pdu_count": 0,
             }
 
-        sent, bearer, detail = await self._send_pdus_any_bearer(pdus)
+        grp_dev = next((d for d in self.mesh.devices_by_did.values() if d.pri_address == addr), None)
+        sent, bearer, detail = await self._dispatch_mesh_pdus(
+            pdus,
+            target_did=grp_dev.did if grp_dev is not None else "",
+            target_mac=grp_dev.mac if grp_dev is not None else "",
+        )
 
         last_seq = max(1, (self.mesh.seq - 1) & 0xFFFFFF)
         if sent:
             self._maybe_persist_mesh_state()
-            updates: list[tuple[int, int, object]] = []
-            if props:
-                updates.extend((int(s), int(p), v) for s, p, v in props)
-            if onoff is not None:
-                updates.append((2, 1, bool(onoff)))
-            if brightness_pct is not None:
-                updates.append((2, 2, int(brightness_pct)))
-            if color_temp_k is not None:
-                updates.append((2, 3, int(color_temp_k)))
-            if rgb_u32 is not None:
-                updates.append((int(siid), 4, rgb_u32))
-            if not updates:
-                updates.append((int(siid), int(piid), value))
+            now_mono = time.monotonic()
             for dev in list(self.mesh.devices_by_did.values()):
                 if dev.pri_address != addr:
                     continue
-                for u_siid, u_piid, u_val in updates:
-                    dev.last_values[(u_siid, u_piid)] = u_val
-                    if dev.saved:
+                color_piid: int | None = None
+                if rgb_u32 is not None and dev.spec is not None:
+                    lspecs = light_specs_for_dev(dev)
+                    for ls in lspecs:
+                        if ls["siid"] == siid and ls.get("color_piid") is not None:
+                            color_piid = int(ls["color_piid"])
+                            break
+                    if color_piid is None and lspecs and lspecs[0].get("color_piid") is not None:
+                        color_piid = int(lspecs[0]["color_piid"])
+                updates = self.mesh.apply_group_command_state(
+                    dev,
+                    now=now_mono,
+                    siid=siid,
+                    piid=piid,
+                    value=value,
+                    props=props,
+                    onoff=onoff,
+                    brightness_pct=brightness_pct,
+                    color_temp_k=color_temp_k,
+                    rgb_u32=rgb_u32,
+                    color_piid=color_piid,
+                )
+                if dev.saved:
+                    for u_siid, u_piid, u_val in updates:
                         self.mqtt.publish_mesh_state(dev, u_siid, u_piid, u_val)
             self._log_event(
                 "tx",
@@ -874,11 +1104,33 @@ class BridgeApp:
             "pdu_count": len(pdus),
         }
 
-    async def _send_pdus_any_bearer(self, pdus: list[bytes]) -> tuple[bool, str, str]:
-        sent, bearer, detail = await self.pool.send_mesh_pdus_detailed(pdus)
+    async def _send_pdus_any_bearer(
+        self,
+        pdus: list[bytes],
+        *,
+        target_did: str = "",
+        target_mac: str = "",
+    ) -> tuple[bool, str, str]:
+        sent, bearer, detail = await self.pool.send_mesh_pdus_detailed(
+            pdus, target_did=target_did, target_mac=target_mac
+        )
         if not sent and self.local_ble is not None and await self.local_ble.send_mesh_pdus(pdus):
             sent, bearer, detail = True, "local_ble", "Local Bleak GATT Proxy"
         return sent, bearer, detail
+
+    async def _dispatch_mesh_pdus(
+        self,
+        pdus: list[bytes],
+        *,
+        target_did: str = "",
+        target_mac: str = "",
+    ) -> tuple[bool, str, str]:
+        if "_send_pdus_any_bearer" in self.__dict__:
+            try:
+                return await self._send_pdus_any_bearer(pdus, target_did=target_did, target_mac=target_mac)
+            except TypeError:
+                return await self._send_pdus_any_bearer(pdus)
+        return await self._send_pdus_any_bearer(pdus, target_did=target_did, target_mac=target_mac)
 
     async def send_mesh_property_detailed(self, did: str, siid: int, piid: int, value: object) -> dict:
         """Send a Mesh SET command (auto-learning SIG/MIoT + dual-protocol fallback or group multicast)."""
@@ -905,7 +1157,7 @@ class BridgeApp:
                     if piid == 1:
                         onoff_arg = bool(value)
                     elif piid == 2:
-                        _bri_lo, bri_hi, _ct_lo, _ct_hi = _light_ranges(dev)
+                        _bri_lo, bri_hi, _ct_lo, _ct_hi = light_ranges(dev)
                         with contextlib.suppress(ValueError, TypeError):
                             bri_arg = max(0, min(100, round(float(value) * 100.0 / max(1, bri_hi))))  # type: ignore[arg-type]
                     elif piid == 3:
@@ -953,15 +1205,21 @@ class BridgeApp:
             self._cmd_verifier.discard(pending)
             return {"sent": False, "bearer": "none", "detail": f"无法编码控制指令 ({siid}:{piid}={value})"}
 
-        sent, bearer, detail = await self._send_pdus_any_bearer(pdus)
+        sent, bearer, detail = await self._dispatch_mesh_pdus(pdus, target_did=dev.did, target_mac=dev.mac)
 
         last_seq = max(1, (self.mesh.seq - 1) & 0xFFFFFF)
         if sent:
             self._maybe_persist_mesh_state()
             already_matched = bool(pending is not None and pending.matched)
             if not already_matched:
-                dev.last_values[(siid, piid)] = value
-                self.mqtt.publish_mesh_state(dev, siid, piid, value)
+                if dev.is_group:
+                    updates = self.mesh.apply_group_command_state(dev, siid=siid, piid=piid, value=value)
+                    if dev.saved:
+                        for u_siid, u_piid, u_val in updates:
+                            self.mqtt.publish_mesh_state(dev, u_siid, u_piid, u_val)
+                else:
+                    dev.last_values[(siid, piid)] = value
+                    self.mqtt.publish_mesh_state(dev, siid, piid, value)
             if pending is not None:
                 def _dev_active() -> MeshDevice | None:
                     d = self.mesh.devices_by_did.get(did)
@@ -978,7 +1236,9 @@ class BridgeApp:
                     )
                     if not r_pdus:
                         return None
-                    ok, r_bearer, _ = await self._send_pdus_any_bearer(r_pdus)
+                    ok, r_bearer, _ = await self._dispatch_mesh_pdus(
+                        r_pdus, target_did=d.did, target_mac=d.mac
+                    )
                     if ok:
                         self._maybe_persist_mesh_state()
                         self._log_event(
@@ -989,14 +1249,17 @@ class BridgeApp:
                     return ok
 
                 async def _send_get(entry: PendingCommandVerify) -> bool:
-                    if _dev_active() is None:
+                    d_cur = _dev_active()
+                    if d_cur is None:
                         return False
                     g_pdus = self.mesh.build_get_property_pdus(
                         entry.did, entry.siid, entry.piid, dual_fallback=True
                     )
                     if not g_pdus:
                         return False
-                    q_ok, _, _ = await self._send_pdus_any_bearer(g_pdus)
+                    q_ok, _, _ = await self._dispatch_mesh_pdus(
+                        g_pdus, target_did=d_cur.did, target_mac=d_cur.mac
+                    )
                     if q_ok:
                         self._maybe_persist_mesh_state()
                     return q_ok
@@ -1061,7 +1324,7 @@ class BridgeApp:
             pdus = self.mesh.build_get_property_pdus(did, siid, piid, dual_fallback=True)
             if not pdus:
                 continue
-            ok = await self.pool.send_mesh_pdus(pdus)
+            ok = await self.pool.send_mesh_pdus(pdus, target_did=dev.did, target_mac=dev.mac)
             if not ok and self.local_ble is not None:
                 ok = await self.local_ble.send_mesh_pdus(pdus)
             if ok:
@@ -1301,12 +1564,48 @@ class BridgeApp:
             stats = pool_snap.get("stats") or {}
             mesh_adv_rx = int(stats.get("mesh_adv_rx", 0))
             mesh_adv_unmatched = int(stats.get("mesh_adv_rx_unmatched", 0))
+            foreign_nid = int(getattr(self.mesh, "rx_adv_foreign_nid", 0))
+            mic_failed = int(getattr(self.mesh, "rx_adv_mic_failed", 0))
+            app_failed = int(getattr(self.mesh, "rx_adv_app_failed", 0))
+            detected_iv = getattr(self.mesh, "detected_iv_index", None)
+            suggested_iv = getattr(self.mesh, "suggested_iv_index", None)
             candidates = int(pool_snap.get("candidates", 0))
             has_gatt = pool_snap.get("gatt_session") is not None or has_local_ble_gatt
             has_adv_tx = any(bool(p.get("supports_adv_tx")) for p in online)
             has_any_proxy = bool(online) or local_ble_active
             last_gatt_err = str(pool_snap.get("last_gatt_error") or "")
             own_nid = self.mesh.network_id.hex()
+
+            if detected_iv is not None:
+                items.append(
+                    {
+                        "level": "ok",
+                        "code": "iv_index_auto_recovered",
+                        "message": f"已从 0x2A Mesh 广播自动探测并同步网络 IV Index = {detected_iv}。",
+                    }
+                )
+            if suggested_iv is not None:
+                items.append(
+                    {
+                        "level": "warn",
+                        "code": "iv_index_too_high",
+                        "message": (
+                            f"当前配置的 IV Index ({self.mesh.iv_index}) 高于广播探测到的网络值 ({suggested_iv})，"
+                            f"请在「Mesh 网络密钥」中手动调整 IV Index 为 {suggested_iv}。"
+                        ),
+                    }
+                )
+            if app_failed > 0:
+                items.append(
+                    {
+                        "level": "warn",
+                        "code": "adv_app_key_mismatch",
+                        "message": (
+                            f"已有 {app_failed} 条同网 0x2A 包通过 NetKey 解密但 AppKey 解密失败"
+                            f"（AID=0x{self.mesh.aid:02X} 不匹配），请核对 AppKey 是否来自当前家庭网络。"
+                        ),
+                    }
+                )
 
             if mismatched and not has_gatt and candidates == 0 and mesh_adv_rx == 0:
                 if own_mismatched_proxies:
@@ -1329,16 +1628,29 @@ class BridgeApp:
                     )
                 items.append({"level": "err", "code": "network_id_mismatch", "message": msg})
             elif mesh_adv_unmatched > 0 and mesh_adv_rx == 0 and not has_gatt:
-                items.append(
-                    {
-                        "level": "warn",
-                        "code": "adv_key_mismatch",
-                        "message": (
-                            f"已收到 {mesh_adv_unmatched} 条附近 0x2A Mesh 广播，但当前 NetKey/IV Index 无法解密。"
-                            "请核对 NetKey 与 IV Index 是否来自当前家庭网络。"
-                        ),
-                    }
-                )
+                if mic_failed > 0:
+                    items.append(
+                        {
+                            "level": "warn",
+                            "code": "adv_mic_failed",
+                            "message": (
+                                f"已收到 {mic_failed} 条同 NID（0x{self.mesh.nid:02X}）0x2A 广播，但 NetKey/IV Index 校验失败"
+                                + (f"（另有 {foreign_nid} 条异网 NID 广播）" if foreign_nid > 0 else "")
+                                + "。请核对 NetKey 与 IV Index 是否来自当前家庭网络。"
+                            ),
+                        }
+                    )
+                else:
+                    items.append(
+                        {
+                            "level": "warn",
+                            "code": "adv_foreign_nid",
+                            "message": (
+                                f"已收到 {foreign_nid or mesh_adv_unmatched} 条异网 0x2A Mesh 广播（NID=0x{self.mesh.nid:02X} 不匹配），"
+                                "可能是邻居设备，或当前导入的 NetKey 与家庭网络不一致。"
+                            ),
+                        }
+                    )
             elif has_any_proxy and not has_gatt and not has_adv_tx:
                 if candidates > 0 and last_gatt_err:
                     items.append(
@@ -1403,6 +1715,52 @@ class BridgeApp:
                         ),
                     }
                 )
+
+            device_rssi = pool_snap.get("device_rssi") or {}
+            if isinstance(device_rssi, dict) and device_rssi:
+                saved_mb = self.store.mibeacon_keys_by_mac()
+                weak_devs: list[tuple[float, str, str]] = []
+                for dev_key, pmap in device_rssi.items():
+                    if not isinstance(pmap, dict) or not pmap:
+                        continue
+                    best_pk = ""
+                    best_rssi = -999.0
+                    for pk, sample in pmap.items():
+                        if not isinstance(sample, dict):
+                            continue
+                        rv = sample.get("ema_rssi")
+                        if not isinstance(rv, (int, float)):
+                            rv = sample.get("last_rssi")
+                        if isinstance(rv, (int, float)) and float(rv) > best_rssi:
+                            best_rssi = float(rv)
+                            best_pk = str(pk)
+                    if best_pk and best_rssi <= -88.0:
+                        dev_obj = self.mesh.devices_by_did.get(dev_key) or self.mesh.devices_by_mac.get(dev_key)
+                        if dev_obj is not None:
+                            if not dev_obj.saved:
+                                continue
+                            label = dev_obj.name or dev_obj.did
+                        else:
+                            mb_row = saved_mb.get(dev_key)
+                            if mb_row is not None:
+                                label = str(mb_row.get("name") or dev_key)
+                            else:
+                                label = str((self._mb_meta.get(dev_key) or {}).get("name") or dev_key)
+                        weak_devs.append((best_rssi, label, best_pk))
+                if weak_devs:
+                    weak_devs.sort(key=lambda item: item[0])
+                    desc = "、".join(f"{lbl} ({rssi:.0f} dBm via {pk})" for rssi, lbl, pk in weak_devs[:3])
+                    more = f" 等 {len(weak_devs)} 台设备" if len(weak_devs) > 3 else ""
+                    items.append(
+                        {
+                            "level": "warn",
+                            "code": "weak_device_rssi",
+                            "message": (
+                                f"部分设备蓝牙信号较弱（<= -88 dBm）：{desc}{more}，"
+                                "建议将就近 ESPHome 代理靠近设备或增设代理节点。"
+                            ),
+                        }
+                    )
         return items
 
     def _status_fingerprint(self) -> tuple:
@@ -1445,8 +1803,14 @@ class BridgeApp:
             self.mesh.iv_index,
             self.mesh.unicast_address,
             self.mesh.rx_adv_unmatched,
+            getattr(self.mesh, "rx_adv_foreign_nid", 0),
+            getattr(self.mesh, "rx_adv_mic_failed", 0),
+            getattr(self.mesh, "rx_adv_app_failed", 0),
+            getattr(self.mesh, "detected_iv_index", None),
+            getattr(self.mesh, "suggested_iv_index", None),
             dev_sig,
             len(self.store.config["mibeacon"].get("devices", [])),
+            len(self.mesh.recent_unknown_sources),
             proxies_sig,
             id(pool._session),
             len(pool._candidates),
@@ -1551,22 +1915,74 @@ class BridgeApp:
 
         redacted = self.store.redacted_config()
         saved_mb = self.store.mibeacon_keys_by_mac()
-        mb_list = []
-        for d in redacted["mibeacon"]["devices"]:
-            item = dict(d)
-            item["readings"] = dict(self._mb_readings.get(d["mac"], {}))
-            mb_list.append(item)
-
-        # Enrich nearby MiBeacon entries with saved status & live readings
-        for nb in pool_snap.get("nearby", {}).get("mibeacon", []):
+        now_mono = time.monotonic()
+        nearby_mb_list = pool_snap.get("nearby", {}).get("mibeacon", [])
+        nearby_mb_by_mac: dict[str, dict] = {}
+        for nb in nearby_mb_list:
+            if not isinstance(nb, dict):
+                continue
             mac = str(nb.get("mac") or "")
+            if mac:
+                nearby_mb_by_mac[mac] = nb
             meta = saved_mb.get(mac)
+            meta_info = self._mb_meta.get(mac) or {}
             raw_bk = meta.get("beaconkey") if meta else ""
             nb["saved"] = meta is not None
             nb["has_beaconkey"] = bool(raw_bk) and not is_placeholder_beaconkey(raw_bk)
             nb["placeholder_beaconkey"] = is_placeholder_beaconkey(raw_bk)
             nb["saved_name"] = str(meta.get("name") or "") if meta else ""
             nb["readings"] = dict(self._mb_readings.get(mac, {}))
+            nb["brand"] = str(nb.get("brand") or meta_info.get("brand") or "")
+            nb["protocol"] = str(nb.get("protocol") or meta_info.get("protocol") or "")
+            nb["encrypted"] = bool(nb.get("encrypted") or meta_info.get("encrypted", False))
+            nb["local_name"] = str(nb.get("local_name") or meta_info.get("local_name") or "")
+            if "rssi" not in nb and "rssi" in meta_info:
+                nb["rssi"] = meta_info["rssi"]
+            if "proxy" not in nb and "proxy" in meta_info:
+                nb["proxy"] = meta_info["proxy"]
+            if "age_s" not in nb and meta_info.get("last_seen"):
+                nb["age_s"] = round(max(0.0, now_mono - float(meta_info["last_seen"])), 1)
+
+        mb_cfg_devs = redacted.get("mibeacon", {}).get("devices", []) if isinstance(redacted.get("mibeacon"), dict) else []
+        mb_list = []
+        for d in mb_cfg_devs:
+            item = dict(d)
+            mac = str(item.get("mac") or "")
+            nb_row = nearby_mb_by_mac.get(mac)
+            meta_info = self._mb_meta.get(mac) or {}
+            item["readings"] = dict(self._mb_readings.get(mac, {}))
+            if nb_row is not None:
+                item["rssi"] = nb_row.get("rssi")
+                item["age_s"] = nb_row.get("age_s")
+                item["proxy"] = str(nb_row.get("proxy") or "")
+                item["local_name"] = str(nb_row.get("local_name") or meta_info.get("local_name") or "")
+                item["encrypted"] = bool(nb_row.get("encrypted") or meta_info.get("encrypted", False))
+            else:
+                item["rssi"] = meta_info.get("rssi")
+                item["age_s"] = (
+                    round(max(0.0, now_mono - float(meta_info["last_seen"])), 1)
+                    if meta_info.get("last_seen")
+                    else None
+                )
+                item["proxy"] = str(meta_info.get("proxy") or "")
+                item["local_name"] = str(meta_info.get("local_name") or "")
+                item["encrypted"] = bool(meta_info.get("encrypted", bool(item.get("has_beaconkey"))))
+            item["brand"] = str(meta_info.get("brand") or "")
+            item["protocol"] = str(meta_info.get("protocol") or "")
+            mb_list.append(item)
+
+        # Omit duplicated device arrays from config while preserving mqtt and key-presence flags
+        if isinstance(redacted.get("mesh"), dict):
+            redacted["mesh"].pop("devices", None)
+        if isinstance(redacted.get("mibeacon"), dict):
+            redacted["mibeacon"].pop("devices", None)
+
+        device_rssi_map = pool_snap.get("device_rssi") or {}
+        adv_tx_proxies = {
+            str(p["key"])
+            for p in proxies_list
+            if isinstance(p, dict) and p.get("connected") and p.get("supports_adv_tx")
+        }
 
         mesh_devs_out = []
         for dev in sorted(
@@ -1575,9 +1991,36 @@ class BridgeApp:
         ):
             d_dict = dev.to_dict()
             d_dict.setdefault("is_group", dev.is_group)
+            pmap: dict[str, dict[str, Any]] = {}
+            if isinstance(device_rssi_map, dict):
+                if dev.mac and isinstance(device_rssi_map.get(dev.mac), dict):
+                    pmap.update({k: dict(v) for k, v in device_rssi_map[dev.mac].items() if isinstance(v, dict)})
+                if isinstance(device_rssi_map.get(dev.did), dict):
+                    pmap.update({k: dict(v) for k, v in device_rssi_map[dev.did].items() if isinstance(v, dict)})
+            best_proxy = ""
+            best_rssi = -999.0
+            best_adv_tx_proxy = ""
+            best_adv_tx_rssi = -999.0
+            for pkey, sample in pmap.items():
+                rv = sample.get("ema_rssi")
+                if not isinstance(rv, (int, float)):
+                    rv = sample.get("last_rssi")
+                if not isinstance(rv, (int, float)):
+                    continue
+                f_rssi = float(rv)
+                if f_rssi > best_rssi:
+                    best_rssi = f_rssi
+                    best_proxy = str(pkey)
+                if str(pkey) in adv_tx_proxies and f_rssi > best_adv_tx_rssi:
+                    best_adv_tx_rssi = f_rssi
+                    best_adv_tx_proxy = str(pkey)
+            d_dict["proxy_rssi"] = pmap
+            d_dict["best_proxy"] = best_proxy
+            d_dict["best_adv_tx_proxy"] = best_adv_tx_proxy
+
             spec_obj = d_dict.get("spec") if isinstance(d_dict.get("spec"), dict) else None
             if dev.category in ("light", "dimmer", "cct_light", "rgb_light"):
-                bri_lo, bri_hi, ct_lo, ct_hi = _light_ranges(dev)
+                bri_lo, bri_hi, ct_lo, ct_hi = light_ranges(dev)
                 if spec_obj is None:
                     spec_obj = {}
                     d_dict["spec"] = spec_obj
@@ -1596,11 +2039,11 @@ class BridgeApp:
                             "color_temp_range": list(ls["color_temp_range"]),
                             "effects": [{"value": v, "label": lbl} for v, lbl in ls["effects"]],
                         }
-                        for ls in _light_specs_for_dev(dev)
+                        for ls in light_specs_for_dev(dev)
                     ]
             if dev.category == "curtain":
-                curtain_summary = _curtain_spec_for_dev(dev)
-                curtains_summary = _curtain_specs_for_dev(dev)
+                curtain_summary = curtain_spec_for_dev(dev)
+                curtains_summary = curtain_specs_for_dev(dev)
                 if spec_obj is None:
                     spec_obj = {}
                     d_dict["spec"] = spec_obj
@@ -1626,7 +2069,7 @@ class BridgeApp:
                             "hvac_modes": [{"value": v, "mode": lbl} for v, lbl in cl["hvac_modes"]],
                             "fan_modes": [{"value": v, "mode": lbl} for v, lbl in cl["fan_modes"]],
                         }
-                        for cl in _climate_specs_for_dev(dev)
+                        for cl in climate_specs_for_dev(dev)
                     ]
             mesh_devs_out.append(d_dict)
 
@@ -1647,6 +2090,11 @@ class BridgeApp:
                 "seq": self.mesh.seq,
                 "next_free_address": next_addr,
                 "next_free_address_hex": f"0x{next_addr:04X}",
+                "rx_adv_foreign_nid": getattr(self.mesh, "rx_adv_foreign_nid", 0),
+                "rx_adv_mic_failed": getattr(self.mesh, "rx_adv_mic_failed", 0),
+                "rx_adv_app_failed": getattr(self.mesh, "rx_adv_app_failed", 0),
+                "detected_iv_index": getattr(self.mesh, "detected_iv_index", None),
+                "suggested_iv_index": getattr(self.mesh, "suggested_iv_index", None),
                 "command_verify": self._cmd_verify_enabled,
                 "command_retries": self._cmd_verify_retries,
                 "command_verify_stats": dict(self._cmd_verify_stats),
@@ -1667,6 +2115,174 @@ class BridgeApp:
             },
             "recent_events": list(self._recent_events),
         }
+
+    async def batch_save_discovered(
+        self,
+        *,
+        mesh_dids: list[str] | None = None,
+        mibeacon_macs: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Save selected or all unsaved auto-discovered Mesh & passive BLE devices in one atomic pass."""
+        want_mesh_dids = {str(x).strip() for x in mesh_dids if str(x).strip()} if mesh_dids is not None else None
+        mesh_candidates = [
+            dev
+            for dev in list(self.mesh.devices_by_did.values())
+            if not dev.saved
+            and dev.pri_address > 0
+            and not self.mesh.is_provisioner_address(dev.pri_address)
+            and (want_mesh_dids is None or dev.did in want_mesh_dids)
+        ]
+
+        pool_snap = self.pool.snapshot()
+        nearby_mb_list = list((pool_snap.get("nearby") or {}).get("mibeacon") or [])
+        if self.local_ble is not None:
+            nearby_mb_list = _merge_nearby_lists(nearby_mb_list, self.local_ble.get_nearby_mibeacon())
+        nearby_by_mac: dict[str, dict[str, Any]] = {}
+        for nb in nearby_mb_list:
+            if isinstance(nb, dict):
+                nmac = normalize_mac(str(nb.get("mac") or ""))
+                if nmac:
+                    nearby_by_mac[nmac] = nb
+
+        saved_mb = self.store.mibeacon_keys_by_mac()
+        target_mb_macs: list[str] = []
+        seen_target_macs: set[str] = set()
+        if mibeacon_macs is None:
+            cand_macs = sorted(set(nearby_by_mac) | set(self._mb_readings) | set(self._mb_meta))
+            for nmac in cand_macs:
+                if nmac in saved_mb or nmac in seen_target_macs:
+                    continue
+                nb_row = nearby_by_mac.get(nmac) or {}
+                meta_rec = self._mb_meta.get(nmac) or {}
+                if bool(meta_rec.get("encrypted", nb_row.get("encrypted", False))):
+                    continue
+                seen_target_macs.add(nmac)
+                target_mb_macs.append(nmac)
+        else:
+            for raw_m in mibeacon_macs:
+                nmac = normalize_mac(str(raw_m or ""))
+                if not nmac or nmac in saved_mb or nmac in seen_target_macs:
+                    continue
+                seen_target_macs.add(nmac)
+                target_mb_macs.append(nmac)
+
+        saved_mesh = 0
+        saved_mibeacon = 0
+        saved_mb_macs: list[str] = []
+
+        with self.store._lock:
+            mesh_devs = [dict(d) for d in self.store.config["mesh"].get("devices", []) if isinstance(d, dict)]
+            mb_devs = [dict(d) for d in self.store.config["mibeacon"].get("devices", []) if isinstance(d, dict)]
+
+            existing_dids = {str(d.get("did") or "") for d in mesh_devs}
+            existing_mesh_macs = {
+                normalize_mac(str(d.get("mac") or "")) for d in mesh_devs if normalize_mac(str(d.get("mac") or ""))
+            }
+            used_spans: list[tuple[int, int]] = []
+            for d in mesh_devs:
+                dp = int(d.get("pri_address") or 0)
+                if 1 <= dp <= 0x7FFF:
+                    dn = _clamp_ele_num(d.get("ele_num"), 1)
+                    used_spans.append((dp, dp + dn - 1))
+
+            for dev in mesh_candidates:
+                pri = int(dev.pri_address)
+                ele_num = 1 if is_group_address(pri) else _clamp_ele_num(dev.ele_num, 1)
+                mac = normalize_mac(dev.mac)
+                if dev.did in existing_dids or (mac and mac in existing_mesh_macs):
+                    continue
+                if 1 <= pri <= 0x7FFF:
+                    span_hi = pri + ele_num - 1
+                    if span_hi > 0x7FFF or any(not (span_hi < u_lo or pri > u_hi) for u_lo, u_hi in used_spans):
+                        continue
+                    used_spans.append((pri, span_hi))
+                rec: dict[str, Any] = {
+                    "did": dev.did,
+                    "name": (dev.name or (f"Mesh {mac[-5:]}" if mac else f"Mesh 0x{pri:04X}")).strip()[:64],
+                    "mac": mac,
+                    "pdid": max(0, int(dev.pdid or 0)),
+                    "model": str(dev.model or "").strip()[:64],
+                    "urn": str(dev.urn or "").strip()[:128],
+                    "pri_address": pri,
+                    "ele_num": ele_num,
+                    "mesh_type": max(0, int(dev.mesh_type or 0)),
+                    "category": _norm_category(dev.category, "switch"),
+                    "proto": _norm_proto(dev.proto, "auto"),
+                    "dev_key": "",
+                }
+                mesh_devs.append(rec)
+                existing_dids.add(dev.did)
+                if mac:
+                    existing_mesh_macs.add(mac)
+                saved_mesh += 1
+
+            existing_mb_macs = {
+                normalize_mac(str(d.get("mac") or "")) for d in mb_devs if normalize_mac(str(d.get("mac") or ""))
+            }
+            for nmac in target_mb_macs:
+                if nmac in existing_mb_macs:
+                    continue
+                nb_row = nearby_by_mac.get(nmac) or {}
+                meta_rec = self._mb_meta.get(nmac) or {}
+                brand = str(meta_rec.get("brand") or "").strip()
+                raw_name = str(meta_rec.get("name") or nb_row.get("local_name") or "").strip()
+                if not raw_name:
+                    raw_name = f"{brand} {nmac[-5:]}" if brand else f"MiBeacon {nmac[-5:]}"
+                raw_model = str(meta_rec.get("model") or "").strip()
+                mb_devs.append(
+                    {
+                        "mac": nmac,
+                        "did": f"ble_{nmac.replace(':', '').lower()}",
+                        "name": raw_name[:64],
+                        "beaconkey": "",
+                        "model": raw_model[:64],
+                    }
+                )
+                existing_mb_macs.add(nmac)
+                saved_mb_macs.append(nmac)
+                saved_mibeacon += 1
+
+            if saved_mesh > 0 or saved_mibeacon > 0:
+                self.store.config["mesh"]["devices"] = mesh_devs
+                self.store.config["mibeacon"]["devices"] = mb_devs
+                self.store._mb_cache = None
+
+        if saved_mesh > 0 or saved_mibeacon > 0:
+            self.store.save(fsync=True)
+            if saved_mesh > 0:
+                self.reload_mesh_config(force_mqtt=True)
+                self.pool.recheck_node_identity_matches()
+            if saved_mibeacon > 0:
+                self._republish_all_mqtt()
+            self._log_event(
+                "discover",
+                f"批量接入保存完成：Mesh {saved_mesh} 台、BLE/MiBeacon {saved_mibeacon} 台",
+            )
+
+        return {
+            "ok": True,
+            "saved_mesh": saved_mesh,
+            "saved_mibeacon": saved_mibeacon,
+            "total_saved": saved_mesh + saved_mibeacon,
+            "mesh_saved": saved_mesh,
+            "mibeacon_saved": saved_mibeacon,
+        }
+
+    async def run_proxy_tx_test(
+        self,
+        *,
+        proxy_key: str = "",
+        target_did: str = "",
+        timeout: float = 2.5,
+    ) -> dict[str, Any]:
+        """Run a live proxy TX & RF loopback diagnostic test via the ESPHome pool."""
+        res = await self.pool.run_tx_self_test(
+            proxy_key=proxy_key,
+            target_did=target_did,
+            timeout=timeout,
+        )
+        self._maybe_persist_mesh_state()
+        return res
 
     def _local_ble_status_dict(self) -> dict[str, object]:
         cfg = self.store.config.get("local_ble", {})
@@ -1756,6 +2372,9 @@ class BridgeApp:
         self.mqtt.start()
         if any(d.spec is None and (d.model or d.urn) for d in self.mesh.devices_by_did.values()):
             self._spec_task = self._loop.create_task(self.sync_missing_specs(), name="miot-spec-sync")
+        if self._trim_handle is not None:
+            self._trim_handle.cancel()
+        self._trim_handle = self._loop.call_later(45.0, self._on_trim_idle_caches)
 
         if enable_web:
             web_cfg = self.store.config.get("web", {})
@@ -1765,8 +2384,27 @@ class BridgeApp:
             start_web_thread(self._web_server)
             _LOGGER.info("Web UI listening on http://%s:%d", whost, wport)
 
+    def _on_trim_idle_caches(self) -> None:
+        self._trim_handle = None
+        with contextlib.suppress(Exception):
+            self.spec_registry.trim_idle_caches()
+
     async def stop(self) -> None:
         try:
+            if self._trim_handle is not None:
+                self._trim_handle.cancel()
+                self._trim_handle = None
+            with self._sse_lock:
+                sse_subs = list(self._sse_subs)
+                self._sse_subs.clear()
+            for q in sse_subs:
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    with contextlib.suppress(queue.Empty):
+                        q.get_nowait()
+                    with contextlib.suppress(queue.Full):
+                        q.put_nowait(None)
             verify_tasks = list(self._cmd_verifier.tasks)
             self._cmd_verifier.clear()
             if verify_tasks:

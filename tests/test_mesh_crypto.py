@@ -35,6 +35,7 @@ from xiaomi_mesh.mesh_crypto import (
     decrypt_access_payload,
     decrypt_network_pdu,
     derive_beacon_key,
+    derive_identity_key,
     encode_property_set,
     is_group_address,
     k1,
@@ -871,6 +872,169 @@ class TestMeshEngineRoundtrip(unittest.TestCase):
         self.assertGreaterEqual(len(grp_pdus), 1)
         grp_ops = [node.ingest_adv_mesh_pdu(p)[0]["opcode"] for p in grp_pdus]
         self.assertIn(OP_LIGHT_HSL_SET_UNACK.hex(), grp_ops)
+
+    def test_v0120_node_identity_iv_recovery_and_onboarding_candidates(self) -> None:
+        """Verify Node Identity matching under cryptography 50+, ADV counters, IV recovery, and onboarding clustering."""
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        # 1. Node Identity (id_type == 0x01) succeeds under cryptography 50+ without ValueError
+        id_key = derive_identity_key(bytes.fromhex(self.nk))
+        rand8 = b"\x11\x22\x33\x44\x55\x66\x77\x88"
+        plain_blk = b"\x00" * 6 + rand8 + struct.pack(">H", 0x0020)
+        enc = Cipher(algorithms.AES(id_key), modes.ECB()).encryptor()
+        enc_blk = enc.update(plain_blk) + enc.finalize()
+        svc_node_id = b"\x01" + enc_blk[8:16] + rand8
+
+        matched, m_addr = match_proxy_service_data(
+            svc_node_id,
+            self.gw.network_id,
+            identity_key=id_key,
+            known_addresses=[0x0010, 0x0020],
+        )
+        self.assertTrue(matched)
+        self.assertEqual(m_addr, 0x0020)
+        self.assertEqual(
+            match_proxy_service_data(
+                svc_node_id,
+                self.gw.network_id,
+                identity_key=id_key,
+                known_addresses=[0x0010, 0x0030],
+            ),
+            (False, None),
+        )
+        self.gw.register_device(MeshDevice(did="node_20", pri_address=0x0020, category="switch"))
+        self.assertEqual(self.gw.match_proxy_adv(svc_node_id), (True, 0x0020))
+
+        # 2. Split ADV counters (foreign NID vs MIC failed vs decrypted) and passive IV auto-recovery
+        rx_eng = MeshEngine()
+        self.assertTrue(rx_eng.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0, unicast_address=0x0001))
+        self.assertEqual(
+            (rx_eng.rx_adv_foreign_nid, rx_eng.rx_adv_mic_failed, rx_eng.rx_adv_decrypted),
+            (0, 0, 0),
+        )
+
+        # Foreign NID increments rx_adv_foreign_nid only
+        foreign_pdu = bytes([(rx_eng.nid ^ 0x01) & 0x7F]) + b"\xaa" * 16
+        self.assertEqual(rx_eng.ingest_adv_mesh_pdu(foreign_pdu), [])
+        self.assertEqual(rx_eng.rx_adv_foreign_nid, 1)
+        self.assertEqual(rx_eng.rx_adv_mic_failed, 0)
+        self.assertEqual(rx_eng.rx_adv_decrypted, 0)
+
+        # Real encrypted unsegmented OP_GEN_ONOFF_STATUS at iv_index=3 triggers forward IV auto-recovery
+        tx_iv3 = MeshEngine()
+        self.assertTrue(tx_iv3.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=3, unicast_address=0x0025))
+        iv3_pdu = tx_iv3.build_network_pdus_for_access(0xFFFF, OP_GEN_ONOFF_STATUS + b"\x01")[0]
+        rec_evts = rx_eng.ingest_adv_mesh_pdu(iv3_pdu)
+        self.assertEqual(len(rec_evts), 1)
+        self.assertEqual(rec_evts[0]["kind"], "gen_onoff_status")
+        self.assertEqual(rec_evts[0]["present_onoff"], 1)
+        self.assertEqual(rx_eng.iv_index, 3)
+        self.assertEqual(rx_eng.detected_iv_index, 3)
+        self.assertIsNone(rx_eng.suggested_iv_index)
+        self.assertEqual(rx_eng.rx_adv_decrypted, 1)
+        self.assertEqual(rx_eng.rx_adv_mic_failed, 0)
+
+        # Matching NID with invalid MIC increments rx_adv_mic_failed only
+        bad_mic_pdu = bytes([rx_eng.nid & 0x7F]) + b"\xbb" * 16
+        self.assertEqual(rx_eng.ingest_adv_mesh_pdu(bad_mic_pdu), [])
+        self.assertEqual(rx_eng.rx_adv_foreign_nid, 1)
+        self.assertEqual(rx_eng.rx_adv_mic_failed, 1)
+        self.assertEqual(rx_eng.rx_adv_decrypted, 1)
+
+        # Lower peer iv_index populates suggested_iv_index without lowering engine iv_index
+        rx_high = MeshEngine()
+        self.assertTrue(rx_high.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=4, unicast_address=0x0001))
+        tx_iv2 = MeshEngine()
+        self.assertTrue(tx_iv2.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=2, unicast_address=0x0026))
+        iv2_pdu = tx_iv2.build_network_pdus_for_access(0xFFFF, OP_GEN_ONOFF_STATUS + b"\x00")[0]
+        self.assertEqual(rx_high.ingest_adv_mesh_pdu(iv2_pdu), [])
+        self.assertEqual(rx_high.iv_index, 4)
+        self.assertEqual(rx_high.suggested_iv_index, 2)
+        self.assertEqual(rx_high.rx_adv_mic_failed, 1)
+
+        # 3. Onboarding clustering (multi-gang, most-recent-first) and RSSI/bearer/proxy propagation
+        ob = MeshEngine()
+        self.assertTrue(ob.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0, unicast_address=0x0001))
+        saved_dev = MeshDevice(did="saved_10", name="Saved", pri_address=0x0010, category="switch", saved=True)
+        ob.register_device(saved_dev)
+        ob.resolve_decoded_event(
+            {
+                "kind": "gen_onoff_status",
+                "src": 0x0010,
+                "present_onoff": 1,
+                "adv_rssi": -49,
+                "bearer": "adv_0x2a",
+                "proxy": "192.0.2.9:6053",
+            },
+            now=95.0,
+        )
+        self.assertEqual(saved_dev.last_rssi, -49)
+        self.assertEqual(saved_dev.last_bearer, "adv_0x2a")
+        self.assertEqual(saved_dev.last_proxy, "192.0.2.9:6053")
+
+        # Stale hit outside window_s is excluded
+        ob.resolve_decoded_event(
+            {"kind": "gen_onoff_status", "src": 0x0020, "present_onoff": 1, "adv_rssi": -70},
+            now=10.0,
+        )
+        # Cluster 1 (older): 2-gang switch hitting 0x0031 then 0x0030
+        d31, _, _ = ob.resolve_decoded_event(
+            {
+                "kind": "gen_onoff_status",
+                "src": 0x0031,
+                "present_onoff": 1,
+                "adv_mac": "AA:BB:CC:00:00:30",
+                "adv_rssi": -61,
+                "bearer": "adv_0x2a",
+                "proxy": "192.0.2.10:6053",
+            },
+            now=100.0,
+        )
+        d30, _, _ = ob.resolve_decoded_event(
+            {
+                "kind": "gen_onoff_status",
+                "src": 0x0030,
+                "present_onoff": 0,
+                "adv_mac": "AA:BB:CC:00:00:30",
+                "adv_rssi": -57,
+                "bearer": "adv_0x2a",
+                "proxy": "192.0.2.10:6053",
+            },
+            now=102.0,
+        )
+        assert d31 is not None and d30 is not None
+        self.assertEqual((d30.last_rssi, d30.last_bearer, d30.last_proxy), (-57, "adv_0x2a", "192.0.2.10:6053"))
+
+        # Cluster 2 (newer): single light at 0x0050
+        d50, _, _ = ob.resolve_decoded_event(
+            {
+                "kind": "lightness_status",
+                "src": 0x0050,
+                "present_lightness": 32768,
+                "adv_rssi": -44,
+                "bearer": "gatt_proxy",
+                "proxy": "192.0.2.11:6053",
+            },
+            now=115.0,
+        )
+        assert d50 is not None
+        self.assertEqual((d50.last_rssi, d50.last_bearer, d50.last_proxy), (-44, "gatt_proxy", "192.0.2.11:6053"))
+
+        cands = ob.recent_onboarding_candidates(now=120.0, window_s=60.0)
+        self.assertEqual(len(cands), 2)
+        self.assertEqual(cands[0]["pri_address"], 0x0050)
+        self.assertEqual(cands[0]["category"], "light")
+        self.assertEqual(cands[0]["rssi"], -44)
+        self.assertEqual(cands[0]["bearer"], "gatt_proxy")
+        self.assertEqual(cands[0]["proxy"], "192.0.2.11:6053")
+
+        self.assertEqual(cands[1]["pri_address"], 0x0030)
+        self.assertEqual(cands[1]["ele_num"], 2)
+        self.assertEqual(cands[1]["channels_seen"], ["0x0030", "0x0031"])
+        self.assertEqual(cands[1]["mac"], "AA:BB:CC:00:00:30")
+        self.assertEqual(cands[1]["rssi"], -57)
+        self.assertEqual(cands[1]["bearer"], "adv_0x2a")
+        self.assertEqual(cands[1]["proxy"], "192.0.2.10:6053")
 
 
 class TestAsyncCommandVerifier(unittest.IsolatedAsyncioTestCase):

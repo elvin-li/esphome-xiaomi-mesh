@@ -37,6 +37,9 @@
         }
       }
     },
+    "create_entry": {
+      "cloud_qr_summary": "已从米家云端同步（NetworkID {network_id}）：{mesh_count} 台 BLE Mesh 设备、{mibeacon_count} 台蓝牙/MiBeacon 传感器，已跳过 {skipped_count} 台 Wi-Fi/非蓝牙设备。\n\n提示：{warning}"
+    },
     "error": {
       "invalid_keys": "NetKey/AppKey、单播地址格式错误或导入 JSON 无法解析。",
       "invalid_proxy": "ESPHome 代理地址或端口格式无效。",
@@ -51,15 +54,32 @@
         "title": "管理 ESPHome 小米蓝牙 Mesh",
         "menu_options": {
           "cloud_qr_sync": "米家扫码一键提取密钥与蓝牙设备（免网关）",
+          "learn_mesh_switch": "按一下开关自动识别入网",
           "add_mesh_device": "添加 Mesh 设备",
           "edit_mesh_device": "编辑 Mesh 设备",
           "provision_sig_device": "离线配网标准 SIG Mesh 设备 (0x1827 PB-GATT)",
           "remove_mesh_device": "删除 Mesh 设备",
           "manage_proxies": "ESPHome 蓝牙代理与自动发现设置",
-          "add_mibeacon": "添加 / 更新 MiBeacon (0xFE95) 传感器密钥",
+          "generate_esphome_yaml": "生成 ESPHome 发射代理 YAML (xiaomi_mesh_adv)",
+          "add_mibeacon": "添加 / 批量添加被动蓝牙与 MiBeacon 传感器",
           "remove_mibeacon": "删除 MiBeacon (0xFE95) 传感器",
           "rotate_controller_address": "切换独立控制地址（解决 0x0001 防重放冲突）",
           "update_keys": "更新 Mesh 密钥 / 一键导入 JSON"
+        }
+      },
+      "learn_mesh_switch": {
+        "title": "按一下开关自动识别（已捕获 {count} 个）",
+        "description": "请按一下墙壁开关实体按键，然后点「提交」（或勾选刷新重新扫描），系统会自动预填单播地址、路数、MAC 与协议。\n\n已识别到的开关候选：{candidates}",
+        "data": {
+          "pick_candidate": "已识别到的开关候选",
+          "device_name": "设备名称",
+          "mac": "设备 BLE MAC 地址（可选）",
+          "model": "米家型号 Model（可选，如 linp.switch.q33）",
+          "category": "设备类型",
+          "ele_num": "开关路数 / 按键数",
+          "pri_address": "底层单播地址",
+          "proto": "控制协议",
+          "refresh": "重新扫描开关按键（暂不保存）"
         }
       },
       "add_mesh_device": {
@@ -85,9 +105,10 @@
       },
       "edit_mesh_device_detail": {
         "title": "编辑 {device_name} ({did})",
-        "description": "更新设备名称、设备类型、开关路数、单播/组播地址（0xC000–0xFEFF）或控制协议。",
+        "description": "更新设备名称、米家型号、设备类型、开关路数、单播/组播地址（0xC000–0xFEFF）或控制协议。",
         "data": {
           "device_name": "设备名称",
+          "model": "米家型号 Model（可选，如 linp.switch.q33）",
           "category": "设备类型",
           "ele_num": "开关路数 / 按键数",
           "pri_address": "底层单播或组播地址（如 0x0010 或 0xC001）",
@@ -122,11 +143,38 @@
           "remove_proxy": "删除已保存的直连代理（选 — 则不删除）"
         }
       },
-      "add_mibeacon": {
-        "title": "添加 / 更新 MiBeacon (0xFE95) 传感器",
-        "description": "填写传感器的 BLE MAC 与可选 24/32 位十六进制 BeaconKey/Bindkey（明文传感器或保持原密钥可留空）。\n\n附近扫描到的 MiBeacon 传感器：{nearby_mibeacon}",
+      "generate_esphome_yaml": {
+        "title": "生成 ESPHome xiaomi_mesh_adv YAML",
+        "description": "一键生成支持 `xiaomi_mesh_adv` 0x2A Mesh 广播直发与主动蓝牙代理的 ESPHome 完整配置（或合并片段）。",
         "data": {
-          "mac": "传感器 BLE MAC（AA:BB:CC:DD:EE:FF）",
+          "board_profile": "ESP32 开发板型号",
+          "node_name": "ESPHome 节点名称",
+          "friendly_name": "显示名称",
+          "mode": "输出模式",
+          "source_mode": "外部组件来源",
+          "api_syntax": "ESPHome API 服务语法",
+          "wifi_ssid": "Wi-Fi SSID（留空则使用 !secret wifi_ssid）",
+          "wifi_password": "Wi-Fi 密码（留空则使用 !secret wifi_password）",
+          "api_key": "API Noise 加密密钥（留空自动生成）",
+          "ota_password": "OTA 密码（留空则使用 !secret ota_password）",
+          "tx_duration_ms": "广播发射时长（毫秒，20–500）",
+          "repeat_count": "广播重复次数（1–5）",
+          "active_scan": "启用主动 BLE 扫描"
+        }
+      },
+      "generate_esphome_yaml_result": {
+        "title": "ESPHome YAML 已生成（{node_name}）",
+        "description": "请复制下方针对开发板 `{board}` 生成的 YAML（API Noise PSK：`{api_key}`），然后点击「提交」完成。",
+        "data": {
+          "yaml_output": "生成的 ESPHome YAML"
+        }
+      },
+      "add_mibeacon": {
+        "title": "添加 / 批量添加被动蓝牙与 MiBeacon 传感器",
+        "description": "可勾选一台或多台附近扫描到的被动蓝牙传感器（MiBeacon、体重秤、BTHome、青萍、ATC/PVVX、SwitchBot、花花草草），或手动填写 MAC 与可选 24/32 位 BeaconKey/Bindkey。\n\n附近未保存的蓝牙传感器：{nearby_mibeacon}",
+        "data": {
+          "pick_nearby": "批量选择附近被动蓝牙传感器",
+          "mac": "手动填写传感器 BLE MAC（勾选上方列表时可留空）",
           "device_name": "传感器名称（可选）",
           "beaconkey": "BeaconKey / Bindkey（24 或 32 位 Hex，可选）"
         }
@@ -164,7 +212,11 @@
         }
       }
     },
+    "create_entry": {
+      "cloud_qr_summary": "已从米家云端同步（NetworkID {network_id}）：{mesh_count} 台 BLE Mesh 设备、{mibeacon_count} 台蓝牙/MiBeacon 传感器，已跳过 {skipped_count} 台 Wi-Fi/非蓝牙设备。\n\n提示：{warning}"
+    },
     "error": {
+      "no_switch_press_detected": "暂未捕获到开关按键信号。请按一下开关实体键后再提交重新扫描。",
       "invalid_device": "Mesh 地址无效（需为单播 0x0001～0x7FFF 或组播 0xC000～0xFEFF）、MAC 格式错误或未填写设备名称。",
       "address_conflict": "单播地址与控制端地址或已有设备的连续地址段冲突。",
       "provision_failed": "PB-GATT 离线配网失败：请确认设备支持标准 0x1827 且处于待配网状态并靠近 ESPHome 蓝牙代理。",
@@ -179,7 +231,8 @@
     },
     "abort": {
       "no_devices": "当前没有已保存的 Mesh 设备。",
-      "no_mibeacon": "当前没有已保存的 MiBeacon 传感器。"
+      "no_mibeacon": "当前没有已保存的 MiBeacon 传感器。",
+      "esphome_yaml_generated": "已为节点 {node_name}（{board}）生成 ESPHome YAML。"
     }
   },
   "selector": {
@@ -212,6 +265,24 @@
         "sg": "新加坡（sg）",
         "in": "印度（in）",
         "tw": "中国台湾（tw）"
+      }
+    },
+    "yaml_mode": {
+      "options": {
+        "full": "完整独立 ESPHome 节点配置",
+        "snippet": "最小合并片段（用于已有节点）"
+      }
+    },
+    "yaml_source_mode": {
+      "options": {
+        "github": "GitHub external_components（推荐）",
+        "offline_local": "本地 my_components/（离线）"
+      }
+    },
+    "yaml_api_syntax": {
+      "options": {
+        "actions": "ESPHome 2025/2026 api.actions（推荐）",
+        "services": "经典 api.services"
       }
     }
   },
@@ -272,40 +343,70 @@
   "entity": {
     "binary_sensor": {
       "armed": { "name": "离家布防" },
+      "battery_low": { "name": "低电量" },
       "door_left_open": { "name": "门未关好" },
       "door_stuck": { "name": "门卡住/虚掩" },
       "gas": { "name": "燃气" },
       "knock": { "name": "敲门" },
       "light": { "name": "光照" },
       "lock": { "name": "门锁" },
+      "lock_open": { "name": "门锁开启" },
       "moisture": { "name": "水浸" },
       "occupancy": { "name": "有人" },
       "occupancy_close_range": { "name": "近距有人" },
       "opening": { "name": "门窗" },
+      "power_switch": { "name": "电源" },
       "smoke": { "name": "烟雾" },
-      "tamper": { "name": "防拆告警" }
+      "stabilized": { "name": "称重稳定" },
+      "tamper": { "name": "防拆告警" },
+      "toothbrush": { "name": "刷牙中" },
+      "vibration": { "name": "震动" }
+    },
+    "climate": {
+      "climate_channel": { "name": "空调 {channel}" }
+    },
+    "cover": {
+      "curtain_channel": { "name": "窗帘 {channel}" },
+      "window_channel": { "name": "窗户 {channel}" }
     },
     "event": {
       "button": { "name": "按键事件" }
+    },
+    "light": {
+      "light_channel": { "name": "灯光 {channel}" }
     },
     "sensor": {
       "action": { "name": "按键事件" },
       "active_proxy": { "name": "当前 GATT 代理" },
       "battery": { "name": "电量" },
       "co2": { "name": "二氧化碳" },
+      "conductivity": { "name": "电导率" },
+      "consumable": { "name": "耗材剩余" },
+      "dewpoint": { "name": "露点温度" },
       "distance": { "name": "目标距离" },
+      "energy": { "name": "电量消耗" },
       "event": { "name": "事件" },
+      "formaldehyde": { "name": "甲醛" },
+      "heart_rate": { "name": "心率" },
       "humidity": { "name": "湿度" },
       "illuminance": { "name": "光照度" },
+      "impedance": { "name": "体脂阻抗" },
       "lock_action": { "name": "门锁动作" },
       "lock_key_id": { "name": "开锁钥匙 ID" },
       "lock_method": { "name": "开锁方式" },
       "no_motion_seconds": { "name": "无人时长" },
       "pm10": { "name": "PM10" },
       "pm25": { "name": "PM2.5" },
+      "power": { "name": "功率" },
       "pressure": { "name": "气压" },
+      "soil_moisture": { "name": "土壤湿度" },
       "temperature": { "name": "温度" },
-      "voltage": { "name": "电压" }
+      "toothbrush_counter": { "name": "刷牙次数" },
+      "toothbrush_score": { "name": "刷牙评分" },
+      "tvoc": { "name": "TVOC" },
+      "voltage": { "name": "电压" },
+      "weight": { "name": "体重" },
+      "weight_non_stabilized": { "name": "实时体重（未稳定）" }
     },
     "switch": {
       "channel": { "name": "第 {channel} 路" }

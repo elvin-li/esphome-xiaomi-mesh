@@ -27,12 +27,15 @@ from .const import DOMAIN
 from .core import (
     XiaomiMeshConfigEntry,
     XiaomiMeshCoordinator,
+    is_group_device,
     mesh_device_info,
     prune_unexposed_keys,
 )
 from .core._entity_base import XiaomiMeshEntityMixin, async_setup_mesh_platform
 from .mesh import MeshDevice
 from .mesh._miot_spec import MiotClimateSpec
+
+PARALLEL_UPDATES = 0
 
 _FALLBACK_CLIMATE_SPEC = MiotClimateSpec(
     siid=2,
@@ -53,10 +56,6 @@ _FALLBACK_CLIMATE_SPEC = MiotClimateSpec(
     fan_modes=(),
     description="",
 )
-
-
-def _is_group_device(dev: MeshDevice) -> bool:
-    return bool(getattr(dev, "is_group", False) or (0xC000 <= int(dev.pri_address or 0) <= 0xFEFF))
 
 
 async def async_setup_entry(
@@ -127,6 +126,8 @@ class XiaomiMeshClimate(XiaomiMeshEntityMixin, RestoreEntity, ClimateEntity):
         self._did = dev.did
         self._clspec = clspec if clspec is not None else _FALLBACK_CLIMATE_SPEC
         self._siid = self._clspec.siid
+        self._cached_dev_spec: Any = None
+        self._cached_clspec: MiotClimateSpec = self._clspec
         self._restored_hvac_mode: HVACMode | None = None
         self._restored_target_temp: float | None = None
         self._restored_current_temp: float | None = None
@@ -140,10 +141,14 @@ class XiaomiMeshClimate(XiaomiMeshEntityMixin, RestoreEntity, ClimateEntity):
         if channel_idx == 0 and not force_named:
             self._attr_name = None
             self._label = dev.name or dev.did
-        else:
-            ch_name = self._clspec.description or f"Climate {self._clspec.siid}"
+        elif self._clspec.description:
+            ch_name = self._clspec.description
             self._attr_name = ch_name
             self._label = f"{dev.name or dev.did} {ch_name}"
+        else:
+            self._attr_translation_key = "climate_channel"
+            self._attr_translation_placeholders = {"channel": str(self._clspec.siid)}
+            self._label = f"{dev.name or dev.did} Climate {self._clspec.siid}"
 
         lo_t, hi_t, step_t = self._clspec.temp_range
         self._attr_min_temp = float(lo_t)
@@ -183,16 +188,24 @@ class XiaomiMeshClimate(XiaomiMeshEntityMixin, RestoreEntity, ClimateEntity):
             features |= ClimateEntityFeature.FAN_MODE
         self._attr_supported_features = features
 
-        if _is_group_device(dev):
+        if is_group_device(dev):
             self._attr_assumed_state = True
         self._attr_device_info = mesh_device_info(dev, default_model="BLE Mesh Climate")
 
     def _climate_spec(self, dev: MeshDevice | None) -> MiotClimateSpec:
-        if dev is not None and dev.spec is not None:
-            for item in dev.spec.climate_specs():
-                if item.siid == self._siid:
-                    return item
-        return self._clspec
+        spec_obj = dev.spec if dev is not None else None
+        if spec_obj is None:
+            return self._clspec
+        if spec_obj is self._cached_dev_spec:
+            return self._cached_clspec
+        resolved = self._clspec
+        for item in spec_obj.climate_specs():
+            if item.siid == self._siid:
+                resolved = item
+                break
+        self._cached_dev_spec = spec_obj
+        self._cached_clspec = resolved
+        return resolved
 
     @property
     def hvac_mode(self) -> HVACMode | None:

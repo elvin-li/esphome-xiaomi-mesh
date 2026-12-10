@@ -26,7 +26,7 @@ async def system_health_info(hass: HomeAssistant) -> dict[str, Any]:
     coordinators = [
         entry.runtime_data
         for entry in entries
-        if getattr(entry, "runtime_data", None) is not None
+        if entry.runtime_data is not None
     ]
     proxies_online = sum(len(c.direct_proxies_online) for c in coordinators)
     mesh_devices = sum(len(c.mesh.devices_by_did) for c in coordinators)
@@ -39,7 +39,7 @@ async def system_health_info(hass: HomeAssistant) -> dict[str, Any]:
     catalog_status = "unloaded"
     for coord in coordinators:
         reg = coord.spec_registry
-        if getattr(reg, "_catalog_loaded", False):
+        if reg._catalog_loaded:
             catalog_status = f"{reg.catalog_model_count} models / {reg.bundled_spec_count} specs"
             break
 

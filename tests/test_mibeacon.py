@@ -508,6 +508,131 @@ class TestMiBeaconAndRawAdv(unittest.TestCase):
         assert unified is not None
         self.assertEqual(unified.protocol, "switchbot")
 
+    def test_v0120_replay_window_scales_hhcc_kettle_toothbrush_door_and_bthome(self) -> None:
+        """Verify 64-bit out-of-order replay window, Xiaomi scales, MiBeacon EIDs, HHCC, and BTHome v1/v2."""
+        from xiaomi_mesh.mibeacon import (
+            decode_bthome_v1_service_data,
+            decode_bthome_v2_service_data,
+            decode_hhcc_service_data,
+            decode_multi_brand_passive_adv,
+            decode_xiaomi_scale_service_data,
+        )
+
+        # 1. Multi-proxy out-of-order 64-bit sliding replay window
+        mac = "A4:C1:38:66:77:88"
+        tracker = MiBeaconCounterTracker(max_entries=32, silence_s=600.0)
+        self.assertTrue(tracker.should_decrypt(mac, 101, 10.0, strict_v4=True))
+        self.assertTrue(tracker.commit(mac, 101, 10.0, strict_v4=True))
+        # Out-of-order cnt=100 from a second proxy is accepted once within the 64-bit window
+        self.assertTrue(tracker.should_decrypt(mac, 100, 10.2, strict_v4=True))
+        self.assertTrue(tracker.commit(mac, 100, 10.2, strict_v4=True))
+        # Duplicates of 100 and 101 are rejected both pre-decrypt and on commit
+        self.assertFalse(tracker.should_decrypt(mac, 100, 10.3, strict_v4=True))
+        self.assertFalse(tracker.commit(mac, 100, 10.3, strict_v4=True))
+        self.assertFalse(tracker.should_decrypt(mac, 101, 10.4, strict_v4=True))
+        self.assertFalse(tracker.commit(mac, 101, 10.4, strict_v4=True))
+        # Advance to 1100 and verify rollback inside vs outside the 64-bit window
+        self.assertTrue(tracker.commit(mac, 1100, 11.0, strict_v4=True))
+        self.assertTrue(tracker.should_decrypt(mac, 1037, 11.1, strict_v4=True))
+        self.assertTrue(tracker.commit(mac, 1037, 11.1, strict_v4=True))
+        self.assertFalse(tracker.should_decrypt(mac, 1037, 11.2, strict_v4=True))
+        # Rollback outside 64-bit window (bwd >= 64, cnt >= 0x0400) is rejected
+        self.assertFalse(tracker.should_decrypt(mac, 1036, 11.3, strict_v4=True))
+        self.assertFalse(tracker.commit(mac, 1036, 11.3, strict_v4=True))
+
+        # 2. Xiaomi Weight Scale (0x181D, 10B) & Body Composition Scale (0x181B, 13B)
+        scale_mac = "5C:CA:D3:11:22:33"
+        raw_181d_unstab = struct.pack("<BH", 0x02, 13100) + b"\x00" * 7  # 65.5 kg, not stabilized
+        res_181d_u = decode_xiaomi_scale_service_data(raw_181d_unstab, scale_mac, uuid16=0x181D)
+        assert res_181d_u is not None
+        self.assertEqual(
+            {k: v for k, v, _, _ in res_181d_u.items},
+            {"weight_non_stabilized": 65.5, "stabilized": "OFF"},
+        )
+
+        raw_181d_stab = struct.pack("<BH", 0x22, 13100) + b"\x00" * 7  # 65.5 kg, stabilized
+        res_181d_s = decode_xiaomi_scale_service_data(raw_181d_stab, scale_mac, uuid16=0x181D)
+        assert res_181d_s is not None
+        self.assertEqual(
+            {k: v for k, v, _, _ in res_181d_s.items},
+            {"weight": 65.5, "stabilized": "ON"},
+        )
+
+        raw_181d_removed = struct.pack("<BH", 0xA2, 0) + b"\x00" * 7  # load_removed=1 does not zero weight
+        res_181d_r = decode_xiaomi_scale_service_data(raw_181d_removed, scale_mac, uuid16=0x181D)
+        assert res_181d_r is not None
+        self.assertEqual({k: v for k, v, _, _ in res_181d_r.items}, {"stabilized": "OFF"})
+
+        raw_181b_stab = bytes([0x02, 0x22]) + b"\x00" * 7 + struct.pack("<HH", 512, 14000)  # 70.0 kg, imp=512
+        res_181b_s = decode_multi_brand_passive_adv(
+            ParsedBleAdv(mac=scale_mac, rssi=-52, service_data_16={0x181B: raw_181b_stab})
+        )
+        assert res_181b_s is not None
+        self.assertEqual(
+            {k: v for k, v, _, _ in res_181b_s.items},
+            {"weight": 70.0, "stabilized": "ON", "impedance": 512},
+        )
+
+        raw_181b_removed = bytes([0x02, 0x80]) + b"\x00" * 7 + struct.pack("<HH", 0, 0)
+        res_181b_r = decode_xiaomi_scale_service_data(raw_181b_removed, scale_mac, uuid16=0x181B)
+        assert res_181b_r is not None
+        self.assertEqual({k: v for k, v, _, _ in res_181b_r.items}, {"stabilized": "OFF"})
+
+        # 3. S400 Scale (0x6E16)
+        s400_packed = 655 | (22 << 11) | (5120 << 18)  # 65.5 kg, 72 bpm (22+50), 512.0 ohm
+        s400_vals = {k: v for k, v, _, _ in decode_mibeacon_eid(0x6E16, b"\x00" + struct.pack("<I", s400_packed))}
+        self.assertEqual(s400_vals, {"weight": 65.5, "heart_rate": 72, "impedance": 512.0})
+
+        # 4. HHCC Flower Care (0xFD50) + MiBeacon EIDs 0x1008 / 0x1009
+        hhcc_raw = bytes([45]) + struct.pack(">H", 235) + (1200).to_bytes(3, "big") + bytes([82]) + struct.pack(">H", 350)
+        hhcc_res = decode_hhcc_service_data(hhcc_raw, "C4:7C:8D:11:22:33")
+        assert hhcc_res is not None
+        self.assertEqual(hhcc_res.protocol, "hhcc")
+        self.assertEqual(
+            {k: v for k, v, _, _ in hhcc_res.items},
+            {"soil_moisture": 45, "temperature": 23.5, "illuminance": 1200, "battery": 82, "conductivity": 350},
+        )
+        self.assertEqual(decode_mibeacon_eid(0x1008, bytes([48]))[0][:2], ("soil_moisture", 48))
+        self.assertEqual(decode_mibeacon_eid(0x1009, struct.pack("<H", 420))[0][:2], ("conductivity", 420))
+
+        # 5. Kettle (0x1005), Toothbrush (0x0010 / 0x3003), and 1-byte door (0x100F)
+        self.assertEqual(
+            {k: v for k, v, _, _ in decode_mibeacon_eid(0x1005, bytes([1, 95]))},
+            {"power_switch": "ON", "temperature": 95.0},
+        )
+        self.assertEqual(
+            {k: v for k, v, _, _ in decode_mibeacon_eid(0x0010, bytes([0, 3]))},
+            {"toothbrush": "ON", "toothbrush_counter": 3},
+        )
+        self.assertEqual(
+            {k: v for k, v, _, _ in decode_mibeacon_eid(0x0010, bytes([1, 92]))},
+            {"toothbrush": "OFF", "toothbrush_score": 92},
+        )
+        self.assertEqual(
+            {k: v for k, v, _, _ in decode_mibeacon_eid(0x3003, bytes([0, 0, 0, 0, 0, 85]))},
+            {"toothbrush": "ON", "toothbrush_score": 85},
+        )
+        self.assertEqual(
+            {k: v for k, v, _, _ in decode_mibeacon_eid(0x3003, bytes([1, 0, 0, 0, 0, 96]))},
+            {"toothbrush": "OFF", "toothbrush_score": 96},
+        )
+        self.assertEqual(decode_mibeacon_eid(0x100F, b"\x00")[0][:2], ("door", "ON"))
+        self.assertEqual(decode_mibeacon_eid(0x100F, b"\x01")[0][:2], ("door", "OFF"))
+
+        # 6. BTHome v1 (0x181C) and BTHome v2 embedded MAC + weight (0x06)
+        bth1_raw = bytes([0x02, 0x01, 90, 0x23, 0x02]) + struct.pack("<h", 2345)
+        bth1_res = decode_bthome_v1_service_data(bth1_raw, "A4:C1:38:AA:BB:CC", uuid16=0x181C)
+        assert bth1_res is not None
+        self.assertEqual(bth1_res.protocol, "bthome_v1")
+        self.assertEqual({k: v for k, v, _, _ in bth1_res.items}, {"battery": 90, "temperature": 23.45})
+
+        embedded_mac_le = bytes.fromhex("A4C138998877")[::-1]
+        bth2_raw = bytes([0x42]) + embedded_mac_le + bytes([0x06]) + struct.pack("<H", 6845)
+        bth2_res = decode_bthome_v2_service_data(bth2_raw, "00:11:22:33:44:55")
+        assert bth2_res is not None
+        self.assertEqual(bth2_res.mac, "A4:C1:38:99:88:77")
+        self.assertEqual({k: v for k, v, _, _ in bth2_res.items}, {"weight": 68.45})
+
 
 if __name__ == "__main__":
     unittest.main()

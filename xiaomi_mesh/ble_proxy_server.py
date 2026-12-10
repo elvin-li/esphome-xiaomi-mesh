@@ -67,6 +67,7 @@ from .esphome_api import (
     NoiseNNpsk0Handshake,
     configure_tcp_socket,
     decode_noise_psk,
+    finish_cleanup,
     pb_encode_varint,
     pb_field_bytes,
     pb_field_fixed32,
@@ -74,6 +75,7 @@ from .esphome_api import (
     pb_field_str,
     pb_field_varint,
     pb_iter_views,
+    pb_zigzag_decode,
 )
 from .mibeacon import mac_int_to_str, mac_str_to_int
 
@@ -116,6 +118,9 @@ _MAX_RAW_AD_BYTES = 62
 _MAX_ADV_BATCH = 16
 _ADV_FLUSH_INTERVAL_S = 0.05
 _MAX_CLIENT_QUEUE = 256
+_HANDSHAKE_TIMEOUT_S = 10.0
+_IDLE_READ_TIMEOUT_S = 90.0
+_PDU_BATCH_SPLIT_RE = re.compile(r"[\s,;]+")
 _BT_BASE_SUFFIX = "-0000-1000-8000-00805f9b34fb"
 _MAC_PLAIN_RE = re.compile(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
 _HCI_INDEX_RE = re.compile(r"hci(\d+)$", re.IGNORECASE)
@@ -498,32 +503,87 @@ class LinuxRawHciMeshTransport:
                 break
             if not pkt:
                 break
-            for mac, addr_type, rssi, raw_ad in parse_hci_le_adv_event(pkt):
-                if not raw_ad_has_mesh_ad(raw_ad):
-                    continue
-                with contextlib.suppress(ValueError):
-                    cb(mac_str_to_int(mac), addr_type, rssi, raw_ad)
+            mv = memoryview(pkt)
+            if len(mv) < 5 or mv[0] != _HCI_PKT_EVENT or mv[1] != _EVT_LE_META_EVENT:
+                continue
+            plen = mv[2]
+            if 3 + plen > len(mv) or plen < 2:
+                continue
+            subevt = mv[3]
+            num_reports = mv[4]
+            pos = 5
+            if subevt == _LE_SUBEVT_ADV_REPORT:
+                for _ in range(num_reports):
+                    if pos + 9 > len(mv):
+                        break
+                    addr_type = mv[pos + 1] & 0xFF
+                    mac_start = pos + 2
+                    dlen = mv[pos + 8]
+                    pos += 9
+                    if pos + dlen + 1 > len(mv):
+                        break
+                    raw_ad_mv = mv[pos : pos + dlen]
+                    pos += dlen
+                    rssi = struct.unpack_from("<b", mv, pos)[0]
+                    pos += 1
+                    if not raw_ad_has_mesh_ad(raw_ad_mv):
+                        continue
+                    addr_int = int.from_bytes(mv[mac_start : mac_start + 6], "little")
+                    cb(addr_int, addr_type, int(rssi), bytes(raw_ad_mv))
+            elif subevt == _LE_SUBEVT_EXT_ADV_REPORT:
+                for _ in range(num_reports):
+                    if pos + 24 > len(mv):
+                        break
+                    addr_type = mv[pos + 2] & 0xFF
+                    mac_start = pos + 3
+                    rssi = struct.unpack_from("<b", mv, pos + 13)[0]
+                    dlen = mv[pos + 23]
+                    pos += 24
+                    if pos + dlen > len(mv):
+                        break
+                    raw_ad_mv = mv[pos : pos + dlen]
+                    pos += dlen
+                    if not raw_ad_has_mesh_ad(raw_ad_mv):
+                        continue
+                    addr_int = int.from_bytes(mv[mac_start : mac_start + 6], "little")
+                    cb(addr_int, addr_type, int(rssi), bytes(raw_ad_mv))
 
-    async def send_mesh_pdu(self, net_pdu: bytes) -> bool:
+    async def send_mesh_pdu(
+        self,
+        net_pdu: bytes,
+        *,
+        duration_ms: int | None = None,
+        repeats: int = 1,
+    ) -> bool:
         if not self.available or self._sock is None or self._loop is None:
             return False
+        eff_ms = self.tx_duration_ms if duration_ms is None else max(20, min(500, int(duration_ms)))
+        eff_rep = max(1, min(5, int(repeats or 1)))
         cmds = build_hci_le_adv_commands(net_pdu)
         async with self._tx_lock:
             sock = self._sock
-            if sock is None:
+            loop = self._loop
+            if sock is None or loop is None:
                 return False
-            try:
-                await self._loop.sock_sendall(sock, cmds[0])
-                await self._loop.sock_sendall(sock, cmds[1])
-                await self._loop.sock_sendall(sock, cmds[2])
-                await asyncio.sleep(self.tx_duration_ms / 1000.0)
-                await self._loop.sock_sendall(sock, cmds[3])
-                return True
-            except Exception as exc:
-                _LOGGER.debug("Raw HCI 0x2A send failed on hci%d: %s", self.hci_index, exc)
-                with contextlib.suppress(Exception):
-                    await self._loop.sock_sendall(sock, cmds[3])
-                return False
+            for _ in range(eff_rep):
+                adv_enabled = False
+                try:
+                    await loop.sock_sendall(sock, cmds[0])
+                    await loop.sock_sendall(sock, cmds[1])
+                    await loop.sock_sendall(sock, cmds[2])
+                    adv_enabled = True
+                    await asyncio.sleep(eff_ms / 1000.0)
+                except Exception as exc:
+                    _LOGGER.debug("Raw HCI 0x2A send failed on hci%d: %s", self.hci_index, exc)
+                    return False
+                finally:
+                    if adv_enabled:
+                        try:
+                            await finish_cleanup(loop.sock_sendall(sock, cmds[3]), grace=1.5)
+                        except BaseException:
+                            with contextlib.suppress(OSError):
+                                sock.send(cmds[3])
+            return True
 
     def stop(self) -> None:
         self.available = False
@@ -571,6 +631,10 @@ class BleakProxyBackend:
         self._on_raw_adv: Callable[[int, int, int, bytes], None] | None = None
         self._on_gatt_notify: Callable[[int, int, bytes], None] | None = None
         self._on_peripheral_disconnect: Callable[[int, int], None] | None = None
+        self._has_adv_subscribers: Callable[[], bool] | None = None
+
+    def set_adv_subscriber_check(self, check: Callable[[], bool] | None) -> None:
+        self._has_adv_subscribers = check
 
     @property
     def adapter_mac(self) -> str:
@@ -619,11 +683,19 @@ class BleakProxyBackend:
                 self._ble_devices.move_to_end(addr_int)
                 while len(self._ble_devices) > 512:
                     self._ble_devices.popitem(last=False)
+                if self._has_adv_subscribers is not None and not self._has_adv_subscribers():
+                    return
                 raw_ad = build_raw_ad_from_bleak(adv_data)
                 if raw_ad:
                     raw_rssi = getattr(adv_data, "rssi", None)
                     rssi = -75 if raw_rssi is None else int(raw_rssi)
-                    on_raw_adv(addr_int, 0, rssi, raw_ad)
+                    addr_type = 0
+                    details = getattr(device, "details", None)
+                    if isinstance(details, dict):
+                        props = details.get("props")
+                        if isinstance(props, dict) and str(props.get("AddressType", "")).lower() == "random":
+                            addr_type = 1
+                    on_raw_adv(addr_int, addr_type, rssi, raw_ad)
 
         kwargs = {"adapter": self.adapter} if self.adapter else {}
         scanner = None
@@ -823,10 +895,16 @@ class BleakProxyBackend:
             self._notify_callbacks.pop((address, handle), None)
             await client.stop_notify(target)
 
-    async def send_mesh_pdu(self, net_pdu: bytes) -> bool:
+    async def send_mesh_pdu(
+        self,
+        net_pdu: bytes,
+        *,
+        duration_ms: int | None = None,
+        repeats: int = 1,
+    ) -> bool:
         if self._raw_hci is None:
             return False
-        return await self._raw_hci.send_mesh_pdu(net_pdu)
+        return await self._raw_hci.send_mesh_pdu(net_pdu, duration_ms=duration_ms, repeats=repeats)
 
 
 def _dns_encode_name(name: str) -> bytes:
@@ -843,26 +921,43 @@ def _dns_decode_name(pkt: bytes, pos: int) -> tuple[str, int]:
     labels: list[str] = []
     jumped = False
     orig_pos = pos
-    seen = 0
-    while pos < len(pkt) and seen < 32:
-        seen += 1
+    seen_offsets: set[int] = set()
+    n = len(pkt)
+    while 0 <= pos < n and len(seen_offsets) < 32:
+        if pos in seen_offsets:
+            break
+        seen_offsets.add(pos)
         ln = pkt[pos]
         if ln == 0:
             pos += 1
+            if not jumped:
+                orig_pos = pos
             break
         if (ln & 0xC0) == 0xC0:
-            if pos + 1 >= len(pkt):
+            if pos + 1 >= n:
+                if not jumped:
+                    orig_pos = n
                 break
             ptr = ((ln & 0x3F) << 8) | pkt[pos + 1]
             if not jumped:
                 orig_pos = pos + 2
                 jumped = True
+            if ptr >= n:
+                break
             pos = ptr
             continue
+        if (ln & 0xC0) != 0:
+            break
         pos += 1
+        if pos + ln > n:
+            if not jumped:
+                orig_pos = n
+            break
         labels.append(pkt[pos : pos + ln].decode("utf-8", errors="replace"))
         pos += ln
-    return ".".join(labels), (orig_pos if jumped else pos)
+        if not jumped:
+            orig_pos = pos
+    return ".".join(labels), orig_pos
 
 
 def _detect_local_ipv4() -> str:
@@ -1007,42 +1102,79 @@ class _ProxyClientSession:
         self.dec_cs: NoiseCipherState | None = None
         self.write_lock = asyncio.Lock()
         self.closing = False
+        self._closed: bool = False
         self.sub_adv = False
         self.sub_conn_free = False
         self.owned_addrs: set[int] = set()
         self.adv_queue: collections.deque[bytes] = collections.deque(maxlen=_MAX_CLIENT_QUEUE)
         self._flush_task: asyncio.Task | None = None
+        self._flushing: bool = False
         self._tasks: set[asyncio.Task] = set()
 
     def _spawn(self, coro: Awaitable[object]) -> None:
         task = asyncio.create_task(coro)
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+
+        def _done(t: asyncio.Task) -> None:
+            self._tasks.discard(t)
+            if not t.cancelled():
+                with contextlib.suppress(BaseException):
+                    t.exception()
+
+        task.add_done_callback(_done)
+
+    def _cancel_flush_timer(self) -> None:
+        if self._flush_task is not None:
+            if not self._flush_task.done():
+                self._flush_task.cancel()
+            self._flush_task = None
 
     def enqueue_adv(self, adv_pb: bytes) -> None:
         if not self.sub_adv or self.closing:
             return
         self.adv_queue.append(adv_pb)
         if len(self.adv_queue) >= _MAX_ADV_BATCH:
-            self._spawn(self.flush_advs())
-        elif self._flush_task is None or self._flush_task.done():
+            self._cancel_flush_timer()
+            if not self._flushing:
+                self._flushing = True
+                self._spawn(self._drain_advs())
+        elif not self._flushing and (self._flush_task is None or self._flush_task.done()):
             self._flush_task = asyncio.create_task(self._delayed_flush())
 
     async def _delayed_flush(self) -> None:
         try:
             await asyncio.sleep(_ADV_FLUSH_INTERVAL_S)
-            await self.flush_advs()
+            self._flush_task = None
+            if not self._flushing:
+                self._flushing = True
+                await self._drain_advs()
         except asyncio.CancelledError:
             return
+        except Exception:
+            self._flushing = False
+
+    async def _drain_advs(self) -> None:
+        try:
+            while self.adv_queue and not self.closing:
+                chunks: list[bytes] = []
+                while self.adv_queue and len(chunks) < _MAX_ADV_BATCH:
+                    chunks.append(pb_field_bytes(1, self.adv_queue.popleft()))
+                if chunks:
+                    await self.send_packet(MSG_BLE_RAW_ADV_RESP, b"".join(chunks))
+        finally:
+            self._flushing = False
+            if self.adv_queue and not self.closing and self.sub_adv:
+                if len(self.adv_queue) >= _MAX_ADV_BATCH:
+                    self._flushing = True
+                    self._spawn(self._drain_advs())
+                elif self._flush_task is None or self._flush_task.done():
+                    self._flush_task = asyncio.create_task(self._delayed_flush())
 
     async def flush_advs(self) -> None:
-        if self.closing or not self.adv_queue:
+        if self.closing or not self.adv_queue or self._flushing:
             return
-        chunks: list[bytes] = []
-        while self.adv_queue and len(chunks) < _MAX_ADV_BATCH:
-            chunks.append(pb_field_bytes(1, self.adv_queue.popleft()))
-        if chunks:
-            await self.send_packet(MSG_BLE_RAW_ADV_RESP, b"".join(chunks))
+        self._flushing = True
+        await self._drain_advs()
 
     async def send_packet(self, msg_type: int, payload: bytes) -> None:
         if self.closing:
@@ -1120,12 +1252,16 @@ class _ProxyClientSession:
                 raise ValueError("short Noise payload")
             msg_type = (plain[0] << 8) | plain[1]
             msg_len = (plain[2] << 8) | plain[3]
+            if 4 + msg_len > len(plain):
+                raise ValueError("truncated Noise payload")
             return msg_type, plain[4 : 4 + msg_len]
 
         pre = (await self.reader.readexactly(1))[0]
         if pre != 0x00:
             raise ValueError(f"unexpected plaintext preamble 0x{pre:02x}")
         msg_len = await self._read_varint()
+        if msg_len > 65535:
+            raise ValueError(f"frame too large: {msg_len}")
         msg_type = await self._read_varint()
         payload = await self.reader.readexactly(msg_len) if msg_len else b""
         return msg_type, payload
@@ -1133,12 +1269,22 @@ class _ProxyClientSession:
     async def run(self) -> None:
         try:
             configure_tcp_socket(self.writer)
-            if not await self._handshake_if_needed():
+            if not await asyncio.wait_for(self._handshake_if_needed(), timeout=_HANDSHAKE_TIMEOUT_S):
                 return
             while not self.closing:
-                msg_type, payload = await self._read_packet()
+                msg_type, payload = await asyncio.wait_for(self._read_packet(), timeout=_IDLE_READ_TIMEOUT_S)
                 await self._handle_message(msg_type, payload)
-        except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError, asyncio.CancelledError, ValueError):
+        except (
+            asyncio.IncompleteReadError,
+            ConnectionResetError,
+            BrokenPipeError,
+            asyncio.CancelledError,
+            TimeoutError,
+            ValueError,
+            OSError,
+        ):
+            pass
+        except Exception:
             pass
         finally:
             await self.close()
@@ -1202,6 +1348,7 @@ class _ProxyClientSession:
 
         if msg_type == MSG_BLE_UNSUB_ADV_REQ:
             self.sub_adv = False
+            self._cancel_flush_timer()
             self.adv_queue.clear()
             return
 
@@ -1249,19 +1396,43 @@ class _ProxyClientSession:
     async def _handle_execute_service(self, payload: bytes) -> None:
         skey = 0
         pdu_hex = ""
+        int_args: list[int] = []
         for fnum, wtype, val in pb_iter_views(payload):
             if fnum == 1 and wtype == 5:
                 skey = struct.unpack_from("<I", val, 0)[0]  # type: ignore[arg-type]
             elif fnum == 2 and wtype == 2:
+                arg_str = ""
+                arg_int: int | None = None
                 for af, aw, aval in pb_iter_views(val):  # type: ignore[arg-type]
                     if af == 4 and aw == 2:
-                        pdu_hex = bytes(aval).decode("utf-8", errors="ignore").strip()  # type: ignore[arg-type]
+                        arg_str = bytes(aval).decode("utf-8", errors="ignore").strip()  # type: ignore[arg-type]
+                    elif af == 9 and aw == 0:
+                        arg_int = pb_zigzag_decode(int(aval))  # type: ignore[arg-type]
+                    elif af == 2 and aw == 0 and arg_int is None:
+                        arg_int = int(aval)  # type: ignore[arg-type]
+                if arg_str and not pdu_hex:
+                    pdu_hex = arg_str
+                elif arg_int is not None:
+                    int_args.append(arg_int)
         if skey != SEND_MESH_PDU_SERVICE_KEY or not pdu_hex:
             return
-        with contextlib.suppress(ValueError):
-            raw_pdu = bytes.fromhex(pdu_hex)
-            if 14 <= len(raw_pdu) <= 29:
-                await self.server.backend.send_mesh_pdu(raw_pdu)
+        duration_ms = int_args[0] if len(int_args) >= 1 and int_args[0] > 0 else None
+        repeats = int_args[1] if len(int_args) >= 2 and int_args[1] > 0 else 1
+        for tok in _PDU_BATCH_SPLIT_RE.split(pdu_hex):
+            if not tok:
+                continue
+            with contextlib.suppress(ValueError):
+                raw_pdu = bytes.fromhex(tok)
+                if 14 <= len(raw_pdu) <= 29:
+                    if duration_ms is None and repeats == 1:
+                        await self.server.backend.send_mesh_pdu(raw_pdu)
+                    else:
+                        try:
+                            await self.server.backend.send_mesh_pdu(
+                                raw_pdu, duration_ms=duration_ms, repeats=repeats  # type: ignore[call-arg]
+                            )
+                        except TypeError:
+                            await self.server.backend.send_mesh_pdu(raw_pdu)
 
     async def _handle_ble_device_req(self, payload: bytes) -> None:
         addr, rtype, addr_type = _parse_ble_device_req(payload)
@@ -1271,8 +1442,8 @@ class _ProxyClientSession:
             await self.send_packet(MSG_BLE_CLEAR_CACHE_RESP, resp)
             return
         if rtype == BLE_REQ_DISCONNECT:
-            self.owned_addrs.discard(addr)
-            await self.server.backend.disconnect(addr)
+            if self.server.release_addr(self, addr):
+                await self.server.backend.disconnect(addr)
             await self.send_packet(
                 MSG_BLE_DEVICE_CONN_RESP,
                 pb_field_varint(1, addr) + pb_field_varint(2, 0) + pb_field_varint(3, 23),
@@ -1282,8 +1453,10 @@ class _ProxyClientSession:
         if rtype in (BLE_REQ_CONNECT, BLE_REQ_CONNECT_V3_WITH_CACHE, BLE_REQ_CONNECT_V3_WITHOUT_CACHE):
             use_cache = rtype == BLE_REQ_CONNECT_V3_WITH_CACHE
             try:
+                if not self.server.can_acquire_addr(self, addr):
+                    raise BleProxyError("Address owned by another active session", error_code=11)
                 mtu = await self.server.backend.connect(addr, address_type=addr_type, use_cache=use_cache)
-                self.owned_addrs.add(addr)
+                self.server.acquire_addr(self, addr)
                 await self.send_packet(
                     MSG_BLE_DEVICE_CONN_RESP,
                     pb_field_varint(1, addr) + pb_field_varint(2, 1) + pb_field_varint(3, mtu),
@@ -1309,6 +1482,8 @@ class _ProxyClientSession:
 
     async def _handle_gatt_services(self, addr: int) -> None:
         try:
+            if addr not in self.owned_addrs:
+                raise BleProxyError("Not connected", error_code=22)
             svcs = await self.server.backend.get_services(addr)
             for svc in svcs:
                 svc_pb = _encode_gatt_service(svc)
@@ -1319,6 +1494,8 @@ class _ProxyClientSession:
 
     async def _handle_gatt_read(self, addr: int, handle: int, *, is_desc: bool) -> None:
         try:
+            if addr not in self.owned_addrs:
+                raise BleProxyError("Not connected", error_code=22)
             data = (
                 await self.server.backend.read_descriptor(addr, handle)
                 if is_desc
@@ -1334,6 +1511,8 @@ class _ProxyClientSession:
     async def _handle_gatt_write(self, payload: bytes) -> None:
         addr, handle, resp_req, data = _parse_gatt_write_req(payload)
         try:
+            if addr not in self.owned_addrs:
+                raise BleProxyError("Not connected", error_code=22)
             await self.server.backend.write_gatt(addr, handle, data, response=resp_req)
             if resp_req:
                 await self.send_packet(MSG_BLE_GATT_WRITE_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle))
@@ -1344,6 +1523,8 @@ class _ProxyClientSession:
     async def _handle_desc_write(self, payload: bytes) -> None:
         addr, handle, data = _parse_desc_write_req(payload)
         try:
+            if addr not in self.owned_addrs:
+                raise BleProxyError("Not connected", error_code=22)
             await self.server.backend.write_descriptor(addr, handle, data)
             await self.send_packet(MSG_BLE_GATT_WRITE_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle))
         except Exception as exc:
@@ -1352,28 +1533,34 @@ class _ProxyClientSession:
     async def _handle_gatt_notify(self, payload: bytes) -> None:
         addr, handle, enable = _parse_gatt_notify_req(payload)
         try:
+            if addr not in self.owned_addrs:
+                raise BleProxyError("Not connected", error_code=22)
             await self.server.backend.set_notify(addr, handle, enable=enable)
             await self.send_packet(MSG_BLE_GATT_NOTIFY_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle))
         except Exception as exc:
             await self._send_gatt_error(addr, handle, exc)
 
     async def close(self) -> None:
-        if self.closing and self._flush_task is None and not self.owned_addrs:
+        if self._closed:
             return
+        self._closed = True
         self.closing = True
         self.sub_adv = False
         self.sub_conn_free = False
-        if self._flush_task is not None:
-            self._flush_task.cancel()
-            self._flush_task = None
+        self._cancel_flush_timer()
+        self.adv_queue.clear()
         for task in list(self._tasks):
             if not task.done():
                 task.cancel()
         self._tasks.clear()
+        released_any = False
         for addr in list(self.owned_addrs):
-            self.owned_addrs.discard(addr)
-            await self.server.backend.disconnect(addr)
-        await self.server.broadcast_connections_free()
+            released_any = True
+            if self.server.release_addr(self, addr):
+                with contextlib.suppress(Exception):
+                    await self.server.backend.disconnect(addr)
+        if released_any:
+            await self.server.broadcast_connections_free()
         with contextlib.suppress(Exception):
             self.writer.close()
             await asyncio.wait_for(self.writer.wait_closed(), timeout=1.5)
@@ -1500,8 +1687,34 @@ class EspHomeProxyServer:
 
         self._server: asyncio.Server | None = None
         self._sessions: set[_ProxyClientSession] = set()
+        self._addr_owners: dict[int, set[_ProxyClientSession]] = {}
         self._mdns: EspHomeMdnsAdvertiser | None = None
         self.bound_port: int = 0
+
+    def has_adv_subscribers(self) -> bool:
+        return any(s.sub_adv and not s.closing for s in self._sessions)
+
+    def can_acquire_addr(self, sess: _ProxyClientSession, addr: int) -> bool:
+        owners = self._addr_owners.get(addr)
+        if not owners:
+            return True
+        return all(o is sess or o.closing for o in owners)
+
+    def acquire_addr(self, sess: _ProxyClientSession, addr: int) -> None:
+        sess.owned_addrs.add(addr)
+        self._addr_owners.setdefault(addr, set()).add(sess)
+
+    def release_addr(self, sess: _ProxyClientSession, addr: int) -> bool:
+        """Remove `sess` ownership of `addr`; return True if no active owners remain."""
+        sess.owned_addrs.discard(addr)
+        owners = self._addr_owners.get(addr)
+        if owners is None:
+            return True
+        owners.discard(sess)
+        if not owners:
+            self._addr_owners.pop(addr, None)
+            return True
+        return False
 
     def encode_connections_free(self) -> bytes:
         allocated = self.backend.allocated_addresses
@@ -1515,13 +1728,16 @@ class EspHomeProxyServer:
     def _on_raw_adv(self, address: int, address_type: int, rssi: int, raw_ad: bytes) -> None:
         if not self._sessions:
             return
+        subs = [s for s in self._sessions if s.sub_adv and not s.closing]
+        if not subs:
+            return
         adv_pb = (
             pb_field_varint(1, address, force=True)
             + pb_field_sint32(2, rssi, force=True)
             + pb_field_varint(3, address_type, force=True)
             + pb_field_bytes(4, raw_ad)
         )
-        for sess in list(self._sessions):
+        for sess in subs:
             sess.enqueue_adv(adv_pb)
 
     def _on_gatt_notify(self, address: int, handle: int, data: bytes) -> None:
@@ -1536,8 +1752,9 @@ class EspHomeProxyServer:
         pb = pb_field_varint(1, address) + pb_field_varint(2, 0) + pb_field_varint(3, 23)
         if err:
             pb += pb_field_varint(4, err)
+        owners = self._addr_owners.pop(address, set())
         for sess in list(self._sessions):
-            if address in sess.owned_addrs:
+            if address in sess.owned_addrs or sess in owners:
                 sess.owned_addrs.discard(address)
                 sess._spawn(sess.send_packet(MSG_BLE_DEVICE_CONN_RESP, pb))
                 sess._spawn(self.broadcast_connections_free())
@@ -1557,17 +1774,23 @@ class EspHomeProxyServer:
             self._sessions.discard(sess)
 
     async def start(self) -> int:
+        if hasattr(self.backend, "set_adv_subscriber_check"):
+            self.backend.set_adv_subscriber_check(self.has_adv_subscribers)
         await self.backend.start(
             on_raw_adv=self._on_raw_adv,
             on_gatt_notify=self._on_gatt_notify,
             on_peripheral_disconnect=self._on_peripheral_disconnect,
         )
-        self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
-        self.bound_port = self._server.sockets[0].getsockname()[1]
-        if self.advertise_mdns:
-            mdns = EspHomeMdnsAdvertiser(name=self.name, port=self.bound_port, mac=self.backend.adapter_mac)
-            if mdns.start(asyncio.get_running_loop()):
-                self._mdns = mdns
+        try:
+            self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
+            self.bound_port = self._server.sockets[0].getsockname()[1]
+            if self.advertise_mdns:
+                mdns = EspHomeMdnsAdvertiser(name=self.name, port=self.bound_port, mac=self.backend.adapter_mac)
+                if mdns.start(asyncio.get_running_loop()):
+                    self._mdns = mdns
+        except BaseException:
+            await self.stop()
+            raise
         _LOGGER.info(
             "ESPHome BLE Proxy server %r listening on %s:%d (encryption=%s, adv_tx=%s, mac=%s)",
             self.name,

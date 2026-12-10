@@ -22,6 +22,8 @@ from xiaomi_mesh.esphome_pool import (
     ProxyCircuitBreaker,
     ProxyConfig,
     ProxyHealth,
+    _is_fake_ip,
+    discover_esphome_mdns,
 )
 from xiaomi_mesh.mesh_crypto import (
     OP_GEN_ONOFF_STATUS,
@@ -512,6 +514,230 @@ class TestEspHomeProxyPool(unittest.IsolatedAsyncioTestCase):
                 sys.modules.pop("bleak", None)
             else:
                 sys.modules["bleak"] = prev_bleak
+
+    async def test_mdns_rejects_fake_ip_and_accepts_lan_ip(self) -> None:
+        import socket as std_socket
+        from unittest.mock import patch
+
+        self.assertTrue(_is_fake_ip("198.18.0.42"))
+        self.assertTrue(_is_fake_ip("198.19.255.254"))
+        self.assertTrue(_is_fake_ip("fdfe:dcba:9876::1"))
+        self.assertFalse(_is_fake_ip("192.168.1.50"))
+        self.assertFalse(_is_fake_ip("fe80::1%en0"))
+
+        def _enc_name(name: str) -> bytes:
+            return b"".join(bytes([len(p)]) + p.encode("ascii") for p in name.strip(".").split(".")) + b"\x00"
+
+        def _rr(name: str, rtype: int, rdata: bytes) -> bytes:
+            return _enc_name(name) + struct.pack(">HHIH", rtype, 1, 120, len(rdata)) + rdata
+
+        fake_srv = _rr(
+            "fake-esp._esphomelib._tcp.local",
+            33,
+            struct.pack(">HHH", 0, 0, 6053) + _enc_name("fake-esp.local"),
+        )
+        fake_a = _rr("fake-esp.local", 1, std_socket.inet_aton("198.18.0.99"))
+        fake6_srv = _rr(
+            "fake6-esp._esphomelib._tcp.local",
+            33,
+            struct.pack(">HHH", 0, 0, 6053) + _enc_name("fake6-esp.local"),
+        )
+        fake6_aaaa = _rr("fake6-esp.local", 28, std_socket.inet_pton(std_socket.AF_INET6, "fdfe:dcba:9876::42"))
+        real_srv = _rr(
+            "real-esp._esphomelib._tcp.local",
+            33,
+            struct.pack(">HHH", 0, 0, 6053) + _enc_name("real-esp.local"),
+        )
+        real_a = _rr("real-esp.local", 1, std_socket.inet_aton("192.168.1.88"))
+        txt_items = [b"mac=AA:BB:CC:11:22:33", b"board=esp32s3"]
+        real_txt = _rr(
+            "real-esp._esphomelib._tcp.local",
+            16,
+            b"".join(bytes([len(it)]) + it for it in txt_items),
+        )
+        pkt = struct.pack(">HHHHHH", 0, 0x8400, 0, 7, 0, 0) + (
+            fake_srv + fake_a + fake6_srv + fake6_aaaa + real_srv + real_a + real_txt
+        )
+
+        class _FakeUdpSocket:
+            def __init__(self, *_args, **_kwargs) -> None:
+                self._sent = False
+
+            def setsockopt(self, *_args, **_kwargs) -> None:
+                return None
+
+            def bind(self, *_args, **_kwargs) -> None:
+                return None
+
+            def settimeout(self, *_args, **_kwargs) -> None:
+                return None
+
+            def sendto(self, *_args, **_kwargs) -> int:
+                return 0
+
+            def recvfrom(self, _bufsize: int):
+                if not self._sent:
+                    self._sent = True
+                    return pkt, ("192.168.1.88", 5353)
+                raise TimeoutError
+
+            def close(self) -> None:
+                return None
+
+        with patch("xiaomi_mesh.esphome_pool.socket.socket", _FakeUdpSocket):
+            found = discover_esphome_mdns(timeout=0.35)
+
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].name, "real-esp")
+        self.assertEqual(found[0].host, "192.168.1.88")
+        self.assertEqual(found[0].port, 6053)
+        self.assertEqual(found[0].mac, "AA:BB:CC:11:22:33")
+        self.assertEqual(found[0].board, "esp32s3")
+
+    async def test_device_rssi_correlation_prioritizes_nearest_0x2a_tx_proxy(self) -> None:
+        from xiaomi_mesh.mibeacon import ParsedBleAdv
+
+        gw = MeshEngine()
+        gw.configure(
+            net_key_hex="0102030405060708090a0b0c0d0e0f10",
+            app_key_hex="100f0e0d0c0b0a090807060504030201",
+            iv_index=5,
+            unicast_address=0x0001,
+        )
+        gw.register_device(
+            MeshDevice(
+                did="lamp_near",
+                name="Lamp Near",
+                pri_address=0x0020,
+                mac="AA:BB:CC:22:33:44",
+                category="light",
+            )
+        )
+        node = MeshEngine()
+        node.configure(
+            net_key_hex="0102030405060708090a0b0c0d0e0f10",
+            app_key_hex="100f0e0d0c0b0a090807060504030201",
+            iv_index=5,
+            unicast_address=0x0020,
+        )
+
+        pool = EspHomeProxyPool(gw)
+        sent_by_proxy: list[str] = []
+
+        class _FakeAdvClient:
+            def __init__(self, name: str, rtt_ms: float) -> None:
+                self.name = name
+                self.connected = True
+                self.supports_adv_tx = True
+                self.rtt_ms = rtt_ms
+
+            async def send_adv_mesh_pdu(self, _pdu: bytes) -> bool:
+                sent_by_proxy.append(self.name)
+                return True
+
+        px_far = "10.0.0.10:6053"
+        px_mid = "10.0.0.11:6053"
+        px_near = "10.0.0.12:6053"
+        pool._clients = {
+            px_far: _FakeAdvClient("esp-far", 5.0),  # type: ignore[dict-item]
+            px_mid: _FakeAdvClient("esp-mid", 25.0),  # type: ignore[dict-item]
+            px_near: _FakeAdvClient("esp-near", 30.0),  # type: ignore[dict-item]
+        }
+
+        # Feed GAP + 0x2A status ads from the same device across all three proxies
+        status_pdu = node.build_network_pdus_for_access(0x0001, OP_GEN_ONOFF_STATUS + b"\x01")[0]
+        pool._handle_raw_adv(px_far, ParsedBleAdv(mac="AA:BB:CC:22:33:44", rssi=-90, mesh_pdus=(status_pdu,)))
+        pool._handle_raw_adv(px_mid, ParsedBleAdv(mac="AA:BB:CC:22:33:44", rssi=-66, mesh_pdus=(status_pdu,)))
+        pool._handle_raw_adv(px_near, ParsedBleAdv(mac="AA:BB:CC:22:33:44", rssi=-41, mesh_pdus=(status_pdu,)))
+
+        snap = pool.snapshot()
+        self.assertIn("lamp_near", snap["device_rssi"])
+        dev_rssi = snap["device_rssi"]["lamp_near"]
+        self.assertGreater(dev_rssi[px_near]["ema_rssi"], dev_rssi[px_mid]["ema_rssi"])
+        self.assertGreater(dev_rssi[px_mid]["ema_rssi"], dev_rssi[px_far]["ema_rssi"])
+
+        ranked = pool._select_adv_tx_clients(target_did="lamp_near")
+        self.assertEqual([k for k, _ in ranked], [px_near, px_mid])
+
+        pdus = gw.build_set_property_pdus("lamp_near", 2, 1, True)
+        ok, bearer, _detail = await pool.send_mesh_pdus_detailed(pdus, target_did="lamp_near")
+        self.assertTrue(ok)
+        self.assertEqual(bearer, "adv_0x2a")
+        self.assertEqual(sent_by_proxy, ["esp-near", "esp-mid"])
+
+    async def test_run_tx_self_test_live_ping_and_0x2a_rf_witness_loopback(self) -> None:
+        nk = "0102030405060708090a0b0c0d0e0f10"
+        ak = "100f0e0d0c0b0a090807060504030201"
+        gw = MeshEngine()
+        gw.configure(net_key_hex=nk, app_key_hex=ak, iv_index=5, unicast_address=0x0001)
+        gw.register_device(
+            MeshDevice(did="lamp_loop", name="Lamp Loop", pri_address=0x0015, category="light")
+        )
+        node = MeshEngine()
+        node.configure(net_key_hex=nk, app_key_hex=ak, iv_index=5, unicast_address=0x0015)
+
+        srv_tx = FakeEspHomeServer(name="esp-tx", expose_adv_tx_service=True)
+        srv_witness = FakeEspHomeServer(name="esp-witness", expose_adv_tx_service=True)
+        port_tx = await srv_tx.start()
+        port_witness = await srv_witness.start()
+
+        pool = EspHomeProxyPool(gw)
+        tx_key = f"127.0.0.1:{port_tx}"
+        witness_key = f"127.0.0.1:{port_witness}"
+        pool.set_proxies(
+            [
+                ProxyConfig("127.0.0.1", port_tx, name="esp-tx"),
+                ProxyConfig("127.0.0.1", port_witness, name="esp-witness"),
+            ]
+        )
+
+        async def _rf_witness_relay() -> None:
+            seen = 0
+            while True:
+                if len(srv_tx.executed_services) > seen:
+                    _skey, hex_arg = srv_tx.executed_services[seen]
+                    seen += 1
+                    pdu_bytes = bytes.fromhex(hex_arg.strip())
+                    raw_2a = bytes([1 + len(pdu_bytes), 0x2A]) + pdu_bytes
+                    await srv_witness.push_raw_adv("AA:BB:CC:DD:EE:01", -47, raw_2a)
+                    if seen >= 2:
+                        # Reply to the target_did Get-Property probe with a status PDU
+                        resp_pdu = node.build_network_pdus_for_access(
+                            0x0001, OP_MIOT_STATUS + bytes([2, 1, 1])
+                        )[0]
+                        await srv_witness.push_raw_adv(
+                            "AA:BB:CC:00:00:15",
+                            -52,
+                            bytes([1 + len(resp_pdu), 0x2A]) + resp_pdu,
+                        )
+                        return
+                await asyncio.sleep(0.01)
+
+        relay_task = asyncio.create_task(_rf_witness_relay())
+        try:
+            await pool.start()
+            await asyncio.sleep(0.25)
+
+            res = await pool.run_tx_self_test(proxy_key=tx_key, target_did="lamp_loop", timeout=2.0)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["proxy"], tx_key)
+            self.assertEqual(res["proxy_name"], "esp-tx")
+            self.assertTrue(res["ping_ok"])
+            self.assertIsInstance(res["rtt_ms"], float)
+            self.assertTrue(res["supports_adv_tx"])
+            self.assertTrue(res["adv_tx_ok"])
+            self.assertTrue(res["rf_loopback_ok"])
+            self.assertEqual(res["rf_witness_proxy"], witness_key)
+            self.assertEqual(res["rf_witness_rssi"], -47)
+            self.assertTrue(res["device_ack_ok"])
+            self.assertEqual(res["device_ack_kind"], "miot_status")
+            self.assertIsInstance(res["device_ack_rtt_ms"], float)
+        finally:
+            relay_task.cancel()
+            await asyncio.gather(relay_task, return_exceptions=True)
+            await pool.stop()
+            await srv_tx.stop()
+            await srv_witness.stop()
 
 
 if __name__ == "__main__":

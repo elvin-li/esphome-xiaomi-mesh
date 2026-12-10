@@ -3,8 +3,12 @@ from __future__ import annotations
 
 import math
 
-from homeassistant.components import number as ha_number
-from homeassistant.components.number import NumberEntity
+from homeassistant.components.number import (
+    DEVICE_CLASS_UNITS,
+    NumberDeviceClass,
+    NumberEntity,
+    NumberMode,
+)
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
@@ -20,6 +24,8 @@ from .core._entity_base import (
     entity_category_from_spec,
 )
 from .mesh import MeshDevice, MiotSpecProperty
+
+PARALLEL_UPDATES = 0
 
 
 async def async_setup_entry(
@@ -57,19 +63,16 @@ class XiaomiMeshSpecNumber(XiaomiMeshEntityMixin, RestoreEntity, NumberEntity):
             self._attr_native_step = prop.value_range[2]
         if prop.unit:
             self._attr_native_unit_of_measurement = prop.unit
-        dc_enum = getattr(ha_number, "NumberDeviceClass", None)
-        if prop.device_class and dc_enum is not None:
-            dc = getattr(dc_enum, prop.device_class.upper(), None)
-            dc_units = getattr(ha_number, "DEVICE_CLASS_UNITS", None)
-            if dc is not None and dc_units and dc in dc_units:
-                allowed = {str(x) if x is not None else None for x in dc_units[dc]}
+        if prop.device_class:
+            dc = getattr(NumberDeviceClass, prop.device_class.upper(), None)
+            if dc is not None and dc in DEVICE_CLASS_UNITS:
+                allowed = {str(x) if x is not None else None for x in DEVICE_CLASS_UNITS[dc]}
                 if (prop.unit or None) not in allowed:
                     dc = None
             if dc is not None:
                 self._attr_device_class = dc
-        mode_enum = getattr(ha_number, "NumberMode", None)
-        if prop.number_mode and mode_enum is not None:
-            mode = getattr(mode_enum, prop.number_mode.upper(), None)
+        if prop.number_mode:
+            mode = getattr(NumberMode, prop.number_mode.upper(), None)
             if mode is not None:
                 self._attr_mode = mode
         self._attr_entity_category = entity_category_from_spec(prop)

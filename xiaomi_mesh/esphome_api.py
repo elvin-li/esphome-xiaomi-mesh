@@ -16,7 +16,7 @@ import socket
 import struct
 import sys
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import TypeVar
 
@@ -49,6 +49,7 @@ MSG_LIST_ENTITIES_SERVICE_RESP = 41
 MSG_EXECUTE_SERVICE_REQ = 42
 
 MSG_BLE_SUB_ADV_REQ = 66
+MSG_BLE_ADV_RESP = 67
 MSG_BLE_DEVICE_REQ = 68
 MSG_BLE_DEVICE_CONN_RESP = 69
 MSG_BLE_GATT_SERVICES_REQ = 70
@@ -65,6 +66,7 @@ MSG_BLE_GATT_WRITE_RESP = 83
 MSG_BLE_GATT_NOTIFY_RESP = 84
 MSG_BLE_RAW_ADV_RESP = 93
 MSG_BLE_SCANNER_STATE_RESP = 126
+MSG_EXECUTE_SERVICE_RESP = 131
 
 # BluetoothDeviceRequestType enum
 BLE_REQ_DISCONNECT = 1
@@ -272,9 +274,6 @@ def pb_iter_views(data: bytes | memoryview) -> Iterator[tuple[int, int, int | me
             pos += 4
         else:
             break
-
-
-_pb_iter_views = pb_iter_views
 
 
 def pb_iter_fields(data: bytes | memoryview) -> list[tuple[int, int, object]]:
@@ -516,6 +515,8 @@ class EspHomeDeviceInfo:
 class EspHomeServiceDef:
     name: str
     key: int
+    args: tuple[tuple[str, int], ...] = ()
+    supports_response: int = 0
 
 
 def _append_pb_uuids(uuids: list[int], wtype: int, val: int | memoryview) -> None:
@@ -649,6 +650,97 @@ def _parse_raw_adv_msg(raw: bytes | memoryview, *, collect_adv: bool = True) -> 
     return True, parse_raw_ble_adv_fast(addr, rssi, data_mv, address_type=addr_type)
 
 
+def _parse_uuid16_str(raw_uuid: str) -> int | None:
+    clean = raw_uuid.strip().lower()
+    if clean.startswith("0x"):
+        clean = clean[2:]
+    if 1 <= len(clean) <= 4:
+        with contextlib.suppress(ValueError):
+            return int(clean, 16)
+        return None
+    if len(clean) == 36 and clean.startswith("0000") and clean.endswith("-0000-1000-8000-00805f9b34fb"):
+        with contextlib.suppress(ValueError):
+            return int(clean[4:8], 16)
+    return None
+
+
+def _parse_legacy_service_data(raw: bytes | memoryview) -> tuple[str, bytes]:
+    uuid_str = ""
+    legacy_data = b""
+    data = b""
+    for fnum, wtype, val in pb_iter_views(raw):
+        if fnum == 1 and wtype == 2:
+            uuid_str = _decode_utf8(val)  # type: ignore[arg-type]
+        elif fnum == 2 and wtype == 2:
+            legacy_data = bytes(val)  # type: ignore[arg-type]
+        elif fnum == 3 and wtype == 2:
+            data = bytes(val)  # type: ignore[arg-type]
+    return uuid_str, data or legacy_data
+
+
+def _parse_legacy_adv_msg(raw: bytes | memoryview, *, collect_adv: bool = True) -> tuple[bool, ParsedBleAdv | None]:
+    """Decode legacy `BluetoothLEAdvertisementResponse` (msg 67) into synthetic raw AD bytes."""
+    addr = 0
+    rssi = -75
+    addr_type = 0
+    name_bytes = b""
+    uuids16: list[int] = []
+    svc_data: list[tuple[int, bytes]] = []
+    mfr_data: list[tuple[int, bytes]] = []
+
+    for fnum, wtype, val in pb_iter_views(raw):
+        if fnum == 1 and wtype == 0:
+            addr = int(val)  # type: ignore[arg-type]
+        elif fnum == 2 and wtype == 2:
+            name_bytes = bytes(val)  # type: ignore[arg-type]
+        elif fnum == 3 and wtype == 0:
+            v = int(val)  # type: ignore[arg-type]
+            rssi = (v >> 1) ^ -(v & 1)
+        elif fnum == 4 and wtype == 2:
+            u16 = _parse_uuid16_str(_decode_utf8(val))  # type: ignore[arg-type]
+            if u16 is not None:
+                uuids16.append(u16)
+        elif fnum == 5 and wtype == 2:
+            u_str, payload = _parse_legacy_service_data(val)  # type: ignore[arg-type]
+            u16 = _parse_uuid16_str(u_str)
+            if u16 is not None and payload:
+                svc_data.append((u16, payload))
+        elif fnum == 6 and wtype == 2:
+            u_str, payload = _parse_legacy_service_data(val)  # type: ignore[arg-type]
+            cid = _parse_uuid16_str(u_str)
+            if cid is not None:
+                mfr_data.append((cid, payload))
+        elif fnum == 7 and wtype == 0:
+            addr_type = int(val)  # type: ignore[arg-type]
+
+    if addr == 0:
+        return False, None
+    if not collect_adv:
+        return True, None
+
+    out = bytearray()
+
+    def _append_ltv(ad_type: int, payload: bytes) -> None:
+        if not payload or (1 + len(payload)) > 255:
+            return
+        out.append(1 + len(payload))
+        out.append(ad_type)
+        out.extend(payload)
+
+    for u16, payload in svc_data:
+        _append_ltv(0x16, struct.pack("<H", u16) + payload)
+    if uuids16:
+        _append_ltv(0x03, b"".join(struct.pack("<H", u) for u in uuids16[:12]))
+    for cid, payload in mfr_data:
+        _append_ltv(0xFF, struct.pack("<H", cid) + payload)
+    if name_bytes:
+        _append_ltv(0x09, name_bytes[:60])
+
+    if not out:
+        return True, None
+    return True, parse_raw_ble_adv_fast(addr, rssi, out, address_type=addr_type)
+
+
 # ---------------------------------------------------------------------------
 # Async ESPHome Native API Client
 # ---------------------------------------------------------------------------
@@ -707,12 +799,14 @@ class EspHomeProxyClient:
         self._reset_session_state()
 
         # Pending request futures
-        self._pending_one: dict[int, asyncio.Future] = {}
+        self._pending_one: dict[int, list[asyncio.Future[bytes]]] = {}
         self._pending_conn: dict[int, asyncio.Future] = {}
         self._pending_services: dict[int, tuple[list[GattService], asyncio.Future]] = {}
         self._pending_write: dict[tuple[int, int], asyncio.Future] = {}
         self._pending_notify: dict[tuple[int, int], asyncio.Future] = {}
         self._pending_list_services: asyncio.Future | None = None
+        self._pending_service_calls: dict[int, asyncio.Future[tuple[bool, str]]] = {}
+        self._next_service_call_id: int = 1
 
     def _reset_session_state(self) -> None:
         self._connected = False
@@ -866,6 +960,9 @@ class EspHomeProxyClient:
             self._ping_task = asyncio.create_task(self._ping_loop(), name=f"esphome-ping-{self.name}")
             self.last_error = ""
             return self.device_info
+        except asyncio.CancelledError:
+            await self.close()
+            raise
         except Exception as exc:
             self.last_error = str(exc)
             await self.close()
@@ -991,13 +1088,25 @@ class EspHomeProxyClient:
     async def _request_one(self, req_type: int, payload: bytes, resp_type: int, timeout: float = 5.0) -> bytes:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[bytes] = loop.create_future()
-        self._pending_one[resp_type] = fut
+        self._pending_one.setdefault(resp_type, []).append(fut)
         try:
             await self._write_and_drain([(req_type, payload)], timeout=timeout)
             return await asyncio.wait_for(fut, timeout=timeout)
         finally:
-            if self._pending_one.get(resp_type) is fut:
-                self._pending_one.pop(resp_type, None)
+            q = self._pending_one.get(resp_type)
+            if q is not None:
+                with contextlib.suppress(ValueError):
+                    q.remove(fut)
+                if not q:
+                    self._pending_one.pop(resp_type, None)
+
+    async def ping(self, timeout: float = 3.0) -> float:
+        """Send one live PingRequest and return measured round-trip latency in ms."""
+        t0 = time.monotonic()
+        await self._request_one(MSG_PING_REQ, b"", MSG_PING_RESP, timeout=timeout)
+        rtt_ms = (time.monotonic() - t0) * 1000.0
+        self._record_rtt(rtt_ms)
+        return rtt_ms
 
     async def _discover_services(self, timeout: float = 5.0) -> None:
         loop = asyncio.get_running_loop()
@@ -1238,15 +1347,69 @@ class EspHomeProxyClient:
             self._pending_write, (address, handle), MSG_BLE_GATT_WRITE_DESC_REQ, payload, timeout
         )
 
-    async def send_adv_mesh_pdu(self, net_pdu: bytes) -> bool:
+    async def send_adv_mesh_pdu(
+        self,
+        net_pdu: bytes | Iterable[bytes],
+        *,
+        duration_ms: int | None = None,
+        repeats: int | None = None,
+    ) -> bool:
         """Invoke optional ESPHome `send_mesh_pdu` service to transmit raw `0x2A` Mesh ADV."""
         svc = self.services.get("send_mesh_pdu")
         if svc is None or not self._connected:
             return False
-        arg_pb = pb_field_str(4, net_pdu.hex(), force=True)
-        req_pb = pb_field_fixed32(1, svc.key, force=True) + pb_field_bytes(2, arg_pb)
-        await self._write_and_drain([(MSG_EXECUTE_SERVICE_REQ, req_pb)], timeout=5.0)
-        return True
+        if isinstance(net_pdu, (bytes, bytearray, memoryview)):
+            pdu_hex = bytes(net_pdu).hex()
+        else:
+            pdu_hex = " ".join(bytes(p).hex() for p in net_pdu if p)
+        if not pdu_hex:
+            return False
+
+        arg_chunks: list[bytes] = []
+        if not svc.args:
+            arg_chunks.append(pb_field_bytes(2, pb_field_str(4, pdu_hex, force=True)))
+        else:
+            eff_dur = 0 if duration_ms is None else max(20, min(500, int(duration_ms)))
+            eff_rep = 1 if repeats is None else max(1, min(5, int(repeats)))
+            hex_emitted = False
+            for arg_name, arg_type in svc.args:
+                lname = arg_name.strip().lower()
+                if lname in ("pdu_hex", "raw_hex", "pdu", "hex") or (not hex_emitted and arg_type == 3):
+                    arg_pb = pb_field_str(4, pdu_hex, force=True)
+                    hex_emitted = True
+                elif lname in ("duration_ms", "duration", "tx_duration_ms"):
+                    arg_pb = pb_field_varint(2, eff_dur, force=True) + pb_field_sint32(9, eff_dur, force=True)
+                elif lname in ("repeats", "repeat", "repeat_count"):
+                    arg_pb = pb_field_varint(2, eff_rep, force=True) + pb_field_sint32(9, eff_rep, force=True)
+                elif arg_type == 0:
+                    arg_pb = pb_field_varint(1, 0, force=True)
+                elif arg_type == 1:
+                    arg_pb = pb_field_varint(2, 0, force=True) + pb_field_sint32(9, 0, force=True)
+                elif arg_type == 2:
+                    arg_pb = pb_field_fixed32(3, 0, force=True)
+                else:
+                    arg_pb = pb_field_str(4, "", force=True)
+                arg_chunks.append(pb_field_bytes(2, arg_pb))
+
+        req_pb = pb_field_fixed32(1, svc.key, force=True) + b"".join(arg_chunks)
+        if not svc.supports_response:
+            await self._write_and_drain([(MSG_EXECUTE_SERVICE_REQ, req_pb)], timeout=5.0)
+            return True
+
+        call_id = self._next_service_call_id
+        self._next_service_call_id = (call_id + 1) & 0xFFFFFFFF or 1
+        fut: asyncio.Future[tuple[bool, str]] = asyncio.get_running_loop().create_future()
+        self._pending_service_calls[call_id] = fut
+        req_pb += pb_field_varint(3, call_id, force=True) + pb_field_varint(4, 1, force=True)
+        try:
+            await self._write_and_drain([(MSG_EXECUTE_SERVICE_REQ, req_pb)], timeout=5.0)
+            ok, err_msg = await asyncio.wait_for(fut, timeout=5.0)
+            if not ok and err_msg:
+                self.last_error = f"send_mesh_pdu failed: {err_msg}"
+            return bool(ok)
+        finally:
+            if self._pending_service_calls.get(call_id) is fut:
+                self._pending_service_calls.pop(call_id, None)
 
     def _effective_ping_timing(self) -> tuple[float, float]:
         """Return `(ping_interval_s, pong_timeout_s)` honoring `HelloResponse.keepalive_interval`."""
@@ -1298,8 +1461,9 @@ class EspHomeProxyClient:
             writer = self._writer
             if writer is not None and not self._closing:
                 self._writer = None
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(BaseException):
                     writer.close()
+                    await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
 
     def _dispatch_packet(self, msg_type: int, payload: bytes | memoryview) -> None:
         if msg_type == MSG_BLE_RAW_ADV_RESP:
@@ -1345,6 +1509,15 @@ class EspHomeProxyClient:
                     break
             return
 
+        if msg_type == MSG_BLE_ADV_RESP:
+            cb = self._on_raw_adv
+            has_addr, adv = _parse_legacy_adv_msg(payload, collect_adv=(cb is not None))
+            if has_addr:
+                self.adv_count += 1
+                if adv is not None and cb is not None:
+                    cb(self.name, adv)
+            return
+
         if msg_type == MSG_BLE_GATT_NOTIFY_DATA_RESP:
             addr, handle, data_mv = 0, 0, None
             for fnum, wtype, val in pb_iter_views(payload):
@@ -1371,20 +1544,56 @@ class EspHomeProxyClient:
             return
 
         if msg_type in self._pending_one:
-            fut = self._pending_one.pop(msg_type)
-            if not fut.done():
-                fut.set_result(payload if isinstance(payload, bytes) else bytes(payload))
+            q = self._pending_one[msg_type]
+            while q:
+                fut = q.pop(0)
+                if not fut.done():
+                    fut.set_result(payload if isinstance(payload, bytes) else bytes(payload))
+                    break
+            if not q:
+                self._pending_one.pop(msg_type, None)
             return
 
         if msg_type == MSG_LIST_ENTITIES_SERVICE_RESP:
-            sname, skey = "", 0
+            sname, skey, supports_resp = "", 0, 0
+            sargs: list[tuple[str, int]] = []
             for fnum, wtype, val in pb_iter_views(payload):
                 if fnum == 1 and wtype == 2:
                     sname = _decode_utf8(val)  # type: ignore[arg-type]
                 elif fnum == 2 and wtype == 5:
                     skey = _ST_U32_LE.unpack_from(val, 0)[0]  # type: ignore[arg-type]
+                elif fnum == 3 and wtype == 2:
+                    aname, atype = "", 0
+                    for af, aw, aval in pb_iter_views(val):  # type: ignore[arg-type]
+                        if af == 1 and aw == 2:
+                            aname = _decode_utf8(aval)  # type: ignore[arg-type]
+                        elif af == 2 and aw == 0:
+                            atype = int(aval)  # type: ignore[arg-type]
+                    if aname:
+                        sargs.append((aname, atype))
+                elif fnum == 4 and wtype == 0:
+                    supports_resp = int(val)  # type: ignore[arg-type]
             if sname:
-                self.services[sname] = EspHomeServiceDef(name=sname, key=skey)
+                self.services[sname] = EspHomeServiceDef(
+                    name=sname,
+                    key=skey,
+                    args=tuple(sargs),
+                    supports_response=supports_resp,
+                )
+            return
+
+        if msg_type == MSG_EXECUTE_SERVICE_RESP:
+            call_id, success, err_msg = 0, True, ""
+            for fnum, wtype, val in pb_iter_views(payload):
+                if fnum == 1 and wtype == 0:
+                    call_id = int(val)  # type: ignore[arg-type]
+                elif fnum == 2 and wtype == 0:
+                    success = bool(val)
+                elif fnum == 3 and wtype == 2:
+                    err_msg = _decode_utf8(val)  # type: ignore[arg-type]
+            fut = self._pending_service_calls.pop(call_id, None)
+            if fut is not None and not fut.done():
+                fut.set_result((success, err_msg))
             return
 
         if msg_type == MSG_LIST_ENTITIES_DONE:
@@ -1511,7 +1720,17 @@ class EspHomeProxyClient:
                     fut.set_exception(exc)
 
     def _fail_pending(self, exc: Exception) -> None:
-        for d in (self._pending_one, self._pending_conn, self._pending_write, self._pending_notify):
+        for q in list(self._pending_one.values()):
+            for fut in q:
+                if not fut.done():
+                    fut.set_exception(exc)
+        self._pending_one.clear()
+        for d in (
+            self._pending_conn,
+            self._pending_write,
+            self._pending_notify,
+            self._pending_service_calls,
+        ):
             for fut in list(d.values()):
                 if not fut.done():
                     fut.set_exception(exc)

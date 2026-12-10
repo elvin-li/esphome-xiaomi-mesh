@@ -14,13 +14,18 @@ from .app import BridgeApp
 from .ble_proxy_server import run_ble_proxy_server
 
 
-def _env_bool(name: str, default: bool) -> bool:
+def _env_opt_bool(name: str) -> bool | None:
     raw = os.environ.get(name, "").strip().lower()
     if raw in ("1", "true", "yes", "on"):
         return True
     if raw in ("0", "false", "no", "off"):
         return False
-    return default
+    return None
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    val = _env_opt_bool(name)
+    return default if val is None else val
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -111,40 +116,41 @@ async def _run(args: argparse.Namespace) -> None:
         with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop_evt.set)
 
-    if args.proxy_only:
-        await run_ble_proxy_server(
-            host=args.proxy_host,
-            port=args.proxy_port,
-            name=args.proxy_name,
-            noise_psk=args.proxy_psk,
-            adapter=args.ble_adapter,
-            raw_hci_mode=args.proxy_raw_hci,
-            tx_duration_ms=args.proxy_tx_ms,
-            advertise_mdns=not args.no_mdns,
-            stop_event=stop_evt,
-        )
-        return
-
-    app = BridgeApp(args.config)
-    if args.web_host:
-        app.store.config["web"]["host"] = args.web_host
-    if args.web_port > 0:
-        app.store.config["web"]["port"] = args.web_port
-    enable_local_ble = args.local_ble
-    if enable_local_ble is None:
-        env_lb = os.environ.get("EXM_LOCAL_BLE", "").strip().lower()
-        if env_lb in ("1", "true", "yes", "on"):
-            enable_local_ble = True
-        elif env_lb in ("0", "false", "no", "off"):
-            enable_local_ble = False
-    if args.ble_adapter:
-        app.store.config.setdefault("local_ble", {})["adapter"] = str(args.ble_adapter).strip()
-
-    await app.start(enable_web=not args.no_web, enable_local_ble=enable_local_ble)
     try:
-        await stop_evt.wait()
+        if args.proxy_only:
+            await run_ble_proxy_server(
+                host=args.proxy_host,
+                port=args.proxy_port,
+                name=args.proxy_name,
+                noise_psk=args.proxy_psk,
+                adapter=args.ble_adapter,
+                raw_hci_mode=args.proxy_raw_hci,
+                tx_duration_ms=args.proxy_tx_ms,
+                advertise_mdns=not args.no_mdns,
+                stop_event=stop_evt,
+            )
+            return
+
+        app = BridgeApp(args.config)
+        if args.web_host:
+            app.store.config.setdefault("web", {})["host"] = args.web_host
+        if args.web_port > 0:
+            app.store.config.setdefault("web", {})["port"] = args.web_port
+        enable_local_ble = args.local_ble
+        if enable_local_ble is None:
+            enable_local_ble = _env_opt_bool("EXM_LOCAL_BLE")
+        if args.ble_adapter:
+            app.store.config.setdefault("local_ble", {})["adapter"] = str(args.ble_adapter).strip()
+
+        try:
+            await app.start(enable_web=not args.no_web, enable_local_ble=enable_local_ble)
+            await stop_evt.wait()
+        finally:
+            await app.stop()
     finally:
-        await app.stop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with contextlib.suppress(NotImplementedError):
+                loop.remove_signal_handler(sig)
 
 
 def main(argv: list[str] | None = None) -> int:

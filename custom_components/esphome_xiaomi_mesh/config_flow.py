@@ -51,8 +51,9 @@ from .core._bundle import (
     parse_unicast as _parse_unicast,
     pick_rotated_controller_addr as _pick_rotated_controller_addr,
 )
-from .esphome import discover_esphome_mdns
+from .esphome import BOARD_PROFILES, discover_esphome_mdns, generate_esphome_adv_yaml
 from .mesh import generate_local_mesh_keys, is_placeholder_beaconkey
+from .mesh._mesh_crypto import k3
 
 _LOGGER = logging.getLogger(__name__)
 _QR_MANAGER = MiCloudQrManager()
@@ -124,17 +125,10 @@ async def _run_blocking(hass: HomeAssistant, fn: Any, *args: Any, **kwargs: Any)
 
 
 def _prune_and_drop_qr_session(flow_id: str = "") -> None:
-    """Trigger TTL cleanup of expired QR sessions and immediately stop a replaced flow."""
+    """Trigger TTL cleanup of expired QR sessions and immediately cancel a replaced flow."""
     _QR_MANAGER.get_session("")
-    if not flow_id:
-        return
-    lock = getattr(_QR_MANAGER, "_lock", None)
-    flows = getattr(_QR_MANAGER, "_flows", None)
-    if lock is not None and isinstance(flows, dict):
-        with lock:
-            old = flows.pop(flow_id, None)
-            if old is not None:
-                old.stop_event.set()
+    if flow_id:
+        _QR_MANAGER.cancel_session(flow_id)
 
 
 async def _try_start_qr_session(
@@ -262,6 +256,33 @@ def _qr_description_placeholders(
     return {"qr_markdown": "\n\n".join(parts), "region": sess.region if sess is not None else region}
 
 
+def _build_qr_summary_placeholders(
+    parsed: Mapping[str, Any],
+    summary: Mapping[str, Any],
+    warn_msg: str = "",
+) -> dict[str, str]:
+    mesh_count = len(parsed.get("devices") or ())
+    mibeacon_count = len(parsed.get("mibeacon") or ())
+    skipped_raw = summary.get("skipped_non_ble_devices", summary.get("skipped_wifi_devices", 0))
+    try:
+        skipped_count = max(0, int(skipped_raw or 0))
+    except (TypeError, ValueError):
+        skipped_count = 0
+    network_id = str(summary.get("network_id") or "").strip()
+    if not network_id and parsed.get("net_key"):
+        try:
+            network_id = k3(bytes.fromhex(str(parsed["net_key"]))).hex()
+        except ValueError:
+            network_id = ""
+    return {
+        "mesh_count": str(mesh_count),
+        "mibeacon_count": str(mibeacon_count),
+        "skipped_count": str(skipped_count),
+        "network_id": network_id or _NONE_DISPLAY,
+        "warning": warn_msg or str(summary.get("warning") or "").strip() or _NONE_DISPLAY,
+    }
+
+
 async def _handle_qr_step(
     hass: HomeAssistant,
     *,
@@ -271,7 +292,7 @@ async def _handle_qr_step(
     allow_region_switch: bool,
     log_prefix: str,
     require_mesh_keys_when_devices_present: bool = False,
-) -> tuple[dict[str, Any] | None, str, str, MiCloudQrSession | None, dict[str, str], str]:
+) -> tuple[dict[str, Any] | None, str, str, MiCloudQrSession | None, dict[str, str], str, dict[str, str] | None]:
     """Shared QR start/refresh/poll state machine for ConfigFlow and OptionsFlow."""
     errors: dict[str, str] = {}
     detail = ""
@@ -286,7 +307,7 @@ async def _handle_qr_step(
             else:
                 errors["base"] = "cloud_sync_failed"
                 detail = start_err
-        return None, flow_id, region, sess, errors, detail
+        return None, flow_id, region, sess, errors, detail, None
 
     req_region = region
     if allow_region_switch:
@@ -308,7 +329,7 @@ async def _handle_qr_step(
             flow_id = ""
             errors["base"] = "cloud_sync_failed"
             detail = start_err
-        return None, flow_id, region, sess, errors, detail
+        return None, flow_id, region, sess, errors, detail, None
 
     res = await _run_blocking(hass, _QR_MANAGER.poll_and_extract, flow_id, poll_timeout=8.0)
     state = str(res.get("state") or "")
@@ -331,13 +352,14 @@ async def _handle_qr_step(
                 flow_id = ""
                 if not detail:
                     detail = start_err
-            return None, flow_id, region, sess, errors, detail
+            return None, flow_id, region, sess, errors, detail, None
+        qr_summary = _build_qr_summary_placeholders(parsed, summary, warn_msg)
         _prune_and_drop_qr_session(flow_id)
-        return parsed, "", region, None, errors, detail
+        return parsed, "", region, None, errors, detail, qr_summary
     if state == "pending":
         errors["base"] = "qr_pending"
         detail = str(res.get("warning") or "")
-        return None, flow_id, region, sess, errors, detail
+        return None, flow_id, region, sess, errors, detail, None
 
     err_msg = str(res.get("error") or "")
     if err_msg:
@@ -353,7 +375,7 @@ async def _handle_qr_step(
             errors["base"] = "cloud_sync_failed"
         if not detail:
             detail = start_err
-    return None, flow_id, region, sess, errors, detail
+    return None, flow_id, region, sess, errors, detail, None
 
 
 class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -459,7 +481,7 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
 
     async def async_step_cloud_qr(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        parsed, self._qr_flow_id, self._qr_region, sess, errors, detail = await _handle_qr_step(
+        parsed, self._qr_flow_id, self._qr_region, sess, errors, detail, qr_summary = await _handle_qr_step(
             self.hass,
             flow_id=self._qr_flow_id,
             region=self._qr_region,
@@ -488,6 +510,8 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_PROXIES: proxies,
                     CONF_AUTO_DISCOVER: self._pending_auto_discover,
                 },
+                description="cloud_qr_summary",
+                description_placeholders=qr_summary,
             )
 
         placeholders = _qr_description_placeholders(sess, region=self._qr_region, detail=detail)
@@ -561,9 +585,11 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         self._qr_flow_id: str = ""
         self._qr_region: str = "cn"
         self._edit_did: str = ""
+        self._learn_candidates: list[dict[str, Any]] = []
+        self._generated_yaml: dict[str, Any] = {}
 
     def _coordinator(self) -> XiaomiMeshCoordinator | None:
-        return getattr(self.config_entry, "runtime_data", None)
+        return self.config_entry.runtime_data
 
     def _current(self) -> dict[str, Any]:
         entry = self.config_entry
@@ -582,11 +608,13 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
             step_id="init",
             menu_options=[
                 "cloud_qr_sync",
+                "learn_mesh_switch",
                 "add_mesh_device",
                 "edit_mesh_device",
                 "provision_sig_device",
                 "remove_mesh_device",
                 "manage_proxies",
+                "generate_esphome_yaml",
                 "add_mibeacon",
                 "remove_mibeacon",
                 "rotate_controller_address",
@@ -597,7 +625,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
     async def async_step_cloud_qr_sync(self, user_input: dict[str, Any] | None = None):
         cur = self._current()
         coord = self._coordinator()
-        parsed, self._qr_flow_id, self._qr_region, sess, errors, detail = await _handle_qr_step(
+        parsed, self._qr_flow_id, self._qr_region, sess, errors, detail, qr_summary = await _handle_qr_step(
             self.hass,
             flow_id=self._qr_flow_id,
             region=self._qr_region,
@@ -611,7 +639,12 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 for d in updated.get(CONF_DEVICES, []):
                     if isinstance(d, dict) and d.get("did"):
                         coord.suppressed_dids.discard(str(d["did"]))
-            return self.async_create_entry(title="", data=updated)
+            return self.async_create_entry(
+                title="",
+                data=updated,
+                description="cloud_qr_summary",
+                description_placeholders=qr_summary,
+            )
 
         placeholders = _qr_description_placeholders(sess, region=self._qr_region, detail=detail)
         schema = vol.Schema(
@@ -627,6 +660,187 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
             data_schema=schema,
             errors=errors,
             description_placeholders=placeholders,
+        )
+
+    async def async_step_learn_mesh_switch(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Auto-detect recent physical switch presses and pre-fill Mesh onboarding."""
+        errors: dict[str, str] = {}
+        cur = self._current()
+        coord = self._coordinator()
+
+        if user_input is None or bool(user_input.get("refresh")):
+            self._learn_candidates = (
+                await coord.async_learn_mesh_switch(window_s=45.0)
+                if coord is not None
+                else []
+            )
+            if user_input is not None and bool(user_input.get("refresh")) and not self._learn_candidates:
+                errors["base"] = "no_switch_press_detected"
+        elif user_input is not None:
+            try:
+                picked_key = str(user_input.get("pick_candidate") or "").strip()
+                picked = next(
+                    (c for c in self._learn_candidates if str(c.get("pri_address")) == picked_key),
+                    self._learn_candidates[0] if self._learn_candidates else None,
+                )
+                name = str(user_input.get("device_name") or "").strip()
+                mac_raw = str(user_input.get("mac") or (picked.get("mac") if picked else "") or "").strip()
+                model_raw = str(user_input.get("model") or "").strip()[:64]
+                addr_raw = str(
+                    user_input.get("pri_address")
+                    or (picked.get("pri_address_hex") if picked else "")
+                    or ""
+                ).strip()
+                cat = str(
+                    user_input.get("category")
+                    or (picked.get("category") if picked else "switch")
+                    or "switch"
+                ).strip().lower()
+                proto = str(
+                    user_input.get("proto")
+                    or (picked.get("proto") if picked else "auto")
+                    or "auto"
+                ).strip().lower()
+                ele_num = max(
+                    1,
+                    min(
+                        16,
+                        int(user_input.get("ele_num") or (picked.get("ele_num") if picked else 1) or 1),
+                    ),
+                )
+                if not name:
+                    if mac_raw:
+                        name = f"Mesh {mac_raw[-5:]}"
+                    elif addr_raw:
+                        name = f"Mesh {addr_raw}"
+                    else:
+                        raise ValueError("missing name")
+                mac = _normalize_mac(mac_raw) if mac_raw else ""
+                pri = _parse_unicast(addr_raw, allow_group=True) if addr_raw else 0
+                if pri == 0 and not mac:
+                    raise ValueError("need mac or pri_address")
+                if _is_group_address(pri):
+                    ele_num = 1
+
+                existing_list = [d for d in cur.get(CONF_DEVICES, []) if isinstance(d, dict)]
+                existing = None
+                if picked is not None and picked.get("did"):
+                    existing = next(
+                        (d for d in existing_list if str(d.get("did") or "") == str(picked["did"])),
+                        None,
+                    )
+                if existing is None and mac:
+                    existing = next(
+                        (d for d in existing_list if str(d.get("mac") or "").upper() == mac),
+                        None,
+                    )
+                if existing is None and pri > 0:
+                    existing = next(
+                        (d for d in existing_list if int(d.get("pri_address") or 0) == pri),
+                        None,
+                    )
+
+                did = (
+                    str(picked["did"])
+                    if (picked is not None and picked.get("did"))
+                    else (
+                        str(existing["did"])
+                        if (existing is not None and existing.get("did"))
+                        else (f"mesh_{pri:04x}" if pri > 0 else f"mesh_{mac.replace(':', '').lower()}")
+                    )
+                )
+                if coord is not None:
+                    coord.suppressed_dids.discard(did)
+
+                exclude_dids = {did}
+                if existing is not None and existing.get("did"):
+                    exclude_dids.add(str(existing["did"]))
+
+                if pri > 0 and not _is_group_address(pri) and _has_addr_conflict(
+                    cur, pri, ele_num, exclude_dids=exclude_dids
+                ):
+                    errors["base"] = "address_conflict"
+                else:
+                    devices = [
+                        d
+                        for d in existing_list
+                        if d.get("did") not in exclude_dids
+                        and (not mac or str(d.get("mac") or "").upper() != mac)
+                    ]
+                    devices.append(
+                        {
+                            "did": did,
+                            "name": name[:64],
+                            "mac": mac or (str(existing.get("mac") or "").upper() if existing else ""),
+                            "model": model_raw or (str(existing.get("model") or "").strip()[:64] if existing else ""),
+                            "urn": str(existing.get("urn") or "").strip()[:128] if existing else "",
+                            "pri_address": pri,
+                            "category": cat if cat in _VALID_CATEGORIES else "switch",
+                            "ele_num": ele_num,
+                            "proto": proto if proto in _VALID_PROTOS else "auto",
+                            "dev_key": str(existing.get("dev_key") or "").strip().lower() if existing else "",
+                        }
+                    )
+                    return self.async_create_entry(title="", data={**cur, CONF_DEVICES: devices})
+            except Exception:
+                errors["base"] = "invalid_device"
+
+        cands = self._learn_candidates
+        if not cands:
+            schema = vol.Schema({vol.Optional("refresh", default=True): bool})
+            return self.async_show_form(
+                step_id="learn_mesh_switch",
+                data_schema=schema,
+                errors=errors,
+                description_placeholders={"candidates": _NONE_DISPLAY, "count": "0"},
+            )
+
+        top = cands[0]
+        cand_choices: dict[str, str] = {}
+        for c in cands[:12]:
+            c_addr = str(c.get("pri_address_hex") or f"0x{int(c.get('pri_address') or 0):04X}")
+            c_mac = f" · {c['mac']}" if c.get("mac") else ""
+            c_age = f"{c.get('age_s', 0)}s"
+            cand_choices[str(c["pri_address"])] = (
+                f"{c_addr}{c_mac} · {c.get('category', 'switch')} · {c.get('ele_num', 1)}ch ({c.get('proto', 'auto')}, {c_age})"
+            )
+        top_cat = str(top.get("category") or "switch").lower()
+        if top_cat not in _VALID_CATEGORIES:
+            top_cat = "switch"
+        top_proto = str(top.get("proto") or "auto").lower()
+        if top_proto not in _VALID_PROTOS:
+            top_proto = "auto"
+        top_mac = str(top.get("mac") or "")
+        top_addr = str(top.get("pri_address_hex") or f"0x{int(top.get('pri_address') or 0):04X}")
+        default_name = f"Mesh {top_mac[-5:]}" if top_mac else f"Mesh {top_addr}"
+
+        schema = vol.Schema(
+            {
+                vol.Required("pick_candidate", default=str(top["pri_address"])): _select_field(cand_choices),
+                vol.Required("device_name", default=default_name): str,
+                vol.Optional("mac", default=top_mac): str,
+                vol.Optional("model", default=""): str,
+                vol.Optional("category", default=top_cat): _select_field(
+                    _VALID_CATEGORIES, translation_key="category"
+                ),
+                vol.Optional("ele_num", default=max(1, min(16, int(top.get("ele_num") or 1)))): int,
+                vol.Optional("pri_address", default=top_addr): str,
+                vol.Optional("proto", default=top_proto): _select_field(
+                    _VALID_PROTOS, translation_key="proto"
+                ),
+                vol.Optional("refresh", default=False): bool,
+            }
+        )
+        return self.async_show_form(
+            step_id="learn_mesh_switch",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={
+                "candidates": ", ".join(cand_choices.values()),
+                "count": str(len(cands)),
+            },
         )
 
     async def async_step_add_mesh_device(self, user_input: dict[str, Any] | None = None):
@@ -802,7 +1016,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
             did = str(user_input.get("did") or self._edit_did or "").strip()
             if did in records:
                 self._edit_did = did
-                if any(k in user_input for k in ("device_name", "category", "ele_num", "pri_address", "proto")):
+                if any(k in user_input for k in ("device_name", "category", "ele_num", "pri_address", "proto", "model")):
                     return await self.async_step_edit_mesh_device_detail(user_input)
                 return await self.async_step_edit_mesh_device_detail()
         schema = vol.Schema({vol.Required("did"): _select_field(choices)})
@@ -828,6 +1042,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         cur_proto = str(target.get("proto") or "auto").strip().lower()
         if cur_proto not in _VALID_PROTOS:
             cur_proto = "auto"
+        cur_model = str(target.get("model") or "").strip()[:64]
 
         if user_input is not None:
             try:
@@ -840,6 +1055,11 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 proto = str(user_input.get("proto") or cur_proto).strip().lower()
                 if proto not in _VALID_PROTOS:
                     proto = cur_proto
+                model_raw = (
+                    str(user_input.get("model") or "").strip()[:64]
+                    if "model" in user_input
+                    else cur_model
+                )
                 addr_str = str(user_input.get("pri_address") or "").strip()
                 pri = _parse_unicast(addr_str, allow_group=True) if addr_str else 0
                 mac = str(target.get("mac") or "").strip().upper()
@@ -852,14 +1072,14 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 else:
                     updates = {
                         "name": name[:64],
+                        "model": model_raw,
                         "category": cat,
                         "ele_num": ele_num,
                         "pri_address": pri,
                         "proto": proto,
                     }
-                    update_fn = getattr(coord, "async_update_mesh_device", None) if coord is not None else None
-                    if callable(update_fn) and self._edit_did in coord.mesh.devices_by_did:  # type: ignore[union-attr]
-                        ok = await update_fn(self._edit_did, updates)
+                    if coord is not None and self._edit_did in coord.mesh.devices_by_did:
+                        ok = await coord.async_update_mesh_device(self._edit_did, updates)
                         if not ok:
                             errors["base"] = "address_conflict"
                     if not errors:
@@ -880,6 +1100,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         schema = vol.Schema(
             {
                 vol.Required("device_name", default=cur_name): str,
+                vol.Optional("model", default=cur_model): str,
                 vol.Optional("category", default=cur_cat): _select_field(
                     _VALID_CATEGORIES, translation_key="category"
                 ),
@@ -1046,62 +1267,236 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
             description_placeholders=placeholders,
         )
 
+    async def async_step_generate_esphome_yaml(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Generate ready-to-flash ESPHome `xiaomi_mesh_adv` firmware YAML."""
+        if user_input is not None:
+            self._generated_yaml = generate_esphome_adv_yaml(
+                board_profile=str(user_input.get("board_profile") or "esp32dev"),
+                node_name=str(user_input.get("node_name") or "xiaomi-mesh-adv-proxy"),
+                friendly_name=str(user_input.get("friendly_name") or "Xiaomi Mesh ADV Proxy"),
+                mode=str(user_input.get("mode") or "full"),
+                source_mode=str(user_input.get("source_mode") or "github"),
+                api_syntax=str(user_input.get("api_syntax") or "actions"),
+                wifi_ssid=str(user_input.get("wifi_ssid") or ""),
+                wifi_password=str(user_input.get("wifi_password") or ""),
+                api_key=str(user_input.get("api_key") or ""),
+                ota_password=str(user_input.get("ota_password") or ""),
+                tx_duration_ms=int(user_input.get("tx_duration_ms") or 120),
+                repeat_count=int(user_input.get("repeat_count") or 1),
+                active_scan=bool(user_input.get("active_scan", True)),
+            )
+            return await self.async_step_generate_esphome_yaml_result()
+
+        board_choices = {k: prof.label for k, prof in BOARD_PROFILES.items()}
+        schema = vol.Schema(
+            {
+                vol.Required("board_profile", default="esp32dev"): _select_field(board_choices),
+                vol.Optional("node_name", default="xiaomi-mesh-adv-proxy"): str,
+                vol.Optional("friendly_name", default="Xiaomi Mesh ADV Proxy"): str,
+                vol.Optional("mode", default="full"): _select_field(
+                    ("full", "snippet"), translation_key="yaml_mode"
+                ),
+                vol.Optional("source_mode", default="github"): _select_field(
+                    ("github", "offline_local"), translation_key="yaml_source_mode"
+                ),
+                vol.Optional("api_syntax", default="actions"): _select_field(
+                    ("actions", "services"), translation_key="yaml_api_syntax"
+                ),
+                vol.Optional("wifi_ssid", default=""): str,
+                vol.Optional("wifi_password", default=""): _password_field(),
+                vol.Optional("api_key", default=""): _password_field(),
+                vol.Optional("ota_password", default=""): _password_field(),
+                vol.Optional("tx_duration_ms", default=120): int,
+                vol.Optional("repeat_count", default=1): int,
+                vol.Optional("active_scan", default=True): bool,
+            }
+        )
+        return self.async_show_form(step_id="generate_esphome_yaml", data_schema=schema)
+
+    async def async_step_generate_esphome_yaml_result(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Display generated ESPHome `xiaomi_mesh_adv` YAML in a read-only multiline block."""
+        if not self._generated_yaml:
+            return await self.async_step_generate_esphome_yaml()
+        if user_input is not None:
+            return self.async_abort(
+                reason="esphome_yaml_generated",
+                description_placeholders={
+                    "node_name": str(self._generated_yaml.get("node_name") or ""),
+                    "board": str(self._generated_yaml.get("board") or ""),
+                    "api_key": str(self._generated_yaml.get("api_key") or _NONE_DISPLAY),
+                },
+            )
+        schema = vol.Schema(
+            {
+                vol.Optional(
+                    "yaml_output",
+                    default=str(self._generated_yaml.get("yaml") or ""),
+                ): selector.TextSelector(
+                    selector.TextSelectorConfig(multiline=True, read_only=True)
+                ),
+            }
+        )
+        return self.async_show_form(
+            step_id="generate_esphome_yaml_result",
+            data_schema=schema,
+            description_placeholders={
+                "node_name": str(self._generated_yaml.get("node_name") or ""),
+                "board": str(self._generated_yaml.get("board") or ""),
+                "api_key": str(self._generated_yaml.get("api_key") or _NONE_DISPLAY),
+            },
+        )
+
     async def async_step_add_mibeacon(self, user_input: dict[str, Any] | None = None):
         errors: dict[str, str] = {}
         cur = self._current()
         coord = self._coordinator()
-        nearby = list(coord.all_nearby_mibeacon.values()) if coord is not None else []
-        nearby_text = (
-            ", ".join(f"{b['mac']} (PDID {b['pdid']})" for b in nearby[:8])
-            if nearby
-            else _NONE_DISPLAY
-        )
+        if user_input is None and coord is not None:
+            coord._refresh_bt_discovered(include_raw=False)
+
+        existing_list = [d for d in cur.get(CONF_MIBEACON_DEVICES, []) if isinstance(d, dict)]
+        saved_macs = {str(d.get("mac") or "").strip().upper() for d in existing_list if d.get("mac")}
+        nearby_all = list(coord.all_nearby_mibeacon.values()) if coord is not None else []
+        nearby = [b for b in nearby_all if str(b.get("mac") or "").strip().upper() not in saved_macs]
+
+        nearby_by_mac: dict[str, dict[str, Any]] = {}
+        nearby_options: list[selector.SelectOptionDict] = []
+        nearby_summary_parts: list[str] = []
+        for b in nearby[:25]:
+            b_mac = str(b.get("mac") or "").strip().upper()
+            if not b_mac:
+                continue
+            nearby_by_mac[b_mac] = b
+            b_name = str(b.get("local_name") or b.get("brand") or "").strip()
+            b_proto = str(b.get("protocol") or ("mibeacon" if b.get("pdid") else "ble")).strip()
+            b_pdid = int(b.get("pdid") or 0)
+            b_rssi = int(b.get("rssi") or -75)
+            status_tag = (
+                "[Encrypted · Needs Bindkey / QR Sync]"
+                if b.get("encrypted")
+                else "[Plaintext · Ready]"
+            )
+            title_part = b_name or (f"PDID {b_pdid}" if b_pdid else b_proto)
+            label = f"{title_part} ({b_mac} · {b_proto}, {b_rssi}dBm) {status_tag}"
+            nearby_options.append(selector.SelectOptionDict(value=b_mac, label=label))
+            if len(nearby_summary_parts) < 8:
+                nearby_summary_parts.append(f"{b_mac} ({title_part})")
+        nearby_text = ", ".join(nearby_summary_parts) if nearby_summary_parts else _NONE_DISPLAY
 
         if user_input is not None:
             try:
-                mac = _normalize_mac(str(user_input.get("mac") or ""))
-                existing_list = [d for d in cur.get(CONF_MIBEACON_DEVICES, []) if isinstance(d, dict)]
-                existing = next((d for d in existing_list if str(d.get("mac") or "").upper() == mac), None)
-                name = (
-                    str(user_input.get("device_name") or "").strip()
-                    or (str(existing.get("name") or "") if existing else "")
-                    or f"MiBeacon {mac[-5:]}"
-                )
+                raw_picked = user_input.get("pick_nearby") or []
+                if isinstance(raw_picked, str):
+                    picked_list = [raw_picked] if raw_picked.strip() else []
+                elif isinstance(raw_picked, Sequence):
+                    picked_list = [str(x) for x in raw_picked if str(x).strip()]
+                else:
+                    picked_list = []
+
+                manual_mac_raw = str(user_input.get("mac") or "").strip()
+                target_macs: list[str] = []
+                for item_mac in picked_list:
+                    norm_m = _normalize_mac(item_mac)
+                    if norm_m not in target_macs:
+                        target_macs.append(norm_m)
+                if manual_mac_raw:
+                    norm_manual = _normalize_mac(manual_mac_raw)
+                    if norm_manual not in target_macs:
+                        target_macs.append(norm_manual)
+                if not target_macs:
+                    raise ValueError("missing mac")
+
                 bkey = str(user_input.get("beaconkey") or "").strip().lower()
                 if bkey and not _HEX24_OR_32_RE.fullmatch(bkey):
                     raise ValueError("invalid beaconkey")
                 if is_placeholder_beaconkey(bkey):
                     errors["base"] = "placeholder_beaconkey"
                 else:
-                    if not bkey and existing is not None:
-                        prev_bk = str(existing.get("beaconkey") or "").strip().lower()
-                        if prev_bk and not is_placeholder_beaconkey(prev_bk):
-                            bkey = prev_bk
-                    model = str(existing.get("model") or "").strip()[:64] if existing is not None else ""
-                    mb_list = [d for d in existing_list if str(d.get("mac") or "").upper() != mac]
-                    item_mb: dict[str, Any] = {
-                        "mac": mac,
-                        "did": f"ble_{mac.replace(':', '').lower()}",
-                        "name": name,
-                        "beaconkey": bkey,
-                    }
-                    if model:
-                        item_mb["model"] = model
-                    mb_list.append(item_mb)
-                    return self.async_create_entry(title="", data={**cur, CONF_MIBEACON_DEVICES: mb_list})
-            except Exception:
-                errors["base"] = "invalid_mibeacon"
+                    custom_name = str(user_input.get("device_name") or "").strip()
+                    batch_entries: list[dict[str, Any]] = []
+                    for idx, mac in enumerate(target_macs):
+                        nb_meta = nearby_by_mac.get(mac, {})
+                        entry_name = (
+                            custom_name
+                            if (custom_name and (len(target_macs) == 1 or (manual_mac_raw and idx == len(target_macs) - 1)))
+                            else str(nb_meta.get("local_name") or "").strip()
+                        )
+                        batch_entries.append(
+                            {
+                                "mac": mac,
+                                "device_name": entry_name,
+                                "beaconkey": bkey,
+                                "model": str(nb_meta.get("brand") or "").strip(),
+                            }
+                        )
+                    if coord is not None:
+                        mb_list = await coord.async_batch_add_mibeacon(
+                            batch_entries, update_entry=False
+                        )
+                    else:
+                        by_mac = {
+                            str(d["mac"]).upper(): dict(d)
+                            for d in existing_list
+                            if d.get("mac")
+                        }
+                        for be in batch_entries:
+                            mac = be["mac"]
+                            existing = by_mac.get(mac)
+                            eff_bk = be["beaconkey"]
+                            if not eff_bk and existing is not None:
+                                prev_bk = str(existing.get("beaconkey") or "").strip().lower()
+                                if prev_bk and not is_placeholder_beaconkey(prev_bk):
+                                    eff_bk = prev_bk
+                            eff_name = (
+                                be["device_name"]
+                                or (str(existing.get("name") or "") if existing else "")
+                                or f"MiBeacon {mac[-5:]}"
+                            )[:64]
+                            eff_model = (
+                                be["model"]
+                                or (str(existing.get("model") or "").strip() if existing else "")
+                            )[:64]
+                            item_mb: dict[str, Any] = {
+                                "mac": mac,
+                                "did": f"ble_{mac.replace(':', '').lower()}",
+                                "name": eff_name,
+                                "beaconkey": eff_bk,
+                            }
+                            if eff_model:
+                                item_mb["model"] = eff_model
+                            by_mac[mac] = item_mb
+                        mb_list = list(by_mac.values())
+                    return self.async_create_entry(
+                        title="", data={**cur, CONF_MIBEACON_DEVICES: mb_list}
+                    )
+            except Exception as exc:
+                if "placeholder" in str(exc).lower():
+                    errors["base"] = "placeholder_beaconkey"
+                else:
+                    errors["base"] = "invalid_mibeacon"
 
-        schema = vol.Schema(
+        fields: dict[Any, Any] = {}
+        if nearby_options:
+            fields[vol.Optional("pick_nearby", default=[])] = selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=nearby_options,
+                    multiple=True,
+                    mode=selector.SelectSelectorMode.LIST,
+                )
+            )
+        fields.update(
             {
-                vol.Required("mac", default=nearby[0]["mac"] if nearby else ""): str,
+                vol.Optional("mac", default=""): str,
                 vol.Optional("device_name", default=""): str,
                 vol.Optional("beaconkey", default=""): _password_field(),
             }
         )
         return self.async_show_form(
             step_id="add_mibeacon",
-            data_schema=schema,
+            data_schema=vol.Schema(fields),
             errors=errors,
             description_placeholders={"nearby_mibeacon": nearby_text},
         )
@@ -1188,7 +1583,19 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                         updated[CONF_APP_KEY] = _parse_hex32(ak)
                     updated[CONF_IV_INDEX] = iv
                     updated[CONF_UNICAST_ADDRESS] = uni
-                return self.async_create_entry(title="", data=updated)
+
+                eff_uni = int(updated.get(CONF_UNICAST_ADDRESS, 1) or 1)
+                if any(
+                    isinstance(d, dict)
+                    and 1 <= int(d.get("pri_address") or 0) <= 0x7FFF
+                    and int(d["pri_address"])
+                    <= eff_uni
+                    <= int(d["pri_address"]) + max(1, int(d.get("ele_num") or 1)) - 1
+                    for d in updated.get(CONF_DEVICES, [])
+                ):
+                    errors["base"] = "address_conflict"
+                else:
+                    return self.async_create_entry(title="", data=updated)
             except Exception:
                 errors["base"] = "invalid_keys"
 

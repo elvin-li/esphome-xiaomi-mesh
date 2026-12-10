@@ -29,6 +29,7 @@ api:
   encryption:
     key: !secret api_encryption_key
   # ESPHome 2025/2026 uses `actions:` (older ESPHome releases use `services:` with `- service:`)
+  # `send_mesh_pdu_hex` accepts a single hex PDU or whitespace/comma/semicolon-separated batch.
   actions:
     - action: send_mesh_pdu
       variables:
@@ -59,3 +60,4 @@ bluetooth_proxy:
 xiaomi_mesh_adv:
   id: xiaomi_mesh_adv_tx
   tx_duration_ms: 120
+  repeat_count: 1

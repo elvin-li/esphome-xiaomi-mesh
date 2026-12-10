@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import sys
 import time
@@ -45,10 +46,20 @@ _CB_SCAN_UUID16_MAP = {
     "0000fcd2": 0xFCD2,
     "0000fdcd": 0xFDCD,
     "0000181a": 0x181A,
+    "0000181b": 0x181B,
+    "0000181c": 0x181C,
+    "0000181d": 0x181D,
+    "0000181e": 0x181E,
     "0000fd3d": 0xFD3D,
+    "0000fd50": 0xFD50,
     "00001828": 0x1828,
     "00001827": 0x1827,
 }
+
+
+@functools.lru_cache(maxsize=128)
+def _parse_mibeacon_cached(raw: bytes, fallback_mac: str):
+    return parse_mibeacon(raw, fallback_mac=fallback_mac)
 
 
 def _macos_autorelease_pool():
@@ -102,7 +113,12 @@ def _cb_target_uuids() -> tuple[tuple[object, ...], tuple[object, object]] | Non
                 CBUUID.UUIDWithString_("FCD2"),
                 CBUUID.UUIDWithString_("FDCD"),
                 CBUUID.UUIDWithString_("181A"),
+                CBUUID.UUIDWithString_("181B"),
+                CBUUID.UUIDWithString_("181C"),
+                CBUUID.UUIDWithString_("181D"),
+                CBUUID.UUIDWithString_("181E"),
                 CBUUID.UUIDWithString_("FD3D"),
+                CBUUID.UUIDWithString_("FD50"),
                 u1828,
                 u1827,
             )
@@ -230,6 +246,8 @@ class LocalBleakBackend:
         self._wake: asyncio.Event | None = None
         self._task: asyncio.Task | None = None
         self._bg_tasks: set[asyncio.Task] = set()
+        self._pending_disc_tasks: set[asyncio.Task] = set()
+        self._network_gen: int = 0
 
     @property
     def connected(self) -> bool:
@@ -300,13 +318,35 @@ class LocalBleakBackend:
 
     def reset_network(self) -> None:
         """Clear active GATT session and re-evaluate cached `0x1828` nodes after key rotation."""
+        self._network_gen += 1
         self.recheck_nearby_network_matches()
         client = self._client
         self._client = None
         self._connected_mac = ""
         if client is not None:
-            self._spawn_bg(self._safe_disconnect(client), name="local-bleak-disc")
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                task = loop.create_task(self._disconnect_and_wake(client), name="local-bleak-disc")
+                self._pending_disc_tasks.add(task)
+
+                def _done(t: asyncio.Task) -> None:
+                    self._pending_disc_tasks.discard(t)
+                    if not t.cancelled():
+                        with contextlib.suppress(BaseException):
+                            t.exception()
+
+                task.add_done_callback(_done)
+                return
         self._wake_loop()
+
+    async def _disconnect_and_wake(self, client: object) -> None:
+        try:
+            await self._safe_disconnect(client)
+        finally:
+            self._wake_loop()
 
     @staticmethod
     def _fresh_nearby(store: OrderedDict[str, dict], now: float) -> list[dict]:
@@ -419,7 +459,9 @@ class LocalBleakBackend:
 
         if parsed.has_passive_ble:
             if parsed.mibeacon_raw is not None:
-                frame = parse_mibeacon(parsed.mibeacon_raw, rssi=rssi, fallback_mac=mac)
+                raw_mb = parsed.mibeacon_raw
+                cache_mac = "" if (len(raw_mb) >= 5 and (raw_mb[0] & 0x10)) else mac
+                frame = _parse_mibeacon_cached(raw_mb, cache_mac)
                 if frame is not None:
                     if frame.is_mesh and frame.is_unprov:
                         self._upsert_local_nearby(
@@ -514,7 +556,8 @@ class LocalBleakBackend:
             svc16: dict[int, bytes] = {}
             if raw_sd:
                 for uuid_str, data in raw_sd.items():
-                    u16 = _CB_SCAN_UUID16_MAP.get(uuid_str.lower()[:8])
+                    u = uuid_str.lower()
+                    u16 = _CB_SCAN_UUID16_MAP.get(u[:8] if len(u) >= 8 else f"0000{u}")
                     if u16 is not None:
                         svc16[u16] = bytes(data)
             mfr_data: dict[int, bytes] = {}
@@ -596,7 +639,9 @@ class LocalBleakBackend:
                     await self._safe_disconnect(client)
                 wait_s = 30.0
                 continue
-            if not self.mesh.keys_ready or self.connected:
+            if self._pending_disc_tasks:
+                await asyncio.gather(*list(self._pending_disc_tasks), return_exceptions=True)
+            if not self._running or not self.mesh.keys_ready or self.connected:
                 wait_s = 60.0
                 continue
             target = self._pick_candidate()
@@ -607,6 +652,7 @@ class LocalBleakBackend:
                 continue
             client = None
             connected = False
+            connect_gen = self._network_gen
             try:
                 kwargs = {"adapter": self.adapter} if self.adapter else {}
                 sar = ProxySarAssembler()
@@ -639,6 +685,10 @@ class LocalBleakBackend:
                             client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False),
                             timeout=_GATT_WRITE_TIMEOUT_S,
                         )
+                if not self._running or not self.mesh.keys_ready or connect_gen != self._network_gen:
+                    await self._safe_disconnect(client)
+                    wait_s = 0.2
+                    continue
                 self._client = client
                 self._connected_mac = target
                 self.last_error = ""
@@ -714,11 +764,12 @@ class LocalBleakBackend:
             self._task.cancel()
             tasks.append(self._task)
             self._task = None
-        for bg in list(self._bg_tasks):
+        for bg in list(self._bg_tasks) + list(self._pending_disc_tasks):
             if not bg.done():
                 bg.cancel()
             tasks.append(bg)
         self._bg_tasks.clear()
+        self._pending_disc_tasks.clear()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         if self._client is not None:

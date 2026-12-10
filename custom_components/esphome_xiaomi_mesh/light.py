@@ -25,6 +25,7 @@ from .const import DOMAIN
 from .core import (
     XiaomiMeshConfigEntry,
     XiaomiMeshCoordinator,
+    is_group_device,
     mesh_device_info,
     prune_unexposed_keys,
 )
@@ -32,15 +33,8 @@ from .core._entity_base import XiaomiMeshEntityMixin, async_setup_mesh_platform
 from .mesh import MeshDevice
 from .mesh._miot_spec import MiotLightSpec
 
-_FEATURE_EFFECT = LightEntityFeature.EFFECT
-_COLOR_MODE_RGB = ColorMode.RGB
-_COLOR_MODE_ONOFF = ColorMode.ONOFF
-
+PARALLEL_UPDATES = 0
 _LIGHT_CATEGORIES = frozenset({"light", "dimmer", "cct_light", "rgb_light"})
-
-
-def _is_group_device(dev: MeshDevice) -> bool:
-    return bool(getattr(dev, "is_group", False) or (0xC000 <= int(dev.pri_address or 0) <= 0xFEFF))
 
 
 def _to_ha_brightness(raw: float, lo: int, hi: int) -> int:
@@ -173,10 +167,14 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
         if channel_idx == 0 and not force_named:
             self._attr_name = None
             self._label = dev.name or dev.did
-        else:
-            ch_name = self._lspec.description or f"Light {self._lspec.siid}"
+        elif self._lspec.description:
+            ch_name = self._lspec.description
             self._attr_name = ch_name
             self._label = f"{dev.name or dev.did} {ch_name}"
+        else:
+            self._attr_translation_key = "light_channel"
+            self._attr_translation_placeholders = {"channel": str(self._lspec.siid)}
+            self._label = f"{dev.name or dev.did} Light {self._lspec.siid}"
 
         self._ct_mode = "kelvin"
         self._ct_raw_range: tuple[int, int] = (2700, 6500)
@@ -185,7 +183,7 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
 
         modes: set[Any] = set()
         if self._lspec.color_piid is not None:
-            modes.add(_COLOR_MODE_RGB)
+            modes.add(ColorMode.RGB)
         if self._lspec.color_temp_piid is not None:
             modes.add(ColorMode.COLOR_TEMP)
             ct_lo, ct_hi = self._lspec.color_temp_range
@@ -216,17 +214,17 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
             if self._lspec.brightness_piid is not None:
                 modes.add(ColorMode.BRIGHTNESS)
             else:
-                modes.add(_COLOR_MODE_ONOFF)
+                modes.add(ColorMode.ONOFF)
         self._attr_supported_color_modes = modes
 
         if ColorMode.COLOR_TEMP in modes:
             self._active_color_mode: Any = ColorMode.COLOR_TEMP
-        elif _COLOR_MODE_RGB in modes:
-            self._active_color_mode = _COLOR_MODE_RGB
+        elif ColorMode.RGB in modes:
+            self._active_color_mode = ColorMode.RGB
         elif ColorMode.BRIGHTNESS in modes:
             self._active_color_mode = ColorMode.BRIGHTNESS
         else:
-            self._active_color_mode = _COLOR_MODE_ONOFF
+            self._active_color_mode = ColorMode.ONOFF
         self._attr_color_mode = self._active_color_mode
 
         self._last_ct_raw: object = (
@@ -246,10 +244,10 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
             for val, lbl in self._lspec.effects:
                 self._effect_to_val[lbl] = val
                 self._val_to_effect[val] = lbl
-            self._attr_supported_features = _FEATURE_EFFECT
+            self._attr_supported_features = LightEntityFeature.EFFECT
             self._attr_effect_list = [lbl for _, lbl in self._lspec.effects]
 
-        if _is_group_device(dev):
+        if is_group_device(dev):
             self._attr_assumed_state = True
         self._attr_device_info = mesh_device_info(dev)
 
@@ -289,14 +287,14 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
         if dev is None:
             return
         has_ct = ColorMode.COLOR_TEMP in self._attr_supported_color_modes and self._lspec.color_temp_piid is not None
-        has_rgb = _COLOR_MODE_RGB in self._attr_supported_color_modes and self._lspec.color_piid is not None
+        has_rgb = ColorMode.RGB in self._attr_supported_color_modes and self._lspec.color_piid is not None
         if not (has_ct and has_rgb):
             return
         cur_rgb = dev.last_values.get((self._siid, self._lspec.color_piid))  # type: ignore[arg-type]
         cur_ct = dev.last_values.get((self._siid, self._lspec.color_temp_piid))  # type: ignore[arg-type]
         if cur_rgb is not None and cur_rgb != self._last_rgb_raw:
             self._last_rgb_raw = cur_rgb
-            self._active_color_mode = _COLOR_MODE_RGB
+            self._active_color_mode = ColorMode.RGB
         elif cur_ct is not None and cur_ct != self._last_ct_raw:
             self._last_ct_raw = cur_ct
             self._active_color_mode = ColorMode.COLOR_TEMP
@@ -360,7 +358,7 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
 
     @property
     def rgb_color(self) -> tuple[int, int, int] | None:
-        if self._active_color_mode != _COLOR_MODE_RGB or self._lspec.color_piid is None:
+        if self._active_color_mode != ColorMode.RGB or self._lspec.color_piid is None:
             return None
         dev = self._dev
         if dev is None:
@@ -473,8 +471,8 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
             if not ok:
                 raise HomeAssistantError(f"Failed to set RGB color on {self._label}: {reason}")
             self._last_rgb_raw = rgb_u32
-            self._active_color_mode = _COLOR_MODE_RGB
-            self._attr_color_mode = _COLOR_MODE_RGB
+            self._active_color_mode = ColorMode.RGB
+            self._attr_color_mode = ColorMode.RGB
             sent_attr = True
         if ATTR_COLOR_TEMP_KELVIN in kwargs and self._lspec.color_temp_piid is not None:
             raw_ct = self._kelvin_to_raw(float(kwargs[ATTR_COLOR_TEMP_KELVIN]))

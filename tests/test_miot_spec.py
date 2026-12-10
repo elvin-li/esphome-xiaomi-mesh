@@ -477,6 +477,107 @@ class TestMiotSpecCatalogAndEngine(unittest.TestCase):
         self.assertFalse(switch_spec.is_outlet)
         self.assertEqual(switch_spec.infer_category(), "switch")
 
+    def test_v0120_ui_scale_clean_label_lazy_mapping_trim_and_negative_cache(self) -> None:
+        """Verify scaled to_ui_dict, clean_spec_label noise stripping, lazy Mapping, trim_idle_caches, and negative cache."""
+        from collections.abc import Mapping
+
+        from xiaomi_mesh.miot_spec import clean_spec_label
+
+        # 1. MiotSpecProperty.to_ui_dict applies apply_scale
+        plug_spec = build_device_spec(
+            {
+                "s": [
+                    {
+                        "i": 3,
+                        "t": "power-consumption",
+                        "p": [
+                            {
+                                "i": 1,
+                                "t": "electric-power",
+                                "f": "uint32",
+                                "a": "rn",
+                                "u": "watt",
+                                "vr": [0, 350000, 1],
+                                "k": 0.01,
+                            }
+                        ],
+                    }
+                ]
+            },
+            urn="urn:miot-spec-v2:device:outlet:0000A002:demo-scale:1",
+            model="demo.plug.scale1",
+        )
+        p_watt = plug_spec.get_property(3, 1)
+        assert p_watt is not None
+        self.assertEqual(p_watt.to_ui_dict(465)["value"], 4.65)
+        self.assertIsNone(p_watt.to_ui_dict()["value"])
+
+        # 2. clean_spec_label strips engineering and bitmask noise while keeping clean labels
+        self.assertEqual(clean_spec_label("P1a. 开关状态，bit0-左键，bit1-右键"), "开关状态")
+        self.assertEqual(clean_spec_label("电功率（单位为0.01w，即上报值为实际功率的100倍）"), "电功率")
+        self.assertEqual(clean_spec_label("模式 (bit0)"), "模式")
+        self.assertEqual(clean_spec_label("故障状态：0:无故障，1-10:故障码"), "故障状态")
+        self.assertEqual(clean_spec_label("遥控cmd"), "遥控指令")
+        self.assertEqual(clean_spec_label("短标签 (左键)"), "短标签 (左键)")
+
+        # 3. _models_to_urn lazy Mapping preserves .items() and trim_idle_caches preserves get_cached_spec
+        reg = MiotSpecRegistry()
+        reg.preload_catalog()
+        self.assertIsInstance(reg._models_to_urn, Mapping)
+        items_dict = dict(reg._models_to_urn.items())
+        self.assertEqual(len(items_dict), reg.catalog_model_count)
+        self.assertEqual(items_dict["linp.switch.q33"], reg._models_to_urn["linp.switch.q33"])
+        reg._models_to_urn["custom.test.extra"] = "urn:miot-spec-v2:device:switch:0000A003:custom-extra:1"
+        self.assertIn(("custom.test.extra", "urn:miot-spec-v2:device:switch:0000A003:custom-extra:1"), reg._models_to_urn.items())
+
+        q33 = reg.get_cached_spec(model="linp.switch.q33")
+        self.assertIsNotNone(q33)
+        self.assertGreater(len(reg._compiled), 0)
+        reg.trim_idle_caches()
+        self.assertEqual(len(reg._template_lru), 0)
+        self.assertEqual(len(reg._compiled), 0)
+        q33_after = reg.get_cached_spec(model="linp.switch.q33")
+        self.assertIsNotNone(q33_after)
+
+        # 4. Negative missing-model caching prevents repeat remote lookups without breaking get_cached_spec
+        hits: list[str] = []
+
+        class _MissHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                parsed = urlparse(self.path)
+                hits.append(parsed.path)
+                if parsed.path == "/instances":
+                    body = json.dumps({"instances": []}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _MissHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            reg_miss = MiotSpecRegistry(base_url=f"http://127.0.0.1:{port}")
+            self.assertIsNone(reg_miss.fetch_spec(model="unknown.missing.dev1", timeout=2.0))
+            self.assertEqual(hits, ["/instances"])
+            self.assertIn("unknown.missing.dev1", reg_miss._missing_models)
+            # Second fetch returns None immediately from negative cache
+            self.assertIsNone(reg_miss.fetch_spec(model="unknown.missing.dev1", timeout=2.0))
+            self.assertEqual(hits, ["/instances"])
+            # Bundled lookup continues working normally
+            self.assertIsNotNone(reg_miss.get_cached_spec(model="linp.switch.q33"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 class TestMiotSpecHacsEndToEnd(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:

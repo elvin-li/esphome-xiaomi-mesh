@@ -195,6 +195,7 @@ def _make_fake_mi_cloud_server(state: dict[str, Any]) -> tuple[ThreadingHTTPServ
                             "localip": "192.0.2.1",
                             "pid": 0,
                         },
+                        *(state.get("extra_dev_items") or []),
                     ]
                 )
                 resp_obj = {"code": 0, "result": {"list": dev_items}}
@@ -516,6 +517,105 @@ class TestMiCloudQrExtractor(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(infer_brand_manufacturer("yeelink.light.color1"), "Yeelight")
         self.assertEqual(infer_brand_manufacturer("lumi.switch.b2na"), "Aqara")
         self.assertEqual(infer_brand_manufacturer("", protocol="bthome_v2"), "BTHome")
+
+    async def test_v0120_classification_split_names_and_cancel_session(self) -> None:
+        """Verify Wi-Fi/BLE device classification, split_names folding, and QR cancel_session()."""
+        from xiaomi_mesh.mi_cloud import (
+            MiCloudQrManager,
+            _classify_skipped_kind,
+            _is_mesh_device,
+            _is_mibeacon_device,
+        )
+
+        # 1. Direct classification predicates for edge-case Wi-Fi and numeric BLE devices
+        bar2_row = {"did": "2001", "name": "ScreenBar", "model": "xiaomi.light.bar2", "pid": "16"}
+        speaker_row = {"did": "2002", "name": "XiaoAI", "model": "xiaomi.wifispeaker.lx06"}
+        offline_wifi_row = {"did": "2003", "name": "Purifier", "model": "zhimi.airpurifier.mb3", "pid": "0"}
+        numeric_ble_row = {
+            "did": "3004",
+            "name": "BLE Thermometer",
+            "model": "miaomiaoce.sensor_ht.t2",
+            "mac": "AA:BB:CC:77:88:99",
+            "pid": "6",
+            "pdid": 1234,
+        }
+        for wifi_row in (bar2_row, speaker_row, offline_wifi_row):
+            self.assertFalse(_is_mesh_device(wifi_row))
+            self.assertFalse(_is_mibeacon_device(wifi_row))
+            self.assertEqual(_classify_skipped_kind(wifi_row), "wifi")
+
+        self.assertFalse(_is_mesh_device(numeric_ble_row))
+        self.assertTrue(_is_mibeacon_device(numeric_ble_row))
+
+        # 2. End-to-end cloud extraction: Wi-Fi skipped with counts/examples, pid="6" routed to BLE, split_names folded
+        state: dict[str, Any] = {
+            "confirm_on_call": 1,
+            "extra_dev_items": [
+                bar2_row,
+                speaker_row,
+                offline_wifi_row,
+                numeric_ble_row,
+                {"did": "900001.s4", "name": "第四键", "model": "linp.switch.sw3b1", "pid": 16},
+            ],
+        }
+        srv, base = _make_fake_mi_cloud_server(state)
+        try:
+            mgr = MiCloudQrManager()
+            sess = mgr.start_session("cn", account_base=base, api_base=f"{base}/app", auto_poll=False)
+            res = await asyncio.to_thread(mgr.poll_and_extract, sess.flow_id, poll_timeout=4.0)
+            self.assertEqual(res["state"], "done")
+
+            mesh_devs = res["bundle"]["mesh"]["devices"]
+            mesh_dids = {d["did"] for d in mesh_devs}
+            self.assertEqual(mesh_dids, {"900001"})
+            self.assertNotIn("2001", mesh_dids)
+            self.assertNotIn("2002", mesh_dids)
+            self.assertNotIn("2003", mesh_dids)
+            self.assertNotIn("3004", mesh_dids)
+
+            # split_names folds child .s2/.s3/.s4 gang names sorted numerically by siid
+            dev_900001 = mesh_devs[0]
+            self.assertEqual(
+                list(dev_900001["split_names"].items()),
+                [("2", "中键"), ("3", "右键"), ("4", "第四键")],
+            )
+
+            # pid="6" numeric DID routes to MiBeacon/BLE devices
+            mb_macs = {d["mac"] for d in res["bundle"]["mibeacon"]["devices"]}
+            self.assertIn("AA:BB:CC:77:88:99", mb_macs)
+
+            # classification.skipped_non_ble reports accurate Wi-Fi counts, models, and examples
+            clf = res["summary"]["classification"]
+            self.assertEqual(clf["imported_mesh"], 1)
+            self.assertEqual(clf["imported_ble"], 2)
+            skipped = clf["skipped_non_ble"]
+            self.assertEqual(skipped["count"], 4)  # router + bar2 + lx06 + pid=0 purifier
+            self.assertEqual(skipped["by_kind"]["wifi"], 4)
+            self.assertIn("xiaomi.light.bar2", skipped["models"])
+            self.assertIn("xiaomi.wifispeaker.lx06", skipped["models"])
+            self.assertIn("zhimi.airpurifier.mb3", skipped["models"])
+            ex_dids = {e["did"] for e in skipped["examples"]}
+            self.assertTrue({"123456", "2001", "2002", "2003"}.issubset(ex_dids))
+
+            # 3. cancel_session() cancels active polling and wipes session state
+            ev_hold = threading.Event()
+            state["confirm_event"] = ev_hold
+            sess2 = mgr.start_session("cn", account_base=base, api_base=f"{base}/app", auto_poll=True)
+            fid2 = sess2.flow_id
+            self.assertIsNotNone(mgr.get_session(fid2))
+            mgr.cancel_session(fid2)
+            self.assertIsNone(mgr.get_session(fid2))
+            self.assertTrue(sess2.stop_event.is_set())
+            self.assertTrue(sess2.ready_event.is_set())
+            self.assertEqual(sess2.qr_data_uri, "")
+            self.assertIsNone(sess2.done_result)
+            mgr.cancel_session("")
+            mgr.cancel_session("missing_flow_id")
+            ev_hold.set()
+            mgr.clear()
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

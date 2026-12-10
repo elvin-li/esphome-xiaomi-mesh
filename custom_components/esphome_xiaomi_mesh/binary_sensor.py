@@ -6,12 +6,14 @@ from homeassistant.components.binary_sensor import (
     BinarySensorEntity,
     BinarySensorEntityDescription,
 )
-from homeassistant.const import STATE_OFF, STATE_ON
+from homeassistant.const import STATE_OFF, STATE_ON, EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import DOMAIN
+
+PARALLEL_UPDATES = 0
 from .core import (
     XiaomiMeshConfigEntry,
     XiaomiMeshCoordinator,
@@ -123,6 +125,61 @@ _DYNAMIC_MIBEACON_BINARY_DESCRIPTIONS: tuple[tuple[BinarySensorEntityDescription
             translation_key="armed",
         ),
         "armed",
+        False,
+    ),
+    (
+        BinarySensorEntityDescription(
+            key="stabilized",
+            translation_key="stabilized",
+            icon="mdi:scale-bathroom",
+        ),
+        "stabilized",
+        False,
+    ),
+    (
+        BinarySensorEntityDescription(
+            key="toothbrush",
+            translation_key="toothbrush",
+            device_class=BinarySensorDeviceClass.RUNNING,
+        ),
+        "toothbrush",
+        False,
+    ),
+    (
+        BinarySensorEntityDescription(
+            key="power_switch",
+            translation_key="power_switch",
+            device_class=BinarySensorDeviceClass.POWER,
+        ),
+        "power_switch",
+        False,
+    ),
+    (
+        BinarySensorEntityDescription(
+            key="battery_low",
+            translation_key="battery_low",
+            device_class=BinarySensorDeviceClass.BATTERY,
+            entity_category=EntityCategory.DIAGNOSTIC,
+        ),
+        "battery_low",
+        False,
+    ),
+    (
+        BinarySensorEntityDescription(
+            key="vibration",
+            translation_key="vibration",
+            device_class=BinarySensorDeviceClass.VIBRATION,
+        ),
+        "vibration",
+        False,
+    ),
+    (
+        BinarySensorEntityDescription(
+            key="lock_open",
+            translation_key="lock_open",
+            device_class=BinarySensorDeviceClass.DOOR,
+        ),
+        "lock_open",
         False,
     ),
 )

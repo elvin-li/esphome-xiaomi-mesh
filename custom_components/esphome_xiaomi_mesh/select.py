@@ -18,6 +18,8 @@ from .core._entity_base import (
 )
 from .mesh import MeshDevice, MiotSpecProperty
 
+PARALLEL_UPDATES = 0
+
 
 async def async_setup_entry(
     hass: HomeAssistant,

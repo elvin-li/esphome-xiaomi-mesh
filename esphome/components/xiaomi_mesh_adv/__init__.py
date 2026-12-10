@@ -9,6 +9,7 @@ CONFLICTS_WITH = ["esp32_ble_beacon", "esp32_ble_server", "esp32_improv"]
 CODEOWNERS = ["@elvin-li"]
 
 CONF_TX_DURATION_MS = "tx_duration_ms"
+CONF_REPEAT_COUNT = "repeat_count"
 CONF_BLE_ID = getattr(esp32_ble, "CONF_BLE_ID", "ble_id")
 
 xiaomi_mesh_adv_ns = cg.esphome_ns.namespace("xiaomi_mesh_adv")
@@ -20,6 +21,7 @@ CONFIG_SCHEMA = cv.All(
             cv.GenerateID(): cv.declare_id(XiaomiMeshAdvComponent),
             cv.GenerateID(CONF_BLE_ID): cv.use_id(esp32_ble.ESP32BLE),
             cv.Optional(CONF_TX_DURATION_MS, default=120): cv.int_range(min=20, max=500),
+            cv.Optional(CONF_REPEAT_COUNT, default=1): cv.int_range(min=1, max=5),
         }
     ).extend(cv.COMPONENT_SCHEMA),
     cv.only_on_esp32,
@@ -30,6 +32,7 @@ async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     cg.add(var.set_tx_duration_ms(config[CONF_TX_DURATION_MS]))
+    cg.add(var.set_repeat_count(config[CONF_REPEAT_COUNT]))
     if hasattr(esp32_ble, "register_gap_event_handler"):
         # ESPHome 2026.x+ registers GAP callbacks via static slot codegen (no virtual GAPEventHandler)
         parent = await cg.get_variable(config[CONF_BLE_ID])

@@ -13,12 +13,14 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.const import (
     CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+    LIGHT_LUX,
     PERCENTAGE,
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
     EntityCategory,
     UnitOfElectricPotential,
     UnitOfLength,
+    UnitOfPower,
     UnitOfPressure,
     UnitOfRatio,
     UnitOfTemperature,
@@ -49,6 +51,14 @@ from .mesh import MeshDevice, MiotSpecProperty
 from .mesh._miot_spec import clean_float
 
 _MAX_STATE_LEN = 255
+PARALLEL_UPDATES = 0
+
+_UNIT_NORMALIZATIONS: dict[str, str] = {
+    "ug/m3": CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+    "µg/m³": CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+    "µS/cm": "μS/cm",
+    "uS/cm": "μS/cm",
+}
 
 _MIBEACON_SENSOR_DESCRIPTIONS: tuple[SensorEntityDescription, ...] = (
     SensorEntityDescription(
@@ -71,12 +81,13 @@ _MIBEACON_SENSOR_DESCRIPTIONS: tuple[SensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.BATTERY,
         native_unit_of_measurement=PERCENTAGE,
         state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     SensorEntityDescription(
         key="illuminance",
         translation_key="illuminance",
         device_class=SensorDeviceClass.ILLUMINANCE,
-        native_unit_of_measurement="lx",
+        native_unit_of_measurement=LIGHT_LUX,
         state_class=SensorStateClass.MEASUREMENT,
     ),
     SensorEntityDescription(
@@ -142,6 +153,7 @@ _DYNAMIC_MIBEACON_SENSOR_DESCRIPTIONS: tuple[tuple[SensorEntityDescription, str]
             native_unit_of_measurement=UnitOfElectricPotential.VOLT,
             state_class=SensorStateClass.MEASUREMENT,
             suggested_display_precision=3,
+            entity_category=EntityCategory.DIAGNOSTIC,
         ),
         "voltage",
     ),
@@ -176,6 +188,152 @@ _DYNAMIC_MIBEACON_SENSOR_DESCRIPTIONS: tuple[tuple[SensorEntityDescription, str]
             translation_key="lock_key_id",
         ),
         "lock_key_id",
+    ),
+    (
+        SensorEntityDescription(
+            key="weight",
+            translation_key="weight",
+            device_class=SensorDeviceClass.WEIGHT,
+            native_unit_of_measurement="kg",
+            state_class=SensorStateClass.MEASUREMENT,
+            suggested_display_precision=2,
+        ),
+        "weight",
+    ),
+    (
+        SensorEntityDescription(
+            key="weight_non_stabilized",
+            translation_key="weight_non_stabilized",
+            device_class=SensorDeviceClass.WEIGHT,
+            native_unit_of_measurement="kg",
+            state_class=SensorStateClass.MEASUREMENT,
+            suggested_display_precision=2,
+            entity_category=EntityCategory.DIAGNOSTIC,
+        ),
+        "weight_non_stabilized",
+    ),
+    (
+        SensorEntityDescription(
+            key="impedance",
+            translation_key="impedance",
+            native_unit_of_measurement="Ω",
+            state_class=SensorStateClass.MEASUREMENT,
+            suggested_display_precision=1,
+            icon="mdi:omega",
+        ),
+        "impedance",
+    ),
+    (
+        SensorEntityDescription(
+            key="heart_rate",
+            translation_key="heart_rate",
+            native_unit_of_measurement="bpm",
+            state_class=SensorStateClass.MEASUREMENT,
+            icon="mdi:heart-pulse",
+        ),
+        "heart_rate",
+    ),
+    (
+        SensorEntityDescription(
+            key="soil_moisture",
+            translation_key="soil_moisture",
+            device_class=SensorDeviceClass.MOISTURE,
+            native_unit_of_measurement=PERCENTAGE,
+            state_class=SensorStateClass.MEASUREMENT,
+        ),
+        "soil_moisture",
+    ),
+    (
+        SensorEntityDescription(
+            key="conductivity",
+            translation_key="conductivity",
+            device_class=SensorDeviceClass.CONDUCTIVITY,
+            native_unit_of_measurement="μS/cm",
+            state_class=SensorStateClass.MEASUREMENT,
+        ),
+        "conductivity",
+    ),
+    (
+        SensorEntityDescription(
+            key="consumable",
+            translation_key="consumable",
+            native_unit_of_measurement=PERCENTAGE,
+            state_class=SensorStateClass.MEASUREMENT,
+            icon="mdi:percent",
+        ),
+        "consumable",
+    ),
+    (
+        SensorEntityDescription(
+            key="formaldehyde",
+            translation_key="formaldehyde",
+            native_unit_of_measurement="mg/m³",
+            state_class=SensorStateClass.MEASUREMENT,
+            suggested_display_precision=3,
+            icon="mdi:molecule",
+        ),
+        "formaldehyde",
+    ),
+    (
+        SensorEntityDescription(
+            key="toothbrush_score",
+            translation_key="toothbrush_score",
+            state_class=SensorStateClass.MEASUREMENT,
+            icon="mdi:star-outline",
+        ),
+        "toothbrush_score",
+    ),
+    (
+        SensorEntityDescription(
+            key="toothbrush_counter",
+            translation_key="toothbrush_counter",
+            state_class=SensorStateClass.TOTAL_INCREASING,
+            icon="mdi:counter",
+        ),
+        "toothbrush_counter",
+    ),
+    (
+        SensorEntityDescription(
+            key="power",
+            translation_key="power",
+            device_class=SensorDeviceClass.POWER,
+            native_unit_of_measurement=UnitOfPower.WATT,
+            state_class=SensorStateClass.MEASUREMENT,
+            suggested_display_precision=2,
+        ),
+        "power",
+    ),
+    (
+        SensorEntityDescription(
+            key="energy",
+            translation_key="energy",
+            device_class=SensorDeviceClass.ENERGY,
+            native_unit_of_measurement="kWh",
+            state_class=SensorStateClass.TOTAL_INCREASING,
+            suggested_display_precision=3,
+        ),
+        "energy",
+    ),
+    (
+        SensorEntityDescription(
+            key="tvoc",
+            translation_key="tvoc",
+            device_class=SensorDeviceClass.VOLATILE_ORGANIC_COMPOUNDS,
+            native_unit_of_measurement=CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+            state_class=SensorStateClass.MEASUREMENT,
+        ),
+        "tvoc",
+    ),
+    (
+        SensorEntityDescription(
+            key="dewpoint",
+            translation_key="dewpoint",
+            device_class=SensorDeviceClass.TEMPERATURE,
+            native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+            state_class=SensorStateClass.MEASUREMENT,
+            suggested_display_precision=1,
+        ),
+        "dewpoint",
     ),
 )
 
@@ -343,9 +501,9 @@ class XiaomiMeshEventSensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
         if last is not None and last.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
             self._restored = str(last.attributes.get("full_value") or last.state)
         self._subscribe_mesh_updates()
-        add_ev = getattr(self._coordinator, "async_add_event_listener", None)
-        if callable(add_ev):
-            self.async_on_remove(add_ev(self._on_mesh_event))
+        self.async_on_remove(
+            self._coordinator.async_add_event_listener(self._on_mesh_event, did=self._did)
+        )
 
 
 class XiaomiMeshPropertySensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
@@ -396,6 +554,8 @@ class XiaomiMeshPropertySensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntit
 class XiaomiMeshSpecSensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
     """Read-only MIoT-Spec telemetry/enum sensor with HA-validated unit, device & state classes."""
 
+    _unrecorded_attributes = frozenset({"full_value"})
+
     def __init__(
         self,
         coordinator: XiaomiMeshCoordinator,
@@ -419,7 +579,8 @@ class XiaomiMeshSpecSensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
             self._attr_native_unit_of_measurement = None
             self._attr_state_class = None
         else:
-            unit = prop.unit or None
+            raw_unit = prop.unit or None
+            unit = _UNIT_NORMALIZATIONS.get(raw_unit, raw_unit) if raw_unit is not None else None
             dc = getattr(SensorDeviceClass, prop.device_class.upper(), None) if prop.device_class else None
             if dc is not None and dc in ha_sensor.DEVICE_CLASS_UNITS:
                 allowed = {str(x) if x is not None else None for x in ha_sensor.DEVICE_CLASS_UNITS[dc]}
@@ -505,6 +666,17 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
     _attr_translation_key = "active_proxy"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_icon = "mdi:bluetooth-connect"
+    _unrecorded_attributes = frozenset(
+        {
+            "rx_adv_pdus",
+            "nearby_unprov_xiaomi_macs",
+            "mismatched_network_ids",
+            "last_gatt_error",
+            "direct_proxies_online",
+            "subscription_conflicts",
+            "discovered_count",
+        }
+    )
 
     def __init__(self, coordinator: XiaomiMeshCoordinator, entry_id: str) -> None:
         self._coordinator = coordinator
@@ -577,6 +749,8 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
 
 class XiaomiMiBeaconSensor(XiaomiMiBeaconEntityMixin, RestoreEntity, SensorEntity):
     """Passive MiBeacon 0xFE95 sensor entity fed via ESPHome proxies."""
+
+    _unrecorded_attributes = frozenset({"full_value"})
 
     def __init__(
         self,

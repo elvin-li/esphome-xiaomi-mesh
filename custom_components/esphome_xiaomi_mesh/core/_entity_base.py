@@ -20,6 +20,11 @@ _K = TypeVar("_K")
 _UNSET = object()
 
 
+def is_group_device(dev: MeshDevice) -> bool:
+    """Return True when `dev` targets a SIG Mesh group multicast address (`0xC000..0xFEFF`)."""
+    return bool(dev.is_group or (0xC000 <= int(dev.pri_address or 0) <= 0xFEFF))
+
+
 def hub_device_info(entry_id: str) -> DeviceInfo:
     """Build Home Assistant `DeviceInfo` for the integration hub diagnostics device."""
     return DeviceInfo(
@@ -146,16 +151,9 @@ def register_coordinator_listener(
     did: str | None = None,
     mac: str | None = None,
 ) -> Callable[[], None]:
-    """Subscribe to coordinator updates with optional `did`/`mac` filtering when supported."""
+    """Subscribe to coordinator updates with optional `did`/`mac` filtering."""
     if did is not None or mac is not None:
-        for attr in ("async_add_listener", "add_listener"):
-            fn = getattr(coordinator, attr, None)
-            if fn is None:
-                continue
-            try:
-                return fn(cb, did=did, mac=mac)
-            except TypeError:
-                continue
+        return coordinator.async_add_listener(cb, did=did, mac=mac)
     return coordinator.async_add_listener(cb)
 
 
@@ -179,8 +177,7 @@ def async_setup_mesh_platform(
         if added:
             async_add_entities(added)
 
-    add_discovery = getattr(coordinator, "async_add_discovery_listener", coordinator.async_add_listener)
-    entry.async_on_unload(add_discovery(_on_discover))
+    entry.async_on_unload(coordinator.async_add_discovery_listener(_on_discover))
 
 
 def collect_new_spec_entities(

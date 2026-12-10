@@ -22,6 +22,7 @@ from ..mesh._mesh_crypto import (
     parse_mesh_address as _mc_parse_mesh_address,
 )
 
+HEX8_RE = re.compile(r"^[0-9a-fA-F]{8}$")
 HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 HEX24_OR_32_RE = re.compile(r"^[0-9a-fA-F]{24}$|^[0-9a-fA-F]{32}$")
 VALID_CATEGORIES: tuple[str, ...] = (
@@ -36,8 +37,31 @@ VALID_CATEGORIES: tuple[str, ...] = (
     "climate",
 )
 VALID_PROTOS: tuple[str, ...] = ("auto", "miot", "sig")
-GROUP_ADDR_MIN = 0xC000
-GROUP_ADDR_MAX = 0xFEFF
+_ZERO_ADDR_STRS = frozenset({"0", "0x0", "0x00", "0x000", "0x0000"})
+
+
+def _safe_nonneg_int(val: object, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return max(0, val)
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            return max(0, int(s))
+    return default
+
+
+def _norm_split_names(raw: object) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        ks = str(k).strip()
+        vs = str(v or "").strip()[:64]
+        if ks.isdigit() and int(ks) >= 1 and vs:
+            out[str(int(ks))] = vs
+    return out
 
 
 def parse_hex32(val: str) -> str:
@@ -117,7 +141,15 @@ def has_addr_conflict(
     exclude_did: str = "",
     exclude_dids: set[str] | None = None,
 ) -> bool:
+    skip = set(exclude_dids or ())
+    if exclude_did:
+        skip.add(exclude_did)
     if is_group_address(pri):
+        for d in cur.get(CONF_DEVICES, []):
+            if not isinstance(d, dict) or (skip and d.get("did") in skip):
+                continue
+            if int(d.get("pri_address") or 0) == pri:
+                return True
         return False
     lo = pri
     hi = pri + ele_num - 1
@@ -126,9 +158,6 @@ def has_addr_conflict(
     gw = int(cur.get(CONF_UNICAST_ADDRESS, 1))
     if lo <= gw <= hi:
         return True
-    skip = set(exclude_dids or ())
-    if exclude_did:
-        skip.add(exclude_did)
     for d in cur.get(CONF_DEVICES, []):
         if not isinstance(d, dict) or (skip and d.get("did") in skip):
             continue
@@ -186,14 +215,26 @@ def merge_proxy_lists(base: list[dict[str, Any]], extra: list[dict[str, Any]]) -
 def _extract_bundle_key(src: dict[str, Any], obj_key: str, str_keys: tuple[str, ...], list_key: str) -> str:
     obj = src.get(obj_key)
     if isinstance(obj, dict):
-        return str(obj.get("key") or "")
+        val = str(obj.get("key") or "").strip()
+        if val:
+            return val
     for key_name in str_keys:
-        if src.get(key_name):
-            return str(src[key_name])
+        raw = src.get(key_name)
+        if isinstance(raw, str):
+            val = raw.strip()
+            if val:
+                return val
     lst = src.get(list_key)
-    if isinstance(lst, list) and lst:
-        first = lst[0]
-        return str(first.get("key") or "") if isinstance(first, dict) else str(first)
+    if isinstance(lst, list):
+        for item in lst:
+            if isinstance(item, dict):
+                val = str(item.get("key") or "").strip()
+                if val:
+                    return val
+            elif isinstance(item, str):
+                val = item.strip()
+                if val:
+                    return val
     return ""
 
 
@@ -216,16 +257,24 @@ def parse_bundle_dict(obj: Any) -> dict[str, Any]:
 
     if "iv_index" in src and src["iv_index"] is not None:
         iv_raw = src["iv_index"]
+        if isinstance(iv_raw, bool):
+            raise ValueError("invalid iv_index")
         if isinstance(iv_raw, str):
             s = iv_raw.strip()
-            iv_val = int(s, 16) if (s.lower().startswith("0x") or len(s) == 8) else int(s)
+            if not s:
+                raise ValueError("invalid iv_index")
+            iv_val = int(s, 16) if (s.lower().startswith("0x") or HEX8_RE.fullmatch(s)) else int(s, 10)
+        elif isinstance(iv_raw, int):
+            iv_val = iv_raw
         else:
-            iv_val = int(iv_raw)
+            raise ValueError("invalid iv_index")
         if not (0 <= iv_val <= 0xFFFFFFFF):
             raise ValueError("iv_index out of range")
         out["iv_index"] = iv_val
-    if "unicast_address" in src or "uni_address" in src:
-        out["unicast_address"] = parse_unicast(src.get("unicast_address", src.get("uni_address", 1)))
+    for uni_key in ("unicast_address", "uni_address"):
+        if uni_key in src and src[uni_key] is not None:
+            out["unicast_address"] = parse_unicast(src[uni_key])
+            break
 
     if isinstance(src.get("devices"), list):
         devs = []
@@ -244,13 +293,25 @@ def parse_bundle_dict(obj: Any) -> dict[str, Any]:
                 if d.get(k) is not None:
                     addr_raw = d.get(k)
                     break
-            pri = 0
-            if addr_raw is not None and not (isinstance(addr_raw, str) and not addr_raw.strip()) and addr_raw != 0:
+            if (
+                addr_raw is None
+                or (isinstance(addr_raw, str) and not addr_raw.strip())
+                or (addr_raw == 0 and not isinstance(addr_raw, bool))
+                or (isinstance(addr_raw, str) and addr_raw.strip().lower() in _ZERO_ADDR_STRS)
+            ):
+                pri = 0
+            elif isinstance(addr_raw, bool):
+                continue
+            else:
                 try:
                     pri = parse_unicast(addr_raw, allow_group=True)
                 except ValueError:
                     continue
             if pri == 0 and not mac:
+                continue
+            is_grp = is_group_address(pri)
+            ele_num = 1 if is_grp else max(1, min(16, int(d.get("ele_num") or 1)))
+            if not is_grp and pri > 0 and pri + ele_num - 1 > 0x7FFF:
                 continue
             cat = str(d.get("category") or "switch").strip().lower()
             if cat not in VALID_CATEGORIES:
@@ -264,23 +325,27 @@ def parse_bundle_dict(obj: Any) -> dict[str, Any]:
             default_did = f"mesh_{pri:04x}" if pri > 0 else f"mesh_{mac.replace(':', '').lower()}"
             default_name = (
                 f"Mesh Group 0x{pri:04X}"
-                if is_group_address(pri)
+                if is_grp
                 else (f"Mesh 0x{pri:04X}" if pri > 0 else f"Mesh {mac[-5:]}")
             )
-            devs.append(
-                {
-                    "did": str(d.get("did") or default_did).strip(),
-                    "name": str(d.get("name") or default_name).strip()[:64],
-                    "mac": mac,
-                    "model": str(d.get("model") or "").strip()[:64],
-                    "urn": str(d.get("urn") or d.get("spec_type") or "").strip()[:128],
-                    "pri_address": pri,
-                    "ele_num": 1 if is_group_address(pri) else max(1, min(16, int(d.get("ele_num") or 1))),
-                    "category": cat,
-                    "proto": proto,
-                    "dev_key": dkey,
-                }
-            )
+            rec: dict[str, Any] = {
+                "did": str(d.get("did") or default_did).strip(),
+                "name": str(d.get("name") or default_name).strip()[:64],
+                "mac": mac,
+                "pdid": _safe_nonneg_int(d.get("pdid")),
+                "model": str(d.get("model") or "").strip()[:64],
+                "urn": str(d.get("urn") or d.get("spec_type") or "").strip()[:128],
+                "pri_address": pri,
+                "ele_num": ele_num,
+                "mesh_type": _safe_nonneg_int(d.get("mesh_type")),
+                "category": cat,
+                "proto": proto,
+                "dev_key": dkey,
+            }
+            s_names = _norm_split_names(d.get("split_names"))
+            if s_names:
+                rec["split_names"] = s_names
+            devs.append(rec)
         out["devices"] = devs
 
     mb_raw: list[Any] = []
@@ -359,24 +424,30 @@ def merge_parsed_bundle(updated: dict[str, Any], parsed: dict[str, Any]) -> dict
         if cur_uni == 1 or CONF_UNICAST_ADDRESS not in out:
             out[CONF_UNICAST_ADDRESS] = inc_uni
     if "devices" in parsed:
-        by_did = {
-            str(d["did"]): dict(d)
-            for d in out.get(CONF_DEVICES, [])
-            if isinstance(d, dict) and d.get("did")
-        }
+        by_did: dict[str, dict[str, Any]] = {}
+        did_by_mac: dict[str, str] = {}
+        did_by_pri: dict[int, str] = {}
+        for d in out.get(CONF_DEVICES, []):
+            if not isinstance(d, dict) or not d.get("did"):
+                continue
+            d_id = str(d["did"])
+            d_obj = dict(d)
+            by_did[d_id] = d_obj
+            d_mac = _mc_normalize_mac(str(d_obj.get("mac") or ""))
+            if d_mac:
+                did_by_mac.setdefault(d_mac, d_id)
+            d_pri = int(d_obj.get("pri_address") or 0)
+            if d_pri > 0:
+                did_by_pri.setdefault(d_pri, d_id)
+
         for d in parsed["devices"]:
             d_copy = dict(d)
-            prev = by_did.get(d_copy["did"])
-            if prev is None and d_copy.get("mac"):
-                prev = next(
-                    (x for x in by_did.values() if str(x.get("mac") or "").upper() == d_copy["mac"]),
-                    None,
-                )
-            if prev is None and int(d_copy.get("pri_address") or 0) > 0:
-                prev = next(
-                    (x for x in by_did.values() if int(x.get("pri_address") or 0) == int(d_copy["pri_address"])),
-                    None,
-                )
+            prev_did = d_copy["did"] if d_copy["did"] in by_did else ""
+            if not prev_did and d_copy.get("mac"):
+                prev_did = did_by_mac.get(_mc_normalize_mac(str(d_copy["mac"])), "")
+            if not prev_did and int(d_copy.get("pri_address") or 0) > 0:
+                prev_did = did_by_pri.get(int(d_copy["pri_address"]), "")
+            prev = by_did.get(prev_did) if prev_did else None
             if prev is not None:
                 if not d_copy.get("dev_key") and prev.get("dev_key"):
                     d_copy["dev_key"] = str(prev["dev_key"]).strip().lower()
@@ -388,11 +459,32 @@ def merge_parsed_bundle(updated: dict[str, Any], parsed: dict[str, Any]) -> dict
                     d_copy["pri_address"] = int(prev["pri_address"])
                 if int(d_copy.get("ele_num") or 1) < int(prev.get("ele_num") or 1):
                     d_copy["ele_num"] = int(prev["ele_num"])
+                if int(d_copy.get("pdid") or 0) <= 0 and int(prev.get("pdid") or 0) > 0:
+                    d_copy["pdid"] = int(prev["pdid"])
+                if int(d_copy.get("mesh_type") or 0) == 0 and int(prev.get("mesh_type") or 0) != 0:
+                    d_copy["mesh_type"] = int(prev["mesh_type"])
                 if d_copy.get("proto") == "auto" and prev.get("proto") in ("miot", "sig"):
                     d_copy["proto"] = str(prev["proto"])
+                prev_sn = _norm_split_names(prev.get("split_names"))
+                new_sn = _norm_split_names(d_copy.get("split_names"))
+                merged_sn = {**prev_sn, **new_sn}
+                if merged_sn:
+                    d_copy["split_names"] = merged_sn
+                old_mac = _mc_normalize_mac(str(prev.get("mac") or ""))
+                if old_mac and did_by_mac.get(old_mac) == prev["did"]:
+                    did_by_mac.pop(old_mac, None)
+                old_pri = int(prev.get("pri_address") or 0)
+                if old_pri > 0 and did_by_pri.get(old_pri) == prev["did"]:
+                    did_by_pri.pop(old_pri, None)
                 if prev["did"] != d_copy["did"]:
                     by_did.pop(prev["did"], None)
             by_did[d_copy["did"]] = d_copy
+            new_mac = _mc_normalize_mac(str(d_copy.get("mac") or ""))
+            if new_mac:
+                did_by_mac[new_mac] = d_copy["did"]
+            new_pri = int(d_copy.get("pri_address") or 0)
+            if new_pri > 0:
+                did_by_pri[new_pri] = d_copy["did"]
         out[CONF_DEVICES] = list(by_did.values())
     if "mibeacon" in parsed:
         by_mac = {

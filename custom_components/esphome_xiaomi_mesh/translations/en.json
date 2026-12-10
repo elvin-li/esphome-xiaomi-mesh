@@ -37,6 +37,9 @@
         }
       }
     },
+    "create_entry": {
+      "cloud_qr_summary": "Synced from Xiaomi Cloud (NetworkID {network_id}): {mesh_count} BLE Mesh device(s), {mibeacon_count} BLE/MiBeacon sensor(s), {skipped_count} Wi-Fi/non-BLE device(s) skipped.\n\nNotes: {warning}"
+    },
     "error": {
       "invalid_keys": "Invalid NetKey/AppKey, unicast address, or malformed JSON bundle.",
       "invalid_proxy": "Invalid ESPHome proxy host or port.",
@@ -51,15 +54,32 @@
         "title": "Manage ESPHome Xiaomi BLE Mesh",
         "menu_options": {
           "cloud_qr_sync": "Sync Keys & Devices via Mi Home QR (Zero Gateway)",
+          "learn_mesh_switch": "Auto-Learn Mesh Switch (Press Button)",
           "add_mesh_device": "Add Mesh Device",
           "edit_mesh_device": "Edit Mesh Device",
           "provision_sig_device": "Offline Provision Standard SIG Mesh Device (0x1827 PB-GATT)",
           "remove_mesh_device": "Remove Mesh Device",
           "manage_proxies": "ESPHome Proxies & Auto-Discovery",
-          "add_mibeacon": "Add / Update MiBeacon (0xFE95) Sensor & Bindkey",
+          "generate_esphome_yaml": "Generate ESPHome Transmitter YAML (xiaomi_mesh_adv)",
+          "add_mibeacon": "Add / Batch-Add Passive BLE & MiBeacon Sensors",
           "remove_mibeacon": "Remove MiBeacon (0xFE95) Sensor",
           "rotate_controller_address": "Rotate Controller Unicast Address (Anti-Replay)",
           "update_keys": "Update Mesh Keys / Import JSON Bundle"
+        }
+      },
+      "learn_mesh_switch": {
+        "title": "Auto-Learn Mesh Switch ({count} detected)",
+        "description": "Press a physical button on your Mesh wall switch once, then click Submit (or check Refresh to re-scan) to auto-fill its unicast address, channels, MAC, and protocol.\n\nDetected switch candidates: {candidates}",
+        "data": {
+          "pick_candidate": "Detected Switch Candidate",
+          "device_name": "Device Name",
+          "mac": "Device BLE MAC Address (optional)",
+          "model": "MIoT Model (optional, e.g. linp.switch.q33)",
+          "category": "Device Category",
+          "ele_num": "Switch Channels / Element Count",
+          "pri_address": "Primary Unicast Address",
+          "proto": "Control Protocol",
+          "refresh": "Re-scan for Switch Presses (do not save yet)"
         }
       },
       "add_mesh_device": {
@@ -85,9 +105,10 @@
       },
       "edit_mesh_device_detail": {
         "title": "Edit {device_name} ({did})",
-        "description": "Update device name, category, channel/element count, unicast or group address (0xC000–0xFEFF), or control protocol.",
+        "description": "Update device name, MIoT model, category, channel/element count, unicast or group address (0xC000–0xFEFF), or control protocol.",
         "data": {
           "device_name": "Device Name",
+          "model": "MIoT Model (optional, e.g. linp.switch.q33)",
           "category": "Device Category",
           "ele_num": "Switch Channels / Element Count",
           "pri_address": "Primary Unicast or Group Address (e.g. 0x0010 or 0xC001)",
@@ -122,11 +143,38 @@
           "remove_proxy": "Remove Direct ESPHome Proxy (leave — to keep all)"
         }
       },
-      "add_mibeacon": {
-        "title": "Add / Update MiBeacon (0xFE95) Sensor",
-        "description": "Enter the BLE MAC and optional 24/32-hex BeaconKey/Bindkey (leave blank for unencrypted sensors or to keep existing key).\n\nNearby MiBeacon sensors: {nearby_mibeacon}",
+      "generate_esphome_yaml": {
+        "title": "Generate ESPHome xiaomi_mesh_adv YAML",
+        "description": "Generate a ready-to-flash ESPHome YAML config (or snippet) with `xiaomi_mesh_adv` 0x2A Mesh ADV transmission and active Bluetooth proxy support.",
         "data": {
-          "mac": "Sensor BLE MAC (AA:BB:CC:DD:EE:FF)",
+          "board_profile": "ESP32 Board Profile",
+          "node_name": "ESPHome Node Name",
+          "friendly_name": "Friendly Name",
+          "mode": "Output Mode",
+          "source_mode": "External Component Source",
+          "api_syntax": "ESPHome API Service Syntax",
+          "wifi_ssid": "Wi-Fi SSID (leave blank for !secret wifi_ssid)",
+          "wifi_password": "Wi-Fi Password (leave blank for !secret wifi_password)",
+          "api_key": "API Noise Encryption Key (leave blank to auto-generate)",
+          "ota_password": "OTA Password (leave blank for !secret ota_password)",
+          "tx_duration_ms": "ADV TX Duration (ms, 20–500)",
+          "repeat_count": "ADV TX Repeat Count (1–5)",
+          "active_scan": "Enable Active BLE Scan"
+        }
+      },
+      "generate_esphome_yaml_result": {
+        "title": "ESPHome YAML Ready ({node_name})",
+        "description": "Copy the generated YAML below for board `{board}` (API Noise PSK: `{api_key}`), then click Submit to finish.",
+        "data": {
+          "yaml_output": "Generated ESPHome YAML"
+        }
+      },
+      "add_mibeacon": {
+        "title": "Add / Batch-Add Passive BLE & MiBeacon Sensors",
+        "description": "Select one or more nearby passive BLE sensors (MiBeacon, Scales, BTHome, Qingping, ATC/PVVX, SwitchBot, Flower Care) or enter a MAC and optional 24/32-hex BeaconKey/Bindkey.\n\nNearby unsaved BLE sensors: {nearby_mibeacon}",
+        "data": {
+          "pick_nearby": "Batch-Select Nearby Passive BLE Sensors",
+          "mac": "Manual Sensor BLE MAC (optional when selecting above)",
           "device_name": "Sensor Name (optional)",
           "beaconkey": "BeaconKey / Bindkey (24 or 32 hex chars, optional)"
         }
@@ -164,7 +212,11 @@
         }
       }
     },
+    "create_entry": {
+      "cloud_qr_summary": "Synced from Xiaomi Cloud (NetworkID {network_id}): {mesh_count} BLE Mesh device(s), {mibeacon_count} BLE/MiBeacon sensor(s), {skipped_count} Wi-Fi/non-BLE device(s) skipped.\n\nNotes: {warning}"
+    },
     "error": {
+      "no_switch_press_detected": "No recent switch press detected yet. Press a physical button on the switch, then submit again to re-scan.",
       "invalid_device": "Invalid Mesh address (must be unicast 0x0001–0x7FFF or group 0xC000–0xFEFF), invalid MAC, or missing device name.",
       "address_conflict": "Unicast address conflicts with the controller address or an existing device's element range.",
       "provision_failed": "PB-GATT provisioning failed. Ensure the device is in standard 0x1827 unprovisioned mode and in range of an ESPHome Bluetooth Proxy.",
@@ -179,7 +231,8 @@
     },
     "abort": {
       "no_devices": "No Mesh devices are currently saved.",
-      "no_mibeacon": "No MiBeacon sensors are currently saved."
+      "no_mibeacon": "No MiBeacon sensors are currently saved.",
+      "esphome_yaml_generated": "ESPHome YAML generated for node {node_name} ({board})."
     }
   },
   "selector": {
@@ -212,6 +265,24 @@
         "sg": "Singapore (sg)",
         "in": "India (in)",
         "tw": "Taiwan (tw)"
+      }
+    },
+    "yaml_mode": {
+      "options": {
+        "full": "Full Standalone ESPHome Node Config",
+        "snippet": "Minimal Merge Snippet (for existing node)"
+      }
+    },
+    "yaml_source_mode": {
+      "options": {
+        "github": "GitHub external_components (recommended)",
+        "offline_local": "Local my_components/ (offline)"
+      }
+    },
+    "yaml_api_syntax": {
+      "options": {
+        "actions": "ESPHome 2025/2026 api.actions (recommended)",
+        "services": "Classic api.services"
       }
     }
   },
@@ -272,40 +343,70 @@
   "entity": {
     "binary_sensor": {
       "armed": { "name": "Armed" },
+      "battery_low": { "name": "Low Battery" },
       "door_left_open": { "name": "Door Left Open" },
       "door_stuck": { "name": "Door Stuck" },
       "gas": { "name": "Gas" },
       "knock": { "name": "Knock" },
       "light": { "name": "Light" },
       "lock": { "name": "Lock" },
+      "lock_open": { "name": "Lock Open" },
       "moisture": { "name": "Moisture" },
       "occupancy": { "name": "Occupancy" },
       "occupancy_close_range": { "name": "Close-Range Occupancy" },
       "opening": { "name": "Opening" },
+      "power_switch": { "name": "Power" },
       "smoke": { "name": "Smoke" },
-      "tamper": { "name": "Tamper" }
+      "stabilized": { "name": "Weight Stabilized" },
+      "tamper": { "name": "Tamper" },
+      "toothbrush": { "name": "Brushing" },
+      "vibration": { "name": "Vibration" }
+    },
+    "climate": {
+      "climate_channel": { "name": "Climate {channel}" }
+    },
+    "cover": {
+      "curtain_channel": { "name": "Curtain {channel}" },
+      "window_channel": { "name": "Window {channel}" }
     },
     "event": {
       "button": { "name": "Button" }
+    },
+    "light": {
+      "light_channel": { "name": "Light {channel}" }
     },
     "sensor": {
       "action": { "name": "Action" },
       "active_proxy": { "name": "Active GATT Proxy" },
       "battery": { "name": "Battery" },
       "co2": { "name": "CO2" },
+      "conductivity": { "name": "Conductivity" },
+      "consumable": { "name": "Consumable" },
+      "dewpoint": { "name": "Dew Point" },
       "distance": { "name": "Target Distance" },
+      "energy": { "name": "Energy" },
       "event": { "name": "Event" },
+      "formaldehyde": { "name": "Formaldehyde" },
+      "heart_rate": { "name": "Heart Rate" },
       "humidity": { "name": "Humidity" },
       "illuminance": { "name": "Illuminance" },
+      "impedance": { "name": "Body Impedance" },
       "lock_action": { "name": "Lock Action" },
       "lock_key_id": { "name": "Lock Key ID" },
       "lock_method": { "name": "Lock Method" },
       "no_motion_seconds": { "name": "No Motion Duration" },
       "pm10": { "name": "PM10" },
       "pm25": { "name": "PM2.5" },
+      "power": { "name": "Power" },
       "pressure": { "name": "Pressure" },
+      "soil_moisture": { "name": "Soil Moisture" },
       "temperature": { "name": "Temperature" },
-      "voltage": { "name": "Voltage" }
+      "toothbrush_counter": { "name": "Brushing Count" },
+      "toothbrush_score": { "name": "Brushing Score" },
+      "tvoc": { "name": "TVOC" },
+      "voltage": { "name": "Voltage" },
+      "weight": { "name": "Weight" },
+      "weight_non_stabilized": { "name": "Live Weight (Unstabilized)" }
     },
     "switch": {
       "channel": { "name": "Channel {channel}" }

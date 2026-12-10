@@ -14,6 +14,7 @@ from .const import DOMAIN
 from .core import (
     XiaomiMeshConfigEntry,
     XiaomiMeshCoordinator,
+    is_group_device,
     mesh_device_info,
     prune_unexposed_keys,
 )
@@ -25,9 +26,7 @@ from .core._entity_base import (
 )
 from .mesh import MeshDevice, MiotSpecProperty
 
-
-def _is_group_device(dev: MeshDevice) -> bool:
-    return bool(getattr(dev, "is_group", False) or (0xC000 <= int(dev.pri_address or 0) <= 0xFEFF))
+PARALLEL_UPDATES = 0
 
 
 def _is_outlet_device(dev: MeshDevice) -> bool:
@@ -64,7 +63,9 @@ async def async_setup_entry(
                 if key in created:
                     continue
                 created.add(key)
-                new_entities.append(XiaomiMeshSwitch(coordinator, dev, idx, siid, len(channels)))
+                new_entities.append(
+                    XiaomiMeshSwitch(coordinator, dev, idx, siid, len(channels), channels=channels)
+                )
         new_entities.extend(
             collect_new_spec_entities(coordinator, "switch", created_spec, XiaomiMeshSpecSwitch)
         )
@@ -83,20 +84,45 @@ class XiaomiMeshSwitch(XiaomiMeshEntityMixin, RestoreEntity, SwitchEntity):
         elem_idx: int,
         siid: int | None = None,
         total_channels: int | None = None,
+        *,
+        channels: list[int] | None = None,
     ) -> None:
         self._coordinator = coordinator
         self._did = dev.did
         self._siid = siid if siid is not None else (2 + elem_idx)
         total = total_channels if total_channels is not None else max(1, dev.ele_num)
-        self._label = f"{dev.name or dev.did} Ch{elem_idx + 1}" if total > 1 else (dev.name or dev.did)
         self._attr_unique_id = f"{DOMAIN}_{dev.did}_ch{self._siid}"
-        if total > 1:
+
+        split_names = getattr(dev, "split_names", None)
+        if not isinstance(split_names, dict):
+            get_sn = getattr(coordinator, "get_device_split_names", None)
+            split_names = get_sn(dev.did) if callable(get_sn) else {}
+
+        custom_name = ""
+        if isinstance(split_names, dict) and split_names:
+            ch_list = channels if channels is not None else dev.switch_siids()
+            if "1" in split_names and 1 not in ch_list:
+                custom_name = str(split_names.get(str(elem_idx + 1)) or "").strip()
+            else:
+                custom_name = str(
+                    split_names.get(str(self._siid))
+                    or split_names.get(self._siid)  # type: ignore[arg-type]
+                    or (split_names.get(str(elem_idx + 1)) if total > 1 else "")
+                    or ""
+                ).strip()
+
+        if custom_name:
+            self._attr_name = custom_name
+            self._label = f"{dev.name or dev.did} {custom_name}"
+        elif total > 1:
             self._attr_translation_key = "channel"
             self._attr_translation_placeholders = {"channel": str(elem_idx + 1)}
+            self._label = f"{dev.name or dev.did} Ch{elem_idx + 1}"
         else:
             self._attr_name = None
+            self._label = dev.name or dev.did
         self._attr_device_class = SwitchDeviceClass.OUTLET if _is_outlet_device(dev) else SwitchDeviceClass.SWITCH
-        if _is_group_device(dev):
+        if is_group_device(dev):
             self._attr_assumed_state = True
         self._attr_device_info = mesh_device_info(dev)
 
@@ -148,7 +174,7 @@ class XiaomiMeshSpecSwitch(XiaomiMeshEntityMixin, RestoreEntity, SwitchEntity):
         self._attr_entity_category = entity_category_from_spec(prop)
         if prop.icon:
             self._attr_icon = prop.icon
-        if _is_group_device(dev):
+        if is_group_device(dev):
             self._attr_assumed_state = True
         self._attr_device_info = mesh_device_info(dev)
 

@@ -7,6 +7,7 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STOP, STATE_UNAVAILABLE, STA
 from homeassistant.core import Event, HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import (
+    config_validation as cv,
     device_registry as dr,
     entity_registry as er,
     restore_state,
@@ -23,6 +24,8 @@ from .core import (
     strip_device_identifiers_from_config,
     update_config_entry_data,
 )
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 _LEGACY_UNCONDITIONAL_MIBEACON_KEYS: frozenset[str] = frozenset(
     {
@@ -50,9 +53,6 @@ async def _async_migrate_legacy_mibeacon_entities(
     """Seed observed MiBeacon keys and prune unused legacy `unknown` entities once."""
     if coordinator._mibeacon_dynamic_migrated:
         return
-    entries_fn = getattr(er, "async_entries_for_config_entry", None)
-    if not callable(entries_fn):
-        return
     try:
         ent_reg = er.async_get(hass)
     except Exception:
@@ -64,19 +64,14 @@ async def _async_migrate_legacy_mibeacon_entities(
         await coordinator.async_save_runtime_state()
         return
 
-    rs_data = None
-    rs_get = getattr(restore_state, "async_get", None)
-    if callable(rs_get):
-        try:
-            rs_data = rs_get(hass)
-        except Exception:
-            rs_data = None
+    try:
+        rs_data = restore_state.async_get(hass)
+    except Exception:
+        rs_data = None
 
-    states_obj = getattr(hass, "states", None)
     uid_prefix = f"{DOMAIN}_"
-    remove_fn = getattr(ent_reg, "async_remove", None)
-    for ent_entry in list(entries_fn(ent_reg, entry.entry_id)):
-        uid = str(getattr(ent_entry, "unique_id", "") or "")
+    for ent_entry in list(er.async_entries_for_config_entry(ent_reg, entry.entry_id)):
+        uid = str(ent_entry.unique_id or "")
         if not uid.startswith(uid_prefix):
             continue
         rest = uid[len(uid_prefix) :]
@@ -88,28 +83,25 @@ async def _async_migrate_legacy_mibeacon_entities(
             continue
         mac = flat_to_mac[mac_flat]
         has_real = coordinator.mibeacon_has_key(mac, key)
-        if not has_real and states_obj is not None and callable(getattr(states_obj, "get", None)):
-            st = states_obj.get(ent_entry.entity_id)
-            if st is not None and str(getattr(st, "state", "")) not in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
+        if not has_real:
+            st = hass.states.get(ent_entry.entity_id)
+            if st is not None and str(st.state) not in (STATE_UNKNOWN, STATE_UNAVAILABLE, ""):
                 has_real = True
-        if not has_real and rs_data is not None and callable(getattr(rs_data, "async_get_stored_state", None)):
+        if not has_real and rs_data is not None:
             stored_st = rs_data.async_get_stored_state(ent_entry.entity_id)
-            st_obj = getattr(stored_st, "state", None) if stored_st is not None else None
-            if st_obj is not None and str(getattr(st_obj, "state", "")) not in (
+            st_obj = stored_st.state if stored_st is not None else None
+            if st_obj is not None and str(st_obj.state) not in (
                 STATE_UNKNOWN,
                 STATE_UNAVAILABLE,
                 "",
             ):
                 has_real = True
-        if not has_real and (
-            getattr(ent_entry, "name", None) is not None
-            or getattr(ent_entry, "icon", None) is not None
-        ):
+        if not has_real and (ent_entry.name is not None or ent_entry.icon is not None):
             has_real = True
         if has_real:
             coordinator.mibeacon_seen_keys.setdefault(mac, set()).add(key)
-        elif callable(remove_fn):
-            remove_fn(ent_entry.entity_id)
+        else:
+            ent_reg.async_remove(ent_entry.entity_id)
 
     coordinator._mibeacon_dynamic_migrated = True
     coordinator._runtime_dirty = True
@@ -117,8 +109,7 @@ async def _async_migrate_legacy_mibeacon_entities(
 
 
 def _vol_invalid(msg: str) -> Exception:
-    exc_cls = getattr(vol, "Invalid", ValueError)
-    return exc_cls(msg)
+    return vol.Invalid(msg)
 
 
 def _parse_group_address(raw: object) -> int:
@@ -221,11 +212,11 @@ def _resolve_coordinator(hass: HomeAssistant, entry_id: str | None) -> XiaomiMes
     loaded = hass.config_entries.async_loaded_entries(DOMAIN)
     if entry_id:
         for loaded_entry in loaded:
-            if loaded_entry.entry_id == entry_id and getattr(loaded_entry, "runtime_data", None) is not None:
+            if loaded_entry.entry_id == entry_id and loaded_entry.runtime_data is not None:
                 return loaded_entry.runtime_data
         raise HomeAssistantError(f"ESPHome Xiaomi BLE Mesh entry {entry_id!r} is not loaded")
     for loaded_entry in loaded:
-        if getattr(loaded_entry, "runtime_data", None) is not None:
+        if loaded_entry.runtime_data is not None:
             return loaded_entry.runtime_data
     raise HomeAssistantError("No active ESPHome Xiaomi BLE Mesh integration entry is loaded")
 

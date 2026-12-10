@@ -40,9 +40,14 @@ class XiaomiMeshAdvComponent : public Component
   float get_setup_priority() const override { return setup_priority::AFTER_BLUETOOTH; }
 
   void set_tx_duration_ms(uint16_t ms) { this->tx_duration_ms_ = ms; }
+  void set_repeat_count(uint8_t repeats) {
+    this->repeat_count_ = (repeats < 1) ? 1 : (repeats > 5 ? 5 : repeats);
+  }
 
-  /// Decode hex string and enqueue an AD Type 0x2A Mesh Message broadcast burst.
+  /// Decode one hex PDU or whitespace/comma/semicolon-separated batch and enqueue AD Type 0x2A bursts.
   bool send_mesh_pdu_hex(const std::string &pdu_hex);
+  /// Decode hex PDU(s) with explicit burst duration_ms (0 = default) and repeat count (0 = default).
+  bool send_mesh_pdu_hex(const std::string &pdu_hex, uint16_t duration_ms, uint8_t repeats);
 
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
 #if defined(USE_XIAOMI_MESH_ADV_STATIC_GAP_CB)
@@ -53,26 +58,31 @@ class XiaomiMeshAdvComponent : public Component
 #endif
 
  protected:
-  static constexpr uint8_t MAX_QUEUE_LEN = 16;
+  static constexpr uint8_t MAX_QUEUE_LEN = 32;
   static constexpr size_t MAX_MESH_PDU_LEN = 29;  // 31-byte BLE ADV cap minus [len][0x2A]
 
   struct PduEntry {
     uint8_t data[MAX_MESH_PDU_LEN];
     uint8_t len{0};
+    uint16_t duration_ms{0};  // 0 = use tx_duration_ms_
   };
 
-  bool enqueue_pdu_(const uint8_t *data, size_t len);
+  bool enqueue_pdu_(const uint8_t *data, size_t len, uint16_t duration_ms = 0);
   void clear_queue_() {
     this->queue_head_ = 0;
     this->queue_count_ = 0;
+    this->config_retry_count_ = 0;
   }
   bool start_next_tx_();
   void stop_current_tx_();
 
   uint16_t tx_duration_ms_{120};
+  uint16_t active_duration_ms_{120};
+  uint8_t repeat_count_{1};
   AdvTxState state_{AdvTxState::IDLE};
   uint8_t queue_head_{0};
   uint8_t queue_count_{0};
+  uint8_t config_retry_count_{0};
   uint32_t state_deadline_ms_{0};
   std::array<PduEntry, MAX_QUEUE_LEN> queue_{};
 };

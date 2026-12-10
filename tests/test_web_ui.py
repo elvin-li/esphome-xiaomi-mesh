@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gzip
+import io
 import json
 import os
 import tempfile
 import unittest
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -16,6 +19,7 @@ from xiaomi_mesh import __version__
 from xiaomi_mesh import web_ui as web_ui_mod
 from xiaomi_mesh.__main__ import parse_args
 from xiaomi_mesh.app import BridgeApp
+from xiaomi_mesh.mesh_crypto import MeshDevice
 from xiaomi_mesh.web_ui import create_web_server, start_web_thread
 
 
@@ -483,6 +487,215 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
         self.assertIn("contain-intrinsic-size:auto 300px", web_ui_mod._INDEX_HTML)
         self.assertIn("['rgb_light', '彩光灯 (rgb_light)']", web_ui_mod._INDEX_HTML)
         self.assertIn("function patchKeyedRows(", web_ui_mod._INDEX_HTML)
+
+    async def test_v012_deploy_test_tx_batch_save_sse_and_generate_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app = BridgeApp(Path(td) / "v012.json")
+            loop = asyncio.get_running_loop()
+            server = create_web_server(app, loop, "127.0.0.1", 0)
+            port = server.server_address[1]
+            start_web_thread(server)
+            base = f"http://127.0.0.1:{port}"
+
+            def req(method: str, path: str, body: dict | None = None) -> tuple[int, bytes, dict[str, str]]:
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                headers = {"Origin": base}
+                if data is not None:
+                    headers["Content-Type"] = "application/json"
+                r = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+                try:
+                    with urllib.request.urlopen(r, timeout=5.0) as resp:
+                        return resp.status, resp.read(), {k.lower(): v for k, v in resp.headers.items()}
+                except urllib.error.HTTPError as err:
+                    try:
+                        return err.code, err.read(), {k.lower(): v for k, v in err.headers.items()}
+                    finally:
+                        err.close()
+
+            try:
+                # 1. POST /api/deploy/esphome-yaml
+                code, raw, _ = await asyncio.to_thread(
+                    req,
+                    "POST",
+                    "/api/deploy/esphome-yaml",
+                    {
+                        "board_profile": "esp32s3",
+                        "node_name": "hall-proxy",
+                        "friendly_name": "Hall Proxy",
+                        "mode": "full",
+                        "source_mode": "offline_local",
+                        "api_syntax": "actions",
+                        "tx_duration_ms": 150,
+                        "repeat_count": 2,
+                    },
+                )
+                self.assertEqual(code, 200)
+                yaml_res = json.loads(raw.decode("utf-8"))
+                self.assertTrue(yaml_res["ok"])
+                self.assertEqual(yaml_res["node_name"], "hall-proxy")
+                self.assertEqual(yaml_res["source_mode"], "offline_local")
+                self.assertIn("type: esp-idf", yaml_res["yaml"])
+                self.assertIn("path: my_components", yaml_res["yaml"])
+                self.assertIn("action: send_mesh_pdu", yaml_res["yaml"])
+                self.assertIn("tx_duration_ms: 150", yaml_res["yaml"])
+
+                # 2. GET /api/deploy/xiaomi_mesh_adv.zip
+                code, zip_bytes, hdrs = await asyncio.to_thread(
+                    req,
+                    "GET",
+                    "/api/deploy/xiaomi_mesh_adv.zip?include_yaml=true&node_name=hall-proxy",
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(hdrs.get("content-type"), "application/zip")
+                with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+                    names = set(zf.namelist())
+                    self.assertIn("my_components/xiaomi_mesh_adv/__init__.py", names)
+                    self.assertIn("my_components/xiaomi_mesh_adv/xiaomi_mesh_adv.h", names)
+                    self.assertIn("my_components/xiaomi_mesh_adv/xiaomi_mesh_adv.cpp", names)
+                    self.assertIn("README.txt", names)
+                    self.assertIn("hall-proxy.yaml", names)
+
+                # 3. POST /api/deploy/docker-proxy
+                code, raw, _ = await asyncio.to_thread(
+                    req,
+                    "POST",
+                    "/api/deploy/docker-proxy",
+                    {"proxy_name": "N1-Hall", "adapter": "hci1", "port": 6055, "tx_duration_ms": 140},
+                )
+                self.assertEqual(code, 200)
+                dp_res = json.loads(raw.decode("utf-8"))
+                self.assertTrue(dp_res["ok"])
+                self.assertEqual(dp_res["port"], 6055)
+                self.assertEqual(dp_res["adapter"], "hci1")
+                self.assertIn('EXM_PROXY_PORT: "6055"', dp_res["yaml"])
+                self.assertIn("NET_RAW", dp_res["yaml"])
+
+                # 4. POST /api/proxies/test-tx
+                seen_tx_calls: list[tuple[str, str]] = []
+
+                async def _fake_tx_test(*, proxy_key: str = "", target_did: str = "", timeout: float = 2.5):
+                    seen_tx_calls.append((proxy_key, target_did))
+                    return {
+                        "ok": True,
+                        "proxy": proxy_key,
+                        "ping_ok": True,
+                        "rtt_ms": 8.4,
+                        "adv_tx_ok": True,
+                        "rf_loopback_ok": True,
+                        "rf_witness_proxy": "192.168.1.11:6053",
+                    }
+
+                with patch.object(app, "run_proxy_tx_test", side_effect=_fake_tx_test):
+                    code, raw, _ = await asyncio.to_thread(
+                        req,
+                        "POST",
+                        "/api/proxies/test-tx",
+                        {"proxy_key": "192.168.1.10:6053", "target_did": "lamp1"},
+                    )
+                self.assertEqual(code, 200)
+                tx_res = json.loads(raw.decode("utf-8"))
+                self.assertTrue(tx_res["ok"])
+                self.assertTrue(tx_res["rf_loopback_ok"])
+                self.assertEqual(seen_tx_calls, [("192.168.1.10:6053", "lamp1")])
+
+                # 5. POST /api/mesh/generate force guard when Xiaomi devices / keys exist
+                code, raw, _ = await asyncio.to_thread(req, "POST", "/api/mesh/generate", {})
+                self.assertEqual(code, 200)
+                first_keys = json.loads(raw.decode("utf-8"))
+
+                app.store.upsert_mesh_device(
+                    {
+                        "did": "xiaomi_dev_1",
+                        "name": "Xiaomi Plug",
+                        "pri_address": 0x0012,
+                        "category": "plug",
+                        "dev_key": "00112233445566778899aabbccddeeff",
+                    }
+                )
+                app.reload_mesh_config()
+
+                code_guard, raw_guard, _ = await asyncio.to_thread(req, "POST", "/api/mesh/generate", {})
+                self.assertEqual(code_guard, 400)
+                self.assertIn("force=True", json.loads(raw_guard.decode("utf-8"))["error"])
+                self.assertEqual(app.store.config["mesh"]["net_key"], first_keys["net_key"])
+
+                code_force, raw_force, _ = await asyncio.to_thread(
+                    req, "POST", "/api/mesh/generate", {"force": True}
+                )
+                self.assertEqual(code_force, 200)
+                forced_keys = json.loads(raw_force.decode("utf-8"))
+                self.assertTrue(forced_keys["backed_up"])
+                self.assertNotEqual(forced_keys["net_key"], first_keys["net_key"])
+
+                # 6. POST /api/devices/batch-save
+                app.mesh.register_device(
+                    MeshDevice(
+                        did="disc_mesh_0018",
+                        name="Hall Switch",
+                        mac="AA:BB:CC:55:66:77",
+                        pri_address=0x0018,
+                        category="switch",
+                        saved=False,
+                    )
+                )
+                app._mb_meta["11:22:33:44:55:66"] = {
+                    "did": "ble_112233445566",
+                    "name": "Desk TH",
+                    "model": "miaomiaoce.sensor_ht.t2",
+                    "encrypted": False,
+                }
+                code, raw, _ = await asyncio.to_thread(
+                    req,
+                    "POST",
+                    "/api/devices/batch-save",
+                    {"mesh_dids": ["disc_mesh_0018"], "mibeacon_macs": ["11:22:33:44:55:66"]},
+                )
+                self.assertEqual(code, 200)
+                bs_res = json.loads(raw.decode("utf-8"))
+                self.assertEqual(bs_res["saved_mesh"], 1)
+                self.assertEqual(bs_res["saved_mibeacon"], 1)
+                self.assertEqual(bs_res["total_saved"], 2)
+                self.assertIn("disc_mesh_0018", {d["did"] for d in app.store.config["mesh"]["devices"]})
+                self.assertIn("11:22:33:44:55:66", app.store.mibeacon_keys_by_mac())
+
+                # 7. GET /api/events SSE stream (text/event-stream + live event emission)
+                sse_lines: list[str] = []
+                sse_ctype = ""
+
+                def _read_sse() -> None:
+                    nonlocal sse_ctype
+                    r = urllib.request.Request(base + "/api/events")
+                    with urllib.request.urlopen(r, timeout=5.0) as resp:
+                        sse_ctype = str(resp.headers.get("Content-Type") or "")
+                        while len(sse_lines) < 12:
+                            line = resp.readline()
+                            if not line:
+                                break
+                            sse_lines.append(line.decode("utf-8", errors="replace").rstrip("\r\n"))
+                            if any("SSE live ping" in ln for ln in sse_lines):
+                                break
+
+                sse_task = asyncio.create_task(asyncio.to_thread(_read_sse))
+                for _ in range(30):
+                    if app._sse_subs:
+                        break
+                    await asyncio.sleep(0.02)
+                app._log_event("mesh", "SSE live ping")
+                await asyncio.wait_for(sse_task, timeout=4.0)
+                for q in list(app._sse_subs):
+                    q.put_nowait(None)
+
+                self.assertTrue(sse_ctype.startswith("text/event-stream"))
+                self.assertIn("retry: 2000", sse_lines)
+                self.assertTrue(any(ln == "event: event" for ln in sse_lines))
+                self.assertTrue(any("SSE live ping" in ln for ln in sse_lines))
+            finally:
+                for q in list(app._sse_subs):
+                    with contextlib.suppress(Exception):
+                        q.put_nowait(None)
+                server.shutdown()
+                server.server_close()
+                await app.stop()
 
 
 if __name__ == "__main__":

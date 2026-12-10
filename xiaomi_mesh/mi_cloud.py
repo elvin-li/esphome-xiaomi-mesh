@@ -40,8 +40,10 @@ from typing import Any
 
 try:
     from .mesh_crypto import k3, normalize_mac, parse_mesh_address
+    from .mibeacon import is_placeholder_beaconkey
 except ImportError:
     from ..mesh._mesh_crypto import k3, normalize_mac, parse_mesh_address
+    from ..mesh._mibeacon import is_placeholder_beaconkey
 
 CLOUD_REGIONS: tuple[str, ...] = ("cn", "de", "us", "ru", "sg", "in", "tw")
 SID = "xiaomiio"
@@ -53,7 +55,9 @@ _UA_UPPER = string.ascii_uppercase
 _RC4_DROP = 1024
 _MAX_QR_BYTES = 256 * 1024
 _MAX_RESP_BYTES = 2 * 1024 * 1024
-_MAX_DEVICES_DETAIL = 64
+_MAX_DEVICES_DETAIL = 200
+_DONE_RESULT_TTL_S = 60.0
+_MAX_STS_HOPS = 4
 _SET_COOKIE_TOKEN_RE = re.compile(r"(?:^|[,;\s])(serviceToken|yetAnotherServiceToken)=([^;,\s]+)")
 
 _HEX8_RE = re.compile(r"^[0-9a-fA-F]{8}$")
@@ -61,6 +65,23 @@ _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _HEX24_OR_32_RE = re.compile(r"^[0-9a-fA-F]{24}$|^[0-9a-fA-F]{32}$")
 _MESH_URN_RE = re.compile(r":0000[cC]8[0-9a-fA-F]{2}$")
 _SPLIT_DID_RE = re.compile(r"^(.+)\.s(\d+)$")
+_WIFI_OVERRIDE_MODELS = frozenset({"xiaomi.light.bar2"})
+_NON_MESH_MODEL_TOKENS = (
+    ".wifispeaker.",
+    ".camera.",
+    ".router.",
+    ".tv.",
+    ".projector.",
+    ".vacuum.",
+    ".ir.",
+    ".gateway.",
+    ".scales.",
+    ".kettle.",
+    ".plantmonitor.",
+    ".toothbrush.",
+    ".watch.",
+    ".band.",
+)
 _MESH_MODEL_PREFIXES = (
     "xiaomi.",
     "mijia.",
@@ -130,9 +151,8 @@ def _parse_hex_key(raw: Any, pat: re.Pattern[str]) -> str:
     return s if pat.fullmatch(s) else ""
 
 
-def _is_placeholder_hex_key(raw: Any) -> bool:
-    s = str(raw or "").strip().lower()
-    return bool(s) and _HEX24_OR_32_RE.fullmatch(s) is not None and (s[0] in ("0", "f") and all(ch == s[0] for ch in s))
+def _norm_pid(raw: Any) -> str:
+    return "" if (raw is None or isinstance(raw, bool)) else str(raw).strip()
 
 
 def _extract_row_pdid(row: dict[str, Any]) -> int:
@@ -320,7 +340,7 @@ def _infer_mesh_category(model: str, urn: str) -> str:
 def _infer_ele_num(model: str, split_count: int = 0, model_ele_count: int = 0) -> int:
     if split_count >= 2:
         return min(16, split_count)
-    if model_ele_count >= 1:
+    if model_ele_count >= 2:
         return min(16, model_ele_count)
     ml = model.lower()
     for n, toks in (
@@ -332,25 +352,37 @@ def _infer_ele_num(model: str, split_count: int = 0, model_ele_count: int = 0) -
     ):
         if any(tok in ml for tok in toks):
             return n
+    if model_ele_count >= 1:
+        return min(16, model_ele_count)
     return 1
 
 
 def _is_mesh_device(row: dict[str, Any]) -> bool:
     did = str(row.get("did") or "").strip()
-    if not did or did.startswith(("blt.", "miwifi.", "lumi.", "ir.")):
+    if not did or did.startswith(("blt.", "miwifi.", "lumi.", "ir.", "group.")):
         return False
-    pid = str(row.get("pid") or "").strip()
-    if pid in ("16", "17", "21"):
-        return True
-    urn = str(row.get("spec_type") or row.get("urn") or "")
-    if urn and _MESH_URN_RE.search(urn):
-        return True
-    ip = str(row.get("localip") or row.get("local_ip") or "").strip()
-    has_wifi = bool(ip or row.get("bssid") or row.get("ssid"))
-    if pid == "8" and not has_wifi:
-        return True
     model_low = str(row.get("model") or "").strip().lower()
-    if not model_low or pid == "3" or has_wifi:
+    if model_low in _WIFI_OVERRIDE_MODELS or ".virtual" in model_low:
+        return False
+    ip = str(row.get("localip") or row.get("local_ip") or "").strip()
+    if ip or row.get("bssid") or row.get("ssid"):
+        return False
+    pid = _norm_pid(row.get("pid"))
+    urn = str(row.get("spec_type") or row.get("urn") or "")
+    has_mesh_urn = bool(urn and _MESH_URN_RE.search(urn))
+    if pid:
+        if pid in ("16", "21"):
+            return True
+        if pid == "17":
+            return did.startswith("blt.") or has_mesh_urn
+        if has_mesh_urn:
+            return True
+        return pid == "8" and "mesh" in model_low
+    if has_mesh_urn:
+        return True
+    if not model_low:
+        return False
+    if any(tok in model_low for tok in _NON_MESH_MODEL_TOKENS):
         return False
     if model_low.startswith(("lumi.", "aqara.")) and not did.isdigit():
         return False
@@ -359,8 +391,50 @@ def _is_mesh_device(row: dict[str, Any]) -> bool:
 
 def _is_mibeacon_device(row: dict[str, Any]) -> bool:
     did = str(row.get("did") or "").strip()
-    pid = str(row.get("pid") or "").strip()
-    return did.startswith("blt.") or pid == "6"
+    if not did or did.startswith(("miwifi.", "lumi.", "ir.", "group.")):
+        return False
+    model_low = str(row.get("model") or "").strip().lower()
+    if ".virtual" in model_low or model_low in _WIFI_OVERRIDE_MODELS:
+        return False
+    ip = str(row.get("localip") or row.get("local_ip") or "").strip()
+    if ip or row.get("bssid") or row.get("ssid"):
+        return False
+    pid = _norm_pid(row.get("pid"))
+    if pid in ("0", "3", "8", "15", "16", "21"):
+        return False
+    if did.startswith("blt.") or pid == "6":
+        return True
+    if pid == "17" or _is_mesh_device(row):
+        return False
+    btype = row.get("btype")
+    if btype is None and isinstance(row.get("extra"), dict):
+        btype = row["extra"].get("btype")
+    return not isinstance(btype, bool) and btype in (1, 2, "1", "2")
+
+
+def _classify_skipped_kind(row: dict[str, Any]) -> str:
+    did = str(row.get("did") or "").strip()
+    model_low = str(row.get("model") or "").strip().lower()
+    pid = _norm_pid(row.get("pid"))
+    ip = str(row.get("localip") or row.get("local_ip") or "").strip()
+    has_wifi = bool(ip or row.get("bssid") or row.get("ssid"))
+    if (
+        did.startswith("miwifi.")
+        or has_wifi
+        or pid in ("0", "8")
+        or model_low in _WIFI_OVERRIDE_MODELS
+        or any(tok in model_low for tok in (".wifispeaker.", ".camera.", ".router.", ".tv.", ".projector.", ".vacuum."))
+    ):
+        return "wifi"
+    if did.startswith("lumi.") or pid == "3" or model_low.startswith(("lumi.", "aqara.")):
+        return "zigbee"
+    if did.startswith("ir.") or pid == "15" or ".ir." in model_low:
+        return "ir"
+    if ".virtual" in model_low or pid == "17":
+        return "virtual"
+    if did.startswith("group."):
+        return "group"
+    return "other"
 
 
 # ---------------------------------------------------------------------------
@@ -381,6 +455,7 @@ class MiCloudQrSession:
     login_url: str
     lp: str
     deadline: float
+    home_id: str | None = None
     cookie_jar: http.cookiejar.CookieJar = field(default_factory=http.cookiejar.CookieJar, repr=False)
     ready_event: threading.Event = field(default_factory=threading.Event, repr=False)
     stop_event: threading.Event = field(default_factory=threading.Event, repr=False)
@@ -428,7 +503,32 @@ def _extract_ctl_key(ctl: dict[str, Any], obj_key: str, flat_keys: tuple[str, ..
 
 
 def _norm_key_id(raw: Any) -> str:
-    return str(raw or "").strip().lower()
+    if raw is None or isinstance(raw, bool):
+        return ""
+    return str(raw).strip().lower()
+
+
+def _same_key_id(a: Any, b: Any) -> bool:
+    na = _norm_key_id(a)
+    nb = _norm_key_id(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    try:
+        return int(na, 16) == int(nb, 16)
+    except ValueError:
+        return False
+
+
+def _canon_key_id(raw: Any) -> str:
+    n = _norm_key_id(raw)
+    if not n:
+        return ""
+    try:
+        return f"0x{int(n, 16):x}"
+    except ValueError:
+        return n
 
 
 def _collect_key_map(
@@ -470,16 +570,9 @@ def _lookup_mapped_key(key_map: dict[str, tuple[str, str]], target_id: str) -> t
     norm = _norm_key_id(target_id)
     if norm in key_map:
         return key_map[norm]
-    try:
-        target_num = int(norm, 16)
-    except ValueError:
-        return None
     for kid, pair in key_map.items():
-        try:
-            if int(kid, 16) == target_num:
-                return pair
-        except ValueError:
-            continue
+        if _same_key_id(kid, norm):
+            return pair
     return None
 
 
@@ -544,7 +637,10 @@ class _KeepAliveHostPool:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:
                 raise MiCloudError(f"{err_label}: HTTP {resp.status}", status=int(resp.status))
-            return resp.read(_MAX_RESP_BYTES)
+            raw = resp.read(_MAX_RESP_BYTES + 1)
+            if len(raw) > _MAX_RESP_BYTES:
+                raise MiCloudError(f"{err_label}: 响应体积超过上限")
+            return raw
 
     def post(self, path: str, body: bytes, headers: dict[str, str], *, timeout: float = 12.0) -> bytes:
         if self._use_urllib:
@@ -558,7 +654,10 @@ class _KeepAliveHostPool:
                 conn.request("POST", full_path, body=body, headers=req_headers)
                 resp = conn.getresponse()
                 status = int(resp.status)
-                raw = resp.read(_MAX_RESP_BYTES)
+                raw = resp.read(_MAX_RESP_BYTES + 1)
+                if len(raw) > _MAX_RESP_BYTES:
+                    self._reset_conn()
+                    raise MiCloudError(f"{path}: 响应体积超过上限")
                 if resp.will_close or not resp.isclosed():
                     self._reset_conn()
                 if status != 200:
@@ -590,20 +689,38 @@ class MiCloudQrManager:
         self._lock = threading.Lock()
         self._flows: OrderedDict[str, MiCloudQrSession] = OrderedDict()
 
+    @staticmethod
+    def _wipe_session(sess: MiCloudQrSession) -> None:
+        sess.stop_event.set()
+        sess.qr_data_uri = ""
+        sess.cookie_jar.clear()
+        sess.done_result = None
+        sess.ready_event.set()
+
     def _gc_locked(self, now: float) -> None:
         for fid in [k for k, v in self._flows.items() if now >= v.deadline]:
             old = self._flows.pop(fid, None)
             if old is not None:
-                old.stop_event.set()
+                self._wipe_session(old)
         while len(self._flows) > self._max_flows:
             _k, old = self._flows.popitem(last=False)
-            old.stop_event.set()
+            self._wipe_session(old)
+
+    def cancel_session(self, flow_id: str) -> None:
+        """Cancel an active or completed QR login flow and wipe its in-memory state."""
+        if not flow_id:
+            return
+        with self._lock:
+            sess = self._flows.pop(flow_id, None)
+        if sess is not None:
+            self._wipe_session(sess)
 
     def clear(self) -> None:
         with self._lock:
-            for sess in self._flows.values():
-                sess.stop_event.set()
+            sessions = list(self._flows.values())
             self._flows.clear()
+        for sess in sessions:
+            self._wipe_session(sess)
 
     def get_session(self, flow_id: str) -> MiCloudQrSession | None:
         now = time.monotonic()
@@ -630,7 +747,10 @@ class MiCloudQrManager:
         with ctx as resp:
             if resp.status != 200:
                 raise MiCloudError(f"HTTP {resp.status}", status=int(resp.status))
-            return resp.read(max_bytes + 1)[:max_bytes]
+            raw = resp.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise MiCloudError("HTTP 响应体积超过上限")
+            return raw
 
     def start_session(
         self,
@@ -639,6 +759,7 @@ class MiCloudQrManager:
         account_base: str | None = None,
         api_base: str | None = None,
         auto_poll: bool = True,
+        home_id: str | None = None,
     ) -> MiCloudQrSession:
         """Request a fresh Mi Home QR login session and immediately start background LP polling."""
         endpoints = CloudRegionEndpoints.for_region(region, account_base=account_base, api_base=api_base)
@@ -685,6 +806,7 @@ class MiCloudQrManager:
             except Exception:
                 qr_data_uri = ""
 
+        clean_home_id = str(home_id).strip() or None if home_id is not None else None
         sess = MiCloudQrSession(
             flow_id=secrets.token_urlsafe(12),
             region=endpoints.region,
@@ -695,6 +817,7 @@ class MiCloudQrManager:
             login_url=str(body["loginUrl"]),
             lp=str(body["lp"]),
             deadline=time.monotonic() + self._ttl_s,
+            home_id=clean_home_id,
             cookie_jar=cj,
             bg_active=bool(auto_poll),
         )
@@ -724,24 +847,57 @@ class MiCloudQrManager:
             urllib.request.HTTPCookieProcessor(cj),
             _TokenCaptureRedirectHandler(captured),
         )
-        req = urllib.request.Request(
-            location,
-            headers={
-                "User-Agent": ua,
-                "Content-Type": "application/x-www-form-urlencoded",
-            },
-        )
-        try:
-            with opener.open(req, timeout=timeout) as resp:
-                tok = _extract_set_cookie_token(resp.headers)
+        visited: set[str] = set()
+        current_url = location
+        for _ in range(_MAX_STS_HOPS + 1):
+            if not current_url or current_url in visited:
+                break
+            visited.add(current_url)
+            req = urllib.request.Request(
+                current_url,
+                headers={
+                    "User-Agent": ua,
+                    "Content-Type": "application/x-www-form-urlencoded",
+                },
+            )
+            final_url = current_url
+            http_status = 0
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    http_status = int(resp.status)
+                    final_url = str(resp.geturl() or current_url)
+                    tok = _extract_set_cookie_token(resp.headers)
+                    if tok:
+                        captured.append(tok)
+                    resp.read(4096)
+            except urllib.error.HTTPError as exc:
+                tok = _extract_set_cookie_token(exc.headers)
                 if tok:
                     captured.append(tok)
-                resp.read(4096)
-        except urllib.error.HTTPError as exc:
-            tok = _extract_set_cookie_token(exc.headers)
-            if tok:
-                captured.append(tok)
-            _ = exc.read(1024)
+                _ = exc.read(1024)
+                break
+
+            for cookie in cj:
+                if cookie.name in ("serviceToken", "yetAnotherServiceToken") and cookie.value:
+                    return str(cookie.value)
+            if captured:
+                return captured[-1]
+
+            if http_status != 200:
+                break
+            next_skip = ""
+            for cand_url in (final_url, current_url):
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(cand_url).query)
+                skip_vals = qs.get("skipUrl") or qs.get("skip_url")
+                if skip_vals and str(skip_vals[0]).strip():
+                    resolved = urllib.parse.urljoin(cand_url, str(skip_vals[0]).strip())
+                    if urllib.parse.urlsplit(resolved).scheme.lower() in ("http", "https") and resolved not in visited:
+                        next_skip = resolved
+                        break
+            if not next_skip:
+                break
+            current_url = next_skip
+
         for cookie in cj:
             if cookie.name in ("serviceToken", "yetAnotherServiceToken") and cookie.value:
                 return str(cookie.value)
@@ -808,29 +964,6 @@ class MiCloudQrManager:
             )
         return body.get("result")
 
-    def _api_post(
-        self,
-        *,
-        endpoints: CloudRegionEndpoints,
-        user_agent: str,
-        user_id: str,
-        ssecurity: str,
-        service_token: str,
-        path: str,
-        payload: dict[str, Any],
-        timeout: float = 12.0,
-    ) -> Any:
-        return self._api_post_with_conn(
-            endpoints=endpoints,
-            user_agent=user_agent,
-            user_id=user_id,
-            ssecurity=ssecurity,
-            service_token=service_token,
-            path=path,
-            payload=payload,
-            timeout=timeout,
-        )
-
     def _extract_bundle(
         self,
         *,
@@ -839,6 +972,7 @@ class MiCloudQrManager:
         user_id: str,
         ssecurity: str,
         service_token: str,
+        home_id: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         conn_pool = _KeepAliveHostPool(endpoints.api_base)
 
@@ -914,11 +1048,15 @@ class MiCloudQrManager:
                     )
 
                 # 2. Merge account devices + multi-home / shared-home devices + virtual multi-gang children
+                target_home_id = str(home_id).strip() if home_id is not None else ""
                 raw_rows: list[dict[str, Any]] = []
                 seen_raw_dids: set[str] = set()
                 owned_home_dids: set[str] = set()
                 shared_home_dids: dict[str, str] = {}
                 dev_list_shared_dids: set[str] = set()
+                did_home_id: dict[str, str] = {}
+                home_dids: dict[str, set[str]] = {}
+                homes_meta: list[tuple[str, str, bool]] = []
                 uid_norm = str(user_id or "").strip()
 
                 def _append_rows(
@@ -926,6 +1064,7 @@ class MiCloudQrManager:
                     *,
                     home_is_shared: bool | None = None,
                     home_name: str = "",
+                    hm_id: str = "",
                 ) -> None:
                     if not isinstance(items, list):
                         return
@@ -934,6 +1073,9 @@ class MiCloudQrManager:
                             continue
                         did_s = str(item.get("did") or "").strip()
                         if did_s:
+                            if hm_id:
+                                home_dids.setdefault(hm_id, set()).add(did_s)
+                                did_home_id.setdefault(did_s, hm_id)
                             item_uid = str(item.get("uid") or "").strip()
                             item_shared = bool(item.get("isShared") or item.get("share_flag"))
                             if home_is_shared is True:
@@ -962,7 +1104,7 @@ class MiCloudQrManager:
                     homes_res = f_homes.result()
                     home_list = homes_res.get("homelist") if isinstance(homes_res, dict) else None
                     if isinstance(home_list, list):
-                        home_futs: list[tuple[str, bool, concurrent.futures.Future[Any]]] = []
+                        home_futs: list[tuple[str, str, bool, concurrent.futures.Future[Any]]] = []
                         for hm in home_list[:12]:
                             if not isinstance(hm, dict):
                                 continue
@@ -970,10 +1112,14 @@ class MiCloudQrManager:
                             owner = hm.get("uid")
                             if not hid or not owner:
                                 continue
+                            hid_s = str(hid).strip()
                             hm_name = str(hm.get("name") or "").strip()
                             is_shared_hm = bool(uid_norm and str(owner).strip() != uid_norm)
+                            homes_meta.append((hid_s, hm_name, is_shared_hm))
+                            home_dids.setdefault(hid_s, set())
                             home_futs.append(
                                 (
+                                    hid_s,
                                     hm_name,
                                     is_shared_hm,
                                     pool.submit(
@@ -989,32 +1135,45 @@ class MiCloudQrManager:
                                     ),
                                 )
                             )
-                        for hm_name, is_shared_hm, hf in home_futs:
+                        for hid_s, hm_name, is_shared_hm, hf in home_futs:
                             with contextlib.suppress(Exception):
                                 hdevs = hf.result()
                                 _append_rows(
                                     hdevs.get("list") if isinstance(hdevs, dict) else None,
                                     home_is_shared=is_shared_hm,
                                     home_name=hm_name,
+                                    hm_id=hid_s,
                                 )
                 except Exception:
                     pass
+
+                if target_home_id and homes_meta and target_home_id not in home_dids:
+                    raise MiCloudError(f"未找到指定的米家家庭 (home_id={target_home_id})")
 
                 if not raw_rows and dev_list_err is not None and not (net_key and app_key):
                     raise MiCloudError(f"拉取米家设备列表失败: {dev_list_err}") from dev_list_err
 
                 split_nums: dict[str, set[int]] = {}
+                split_names_by_did: dict[str, dict[str, str]] = {}
                 real_rows: list[dict[str, Any]] = []
                 for r in raw_rows:
                     did = str(r.get("did") or "").strip()
-                    if not did or did.startswith("miwifi."):
+                    if not did:
                         continue
                     m_split = _SPLIT_DID_RE.match(did)
                     if m_split:
                         parent_did = m_split.group(1)
-                        split_nums.setdefault(parent_did, set()).add(int(m_split.group(2)))
+                        siid = int(m_split.group(2))
+                        split_nums.setdefault(parent_did, set()).add(siid)
+                        gang_name = str(r.get("name") or "").strip()[:64]
+                        if gang_name:
+                            split_names_by_did.setdefault(parent_did, {})[str(siid)] = gang_name
                         continue
                     real_rows.append(r)
+
+                if target_home_id and target_home_id in home_dids:
+                    allowed_dids = home_dids[target_home_id]
+                    real_rows = [r for r in real_rows if str(r.get("did") or "").strip() in allowed_dids]
 
                 split_gangs: dict[str, int] = {
                     p_did: (
@@ -1044,7 +1203,7 @@ class MiCloudQrManager:
                             or extra.get("bindkey")
                         )
                         bkey = _parse_hex_key(raw_cand, _HEX24_OR_32_RE)
-                        if _is_placeholder_hex_key(bkey):
+                        if is_placeholder_beaconkey(bkey):
                             placeholder_bkey_idx.add(idx)
                             bkey = ""
                         mibeacon_work.append((idx, r, did, bkey))
@@ -1053,11 +1212,45 @@ class MiCloudQrManager:
                     idx: pool.submit(_call, "/v2/blemesh/query_dev", {"did": did})
                     for idx, _r, did in mesh_work
                 }
-                bkey_futs: dict[int, concurrent.futures.Future[Any]] = {
-                    idx: pool.submit(_call, "/v2/device/blt_get_beaconkey", {"did": did, "pdid": 1})
-                    for idx, _r, did, bkey in mibeacon_work
+
+                need_bkey = [
+                    (idx, r, did, _extract_row_pdid(r) or 1)
+                    for idx, r, did, bkey in mibeacon_work
                     if not bkey
-                }
+                ]
+                bkey_results: dict[int, str] = {}
+                bkey_aborted = False
+                bkey_futs: dict[int, concurrent.futures.Future[Any]] = {}
+
+                def _ingest_bkey_resp(idx: int, bk: Any) -> str:
+                    if not isinstance(bk, dict):
+                        return ""
+                    raw_bk = _parse_hex_key(bk.get("beaconkey"), _HEX24_OR_32_RE)
+                    if is_placeholder_beaconkey(raw_bk):
+                        placeholder_bkey_idx.add(idx)
+                        return ""
+                    if raw_bk:
+                        placeholder_bkey_idx.discard(idx)
+                    return raw_bk
+
+                if need_bkey:
+                    first_idx, _first_r, first_did, first_pdid = need_bkey[0]
+                    try:
+                        bk0 = _call("/v2/device/blt_get_beaconkey", {"did": first_did, "pdid": first_pdid})
+                        bkey_results[first_idx] = _ingest_bkey_resp(first_idx, bk0)
+                    except MiCloudError as exc:
+                        if exc.status in (401, 403) or exc.code in (401, 403):
+                            bkey_aborted = True
+                        else:
+                            bkey_results[first_idx] = ""
+                    except Exception:
+                        bkey_results[first_idx] = ""
+
+                    if not bkey_aborted:
+                        bkey_futs = {
+                            idx: pool.submit(_call, "/v2/device/blt_get_beaconkey", {"did": did, "pdid": q_pdid})
+                            for idx, _r, did, q_pdid in need_bkey[1:]
+                        }
 
                 qdev_results: dict[int, dict[str, Any]] = {}
                 needed_pdids: set[int] = set()
@@ -1079,24 +1272,49 @@ class MiCloudQrManager:
 
                 # Reconcile secondary NetKey / AppKey references from query_dev (appkey_id_list)
                 pair_counts: Counter[tuple[str, str]] = Counter()
+                canon_pair_rep: dict[tuple[str, str], tuple[str, str]] = {}
+                owned_home_pairs: dict[str, set[tuple[str, str]]] = {}
+                home_net_ids: dict[str, set[str]] = {}
+                dev_qdev_net_ids: dict[int, list[str]] = {}
                 own_mesh_work = [(idx, r, did) for idx, r, did in mesh_work if not _did_is_shared(did)]
                 key_scope_work = own_mesh_work or mesh_work
-                for idx, _r, _did in key_scope_work:
+                for idx, _r, did in key_scope_work:
                     ak_list = qdev_results.get(idx, {}).get("appkey_id_list")
                     if not isinstance(ak_list, list):
                         continue
+                    is_own = not _did_is_shared(did)
+                    hm_id = did_home_id.get(did, "")
+                    dev_nids: list[str] = []
                     for entry in ak_list:
                         if not isinstance(entry, dict):
                             continue
-                        nid_s = _norm_key_id(entry.get("net_id") or entry.get("netkey_id"))
-                        aid_s = _norm_key_id(entry.get("app_id") or entry.get("appkey_id"))
+                        raw_nid = entry["net_id"] if "net_id" in entry and entry["net_id"] is not None else entry.get("netkey_id")
+                        raw_aid = entry["app_id"] if "app_id" in entry and entry["app_id"] is not None else entry.get("appkey_id")
+                        nid_s = _norm_key_id(raw_nid)
+                        aid_s = _norm_key_id(raw_aid)
+                        if nid_s:
+                            dev_nids.append(nid_s)
                         if nid_s or aid_s:
-                            pair_counts[(nid_s, aid_s)] += 1
+                            cpair = (_canon_key_id(nid_s), _canon_key_id(aid_s))
+                            canon_pair_rep.setdefault(cpair, (nid_s, aid_s))
+                            pair_counts[cpair] += 1
+                            if is_own and hm_id:
+                                owned_home_pairs.setdefault(hm_id, set()).add(cpair)
+                                if nid_s:
+                                    home_net_ids.setdefault(hm_id, set()).add(_canon_key_id(nid_s))
+                    if dev_nids:
+                        dev_qdev_net_ids[idx] = dev_nids
 
-                target_net_id, target_app_id = pair_counts.most_common(1)[0][0] if pair_counts else ("", "")
+                if pair_counts:
+                    top_cpair = pair_counts.most_common(1)[0][0]
+                    target_net_id, target_app_id = canon_pair_rep[top_cpair]
+                else:
+                    target_net_id, target_app_id = ("", "")
+
+                selected_net_id = primary_net_id
                 differs_from_primary = bool(
-                    (target_net_id and primary_net_id and target_net_id != primary_net_id)
-                    or (target_app_id and primary_app_id and target_app_id != primary_app_id)
+                    (target_net_id and not _same_key_id(target_net_id, primary_net_id))
+                    or (target_app_id and not _same_key_id(target_app_id, primary_app_id))
                 )
                 if not (net_key and app_key) or differs_from_primary:
                     need_net_rpc = (not net_key) or (
@@ -1125,14 +1343,19 @@ class MiCloudQrManager:
 
                     cand_nk = ""
                     cand_ak = ""
+                    cand_nid = ""
                     if target_net_id:
                         nk_pair = _lookup_mapped_key(netkey_map, target_net_id)
                         if nk_pair is not None:
                             cand_nk = nk_pair[0]
+                            cand_nid = target_net_id
                     elif netkey_map:
-                        cand_nk = next(iter(netkey_map.values()))[0]
+                        first_nid, first_n_pair = next(iter(netkey_map.items()))
+                        cand_nk = first_n_pair[0]
+                        cand_nid = primary_net_id if first_nid == "primary" else first_nid
                     elif net_key:
                         cand_nk = net_key
+                        cand_nid = primary_net_id
 
                     if target_app_id:
                         ak_pair = _lookup_mapped_key(appkey_map, target_app_id)
@@ -1140,7 +1363,7 @@ class MiCloudQrManager:
                             cand_ak = ak_pair[0]
                     if not cand_ak and target_net_id:
                         for ak_hex, bind_id in appkey_map.values():
-                            if bind_id == target_net_id:
+                            if _same_key_id(bind_id, target_net_id):
                                 cand_ak = ak_hex
                                 break
                     if not cand_ak and not target_app_id:
@@ -1152,6 +1375,8 @@ class MiCloudQrManager:
                     if cand_nk and cand_ak:
                         net_key = cand_nk
                         app_key = cand_ak
+                        if cand_nid:
+                            selected_net_id = cand_nid
 
                 model_futs: dict[int, concurrent.futures.Future[Any]] = {
                     pdid: pool.submit(_call, "/v2/blemesh/query_model", {"pdid": pdid})
@@ -1167,45 +1392,71 @@ class MiCloudQrManager:
                             model_ele_n = len(elems)
                     model_ele_cache[pdid] = model_ele_n
 
-                bkey_results: dict[int, str] = {}
                 for idx, bf in bkey_futs.items():
                     fetched = ""
                     with contextlib.suppress(Exception):
-                        bk = bf.result()
-                        if isinstance(bk, dict):
-                            raw_bk = _parse_hex_key(bk.get("beaconkey"), _HEX24_OR_32_RE)
-                            if _is_placeholder_hex_key(raw_bk):
-                                placeholder_bkey_idx.add(idx)
-                            else:
-                                fetched = raw_bk
+                        fetched = _ingest_bkey_resp(idx, bf.result())
                     bkey_results[idx] = fetched
 
                 retry_bkey_futs: dict[int, concurrent.futures.Future[Any]] = {}
-                for idx, r, did, init_bk in mibeacon_work:
-                    if init_bk or bkey_results.get(idx):
-                        continue
-                    row_pdid = _extract_row_pdid(r)
-                    if row_pdid > 1:
-                        retry_bkey_futs[idx] = pool.submit(
-                            _call, "/v2/device/blt_get_beaconkey", {"did": did, "pdid": row_pdid}
-                        )
-                for idx, rf in retry_bkey_futs.items():
-                    with contextlib.suppress(Exception):
-                        bk = rf.result()
-                        if isinstance(bk, dict):
-                            raw_bk = _parse_hex_key(bk.get("beaconkey"), _HEX24_OR_32_RE)
-                            if _is_placeholder_hex_key(raw_bk):
-                                placeholder_bkey_idx.add(idx)
-                            elif raw_bk:
-                                bkey_results[idx] = raw_bk
-                                placeholder_bkey_idx.discard(idx)
+                if not bkey_aborted:
+                    for idx, _r, did, q_pdid in need_bkey:
+                        if bkey_results.get(idx):
+                            continue
+                        if q_pdid > 1:
+                            retry_bkey_futs[idx] = pool.submit(
+                                _call, "/v2/device/blt_get_beaconkey", {"did": did, "pdid": 1}
+                            )
+                    for idx, rf in retry_bkey_futs.items():
+                        with contextlib.suppress(Exception):
+                            fetched = _ingest_bkey_resp(idx, rf.result())
+                            if fetched:
+                                bkey_results[idx] = fetched
 
                 mesh_idx_set = {idx for idx, _r, _did in mesh_work}
                 mibeacon_init = {idx: bkey for idx, _r, _did, bkey in mibeacon_work}
 
+                owned_homes_with_pairs = [hm_id for hm_id, ps in owned_home_pairs.items() if ps]
+                all_owned_pairs = {p for ps in owned_home_pairs.values() for p in ps} | set(pair_counts.keys())
+                multi_mesh_networks = bool(
+                    not target_home_id
+                    and len(owned_homes_with_pairs) >= 2
+                    and len(all_owned_pairs) >= 2
+                )
+                key_mismatch = bool(
+                    own_mesh_work
+                    and target_net_id
+                    and net_key
+                    and not _same_key_id(selected_net_id, target_net_id)
+                )
+                can_filter_other_net = bool(
+                    not target_home_id
+                    and net_key
+                    and selected_net_id
+                    and (not target_net_id or _same_key_id(selected_net_id, target_net_id))
+                )
+
                 mesh_devices: list[dict[str, Any]] = []
                 mibeacon_devices: list[dict[str, Any]] = []
                 placeholder_bkey_labels: list[str] = []
+                imported_mesh_dids: set[str] = set()
+                imported_mb_cloud_dids: set[str] = set()
+                other_net_filtered: list[str] = []
+                skipped_items: list[dict[str, str]] = []
+                skipped_by_kind: Counter[str] = Counter()
+                skipped_models_seen: set[str] = set()
+                skipped_models: list[str] = []
+
+                def _record_skipped(row: dict[str, Any]) -> None:
+                    r_did = str(row.get("did") or "").strip()
+                    r_name = str(row.get("name") or "").strip() or r_did
+                    r_model = str(row.get("model") or "").strip()[:64]
+                    kind = _classify_skipped_kind(row)
+                    skipped_by_kind[kind] += 1
+                    if r_model and r_model not in skipped_models_seen and len(skipped_models) < 50:
+                        skipped_models_seen.add(r_model)
+                        skipped_models.append(r_model)
+                    skipped_items.append({"did": r_did, "name": r_name[:64], "model": r_model, "kind": kind})
 
                 for idx, r in enumerate(real_rows):
                     did = str(r.get("did") or "").strip()
@@ -1229,33 +1480,58 @@ class MiCloudQrManager:
                                 break
 
                         dkey = _parse_hex_key(qdev.get("dev_key") or qdev.get("device_key"), _HEX32_RE)
+                        raw_pid = _norm_pid(r.get("pid"))
+                        has_ak_list = bool(isinstance(qdev.get("appkey_id_list"), list) and qdev.get("appkey_id_list"))
+                        confirmed_mesh = (
+                            raw_pid in ("16", "21")
+                            or bool(urn and _MESH_URN_RE.search(urn))
+                            or bool(dkey)
+                            or has_ak_list
+                        )
+                        if pri == 0 and not (mac and confirmed_mesh):
+                            _record_skipped(r)
+                            continue
+
+                        dev_nids = dev_qdev_net_ids.get(idx, [])
+                        if (
+                            can_filter_other_net
+                            and not _did_is_shared(did)
+                            and dev_nids
+                            and not any(_same_key_id(nid_s, selected_net_id) for nid_s in dev_nids)
+                        ):
+                            other_net_filtered.append(name or did)
+                            continue
+
                         split_n = split_gangs.get(did, 0)
                         model_ele_n = model_ele_cache.get(pdid, 0) if pdid > 0 else 0
-                        ele_num = _infer_ele_num(model, split_count=max(split_n, model_ele_n), model_ele_count=model_ele_n)
+                        ele_num = _infer_ele_num(model, split_count=split_n, model_ele_count=model_ele_n)
                         cat = _infer_mesh_category(model, urn)
-                        if pri > 0 or mac:
-                            mesh_devices.append(
-                                {
-                                    "did": did,
-                                    "name": (name or (f"Mesh {mac[-5:]}" if mac else f"Mesh 0x{pri:04X}"))[:64],
-                                    "mac": mac,
-                                    "pdid": pdid,
-                                    "model": model[:64],
-                                    "urn": urn[:128],
-                                    "pri_address": pri,
-                                    "ele_num": ele_num,
-                                    "category": cat,
-                                    "proto": "auto",
-                                    "dev_key": dkey,
-                                }
-                            )
-                            # Dual-mode Mesh + MiBeacon sensor (if non-placeholder beaconkey returned)
-                            bkey = _parse_hex_key(qdev.get("beaconkey") or r.get("beaconkey"), _HEX24_OR_32_RE)
-                            if bkey and not _is_placeholder_hex_key(bkey) and mac and len(mibeacon_devices) < _MAX_DEVICES_DETAIL:
-                                mibeacon_devices.append(_make_mibeacon_entry(mac, name, bkey, model))
+                        mesh_rec: dict[str, Any] = {
+                            "did": did,
+                            "name": (name or (f"Mesh {mac[-5:]}" if mac else f"Mesh 0x{pri:04X}"))[:64],
+                            "mac": mac,
+                            "pdid": pdid,
+                            "model": model[:64],
+                            "urn": urn[:128],
+                            "pri_address": pri,
+                            "ele_num": ele_num,
+                            "category": cat,
+                            "proto": "auto",
+                            "dev_key": dkey,
+                        }
+                        s_names = split_names_by_did.get(did)
+                        if s_names:
+                            mesh_rec["split_names"] = dict(sorted(s_names.items(), key=lambda kv: int(kv[0])))
+                        mesh_devices.append(mesh_rec)
+                        imported_mesh_dids.add(did)
+                        # Dual-mode Mesh + MiBeacon sensor (if non-placeholder beaconkey returned)
+                        bkey = _parse_hex_key(qdev.get("beaconkey") or r.get("beaconkey"), _HEX24_OR_32_RE)
+                        if bkey and not is_placeholder_beaconkey(bkey) and mac and len(mibeacon_devices) < _MAX_DEVICES_DETAIL:
+                            mibeacon_devices.append(_make_mibeacon_entry(mac, name, bkey, model))
+                            imported_mb_cloud_dids.add(did)
                     elif idx in mibeacon_init and mac and len(mibeacon_devices) < _MAX_DEVICES_DETAIL:
                         bkey = mibeacon_init[idx] or bkey_results.get(idx, "")
-                        if _is_placeholder_hex_key(bkey):
+                        if is_placeholder_beaconkey(bkey):
                             placeholder_bkey_idx.add(idx)
                             bkey = ""
                         if not bkey and idx in placeholder_bkey_idx:
@@ -1264,19 +1540,49 @@ class MiCloudQrManager:
                                 label = f"{label} ({model})"
                             placeholder_bkey_labels.append(label)
                         mibeacon_devices.append(_make_mibeacon_entry(mac, name, bkey, model))
+                        imported_mb_cloud_dids.add(did)
+                    else:
+                        _record_skipped(r)
         finally:
             conn_pool.close_all()
 
         if not (net_key and app_key) and not mibeacon_devices and not mesh_devices:
             detail = f"（ctl_info: {ctl_err}）" if ctl_err else ""
+            skip_note = ""
+            if skipped_items:
+                prev_labels = [
+                    f"{it['name']} ({it['model']})" if it["model"] else it["name"] for it in skipped_items[:4]
+                ]
+                prev_txt = "、".join(prev_labels)
+                if len(skipped_items) > 4:
+                    prev_txt += f" 等 {len(skipped_items)} 台"
+                skip_note = f"（已跳过 {len(skipped_items)} 台非蓝牙设备，如 {prev_txt}）"
             raise MiCloudError(
-                f"当前账号（{endpoints.region} 区）下未找到蓝牙 Mesh 密钥（NetKey/AppKey）或蓝牙设备{detail}；"
+                f"当前账号（{endpoints.region} 区）下未找到蓝牙 Mesh 密钥（NetKey/AppKey）或蓝牙设备{detail}{skip_note}；"
                 "请确认开关已在米家 App 用手机蓝牙配网完成且区域选择正确"
             )
 
         mesh_own_cnt = sum(1 for d in mesh_devices if not _did_is_shared(str(d.get("did") or "")))
         mesh_shared_cnt = len(mesh_devices) - mesh_own_cnt
         network_id_hex = k3(bytes.fromhex(net_key)).hex() if net_key else ""
+        mb_with_key = sum(1 for d in mibeacon_devices if d.get("beaconkey"))
+        mb_without_key = len(mibeacon_devices) - mb_with_key
+        skipped_wifi_cnt = int(skipped_by_kind.get("wifi", 0))
+        skipped_total_cnt = len(skipped_items)
+        skipped_other_cnt = skipped_total_cnt - skipped_wifi_cnt
+
+        homes_summary = [
+            {
+                "id": hid_s,
+                "name": hm_name,
+                "shared": is_shared_hm,
+                "mesh_devices": sum(1 for d_s in home_dids.get(hid_s, ()) if d_s in imported_mesh_dids),
+                "mibeacon_devices": sum(1 for d_s in home_dids.get(hid_s, ()) if d_s in imported_mb_cloud_dids),
+                "selected": (target_home_id == hid_s) if target_home_id else (not is_shared_hm),
+                **({"net_ids": sorted(home_net_ids[hid_s])} if home_net_ids.get(hid_s) else {}),
+            }
+            for hid_s, hm_name, is_shared_hm in homes_meta
+        ]
 
         bundle: dict[str, Any] = {
             "mesh": {
@@ -1299,44 +1605,86 @@ class MiCloudQrManager:
             "own_mesh_devices": mesh_own_cnt,
             "shared_mesh_devices": mesh_shared_cnt,
             "mibeacon_devices": len(mibeacon_devices),
+            "mibeacon_with_key": mb_with_key,
+            "mibeacon_without_key": mb_without_key,
+            "total_cloud_devices": len(real_rows),
+            "skipped_wifi_devices": skipped_wifi_cnt,
+            "skipped_other_devices": skipped_other_cnt,
+            "skipped_non_ble_devices": skipped_total_cnt,
+            "homes": homes_summary,
+            "multi_mesh_networks": multi_mesh_networks,
+            "classification": {
+                "imported_mesh": len(mesh_devices),
+                "imported_ble": len(mibeacon_devices),
+                "skipped_non_ble": {
+                    "count": skipped_total_cnt,
+                    "by_kind": dict(skipped_by_kind),
+                    "models": skipped_models,
+                    "examples": skipped_items[:8],
+                },
+            },
         }
+        if target_home_id:
+            summary["home_id"] = target_home_id
+
+        warnings: list[str] = []
         if not (net_key and app_key) and mesh_devices:
             if mesh_shared_cnt > 0 and mesh_own_cnt == 0:
-                summary["warning"] = (
+                warnings.append(
                     f"已提取 {mesh_shared_cnt} 台他人共享家庭的 Mesh 设备，但米家云端仅向家庭创建者（房主）账号返回 NetKey/AppKey；"
                     "请改用家庭创建者账号扫码提取，或从原家庭导出导入真实 NetKey/AppKey"
                 )
             else:
-                summary["warning"] = (
+                warnings.append(
                     f"已提取 {len(mesh_devices)} 台 Mesh 设备，但云端未返回 NetKey/AppKey"
                     + (f"（{ctl_err}）" if ctl_err else "")
                     + "；请在设备配置中导入家庭 NetKey/AppKey"
                 )
         elif mesh_shared_cnt > 0 and mesh_own_cnt == 0:
-            summary["warning"] = (
+            warnings.append(
                 f"检测到的 {mesh_shared_cnt} 台 Mesh 设备来自他人共享家庭；米家云端仅向家庭创建者（房主）账号返回该家庭真实的 NetKey/AppKey，"
                 f"当前账号提取的密钥（NetworkID: {network_id_hex or '--'}）可能与实际开关不匹配，请使用家庭创建者账号扫码提取"
             )
         elif mesh_shared_cnt > 0 and mesh_own_cnt > 0:
-            summary["warning"] = (
+            warnings.append(
                 f"其中 {mesh_shared_cnt} 台 Mesh 设备来自他人共享家庭（仅家庭创建者账号可提取该共享家庭的 NetKey/AppKey），"
                 f"本账号自身 {mesh_own_cnt} 台设备不受影响"
             )
+
+        if multi_mesh_networks:
+            filt_note = f"，已过滤 {len(other_net_filtered)} 台绑定到其他 net_id 的设备" if other_net_filtered else ""
+            warnings.append(
+                f"检测到多个自有家庭拥有独立的 Mesh 网络（当前选用 net_id={selected_net_id or target_net_id or '--'}）{filt_note}；"
+                "如需提取其他家庭，请在同步时指定 home_id"
+            )
+        elif other_net_filtered:
+            warnings.append(
+                f"已过滤 {len(other_net_filtered)} 台绑定到其他 net_id 的自有 Mesh 设备（当前密钥 net_id={selected_net_id or '--'}），"
+                "可指定 home_id 单独提取"
+            )
+
+        if key_mismatch:
+            warnings.append(
+                f"云端返回的 NetKey ID（{selected_net_id or '--'}）与自有 Mesh 设备报告的 net_id（{target_net_id}）不一致，"
+                "可能导致部分设备无法加解密"
+            )
+
+        if bkey_aborted:
+            warnings.append("MiBeacon 密钥接口返回 401/403，已中止其余设备 BeaconKey 并发拉取")
 
         if placeholder_bkey_labels:
             summary["placeholder_beaconkey_devices"] = placeholder_bkey_labels
             preview = "、".join(placeholder_bkey_labels[:4])
             if len(placeholder_bkey_labels) > 4:
                 preview += f" 等 {len(placeholder_bkey_labels)} 台"
-            mb_warn = (
+            warnings.append(
                 f"云端对 {preview} 返回了全 f 占位符 BeaconKey（常见于部分高安全蓝牙门锁或共享设备），已自动置空；"
                 "请从已绑定的多模网关本地缓存、抓包工具或房主账号获取真实 32 位 Hex 密钥后，在 MiBeacon 设备配置中手动填入"
                 "（后续重新扫码同步会自动保留已填入的真实密钥）"
             )
-            if summary.get("warning"):
-                summary["warning"] = f"{summary['warning']}；{mb_warn}"
-            else:
-                summary["warning"] = mb_warn
+
+        if warnings:
+            summary["warning"] = "；".join(warnings)
         return bundle, summary
 
     def _complete_from_lp_body(self, sess: MiCloudQrSession, body: dict[str, Any]) -> dict[str, Any] | None:
@@ -1378,6 +1726,7 @@ class MiCloudQrManager:
                 user_id=user_id,
                 ssecurity=ssecurity,
                 service_token=service_token,
+                home_id=sess.home_id,
             )
             return {"state": "done", "bundle": bundle, "summary": summary}
         except MiCloudError as exc:
@@ -1395,6 +1744,7 @@ class MiCloudQrManager:
             sess.last_error = str(result["error"])
         sess.qr_data_uri = ""
         sess.cookie_jar.clear()
+        sess.deadline = min(sess.deadline, time.monotonic() + _DONE_RESULT_TTL_S)
         sess.done_result = result
         sess.ready_event.set()
 
@@ -1476,8 +1826,19 @@ class MiCloudQrManager:
                 with self._lock:
                     if self._flows.get(sess.flow_id) is sess:
                         self._flows.pop(sess.flow_id, None)
+                sess.done_result = None
             sess.bg_active = False
             sess.ready_event.set()
+
+    def _pop_done_result(self, flow_id: str, sess: MiCloudQrSession) -> dict[str, Any] | None:
+        with self._lock:
+            res = sess.done_result
+            if res is None:
+                return None
+            sess.done_result = None
+            if self._flows.get(flow_id) is sess:
+                self._flows.pop(flow_id, None)
+            return res
 
     def poll_and_extract(self, flow_id: str, *, poll_timeout: float = 8.0) -> dict[str, Any]:
         """Wait for or step the QR login flow; returns `pending` / `done` / `expired` / `error`."""
@@ -1487,17 +1848,13 @@ class MiCloudQrManager:
             sess = self._flows.get(flow_id)
         if sess is None:
             return {"state": "expired", "error": "二维码已过期，请点击重新生成二维码"}
-        if sess.done_result is not None:
-            res = sess.done_result
-            with self._lock:
-                self._flows.pop(flow_id, None)
-            return res
+        done_res = self._pop_done_result(flow_id, sess)
+        if done_res is not None:
+            return done_res
 
         left = sess.deadline - time.monotonic()
         if left <= 0:
-            sess.stop_event.set()
-            with self._lock:
-                self._flows.pop(flow_id, None)
+            self.cancel_session(flow_id)
             return {"state": "expired", "error": "二维码已过期，请点击重新生成二维码"}
 
         if sess.bg_active or sess.ready_event.is_set():
@@ -1506,11 +1863,9 @@ class MiCloudQrManager:
             if sess.done_result is None and sess.status == "confirmed":
                 # Phone already confirmed; allow STS + device extraction to finish cleanly
                 sess.ready_event.wait(timeout=max(0.5, min(15.0, max(0.0, sess.deadline - time.monotonic()))))
-            if sess.done_result is not None:
-                res = sess.done_result
-                with self._lock:
-                    self._flows.pop(flow_id, None)
-                return res
+            done_res = self._pop_done_result(flow_id, sess)
+            if done_res is not None:
+                return done_res
             out: dict[str, Any] = {"state": "pending"}
             if sess.last_error:
                 out["warning"] = sess.last_error
@@ -1550,6 +1905,5 @@ class MiCloudQrManager:
         if terminal is None:
             return {"state": "pending"}
         self._finish_session(sess, terminal)
-        with self._lock:
-            self._flows.pop(flow_id, None)
+        self._pop_done_result(flow_id, sess)
         return terminal

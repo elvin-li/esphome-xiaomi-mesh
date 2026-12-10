@@ -27,5 +27,5 @@ jobs:
       - name: Validate HACS JSON & Web UI JavaScript syntax
         run: |
           python -c 'import glob, json; [json.load(open(p)) for p in glob.glob("custom_components/**/*.json", recursive=True) + ["hacs.json"]]'
-          python -c 'import re; s=open("xiaomi_mesh/web_ui.py").read(); open("/tmp/web_ui_check.js","w").write(re.search(r"<script>(.*?)</script>", s, re.S).group(1))'
+          python -c 'import re; from xiaomi_mesh.web_ui import _INDEX_HTML as s; open("/tmp/web_ui_check.js","w").write(re.search(r"<script>(.*?)</script>", s, re.S).group(1))'
           node --check /tmp/web_ui_check.js

@@ -642,6 +642,123 @@ class TestHaMqttBridge(unittest.TestCase):
             list(bridge._queue),
         )
 
+    def test_scale_discovery_and_state_publishing(self) -> None:
+        bridge = HaMqttBridge(
+            {
+                "enabled": True,
+                "host": "192.0.2.23",
+                "port": 1883,
+                "discovery_prefix": "homeassistant",
+                "topic_prefix": "exm",
+            }
+        )
+        did = "ble_scale_01"
+        snode = node_id_for_did(did)
+        bridge.publish_mibeacon_reading(did, "Body Scale", "weight", 64.25, "sensor", {}, model="yunmai.scales.ms103")
+        bridge.publish_mibeacon_reading(did, "Body Scale", "weight_non_stabilized", 64.1, "sensor", {}, model="yunmai.scales.ms103")
+        bridge.publish_mibeacon_reading(did, "Body Scale", "impedance", 485, "sensor", {}, model="yunmai.scales.ms103")
+        bridge.publish_mibeacon_reading(did, "Body Scale", "stabilized", True, "binary_sensor", {}, model="yunmai.scales.ms103")
+
+        w_doc = json.loads(bridge._discovery_docs[f"homeassistant/sensor/{snode}/weight/config"].decode("utf-8"))
+        self.assertEqual(w_doc["device_class"], "weight")
+        self.assertEqual(w_doc["unit_of_measurement"], "kg")
+        self.assertEqual(w_doc["state_class"], "measurement")
+        self.assertEqual(w_doc["state_topic"], f"exm/ble/{snode}/weight")
+
+        wns_doc = json.loads(
+            bridge._discovery_docs[f"homeassistant/sensor/{snode}/weight_non_stabilized/config"].decode("utf-8")
+        )
+        self.assertEqual(wns_doc["device_class"], "weight")
+        self.assertEqual(wns_doc["entity_category"], "diagnostic")
+
+        imp_doc = json.loads(bridge._discovery_docs[f"homeassistant/sensor/{snode}/impedance/config"].decode("utf-8"))
+        self.assertEqual(imp_doc["unit_of_measurement"], "Ω")
+        self.assertEqual(imp_doc["state_class"], "measurement")
+
+        stab_doc = json.loads(
+            bridge._discovery_docs[f"homeassistant/binary_sensor/{snode}/stabilized/config"].decode("utf-8")
+        )
+        self.assertEqual(stab_doc["payload_on"], "ON")
+        self.assertEqual(stab_doc["payload_off"], "OFF")
+
+        q_list = list(bridge._queue)
+        self.assertIn((f"exm/ble/{snode}/weight", b"64.25", True), q_list)
+        self.assertIn((f"exm/ble/{snode}/weight_non_stabilized", b"64.1", True), q_list)
+        self.assertIn((f"exm/ble/{snode}/impedance", b"485", True), q_list)
+        self.assertIn((f"exm/ble/{snode}/stabilized", b"ON", True), q_list)
+
+    def test_retained_state_dedup_and_no_orphan_rgb_or_effect_state_publishes(self) -> None:
+        bridge = HaMqttBridge(
+            {
+                "enabled": True,
+                "host": "192.0.2.24",
+                "port": 1883,
+                "discovery_prefix": "homeassistant",
+                "topic_prefix": "exm",
+            }
+        )
+        rgb_spec = build_device_spec(
+            {
+                "s": [
+                    {
+                        "i": 10,
+                        "t": "light",
+                        "p": [
+                            {"i": 1, "t": "on", "f": "bool", "a": "rwn"},
+                            {"i": 3, "t": "brightness", "f": "uint8", "a": "rwn", "vr": [1, 100, 1]},
+                            {"i": 4, "t": "color", "f": "uint32", "a": "rwn", "u": "rgb"},
+                            {"i": 2, "t": "mode", "f": "uint8", "a": "rwn", "vl": [[1, "Warm"], [2, "Neon"]]},
+                        ],
+                    }
+                ]
+            },
+            urn="urn:miot-spec-v2:device:light:0000A001:demo-rgb2:1",
+            model="demo.light.rgb2",
+        )
+        rgb_dev = MeshDevice(did="rgb_dedup", name="RGB Dedup", pri_address=0x0061, category="light", spec=rgb_spec)
+        rgb_dev.last_values[(10, 1)] = True
+        rgb_dev.last_values[(10, 3)] = 80
+        rgb_dev.last_values[(10, 4)] = 0x123456
+        rgb_dev.last_values[(10, 2)] = 2
+        bridge.register_mesh_device(rgb_dev, force=True)
+
+        bridge._queue.clear()
+        bridge.publish_mesh_state(rgb_dev, 10, 4, 0x123456)
+        rnode = node_id_for_did("rgb_dedup")
+        state_topic = f"exm/mesh/{rnode}/state"
+        self.assertEqual(len(bridge._queue), 1)
+        self.assertEqual(bridge._queue[0][0], state_topic)
+        self.assertTrue(bridge._queue[0][2])
+        payload_doc = json.loads(bridge._queue[0][1].decode("utf-8"))
+        self.assertEqual(payload_doc["color"], {"r": 0x12, "g": 0x34, "b": 0x56})
+        self.assertEqual(payload_doc["effect"], "Neon")
+        self.assertIn(state_topic, bridge._last_retained_state)
+
+        # Ensure no orphan /rgb/state or /effect/state topics are queued or discovered
+        all_topics = [t for t, _, _ in bridge._queue] + list(bridge._discovery_docs.keys())
+        self.assertFalse(any(t.endswith(("/rgb/state", "/effect/state")) for t in all_topics))
+
+        # Identical retained state publish is deduplicated and not re-queued
+        bridge._queue.clear()
+        bridge.publish_mesh_state(rgb_dev, 10, 4, 0x123456)
+        bridge.publish_mesh_state(rgb_dev, 10, 1, True)
+        self.assertEqual(len(bridge._queue), 0)
+
+        # Changed state updates _last_retained_state and queues a new retained message
+        rgb_dev.last_values[(10, 3)] = 55
+        bridge.publish_mesh_state(rgb_dev, 10, 3, 55)
+        self.assertEqual(len(bridge._queue), 1)
+        self.assertEqual(json.loads(bridge._queue[0][1].decode("utf-8"))["brightness"], 55)
+
+        # Passive MiBeacon retained reading also deduplicates identical payloads
+        ble_did = "ble_temp_dedup"
+        bridge.publish_mibeacon_reading(ble_did, "TH", "temperature", 24.5, "sensor", {})
+        bridge._queue.clear()
+        bridge.publish_mibeacon_reading(ble_did, "TH", "temperature", 24.5, "sensor", {})
+        self.assertEqual(len(bridge._queue), 0)
+        bridge.publish_mibeacon_reading(ble_did, "TH", "temperature", 25.0, "sensor", {})
+        self.assertEqual(len(bridge._queue), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

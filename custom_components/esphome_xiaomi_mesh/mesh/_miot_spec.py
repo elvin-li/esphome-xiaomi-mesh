@@ -20,9 +20,11 @@ import sys
 import tempfile
 import threading
 import zlib
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
@@ -154,46 +156,16 @@ _CONFIG_PROP_TYPES = frozenset(
     {
         "mode",
         "setmode",
-        "default-power-on-state",
-        "default-state",
         "power-on-state",
         "power-off-memory",
         "anti-flicker",
-        "flex-switch",
-        "flexible-mode",
-        "flex-mode",
-        "night-mode",
-        "night-mode-backlight",
-        "night-mode-awaketime",
-        "night-mode-color-tem",
-        "relay-lock",
-        "smart-lock",
-        "child-lock",
-        "lock-state",
-        "backlight",
-        "backlight-mode",
         "brightness",
         "sensitivity",
-        "no-one-determine-time",
-        "shielding-distance",
-        "approach-distance",
-        "detection-distance",
-        "someone-judge-time",
         "delay-off",
-        "off-delay",
-        "delay-time",
-        "countdown-time",
-        "turn-off-delay",
         "hasonetime",
-        "no-one-time",
-        "light-on-gradient-time",
-        "light-off-gradient-time",
         "gradient-duration",
         "compatible",
         "status-save",
-        "led-time",
-        "wireless-mode",
-        "screen-awake-time",
         "radar-function-onoff",
         "approach-event-onoff",
         "human-trigger-lv",
@@ -228,16 +200,7 @@ _DIAGNOSTIC_PROP_TYPES = frozenset(
         "battery",
         "battery-level",
         "charging-state",
-        "voltage",
         "vol",
-        "wiring-method",
-        "device-type",
-        "radar-ver",
-        "radar-version",
-        "rssi",
-        "signal-strength",
-        "firmware",
-        "firmware-version",
         "error",
         "mesh-reachable",
         "type-recognition",
@@ -266,23 +229,15 @@ _TOTAL_INCREASING_PROPS = frozenset(
     }
 )
 
-# Case-sensitive SI prefix mappings evaluated before lowercase fallback
+# Case-sensitive SI prefix overrides evaluated before lowercase _UNIT_MAP lookup
 _UNIT_CASE_MAP: dict[str, tuple[str, str | None]] = {
     "mW": ("mW", "power"),
-    "W": ("W", "power"),
-    "kW": ("kW", "power"),
     "MW": ("MW", "power"),
     "mWh": ("mWh", "energy"),
-    "Wh": ("Wh", "energy"),
-    "kWh": ("kWh", "energy"),
     "MWh": ("MWh", "energy"),
-    "mV": ("mV", "voltage"),
-    "V": ("V", "voltage"),
     "kV": ("kV", "voltage"),
     "μV": ("μV", "voltage"),
     "uV": ("μV", "voltage"),
-    "mA": ("mA", "current"),
-    "A": ("A", "current"),
     "μA": ("μA", "current"),
     "uA": ("μA", "current"),
     "dBm": ("dBm", "signal_strength"),
@@ -468,6 +423,75 @@ _NON_ALNUM_RE = re.compile(r"[\s\-_]+")
 _ASCII_SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)+$")
 _SERVICE_SUFFIX_RE = re.compile(r"\s+Service$", re.IGNORECASE)
 
+_LABEL_PAREN_RE = re.compile(r"\s*[（(]([^（）()]+)[）)]")
+_LABEL_BITMASK_RE = re.compile(
+    r"(?:[，,;；:\s]+字节(?:\s*\[|\d|$)|[，,;；:\s]*字节\s*\[|[，,;；:\s]*(?<![a-z])bit\d+\s*[-:：]?|^字节(?:\s*\[|\d|$)|^(?<![a-z])bit\d+\s*[-:：]?).*$",
+    re.IGNORECASE,
+)
+_LABEL_TRAILING_NOTE_RE = re.compile(r"[，,]\s*(?:单位|單位|即|上报|上報|格式|范围|範圍|注[:：]|例如).*$")
+_LABEL_PRESENCE_ENUM_RE = re.compile(r"[，,;；:\s]*无人\s*0\s*[,，;；/\s]*有人\s*1\s*[-~～]\s*\d+.*$")
+_LABEL_FAULT_ENUM_RE = re.compile(
+    r"^((?:.*[^\d])?)[，,;；:\s]*0\s*[:：]\s*(?:无故障|正常|无)\s*[,，;；\s]*1\s*[-~～]\s*\d+\s*[:：]?\s*(?:具体)?(.+?)\s*$"
+)
+_LABEL_TRAILING_ENUM_RE = re.compile(
+    r"(?:[，,;；:\s]+|(?<=[^\d\s]))0\s*[:：]\s*[^;；,，\s]+(?:[;；,，\s]+\d+\s*[:：]\s*[^;；,，\s]+)+.*$"
+)
+_LABEL_ENUM_PAIR_RE = re.compile(r"(\d+)\s*[:：]\s*([^;；,，\s]+)")
+_LABEL_BIT_MARKER_RE = re.compile(r"(?<![a-z])bit(?:\d|\b)", re.IGNORECASE)
+_LABEL_NOISY_MARKERS = ("字节", "极客", "0:", "0：", "1-")
+_LABEL_CODE_PREFIX_RE = re.compile(r"^[A-Z]\d+[a-z]?\.\s*")
+_LABEL_TRAILING_EXTRA_RE = re.compile(
+    r"(?:：按照bit.*|：同上.*|：0：无人.*|，累计\d+小时.*|，水泵暂停\d+分钟.*|"
+    r"，0表示关闭.*|-0恢复默认.*|\s+0-1分钟\s+1-3分钟.*|\s*1:电量低于.*|：?\s*0:普通状态.*)$"
+)
+_LABEL_SPACES_RE = re.compile(r"\s{2,}")
+_LABEL_LEADING_ENUM_RE = re.compile(r"^0\s*[:：]")
+_LABEL_REMOTE_CMD_RE = re.compile(r"遥控cmd\b", re.IGNORECASE)
+_LABEL_PPC_FILTER_RE = re.compile(r"PPC复合滤芯\s+\d+滤芯剩余寿命")
+_LABEL_RO_FILTER_RE = re.compile(r"RO反渗透滤芯\s+\d+滤芯剩余寿命")
+
+
+def _is_noisy_paren(inner: str) -> bool:
+    if len(inner) > 8:
+        return True
+    if any(m in inner for m in _LABEL_NOISY_MARKERS):
+        return True
+    return bool(_LABEL_BIT_MARKER_RE.search(inner))
+
+
+def clean_spec_label(raw: str) -> str:
+    """Strip developer and engineering annotations from a localized MIoT spec label."""
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    if not s:
+        return ""
+    orig = s
+    s = _LABEL_CODE_PREFIX_RE.sub("", s).strip()
+    s = _LABEL_PAREN_RE.sub(lambda m: "" if _is_noisy_paren(m.group(1).strip()) else m.group(0), s).strip()
+    s = _LABEL_BITMASK_RE.sub("", s).strip()
+    s = _LABEL_TRAILING_NOTE_RE.sub("", s).strip()
+    s = _LABEL_TRAILING_EXTRA_RE.sub("", s).strip()
+    s = _LABEL_PRESENCE_ENUM_RE.sub("", s).strip()
+    fault_m = _LABEL_FAULT_ENUM_RE.match(s)
+    if fault_m:
+        prefix = fault_m.group(1).strip(" \t\r\n:：,，;；")
+        s = prefix or fault_m.group(2).strip()
+    else:
+        s = _LABEL_TRAILING_ENUM_RE.sub("", s).strip()
+        if _LABEL_LEADING_ENUM_RE.match(s):
+            pairs = _LABEL_ENUM_PAIR_RE.findall(s)
+            if len(pairs) >= 2:
+                labels = [lbl.strip() for _, lbl in pairs if lbl.strip()]
+                s = "/".join(labels) if (2 <= len(labels) <= 3 and sum(len(x) for x in labels) <= 12) else ""
+    s = _LABEL_SPACES_RE.sub(" ", s).strip()
+    s = _LABEL_REMOTE_CMD_RE.sub("遥控指令", s)
+    s = _LABEL_PPC_FILTER_RE.sub("PPC复合滤芯剩余寿命", s)
+    s = _LABEL_RO_FILTER_RE.sub("RO反渗透滤芯剩余寿命", s)
+    if s != orig:
+        s = s.strip(" \t\r\n:：,，;；")
+    return s
+
 
 @lru_cache(maxsize=1)
 def _user_agent() -> str:
@@ -488,7 +512,7 @@ def _user_agent() -> str:
                     return f"esphome-xiaomi-mesh/{ver}"
             except (OSError, ValueError):
                 pass
-    return "esphome-xiaomi-mesh/0.11.1"
+    return "esphome-xiaomi-mesh/0.12.0"
 
 
 def clean_float(
@@ -508,10 +532,14 @@ def clean_float(
     return val
 
 
-def _norm_desc(raw: Any) -> str:
+def _norm_desc(raw: Any, *, clean: bool = False) -> str:
     s = str(raw or "").strip()
     if not s or _PLACEHOLDER_DESC_RE.fullmatch(s):
         return ""
+    if clean:
+        s = clean_spec_label(s)
+        if not s or _PLACEHOLDER_DESC_RE.fullmatch(s):
+            return ""
     return s
 
 
@@ -921,11 +949,9 @@ class MiotSpecProperty:
     service_type: str
     service_desc: str
     prop_type: str
-    prop_desc: str
     fmt: str
     readable: bool
     writable: bool
-    notifiable: bool
     unit: str = ""
     device_class: str | None = None
     value_list: tuple[tuple[int, str], ...] = ()
@@ -1029,7 +1055,7 @@ class MiotSpecProperty:
             return round(fv)
         return float(fv)
 
-    def to_ui_dict(self, current_value: object = None) -> dict[str, Any]:
+    def _static_ui_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "siid": self.siid,
             "piid": self.piid,
@@ -1039,7 +1065,6 @@ class MiotSpecProperty:
             "writable": self.writable,
             "readable": self.readable,
             "unit": self.unit,
-            "value": current_value,
         }
         if self.entity_category:
             out["category"] = self.entity_category
@@ -1047,12 +1072,18 @@ class MiotSpecProperty:
             out["mode"] = self.number_mode
         if self.value_list:
             out["options"] = [{"value": v, "label": lbl} for v, lbl in self.value_list]
-            if current_value is not None:
-                out["value_label"] = self.label_for_value(current_value)
         if self.value_range is not None:
             out["min"] = self.value_range[0]
             out["max"] = self.value_range[1]
             out["step"] = self.value_range[2]
+        return out
+
+    def to_ui_dict(self, current_value: object = None) -> dict[str, Any]:
+        val = self.apply_scale(current_value) if current_value is not None else None
+        out = self._static_ui_dict()
+        out["value"] = val
+        if self.value_list and val is not None:
+            out["value_label"] = self.label_for_value(val)
         return out
 
 
@@ -1063,9 +1094,6 @@ class MiotSpecEvent:
     siid: int
     eiid: int
     service_type: str
-    service_desc: str
-    event_type: str
-    event_desc: str
     slug: str
     name: str
     arguments: tuple[int, ...] = ()
@@ -1302,9 +1330,9 @@ class MiotDeviceSpec:
     urn: str
     model: str
     switch_siids: tuple[int, ...]
-    properties: dict[tuple[int, int], MiotSpecProperty]
+    properties: Mapping[tuple[int, int], MiotSpecProperty]
     extended_properties: tuple[MiotSpecProperty, ...]
-    events: dict[tuple[int, int], MiotSpecEvent]
+    events: Mapping[tuple[int, int], MiotSpecEvent]
     event_groups: tuple[MiotEventGroup, ...]
     queryable_extended_props: tuple[tuple[int, int], ...]
     _device_type: str | None = field(default=None, init=False, repr=False, compare=False)
@@ -1317,6 +1345,10 @@ class MiotDeviceSpec:
     _color_temp_range: tuple[int, int] | None = field(default=None, init=False, repr=False, compare=False)
     _qprops_key: tuple[str, int] | None = field(default=None, init=False, repr=False, compare=False)
     _qprops_val: tuple[tuple[int, int], ...] | None = field(default=None, init=False, repr=False, compare=False)
+    _ui_summary_static: dict[str, Any] | None = field(default=None, init=False, repr=False, compare=False)
+    _prop_ui_templates: tuple[tuple[MiotSpecProperty, dict[str, Any]], ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def device_type(self) -> str:
@@ -1587,11 +1619,6 @@ class MiotDeviceSpec:
         object.__setattr__(self, "_climate_specs", res)
         return res
 
-    def climate_spec(self) -> MiotClimateSpec | None:
-        """Return normalized `MiotClimateSpec` for the primary climate service."""
-        specs = self.climate_specs()
-        return specs[0] if specs else None
-
     def infer_category(self) -> str:
         """Infer BLE Mesh category (`switch`/`plug`/`light`/`cct_light`/`rgb_light`/`sensor`/`curtain`/`climate`)."""
         if self._category is not None:
@@ -1627,11 +1654,12 @@ class MiotDeviceSpec:
         object.__setattr__(self, "_color_temp_range", res)
         return res
 
-    def to_ui_summary(self, values: dict[tuple[int, int], object]) -> dict[str, Any]:
-        out: dict[str, Any] = {
+    def _ensure_ui_static(self) -> tuple[dict[str, Any], tuple[tuple[MiotSpecProperty, dict[str, Any]], ...]]:
+        if self._ui_summary_static is not None and self._prop_ui_templates is not None:
+            return self._ui_summary_static, self._prop_ui_templates
+        static_out: dict[str, Any] = {
             "urn": self.urn,
             "model": self.model,
-            "props": [p.to_ui_dict(values.get((p.siid, p.piid))) for p in self.extended_properties],
             "events": [
                 {"siid": g.siid, "name": g.name, "types": list(g.event_types)}
                 for g in self.event_groups
@@ -1639,25 +1667,59 @@ class MiotDeviceSpec:
         }
         lspecs = self.light_specs()
         if lspecs:
-            out["lights"] = [ls.to_ui_dict() for ls in lspecs]
+            static_out["lights"] = [ls.to_ui_dict() for ls in lspecs]
         bri_prop = self.get_property(2, 2)
         if (bri_prop is not None and bri_prop.service_type == "light") or (
             lspecs and lspecs[0].brightness_piid is not None
         ):
-            out["brightness_range"] = list(self.light_brightness_range())
+            static_out["brightness_range"] = list(self.light_brightness_range())
         ct_prop = self.get_property(2, 3)
         if (ct_prop is not None and ct_prop.service_type == "light") or (
             lspecs and lspecs[0].color_temp_piid is not None
         ):
-            out["color_temp_range"] = list(self.light_color_temp_range())
+            static_out["color_temp_range"] = list(self.light_color_temp_range())
         cspecs = self.curtain_specs()
         if cspecs:
-            out["curtains"] = [cs.to_ui_dict() for cs in cspecs]
+            static_out["curtains"] = [cs.to_ui_dict() for cs in cspecs]
             if self.device_type in _CURTAIN_SERVICE_TYPES or not self.switch_siids:
-                out["curtain"] = cspecs[0].to_ui_dict()
+                static_out["curtain"] = cspecs[0].to_ui_dict()
         clspecs = self.climate_specs()
         if clspecs:
-            out["climates"] = [cl.to_ui_dict() for cl in clspecs]
+            static_out["climates"] = [cl.to_ui_dict() for cl in clspecs]
+        prop_tpls = tuple((p, p._static_ui_dict()) for p in self.extended_properties)
+        object.__setattr__(self, "_ui_summary_static", static_out)
+        object.__setattr__(self, "_prop_ui_templates", prop_tpls)
+        return static_out, prop_tpls
+
+    def to_ui_summary(self, values: dict[tuple[int, int], object]) -> dict[str, Any]:
+        static_out, prop_tpls = self._ensure_ui_static()
+        props_out: list[dict[str, Any]] = []
+        for prop, base_d in prop_tpls:
+            item = dict(base_d)
+            raw_val = values.get((prop.siid, prop.piid))
+            val = prop.apply_scale(raw_val) if raw_val is not None else None
+            item["value"] = val
+            if prop.value_list and val is not None:
+                item["value_label"] = prop.label_for_value(val)
+            props_out.append(item)
+        out: dict[str, Any] = {
+            "urn": static_out["urn"],
+            "model": static_out["model"],
+            "props": props_out,
+            "events": list(static_out["events"]),
+        }
+        if "lights" in static_out:
+            out["lights"] = list(static_out["lights"])
+        if "brightness_range" in static_out:
+            out["brightness_range"] = list(static_out["brightness_range"])
+        if "color_temp_range" in static_out:
+            out["color_temp_range"] = list(static_out["color_temp_range"])
+        if "curtains" in static_out:
+            out["curtains"] = list(static_out["curtains"])
+        if "curtain" in static_out:
+            out["curtain"] = dict(static_out["curtain"])
+        if "climates" in static_out:
+            out["climates"] = list(static_out["climates"])
         return out
 
 
@@ -1983,8 +2045,22 @@ def _classify_property(
     return ""
 
 
-def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = "") -> MiotDeviceSpec:
-    """Compile a compact (or raw `miot-spec.org`) spec dict into a `MiotDeviceSpec`."""
+_CompiledSpecCore = tuple[
+    tuple[int, ...],
+    Mapping[tuple[int, int], MiotSpecProperty],
+    tuple[MiotSpecProperty, ...],
+    Mapping[tuple[int, int], MiotSpecEvent],
+    tuple[MiotEventGroup, ...],
+    tuple[tuple[int, int], ...],
+]
+
+
+def _compile_spec_core(
+    compact: dict[str, Any],
+    *,
+    vl_pool: dict[tuple[tuple[int, str], ...], tuple[tuple[int, str], ...]] | None = None,
+    vr_pool: dict[tuple[float, float, float], tuple[float, float, float]] | None = None,
+) -> _CompiledSpecCore:
     if "services" in compact and "s" not in compact:
         compact = compact_raw_spec(compact)
 
@@ -2004,16 +2080,17 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
     for s in raw_svcs:
         siid = int(s.get("i") or 0)
         stype = str(s.get("t") or "").strip().lower()
-        sdesc = _norm_desc(s.get("d"))
+        sdesc = _norm_desc(s.get("d"), clean=True)
         if siid <= 0 or not stype:
             continue
         multi = type_counts.get(stype, 0) > 1
         svc_label = _friendly_service_label(stype, sdesc, siid, multi)
+        intern_sdesc = sys.intern(sdesc) if sdesc else ""
 
         for p in s.get("p") or []:
             piid = int(p.get("i") or 0)
             ptype = str(p.get("t") or "").strip().lower()
-            pdesc = _norm_desc(p.get("d"))
+            pdesc = _norm_desc(p.get("d"), clean=True)
             fmt = str(p.get("f") or "").strip().lower()
             acc = str(p.get("a") or "").lower()
             if piid <= 0 or not ptype:
@@ -2022,6 +2099,8 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
             writable = "w" in acc
             notifiable = "n" in acc
             vl = _clean_value_list(p.get("vl"))
+            if vl and vl_pool is not None:
+                vl = vl_pool.setdefault(vl, vl)
             vr_raw = p.get("vr")
             vr: tuple[float, float, float] | None = None
             if isinstance(vr_raw, (list, tuple)) and len(vr_raw) >= 2:
@@ -2034,6 +2113,8 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
                             lo, hi = hi, lo
                         step = raw_step if (math.isfinite(raw_step) and raw_step > 0) else 1.0
                         vr = (lo, hi, step)
+                        if vr_pool is not None:
+                            vr = vr_pool.setdefault(vr, vr)
                 except (ValueError, TypeError):
                     vr = None
 
@@ -2095,13 +2176,11 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
                 siid=siid,
                 piid=piid,
                 service_type=sys.intern(stype),
-                service_desc=sdesc,
+                service_desc=intern_sdesc,
                 prop_type=sys.intern(ptype),
-                prop_desc=pdesc,
                 fmt=sys.intern(fmt),
                 readable=readable,
                 writable=writable,
-                notifiable=notifiable,
                 unit=sys.intern(mapped_unit),
                 device_class=sys.intern(dc) if dc is not None else None,
                 value_list=vl,
@@ -2135,7 +2214,7 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
             for e in s.get("e") or []:
                 eiid = int(e.get("i") or 0)
                 etype = str(e.get("t") or "").strip().lower()
-                edesc = _norm_desc(e.get("d"))
+                edesc = _norm_desc(e.get("d"), clean=True)
                 if eiid <= 0 or not etype or _PLACEHOLDER_DESC_RE.fullmatch(etype):
                     continue
                 if etype in ("key-enter-learn-mode", "exit-learn-mode", "bound-keys-changed", "learn-success", "study-status"):
@@ -2163,14 +2242,11 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
                 ev_obj = MiotSpecEvent(
                     siid=siid,
                     eiid=eiid,
-                    service_type=stype,
-                    service_desc=sdesc,
-                    event_type=etype,
-                    event_desc=edesc,
-                    slug=slug,
+                    service_type=sys.intern(stype),
+                    slug=sys.intern(slug),
                     name=f"{svc_label}: {edesc or etype}",
                     arguments=tuple(arg_piids),
-                    event_device_class=ev_dc,
+                    event_device_class=sys.intern(ev_dc),
                 )
                 events_map[(siid, eiid)] = ev_obj
                 svc_evts.append(ev_obj)
@@ -2179,92 +2255,123 @@ def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = ""
                 event_groups.append(
                     MiotEventGroup(
                         siid=siid,
-                        service_type=stype,
+                        service_type=sys.intern(stype),
                         name=grp_name,
                         events=tuple(svc_evts),
                         event_types=tuple(slugs_ordered),
-                        device_class=group_dc,
+                        device_class=sys.intern(group_dc),
                     )
                 )
 
+    return (
+        tuple(sorted(set(switch_siids))),
+        MappingProxyType(props_map),
+        tuple(ext_props),
+        MappingProxyType(events_map),
+        tuple(event_groups),
+        tuple(queryable_ext),
+    )
+
+
+def build_device_spec(compact: dict[str, Any], *, urn: str = "", model: str = "") -> MiotDeviceSpec:
+    """Compile a compact (or raw `miot-spec.org`) spec dict into a `MiotDeviceSpec`."""
+    switch_siids, props_map, ext_props, events_map, event_groups, queryable_ext = _compile_spec_core(compact)
     return MiotDeviceSpec(
         urn=urn,
         model=model,
-        switch_siids=tuple(sorted(set(switch_siids))),
+        switch_siids=switch_siids,
         properties=props_map,
-        extended_properties=tuple(ext_props),
+        extended_properties=ext_props,
         events=events_map,
-        event_groups=tuple(event_groups),
-        queryable_extended_props=tuple(queryable_ext),
+        event_groups=event_groups,
+        queryable_extended_props=queryable_ext,
     )
 
 
 _MAX_COMPILED_SPECS = 128
 _MAX_DECODED_TEMPLATES = 32
+_MAX_MISSING_MODELS = 1024
+_EMPTY_STR_MAP: Mapping[str, str] = MappingProxyType({})
+_EMPTY_INT_MAP: Mapping[str, int] = MappingProxyType({})
 
 
-def _extract_catalog_templates(raw: bytes) -> tuple[list[bytes], bytes] | None:
-    """Slice & zlib-compress `"templates":[...]` entries without decoding them into Python dicts."""
+def _extract_catalog_templates(
+    raw: bytes,
+) -> tuple[bytes, tuple[tuple[int, int], ...], bytes] | None:
+    """Slice & zlib-compress contiguous `"templates":[...]` via fast C `bytes.find`."""
     marker = b'"templates":['
     pos = raw.find(marker)
     if pos < 0:
         return None
     arr_start = pos + len(marker) - 1
-    i = arr_start + 1
-    n = len(raw)
-    blobs: list[bytes] = []
-    in_str = False
-    esc = False
-    depth = 0
-    obj_start = -1
-    while i < n:
-        c = raw[i]
-        if in_str:
-            if esc:
-                esc = False
-            elif c == 92:  # '\\'
-                esc = True
-            elif c == 34:  # '"'
-                in_str = False
-        else:
-            if c == 34:
-                in_str = True
-            elif c == 123:  # '{'
-                if depth == 0:
-                    obj_start = i
-                depth += 1
-            elif c == 125:  # '}'
-                depth -= 1
-                if depth == 0 and obj_start >= 0:
-                    blobs.append(zlib.compress(raw[obj_start : i + 1], 1))
-                    obj_start = -1
-            elif c == 93 and depth == 0:  # ']'
-                stripped = raw[:arr_start] + b"[]" + raw[i + 1 :]
-                return blobs, stripped
-        i += 1
-    return None
+    end_pos = raw.find(b'],"urn_tpl":', arr_start)
+    if end_pos < 0:
+        end_pos = raw.find(b"]}", arr_start)
+    if end_pos < 0:
+        return None
+    tpl_arr = raw[arr_start : end_pos + 1]
+    offsets: list[tuple[int, int]] = []
+    if len(tpl_arr) >= 4 and tpl_arr[0] == 91 and tpl_arr[-1] == 93:
+        cur = 1
+        while True:
+            sep = tpl_arr.find(b'},{"s":', cur)
+            if sep < 0:
+                offsets.append((cur, len(tpl_arr) - 1))
+                break
+            offsets.append((cur, sep + 1))
+            cur = sep + 2
+    stripped = raw[:arr_start] + b"[]" + raw[end_pos + 1 :]
+    return zlib.compress(tpl_arr, 1), tuple(offsets), stripped
 
 
-class MiotSpecRegistry:
-    """Thread-safe MIoT-Spec catalog + live fetcher + persistent offline cache."""
+class _CatalogData:
+    """Process-wide shared bundled MIoT catalog & template pool."""
 
-    def __init__(self, *, base_url: str = _DEFAULT_BASE_URL) -> None:
-        self._base_url = base_url.rstrip("/")
-        self._lock = threading.RLock()
-        self._catalog_loaded = False
-        self._models_to_urn: dict[str, str] = {}
-        self._bundled_template_blobs: list[bytes] = []
-        self._template_lru: collections.OrderedDict[int, dict[str, Any]] = collections.OrderedDict()
-        self._bundled_urn_tpl: dict[str, int] = {}
-        self._cached_compact: dict[str, dict[str, Any]] = {}  # urn -> compact dict
-        self._compiled: collections.OrderedDict[tuple[str, str], MiotDeviceSpec] = collections.OrderedDict()
-        self._remote_instances_loaded = False
-        self._dirty = False
+    __slots__ = (
+        "bundled_urn_tpl",
+        "dt_table",
+        "pooled_templates",
+        "raw_models",
+        "template_blob",
+        "template_offsets",
+        "vl_pool",
+        "vr_pool",
+    )
 
-    def _ensure_catalog_loaded(self) -> None:
-        if self._catalog_loaded:
-            return
-        self._catalog_loaded = True
+    def __init__(
+        self,
+        *,
+        dt_table: tuple[str, ...],
+        raw_models: Mapping[str, str],
+        template_blob: bytes,
+        template_offsets: tuple[tuple[int, int], ...],
+        bundled_urn_tpl: Mapping[str, int],
+    ) -> None:
+        self.dt_table = dt_table
+        self.raw_models = raw_models
+        self.template_blob = template_blob
+        self.template_offsets = template_offsets
+        self.bundled_urn_tpl = bundled_urn_tpl
+        self.pooled_templates: dict[int, _CompiledSpecCore] = {}
+        self.vl_pool: dict[tuple[tuple[int, str], ...], tuple[tuple[int, str], ...]] = {}
+        self.vr_pool: dict[tuple[float, float, float], tuple[float, float, float]] = {}
+
+
+_CATALOG_LOCK = threading.Lock()
+_CATALOG_CACHE: _CatalogData | None = None
+
+
+def _get_global_catalog() -> _CatalogData:
+    global _CATALOG_CACHE
+    with _CATALOG_LOCK:
+        if _CATALOG_CACHE is not None:
+            return _CATALOG_CACHE
+        dt_table: tuple[str, ...] = ()
+        raw_models: Mapping[str, str] = _EMPTY_STR_MAP
+        template_blob = b""
+        template_offsets: tuple[tuple[int, int], ...] = ()
+        bundled_urn_tpl: Mapping[str, int] = _EMPTY_INT_MAP
+
         here = Path(__file__).resolve().parent
         for fname in ("miot_mesh_catalog.json.gz", "_miot_mesh_catalog.json.gz"):
             cand = here / fname
@@ -2273,52 +2380,171 @@ class MiotSpecRegistry:
                     raw = gzip.decompress(cand.read_bytes())
                     extracted = _extract_catalog_templates(raw)
                     if extracted is not None:
-                        blobs, stripped = extracted
+                        template_blob, template_offsets, stripped = extracted
                         del raw
                         data = json.loads(stripped.decode("utf-8"))
                         del stripped
                     else:
-                        blobs = []
                         data = json.loads(raw.decode("utf-8"))
                         del raw
                     if isinstance(data, dict):
                         dt_raw = data.get("dt")
-                        dt_table = [str(x) for x in dt_raw] if isinstance(dt_raw, list) else []
+                        if isinstance(dt_raw, list):
+                            dt_table = tuple(str(x) for x in dt_raw)
                         models = data.get("models")
                         if isinstance(models, dict):
-                            for k, v in models.items():
-                                mk = str(k).lower()
-                                self._models_to_urn[mk] = sys.intern(_expand_catalog_urn(str(v), dt_table, mk))
-                        if blobs:
-                            self._bundled_template_blobs = blobs
-                        else:
+                            raw_models = MappingProxyType({str(k).lower(): str(v) for k, v in models.items()})
+                        if not template_blob:
                             tpls = data.get("templates")
                             if isinstance(tpls, list):
-                                self._bundled_template_blobs = [
-                                    zlib.compress(
-                                        json.dumps(t, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
-                                        1,
-                                    )
-                                    for t in tpls
-                                ]
+                                enc = json.dumps(tpls, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                                template_blob = zlib.compress(enc, 1)
                         ut = data.get("urn_tpl")
                         if isinstance(ut, dict):
-                            self._bundled_urn_tpl = {
-                                sys.intern(_expand_catalog_urn(str(k), dt_table)): int(v)
-                                for k, v in ut.items()
-                            }
+                            bundled_urn_tpl = MappingProxyType(
+                                {sys.intern(_expand_catalog_urn(str(k), list(dt_table))): int(v) for k, v in ut.items()}
+                            )
+                            if template_offsets and bundled_urn_tpl:
+                                max_idx = max(bundled_urn_tpl.values())
+                                if max_idx >= len(template_offsets):
+                                    template_offsets = ()
                 except Exception as exc:
                     _LOGGER.debug("Failed loading bundled MIoT catalog %s: %s", cand.name, exc)
                 break
 
+        _CATALOG_CACHE = _CatalogData(
+            dt_table=dt_table,
+            raw_models=raw_models,
+            template_blob=template_blob,
+            template_offsets=template_offsets,
+            bundled_urn_tpl=bundled_urn_tpl,
+        )
+        return _CATALOG_CACHE
+
+
+class _CatalogModelMapping(Mapping[str, str]):
+    """Lazy URN-expanding mapping over compact catalog models plus dynamic overrides."""
+
+    __slots__ = ("_dt", "_extra", "_raw")
+
+    def __init__(
+        self,
+        raw: Mapping[str, str] = _EMPTY_STR_MAP,
+        dt: tuple[str, ...] = (),
+        extra: dict[str, str] | None = None,
+    ) -> None:
+        self._raw = raw
+        self._dt = dt
+        self._extra: dict[str, str] = extra if extra is not None else {}
+
+    def _bind_catalog(self, raw: Mapping[str, str], dt: tuple[str, ...]) -> None:
+        self._raw = raw
+        self._dt = dt
+
+    def __getitem__(self, key: str) -> str:
+        if key in self._extra:
+            return self._extra[key]
+        raw_val = self._raw[key]
+        return _expand_catalog_urn(raw_val, list(self._dt), key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key in self._extra:
+            return self._extra[key]
+        raw_val = self._raw.get(key)
+        if raw_val is None:
+            return default
+        return _expand_catalog_urn(raw_val, list(self._dt), key)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._extra or key in self._raw
+
+    def __iter__(self) -> Iterator[str]:
+        yield from self._raw
+        if self._extra:
+            for k in self._extra:
+                if k not in self._raw:
+                    yield k
+
+    def __len__(self) -> int:
+        if not self._extra:
+            return len(self._raw)
+        return len(self._raw) + sum(1 for k in self._extra if k not in self._raw)
+
+    def __setitem__(self, key: str, value: str) -> None:
+        self._extra[key] = value
+
+    def setdefault(self, key: str, default: str = "") -> str:
+        if key in self._extra:
+            return self._extra[key]
+        raw_val = self._raw.get(key)
+        if raw_val is not None:
+            return _expand_catalog_urn(raw_val, list(self._dt), key)
+        self._extra[key] = default
+        return default
+
+
+class MiotSpecRegistry:
+    """Thread-safe MIoT-Spec catalog + live fetcher + persistent offline cache."""
+
+    __slots__ = (
+        "_base_url",
+        "_bundled_urn_tpl",
+        "_cached_compact",
+        "_catalog",
+        "_catalog_loaded",
+        "_compiled",
+        "_dirty",
+        "_extra_models",
+        "_lock",
+        "_missing_models",
+        "_models_to_urn",
+        "_remote_instances_loaded",
+        "_template_lru",
+    )
+
+    def __init__(self, *, base_url: str = _DEFAULT_BASE_URL) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._lock = threading.RLock()
+        self._catalog_loaded = False
+        self._catalog: _CatalogData | None = None
+        self._extra_models: dict[str, str] = {}
+        self._models_to_urn = _CatalogModelMapping(extra=self._extra_models)
+        self._template_lru: collections.OrderedDict[int, dict[str, Any]] = collections.OrderedDict()
+        self._bundled_urn_tpl: Mapping[str, int] = _EMPTY_INT_MAP
+        self._cached_compact: dict[str, dict[str, Any]] = {}  # urn -> compact dict
+        self._compiled: collections.OrderedDict[tuple[str, str], MiotDeviceSpec] = collections.OrderedDict()
+        self._missing_models: set[str] = set()
+        self._remote_instances_loaded = False
+        self._dirty = False
+
+    def _ensure_catalog_loaded(self) -> None:
+        if self._catalog_loaded:
+            return
+        self._catalog_loaded = True
+        cat = _get_global_catalog()
+        self._catalog = cat
+        self._models_to_urn._bind_catalog(cat.raw_models, cat.dt_table)
+        self._bundled_urn_tpl = cat.bundled_urn_tpl
+
     def _get_bundled_template(self, tpl_idx: int) -> dict[str, Any] | None:
-        if not (0 <= tpl_idx < len(self._bundled_template_blobs)):
+        cat = self._catalog
+        if cat is None or not cat.template_blob:
             return None
         cached = self._template_lru.get(tpl_idx)
         if cached is not None:
             self._template_lru.move_to_end(tpl_idx)
             return cached
-        comp = json.loads(zlib.decompress(self._bundled_template_blobs[tpl_idx]).decode("utf-8"))
+        raw_arr = zlib.decompress(cat.template_blob)
+        if cat.template_offsets:
+            if not (0 <= tpl_idx < len(cat.template_offsets)):
+                return None
+            start, end = cat.template_offsets[tpl_idx]
+            comp = json.loads(raw_arr[start:end].decode("utf-8"))
+        else:
+            tpls = json.loads(raw_arr.decode("utf-8"))
+            if not isinstance(tpls, list) or not (0 <= tpl_idx < len(tpls)):
+                return None
+            comp = tpls[tpl_idx]
         if isinstance(comp, dict):
             self._template_lru[tpl_idx] = comp
             self._template_lru.move_to_end(tpl_idx)
@@ -2327,10 +2553,42 @@ class MiotSpecRegistry:
             return comp
         return None
 
+    def _get_compiled_bundled_spec(self, tpl_idx: int, *, urn: str, model: str) -> MiotDeviceSpec | None:
+        cat = self._catalog
+        if cat is None:
+            return None
+        with _CATALOG_LOCK:
+            core = cat.pooled_templates.get(tpl_idx)
+        if core is None:
+            comp = self._get_bundled_template(tpl_idx)
+            if comp is None:
+                return None
+            with _CATALOG_LOCK:
+                core = cat.pooled_templates.get(tpl_idx)
+                if core is None:
+                    core = _compile_spec_core(comp, vl_pool=cat.vl_pool, vr_pool=cat.vr_pool)
+                    cat.pooled_templates[tpl_idx] = core
+        return MiotDeviceSpec(
+            urn=urn,
+            model=model,
+            switch_siids=core[0],
+            properties=core[1],
+            extended_properties=core[2],
+            events=core[3],
+            event_groups=core[4],
+            queryable_extended_props=core[5],
+        )
+
     def preload_catalog(self) -> None:
         """Load the bundled offline MIoT catalog into memory (safe to run in an executor thread)."""
         with self._lock:
             self._ensure_catalog_loaded()
+
+    def trim_idle_caches(self) -> None:
+        """Release transient template and compiled LRU caches to reclaim idle RAM."""
+        with self._lock:
+            self._template_lru.clear()
+            self._compiled.clear()
 
     @property
     def catalog_model_count(self) -> int:
@@ -2357,7 +2615,9 @@ class MiotSpecRegistry:
             if isinstance(models, dict):
                 for k, v in models.items():
                     if k and v:
-                        self._models_to_urn[str(k).lower()] = str(v)
+                        mk = str(k).lower()
+                        self._extra_models[mk] = str(v)
+                        self._missing_models.discard(mk)
             specs = data.get("specs")
             if isinstance(specs, dict):
                 for urn, comp in specs.items():
@@ -2369,7 +2629,7 @@ class MiotSpecRegistry:
             self._dirty = False
             # Only persist dynamically fetched specs (not bundled ones) to keep cache tiny
             extra_models = {
-                m: u for m, u in self._models_to_urn.items()
+                m: u for m, u in self._extra_models.items()
                 if u in self._cached_compact
             }
             return {
@@ -2434,13 +2694,15 @@ class MiotSpecRegistry:
                 self._compiled.move_to_end(cache_key)
                 return self._compiled[cache_key]
             comp = self._cached_compact.get(eff_urn)
-            if comp is None:
+            if comp is not None:
+                spec = build_device_spec(comp, urn=eff_urn, model=model or m_low)
+            else:
                 tpl_idx = self._bundled_urn_tpl.get(eff_urn)
-                if tpl_idx is not None:
-                    comp = self._get_bundled_template(tpl_idx)
-            if comp is None:
-                return None
-            spec = build_device_spec(comp, urn=eff_urn, model=model or m_low)
+                if tpl_idx is None:
+                    return None
+                spec = self._get_compiled_bundled_spec(tpl_idx, urn=eff_urn, model=model or m_low)
+                if spec is None:
+                    return None
             self._compiled[cache_key] = spec
             self._compiled.move_to_end(cache_key)
             while len(self._compiled) > _MAX_COMPILED_SPECS:
@@ -2489,6 +2751,7 @@ class MiotSpecRegistry:
         with self._lock:
             for m, (_, u) in best.items():
                 self._models_to_urn.setdefault(m, u)
+                self._missing_models.discard(m)
             self._remote_instances_loaded = True
 
     def fetch_spec(
@@ -2504,6 +2767,11 @@ class MiotSpecRegistry:
             return cached
 
         m_low = str(model or "").strip().lower()
+        if m_low and not urn:
+            with self._lock:
+                if m_low in self._missing_models:
+                    return None
+
         eff_urn = self.resolve_urn(model=m_low, urn=urn)
         if not eff_urn and m_low:
             try:
@@ -2513,6 +2781,10 @@ class MiotSpecRegistry:
                 return None
             eff_urn = self.resolve_urn(model=m_low)
         if not eff_urn:
+            if m_low and self._remote_instances_loaded:
+                with self._lock:
+                    if len(self._missing_models) < _MAX_MISSING_MODELS:
+                        self._missing_models.add(m_low)
             return None
 
         # Re-check cache in case URN resolved to a bundled spec
@@ -2521,6 +2793,7 @@ class MiotSpecRegistry:
             return cached
 
         try:
+            import urllib.error
             import urllib.parse
 
             q = urllib.parse.urlencode({"type": eff_urn})
@@ -2528,13 +2801,18 @@ class MiotSpecRegistry:
             comp = compact_raw_spec(raw)
         except Exception as exc:
             _LOGGER.debug("MIoT-Spec fetch failed for %s (%s): %s", model, eff_urn, exc)
+            if m_low and getattr(exc, "code", None) == 404:
+                with self._lock:
+                    if len(self._missing_models) < _MAX_MISSING_MODELS:
+                        self._missing_models.add(m_low)
             return None
 
         spec = build_device_spec(comp, urn=eff_urn, model=model or m_low)
         with self._lock:
             self._cached_compact[eff_urn] = comp
             if m_low:
-                self._models_to_urn[m_low] = eff_urn
+                self._extra_models[m_low] = eff_urn
+                self._missing_models.discard(m_low)
             cache_key = (eff_urn, m_low)
             self._compiled[cache_key] = spec
             self._compiled.move_to_end(cache_key)

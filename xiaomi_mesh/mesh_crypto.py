@@ -68,7 +68,6 @@ PROXY_MSG_PROV = 0x03
 
 PROXY_CFG_SET_FILTER_TYPE = 0x00
 PROXY_CFG_FILTER_STATUS = 0x03
-PROXY_FILTER_WHITELIST = 0x00
 PROXY_FILTER_BLACKLIST = 0x01
 
 MESH_GROUP_ADDR_MIN = 0xC000
@@ -82,7 +81,6 @@ OP_MIOT_SET_UNACK = b"\xc4\x8f\x03"
 OP_MIOT_STATUS = b"\xc5\x8f\x03"
 OP_MIOT_ACTION_ACK = b"\xc6\x8f\x03"
 OP_MIOT_EVENT = b"\xc8\x8f\x03"
-OP_MIOT_ACTION = b"\xca\x8f\x03"
 OP_MIOT_EVENT_IND = b"\xcb\x8f\x03"
 OP_MIOT_INDICATION = b"\xce\x8f\x03"
 OP_MIOT_INDICATION_ACK = b"\xcf\x8f\x03"
@@ -110,7 +108,6 @@ OP_LIGHTNESS_SET_UNACK = b"\x82\x4d"
 OP_LIGHTNESS_STATUS = b"\x82\x4e"
 
 OP_CTL_GET = b"\x82\x5d"
-OP_CTL_SET = b"\x82\x5e"
 OP_CTL_SET_UNACK = b"\x82\x5f"
 OP_CTL_STATUS = b"\x82\x60"
 
@@ -132,9 +129,37 @@ _SEG_TIMEOUT_S = 15.0
 _SEG_PARTIAL_ACK_AFTER_S = 1.2
 _TX_SEG_CACHE_MAX = 16
 _TX_SEG_TTL_S = 5.0
+_UNKNOWN_SOURCES_MAX = 64
+_LIGHT_CATEGORIES = frozenset({"light", "dimmer", "cct_light", "rgb_light"})
+_CATEGORY_PRIORITY: dict[str, int] = {
+    "rgb_light": 6,
+    "cct_light": 5,
+    "light": 4,
+    "dimmer": 3,
+    "sensor": 2,
+    "curtain": 2,
+    "climate": 2,
+    "plug": 1,
+    "switch": 0,
+}
+
+
+def _categories_compatible(cat_a: str, cat_b: str, *, same_mac: bool) -> bool:
+    if cat_a == cat_b:
+        return True
+    if cat_a in ("switch", "plug") and cat_b in ("switch", "plug"):
+        return True
+    if cat_a in _LIGHT_CATEGORIES and cat_b in _LIGHT_CATEGORIES:
+        return True
+    return bool(
+        same_mac
+        and cat_a not in ("sensor", "curtain", "climate")
+        and cat_b not in ("sensor", "curtain", "climate")
+    )
+
+
 _MAC_SEP_RE = re.compile(r"[:\-\.\s]")
 _HEX12_RE = re.compile(r"[0-9A-F]{12}")
-_ST_U8 = struct.Struct("<B")
 _ST_I8 = struct.Struct("<b")
 _ST_U16_LE = struct.Struct("<H")
 _ST_I16_LE = struct.Struct("<h")
@@ -152,10 +177,8 @@ _ST_5H_LE = struct.Struct("<HHHHH")
 _ST_HBB_LE = struct.Struct("<HBB")
 _ST_U16_BE = struct.Struct(">H")
 _ST_U32_BE = struct.Struct(">I")
-_ST_HHI_BE = struct.Struct(">HHI")
 _ST_BIH_BE = struct.Struct(">BIH")
 _ST_IH_BE = struct.Struct(">IH")
-_ST_PRIV_BLK = struct.Struct(">5xI7s")
 _ST_NET_NONCE = struct.Struct(">BIH2xI")
 _ST_ACC_NONCE = struct.Struct(">BIHHI")
 
@@ -308,6 +331,9 @@ def match_proxy_service_data(
     identity_key: bytes = b"",
     known_addresses: Iterable[int] | None = None,
     id_ecb: Any = None,
+    id_enc: Any = None,
+    scratch_in: bytearray | None = None,
+    scratch_out: bytearray | None = None,
 ) -> tuple[bool, int | None]:
     """Check if `0x1828` GATT Proxy Service Data belongs to our Mesh network.
 
@@ -319,12 +345,25 @@ def match_proxy_service_data(
     id_type = service_data[0]
     if id_type == 0x00 and len(service_data) >= 9:
         return service_data[1:9] == network_id, None
-    if id_type == 0x01 and len(service_data) >= 17 and len(identity_key) == 16 and known_addresses:
+    if (
+        id_type == 0x01
+        and len(service_data) >= 17
+        and known_addresses
+        and (id_enc is not None or id_ecb is not None or len(identity_key) == 16)
+    ):
         adv_hash = service_data[1:9]
-        blk = bytearray(16)
+        blk = scratch_in if scratch_in is not None else bytearray(16)
+        blk[:6] = b"\x00\x00\x00\x00\x00\x00"
         blk[6:14] = service_data[9:17]
-        out = bytearray(16)
+        out = scratch_out if scratch_out is not None else bytearray(32)
         out_tail = memoryview(out)[8:16]
+        if id_enc is not None:
+            for addr in known_addresses:
+                _ST_U16_BE.pack_into(blk, 14, addr & 0xFFFF)
+                id_enc.update_into(blk, out)
+                if out_tail == adv_hash:
+                    return True, addr
+            return False, None
         enc = (id_ecb if id_ecb is not None else _ecb_cipher(identity_key)).encryptor()
         try:
             for addr in known_addresses:
@@ -481,6 +520,9 @@ def encrypt_network_pdu(
     is_proxy_config: bool = False,
     enc_ccm: Any = None,
     priv_ecb: Any = None,
+    priv_enc: Any = None,
+    scratch_in: bytearray | None = None,
+    scratch_out: bytearray | None = None,
 ) -> bytes:
     """Encrypt & obfuscate a SIG Mesh Network PDU or Proxy Configuration PDU."""
     ctl_ttl = ((1 if ctl else 0) << 7) | (ttl & 0x7F)
@@ -490,11 +532,24 @@ def encrypt_network_pdu(
     nonce, tag_len = _build_net_nonce(ctl_ttl, seq24, src16, iv32, is_proxy_config)
     ccm = enc_ccm if enc_ccm is not None else _aesccm_cipher(enc_key, tag_len)
     enc_payload = ccm.encrypt(nonce, _ST_U16_BE.pack(dst & 0xFFFF) + transport_pdu, b"")
-    priv_rand = enc_payload[:7].ljust(7, b"\x00")
-    ecb = (priv_ecb if priv_ecb is not None else _ecb_cipher(priv_key)).encryptor()
-    pec = ecb.update(_ST_PRIV_BLK.pack(iv32, priv_rand))
-    ecb.finalize()
-    p_hi, p_lo = _ST_IH_BE.unpack_from(pec, 0)
+    in_buf = scratch_in if scratch_in is not None else bytearray(16)
+    out_buf = scratch_out if scratch_out is not None else bytearray(32)
+    in_buf[:5] = b"\x00\x00\x00\x00\x00"
+    _ST_U32_BE.pack_into(in_buf, 5, iv32)
+    if len(enc_payload) >= 7:
+        in_buf[9:16] = memoryview(enc_payload)[:7]
+    else:
+        in_buf[9:16] = b"\x00\x00\x00\x00\x00\x00\x00"
+        in_buf[9 : 9 + len(enc_payload)] = enc_payload
+    if priv_enc is not None:
+        priv_enc.update_into(in_buf, out_buf)
+    else:
+        ecb = (priv_ecb if priv_ecb is not None else _ecb_cipher(priv_key)).encryptor()
+        try:
+            ecb.update_into(in_buf, out_buf)
+        finally:
+            ecb.finalize()
+    p_hi, p_lo = _ST_IH_BE.unpack_from(out_buf, 0)
     hdr_hi = ((ctl_ttl << 24) | seq24) ^ p_hi
     obf_src = src16 ^ p_lo
     ivi_nid = ((iv_index & 1) << 7) | (nid & 0x7F)
@@ -524,6 +579,9 @@ def decrypt_network_pdu(
     enc_ccm4: Any = None,
     enc_ccm8: Any = None,
     priv_ecb: Any = None,
+    priv_enc: Any = None,
+    scratch_in: bytearray | None = None,
+    scratch_out: bytearray | None = None,
 ) -> DecryptedNetworkPdu | None:
     """De-obfuscate & decrypt a SIG Mesh Network or Proxy Configuration PDU."""
     if (_CRYPTO_CACHE is None and _crypto() is None) or len(pdu) < 14:
@@ -542,12 +600,21 @@ def decrypt_network_pdu(
     else:
         return None
     iv32 = eff_iv & 0xFFFFFFFF
-    enc_payload = pdu[7:]
-    ecb = (priv_ecb if priv_ecb is not None else _ecb_cipher(priv_key)).encryptor()
-    pec = ecb.update(_ST_PRIV_BLK.pack(iv32, enc_payload[:7]))
-    ecb.finalize()
+    in_buf = scratch_in if scratch_in is not None else bytearray(16)
+    out_buf = scratch_out if scratch_out is not None else bytearray(32)
+    in_buf[:5] = b"\x00\x00\x00\x00\x00"
+    _ST_U32_BE.pack_into(in_buf, 5, iv32)
+    in_buf[9:16] = memoryview(pdu)[7:14]
+    if priv_enc is not None:
+        priv_enc.update_into(in_buf, out_buf)
+    else:
+        ecb = (priv_ecb if priv_ecb is not None else _ecb_cipher(priv_key)).encryptor()
+        try:
+            ecb.update_into(in_buf, out_buf)
+        finally:
+            ecb.finalize()
     obf_hi, obf_src = _ST_IH_BE.unpack_from(pdu, 1)
-    p_hi, p_lo = _ST_IH_BE.unpack_from(pec, 0)
+    p_hi, p_lo = _ST_IH_BE.unpack_from(out_buf, 0)
     hdr_hi = obf_hi ^ p_hi
     ctl_ttl = (hdr_hi >> 24) & 0xFF
     seq = hdr_hi & 0xFFFFFF
@@ -557,8 +624,9 @@ def decrypt_network_pdu(
     ctl = bool(ctl_ttl & 0x80)
     ttl = ctl_ttl & 0x7F
     nonce, tag_len = _build_net_nonce(ctl_ttl, seq, src, iv32, is_proxy_config)
-    if len(enc_payload) < 2 + tag_len:
+    if len(pdu) < 9 + tag_len:
         return None
+    enc_payload = memoryview(pdu)[7:]
     ccm = enc_ccm8 if tag_len == 8 else enc_ccm4
     if ccm is None:
         ccm = _aesccm_cipher(enc_key, tag_len)
@@ -632,6 +700,9 @@ class MeshSpecRule:
     notify: str = "C5"  # uppercase hex: 8204, 824E, 8260, 8266, 8278, 8208, C5
     name: str = ""
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "notify", self.notify.upper())
+
 
 def is_group_address(addr: int) -> bool:
     """Return True if `addr` is a SIG Mesh group multicast address (`0xC000..0xFEFF`)."""
@@ -701,6 +772,8 @@ class MeshDevice:
     saved: bool = True  # False when auto-discovered from live traffic before user saves
     last_rssi: int = -75
     last_seen: float = 0.0
+    last_bearer: str = ""
+    last_proxy: str = ""
     last_event: str = ""
     last_values: dict[tuple[int, int], object] = field(default_factory=dict)
     learned_rules: dict[tuple[int, int], MeshSpecRule] = field(default_factory=dict)
@@ -749,6 +822,9 @@ class MeshDevice:
             "has_dev_key": bool(self.dev_key),
             "last_rssi": self.last_rssi,
             "last_seen": self.last_seen,
+            "last_bearer": self.last_bearer,
+            "last_proxy": self.last_proxy,
+            "age_s": round(max(0.0, time.monotonic() - self.last_seen), 1) if self.last_seen > 0 else None,
             "last_event": self.last_event,
             "values": {f"{s}:{p}": v for (s, p), v in self.last_values.items()},
         }
@@ -788,32 +864,24 @@ CATEGORY_DEFAULT_RULES: dict[str, list[MeshSpecRule]] = {
     ],
 }
 
-_MIOT_INT_SPECS: dict[str, tuple[int, int, struct.Struct, struct.Struct]] = {
-    "uint8": (0, 255, _ST_U8, _ST_U32_LE),
-    "int8": (-128, 127, _ST_I8, _ST_I32_LE),
-    "uint16": (0, 65535, _ST_U16_LE, _ST_U32_LE),
-    "int16": (-32768, 32767, _ST_I16_LE, _ST_I32_LE),
-    "uint32": (0, 0xFFFFFFFF, _ST_U32_LE, _ST_U32_LE),
-    "int32": (-0x80000000, 0x7FFFFFFF, _ST_I32_LE, _ST_I32_LE),
+_MIOT_INT_SPECS: dict[str, tuple[int, int, struct.Struct]] = {
+    "uint8": (0, 255, _ST_U32_LE),
+    "int8": (-128, 127, _ST_I32_LE),
+    "uint16": (0, 65535, _ST_U32_LE),
+    "int16": (-32768, 32767, _ST_I32_LE),
+    "uint32": (0, 0xFFFFFFFF, _ST_U32_LE),
+    "int32": (-0x80000000, 0x7FFFFFFF, _ST_I32_LE),
 }
 
 
-def _infer_miot_fmt(fmt: str, value: object, *, typed: bool) -> str:
+def _infer_miot_fmt(fmt: str, value: object) -> str:
     f = (fmt or "").strip().lower()
     if f:
         return f
     if isinstance(value, bool):
         return "bool"
     if isinstance(value, int):
-        if typed:
-            return "int32" if value < 0 else "uint32"
-        if 0 <= value <= 255:
-            return "uint8"
-        if 0 <= value <= 65535:
-            return "uint16"
-        if 0 <= value <= 0xFFFFFFFF:
-            return "uint32"
-        return "int32"
+        return "int32" if value < 0 else "uint32"
     if isinstance(value, float):
         return "float"
     if isinstance(value, str):
@@ -835,35 +903,14 @@ def _parse_bool(value: object) -> bool:
     return bool(value)
 
 
-def encode_miot_value(fmt: str, value: object) -> bytes | None:
-    """Encode a Python/JSON MIoT-Spec property value to little-endian wire bytes."""
-    f = _infer_miot_fmt(fmt, value, typed=False)
-    try:
-        if f == "bool":
-            return b"\x01" if _parse_bool(value) else b"\x00"
-        if (spec := _MIOT_INT_SPECS.get(f)) is not None:
-            lo, hi, compact_st, _ = spec
-            return compact_st.pack(max(lo, min(hi, int(value))))  # type: ignore[arg-type]
-        if f == "float":
-            fv = float(value)  # type: ignore[arg-type]
-            return _ST_F32_LE.pack(fv) if math.isfinite(fv) else None
-        if f == "string":
-            return str(value).encode("utf-8")[:64]
-        if f == "hex":
-            return bytes.fromhex(str(value).strip())[:64]
-    except (TypeError, ValueError, struct.error):
-        return None
-    return None
-
-
 def encode_miot_typed_value(fmt: str, value: object) -> tuple[bytes, int] | None:
     """Encode a MIoT-Spec property value as `(4B+ LE wire bytes, miot_type)` for `miot_payload_t`."""
-    f = _infer_miot_fmt(fmt, value, typed=True)
+    f = _infer_miot_fmt(fmt, value)
     try:
         if f == "bool":
             return (b"\x01\x00\x00\x00" if _parse_bool(value) else b"\x00\x00\x00\x00"), MIOT_TYPE_BOOL
         if (spec := _MIOT_INT_SPECS.get(f)) is not None:
-            lo, hi, _, padded_st = spec
+            lo, hi, padded_st = spec
             return padded_st.pack(max(lo, min(hi, int(value)))), MIOT_TYPE_NUMBER  # type: ignore[arg-type]
         if f == "float":
             fv = float(value)  # type: ignore[arg-type]
@@ -1011,7 +1058,7 @@ def encode_miot_set_property(
 
 
 def encode_property_get(rule: MeshSpecRule | None, siid: int, piid: int) -> bytes:
-    notify = rule.notify.upper() if rule is not None else "C5"
+    notify = rule.notify if rule is not None else "C5"
     if notify == "8204":
         return OP_GEN_ONOFF_GET
     if notify == "8208":
@@ -1036,7 +1083,7 @@ def encode_property_set(
     *,
     ack: bool = True,
 ) -> bytes | None:
-    notify = rule.notify.upper() if rule is not None else "C5"
+    notify = rule.notify if rule is not None else "C5"
     fmt = rule.fmt if rule is not None else ""
     t = tid & 0xFF
     try:
@@ -1159,12 +1206,7 @@ def decode_access_message(src: int, dst: int, access: bytes) -> dict | None:
         params = access[3:]
         if op3[1:3] == XIAOMI_COMPANY_LE:
             if op3 in (OP_MIOT_STATUS, OP_MIOT_INDICATION) and len(params) >= 2:
-                if len(params) == 8 and params[7] in (MIOT_TYPE_NUMBER, MIOT_TYPE_BOOL, MIOT_TYPE_FLOAT):
-                    raw_val = params[2:6]
-                    extra_fields: dict[str, object] = {"tid": params[6], "miot_type": params[7]}
-                else:
-                    raw_val = params[2:]
-                    extra_fields = {}
+                is_typed8 = len(params) == 8 and params[7] in (MIOT_TYPE_NUMBER, MIOT_TYPE_BOOL, MIOT_TYPE_FLOAT)
                 out_msg: dict[str, object] = {
                     "kind": "miot_status",
                     "notify": "C5",
@@ -1172,11 +1214,11 @@ def decode_access_message(src: int, dst: int, access: bytes) -> dict | None:
                     "dst": dst,
                     "siid": params[0],
                     "piid": params[1],
-                    "data_hex": raw_val.hex(),
-                    "_raw_data": raw_val,
+                    "_raw_data": params[2:6] if is_typed8 else params[2:],
                 }
-                if extra_fields:
-                    out_msg.update(extra_fields)
+                if is_typed8:
+                    out_msg["tid"] = params[6]
+                    out_msg["miot_type"] = params[7]
                 if op3 == OP_MIOT_INDICATION:
                     out_msg["indication"] = True
                     out_msg["_raw_params"] = params[:8]
@@ -1459,13 +1501,13 @@ def _resolve_device_rule(
     lrule = dev.learned_rules.get((siid, piid))
     if lrule is not None and not needs_c5:
         if dev.proto == "miot":
-            if (sp is None or not sp.fmt) and lrule.notify.upper() == "C5":
+            if (sp is None or not sp.fmt) and lrule.notify == "C5":
                 return lrule
         elif dev.proto == "sig":
-            if lrule.notify.upper() != "C5":
+            if lrule.notify != "C5":
                 return lrule
         else:
-            if lrule.notify.upper() == "C5" and sp is not None and sp.fmt and lrule.fmt != sp.fmt:
+            if lrule.notify == "C5" and sp is not None and sp.fmt and lrule.fmt != sp.fmt:
                 return MeshSpecRule(
                     siid=siid,
                     piid=piid,
@@ -1522,7 +1564,7 @@ def effective_brightness_range_for_device(
     if piid is None:
         return spec_range
     resolved = rule if rule is not None else _resolve_device_rule(dev, siid, piid)
-    if resolved is not None and resolved.notify.upper() == "824E" and resolved.fmt in ("uint8", ""):
+    if resolved is not None and resolved.notify == "824E" and resolved.fmt in ("uint8", ""):
         return (1, 100)
     return spec_range
 
@@ -1533,6 +1575,63 @@ class MeshEngine:
     Handles GATT Proxy (`0x1828` / `0x2ADD` / `0x2ADE`) SAR PDUs, passive `0x2A`/`0x2B`
     ADV RX/TX with `(src, iv_index, seq)` replay protection, and Foundation Config PDUs.
     """
+
+    __slots__ = (
+        "_app_ccm4",
+        "_app_ccm8",
+        "_derived_rule_cache",
+        "_enc_ccm4",
+        "_enc_ccm8",
+        "_id_enc",
+        "_id_in",
+        "_id_out",
+        "_last_beacon22",
+        "_last_iv_probe_ts",
+        "_net_dedup",
+        "_pending_seg_acks",
+        "_priv_enc",
+        "_priv_in",
+        "_priv_out",
+        "_raw_adv_dedup",
+        "_registered_spans",
+        "_replay",
+        "_sar",
+        "_segs",
+        "_tid",
+        "_tx_segs",
+        "addr_to_dev",
+        "aid",
+        "app_key",
+        "beacon_key",
+        "detected_iv_index",
+        "dev_keys_by_addr",
+        "devices_by_did",
+        "devices_by_mac",
+        "enc_key",
+        "identity_key",
+        "iv_index",
+        "iv_update_in_progress",
+        "keys_ready",
+        "last_error",
+        "net_key",
+        "network_id",
+        "nid",
+        "priv_key",
+        "recent_unknown_sources",
+        "rules_by_notify",
+        "rules_by_pdid",
+        "rx_adv_app_failed",
+        "rx_adv_decrypted",
+        "rx_adv_foreign_nid",
+        "rx_adv_mic_failed",
+        "rx_adv_pdus",
+        "rx_adv_unmatched",
+        "rx_pdus",
+        "seq",
+        "suggested_iv_index",
+        "tx_pdus",
+        "unicast_address",
+    )
 
     def __init__(self) -> None:
         self.clear()
@@ -1548,8 +1647,12 @@ class MeshEngine:
         self.identity_key: bytes = b""
         self.beacon_key: bytes = b""
         self.aid: int = 0
-        self._priv_ecb: Any = None
-        self._id_ecb: Any = None
+        self._priv_enc: Any = None
+        self._id_enc: Any = None
+        self._priv_in: bytearray = bytearray(16)
+        self._priv_out: bytearray = bytearray(32)
+        self._id_in: bytearray = bytearray(16)
+        self._id_out: bytearray = bytearray(32)
         self._enc_ccm4: Any = None
         self._enc_ccm8: Any = None
         self._app_ccm4: Any = None
@@ -1562,6 +1665,14 @@ class MeshEngine:
         self.rx_pdus: int = 0
         self.rx_adv_pdus: int = 0
         self.rx_adv_unmatched: int = 0
+        self.rx_adv_foreign_nid: int = 0
+        self.rx_adv_mic_failed: int = 0
+        self.rx_adv_app_failed: int = 0
+        self.rx_adv_decrypted: int = 0
+        self.detected_iv_index: int | None = None
+        self.suggested_iv_index: int | None = None
+        self._last_iv_probe_ts: float = 0.0
+        self._last_beacon22: bytes = b""
         self.tx_pdus: int = 0
         self.last_error: str = ""
         self._sar = ProxySarAssembler()
@@ -1572,6 +1683,7 @@ class MeshEngine:
         self._raw_adv_dedup: collections.OrderedDict[bytes, None] = collections.OrderedDict()
         self._replay: collections.OrderedDict[int, tuple[int, int]] = collections.OrderedDict()  # src -> (iv_index, max_seq_auth)
         self._registered_spans: dict[str, tuple[int, int, str]] = {}  # did -> (pri_address, ele_num, mac)
+        self.recent_unknown_sources: collections.OrderedDict[int, dict[str, Any]] = collections.OrderedDict()
         self.devices_by_did: dict[str, MeshDevice] = {}
         self.devices_by_mac: dict[str, MeshDevice] = {}
         self.addr_to_dev: dict[int, tuple[MeshDevice, int]] = {}
@@ -1622,6 +1734,7 @@ class MeshEngine:
         new_iv = int(iv_index) & 0xFFFFFFFF
         new_seq = max(1, int(seq) & 0xFFFFFF)
         identity_changed = (not self.keys_ready) or (nk != self.net_key) or (new_uni != self.unicast_address)
+        keys_changed = (not self.keys_ready) or (nk != self.net_key) or (ak != self.app_key)
 
         nid, enc_k, priv_k = k2(nk, b"\x00")
         self.net_key = nk
@@ -1633,12 +1746,26 @@ class MeshEngine:
         self.identity_key = derive_identity_key(nk)
         self.beacon_key = derive_beacon_key(nk)
         self.aid = k4(ak)
-        self._priv_ecb = _ecb_cipher(priv_k)
-        self._id_ecb = _ecb_cipher(self.identity_key)
+        self._priv_enc = _ecb_cipher(priv_k).encryptor()
+        self._id_enc = _ecb_cipher(self.identity_key).encryptor()
         self._enc_ccm4 = _aesccm_cipher(enc_k, 4)
         self._enc_ccm8 = _aesccm_cipher(enc_k, 8)
         self._app_ccm4 = _aesccm_cipher(ak, 4)
         self._app_ccm8 = _aesccm_cipher(ak, 8)
+        if keys_changed:
+            self.rx_adv_foreign_nid = 0
+            self.rx_adv_mic_failed = 0
+            self.rx_adv_app_failed = 0
+            self.rx_adv_decrypted = 0
+            self.detected_iv_index = None
+            self.suggested_iv_index = None
+            self._last_iv_probe_ts = 0.0
+            self.recent_unknown_sources.clear()
+        elif new_iv != self.iv_index:
+            self.detected_iv_index = None
+            self.suggested_iv_index = None
+            self._last_iv_probe_ts = 0.0
+        self._last_beacon22 = b""
         self.iv_index = new_iv
         self.iv_update_in_progress = False
         self.unicast_address = new_uni
@@ -1753,6 +1880,9 @@ class MeshEngine:
             elif preserved_dev_key:
                 self.dev_keys_by_addr[dev.pri_address] = preserved_dev_key
         self._registered_spans[dev.did] = (dev.pri_address, eff_ele, dev.mac)
+        if dev.saved and 1 <= dev.pri_address <= 0x7FFF:
+            for off in range(eff_ele):
+                self.recent_unknown_sources.pop(dev.pri_address + off, None)
         normalize_single_light_sig_rules(dev)
         return dev
 
@@ -1767,8 +1897,8 @@ class MeshEngine:
     def add_rule(self, pdid: int, rule: MeshSpecRule) -> None:
         bucket = self.rules_by_pdid.setdefault(pdid, {})
         bucket[(rule.siid, rule.piid)] = rule
-        if rule.notify.upper() != "C5":
-            self.rules_by_notify[(pdid, rule.index, rule.notify.upper())] = rule
+        if rule.notify != "C5":
+            self.rules_by_notify[(pdid, rule.index, rule.notify)] = rule
 
     def get_rule(self, dev: MeshDevice, siid: int, piid: int) -> MeshSpecRule | None:
         return _resolve_device_rule(
@@ -1824,7 +1954,9 @@ class MeshEngine:
                 self.network_id,
                 identity_key=self.identity_key,
                 known_addresses=self.addr_to_dev.keys(),
-                id_ecb=self._id_ecb,
+                id_enc=self._id_enc,
+                scratch_in=self._id_in,
+                scratch_out=self._id_out,
             )
         return False, None
 
@@ -1846,7 +1978,9 @@ class MeshEngine:
             transport_pdu=cfg_pdu,
             is_proxy_config=True,
             enc_ccm=self._enc_ccm8,
-            priv_ecb=self._priv_ecb,
+            priv_enc=self._priv_enc,
+            scratch_in=self._priv_in,
+            scratch_out=self._priv_out,
         )
         self.tx_pdus += 1
         return net_pdu
@@ -1892,7 +2026,9 @@ class MeshEngine:
             transport_pdu=lt_pdu,
             is_proxy_config=False,
             enc_ccm=self._enc_ccm8,
-            priv_ecb=self._priv_ecb,
+            priv_enc=self._priv_enc,
+            scratch_in=self._priv_in,
+            scratch_out=self._priv_out,
         )
         self.tx_pdus += 1
         return net_pdu
@@ -1915,6 +2051,7 @@ class MeshEngine:
         ttl: int = 7,
         is_dev_key: bool = False,
         dev_key: bytes = b"",
+        aszmic: int = 0,
     ) -> list[bytes]:
         """Encrypt an Access PDU into one or more raw Mesh Network PDUs (usable over GATT Proxy OR `0x2A` ADV)."""
         if not self.keys_ready or not access_payload or not (1 <= dst <= 0xFFFF):
@@ -1924,12 +2061,14 @@ class MeshEngine:
         key_bytes = (dev_key or self.dev_keys_by_addr.get(dst, b"")) if is_dev_key else self.app_key
         if len(key_bytes) != 16:
             return []
+        szmic = 1 if aszmic else 0
         tx_iv = self.tx_iv_index
-        est_len = len(access_payload) + 4
-        seg_count = 1 if est_len <= 15 else (est_len + 11) // 12
+        est_len = len(access_payload) + (8 if szmic else 4)
+        seg_count = 1 if (not szmic and est_len <= 15) else (est_len + 11) // 12
         if seg_count > 32:
             return []
         seq0 = self.next_seq(seg_count)
+        upper_ccm = None if is_dev_key else (self._app_ccm8 if szmic else self._app_ccm4)
         enc_access = encrypt_access_payload(
             app_key=key_bytes,
             iv_index=tx_iv,
@@ -1937,12 +2076,12 @@ class MeshEngine:
             src=self.unicast_address,
             dst=dst,
             access_payload=access_payload,
-            aszmic=0,
+            aszmic=szmic,
             is_dev_key=is_dev_key,
-            ccm=None if is_dev_key else self._app_ccm4,
+            ccm=upper_ccm,
         )
         akf_aid = 0x00 if is_dev_key else (0x40 | (self.aid & 0x3F))
-        if len(enc_access) <= 15:
+        if not szmic and len(enc_access) <= 15:
             lt_pdu = bytes([akf_aid]) + enc_access
             net_pdu = encrypt_network_pdu(
                 nid=self.nid,
@@ -1956,7 +2095,9 @@ class MeshEngine:
                 dst=dst,
                 transport_pdu=lt_pdu,
                 enc_ccm=self._enc_ccm4,
-                priv_ecb=self._priv_ecb,
+                priv_enc=self._priv_enc,
+                scratch_in=self._priv_in,
+                scratch_out=self._priv_out,
             )
             self.tx_pdus += 1
             return [net_pdu]
@@ -1967,7 +2108,7 @@ class MeshEngine:
         pdus: list[bytes] = []
         for seg_o, seg_body in enumerate(segs):
             seg_seq = (seq0 + seg_o) & 0xFFFFFF
-            hdr24 = (seq_zero << 10) | ((seg_o & 0x1F) << 5) | (seg_n & 0x1F)
+            hdr24 = (szmic << 23) | (seq_zero << 10) | ((seg_o & 0x1F) << 5) | (seg_n & 0x1F)
             lt_pdu = bytes([0x80 | akf_aid]) + _pack_u24(hdr24) + seg_body
             net_pdu = encrypt_network_pdu(
                 nid=self.nid,
@@ -1981,11 +2122,13 @@ class MeshEngine:
                 dst=dst,
                 transport_pdu=lt_pdu,
                 enc_ccm=self._enc_ccm4,
-                priv_ecb=self._priv_ecb,
+                priv_enc=self._priv_enc,
+                scratch_in=self._priv_in,
+                scratch_out=self._priv_out,
             )
             self.tx_pdus += 1
             pdus.append(net_pdu)
-        if len(pdus) > 1 and 1 <= dst <= 0x7FFF:
+        if (len(pdus) > 1 or szmic) and 1 <= dst <= 0x7FFF:
             now = time.monotonic()
             self._prune_tx_segs(now)
             tx_key = (dst, seq_zero)
@@ -2011,6 +2154,7 @@ class MeshEngine:
         mtu: int = 23,
         is_dev_key: bool = False,
         dev_key: bytes = b"",
+        aszmic: int = 0,
     ) -> list[bytes]:
         """Build GATT Proxy `0x2ADD` SAR chunks for an Access payload."""
         chunks: list[bytes] = []
@@ -2020,6 +2164,7 @@ class MeshEngine:
             ttl=ttl,
             is_dev_key=is_dev_key,
             dev_key=dev_key,
+            aszmic=aszmic,
         ):
             chunks.extend(sar_encode(PROXY_MSG_NETWORK, net_pdu, mtu=mtu))
         return chunks
@@ -2045,7 +2190,7 @@ class MeshEngine:
             or (siid, piid) in self.rules_by_pdid.get(dev.pdid, {})
         ):
             return None
-        if rule.notify.upper() != "C5":
+        if rule.notify != "C5":
             sp_fb = dev.spec.get_property(siid, piid) if dev.spec is not None else None
             miot_fmt = (sp_fb.fmt if sp_fb is not None and sp_fb.fmt else "") or rule.fmt or (
                 "bool" if piid == 1 else "uint8"
@@ -2068,7 +2213,7 @@ class MeshEngine:
                 return MeshSpecRule(siid=siid, piid=1, fmt="bool", index=siid - 2, notify="8204", name="on"), sig_dst
             return None
         for cr in CATEGORY_DEFAULT_RULES.get(dev.category, ()):
-            if cr.siid == siid and cr.piid == piid and cr.notify.upper() != "C5":
+            if cr.siid == siid and cr.piid == piid and cr.notify != "C5":
                 fb_dst = dev.pri_address if dev.is_group else (dev.pri_address + cr.index)
                 return cr, fb_dst
         return None
@@ -2116,7 +2261,7 @@ class MeshEngine:
         primary_rule = targets[0][0] if targets else None
         scale_c5_bri = bool(
             primary_rule is not None
-            and primary_rule.notify.upper() == "824E"
+            and primary_rule.notify == "824E"
             and primary_rule.fmt in ("uint8", "")
             and dev.spec is not None
             and (sp := dev.spec.get_property(siid, piid)) is not None
@@ -2130,7 +2275,7 @@ class MeshEngine:
                 idx > 0
                 and scale_c5_bri
                 and rule is not None
-                and rule.notify.upper() == "C5"
+                and rule.notify == "C5"
                 and isinstance(value, (int, float))
                 and not isinstance(value, bool)
             ):
@@ -2225,7 +2370,7 @@ class MeshEngine:
         self,
         dev: MeshDevice,
         *,
-        now: float,
+        now: float | None = None,
         siid: int = 2,
         piid: int = 1,
         value: Any = True,
@@ -2235,29 +2380,31 @@ class MeshEngine:
         color_temp_k: int | None = None,
         rgb_u32: int | None = None,
         color_piid: int | None = None,
-    ) -> bool:
-        """Apply optimistic state updates to a group device's cached properties."""
-        dev.last_seen = now
-        updated = False
+    ) -> list[tuple[int, int, Any]]:
+        """Apply optimistic state updates to a group device and return `(siid, piid, value)` pairs."""
+        dev.last_seen = time.monotonic() if now is None else float(now)
+        updates: list[tuple[int, int, Any]] = []
         if onoff is not None:
-            dev.last_values[(2, 1)] = bool(onoff)
-            updated = True
-        if brightness_pct is not None:
-            dev.last_values[(2, 2)] = int(brightness_pct)
-            updated = True
-        if color_temp_k is not None:
-            dev.last_values[(2, 3)] = int(color_temp_k)
-            updated = True
+            updates.append((2, 1, _parse_bool(onoff)))
+        if brightness_pct is not None and not isinstance(brightness_pct, bool):
+            with contextlib.suppress(TypeError, ValueError):
+                updates.append((2, 2, max(0, min(100, int(brightness_pct)))))
+        if color_temp_k is not None and not isinstance(color_temp_k, bool):
+            with contextlib.suppress(TypeError, ValueError):
+                updates.append((2, 3, max(800, min(20000, int(color_temp_k)))))
         if rgb_u32 is not None and not isinstance(rgb_u32, bool):
-            dev.last_values[(int(siid), int(color_piid or 4))] = int(rgb_u32)
-            updated = True
+            with contextlib.suppress(TypeError, ValueError):
+                rgb_val = int(rgb_u32)
+                if 0 <= rgb_val <= 0xFFFFFF:
+                    updates.append((int(siid), int(color_piid or 4), rgb_val))
         if props is not None:
             for p_siid, p_piid, p_val in props:
-                dev.last_values[(int(p_siid), int(p_piid))] = p_val
-                updated = True
-        if not updated:
-            dev.last_values[(int(siid), int(piid))] = value
-        return True
+                updates.append((int(p_siid), int(p_piid), p_val))
+        if not updates:
+            updates.append((int(siid), int(piid), value))
+        for u_siid, u_piid, u_val in updates:
+            dev.last_values[(u_siid, u_piid)] = u_val
+        return updates
 
     def build_get_property_pdus(
         self,
@@ -2341,6 +2488,68 @@ class MeshEngine:
                 if not (ack_bits & (1 << i)):
                     self._pending_seg_acks.append(seg_pdu)
 
+    def _probe_iv_index_from_adv(self, payload: bytes) -> DecryptedNetworkPdu | None:
+        """Probe candidate IV Indexes on `0x2A` MIC failure using 64-bit dual-key authentication."""
+        now = time.monotonic()
+        if (now - self._last_iv_probe_ts) < 2.0 or len(self.app_key) != 16:
+            return None
+        self._last_iv_probe_ts = now
+        ivi = (payload[0] >> 7) & 1
+
+        def _try_iv(cand_iv: int) -> DecryptedNetworkPdu | None:
+            cand_dec = decrypt_network_pdu(
+                payload,
+                nid=self.nid,
+                enc_key=self.enc_key,
+                priv_key=self.priv_key,
+                iv_index=cand_iv,
+                enc_ccm4=self._enc_ccm4,
+                enc_ccm8=self._enc_ccm8,
+                priv_enc=self._priv_enc,
+                scratch_in=self._priv_in,
+                scratch_out=self._priv_out,
+            )
+            if cand_dec is None or cand_dec.ctl or not cand_dec.transport_pdu:
+                return None
+            lt0 = cand_dec.transport_pdu[0]
+            if (lt0 & 0x80) or not (lt0 & 0x40) or (lt0 & 0x3F) != self.aid:
+                return None
+            cand_acc = decrypt_access_payload(
+                app_key=self.app_key,
+                iv_index=cand_dec.iv_index,
+                seq=cand_dec.seq,
+                src=cand_dec.src,
+                dst=cand_dec.dst,
+                enc_access=cand_dec.transport_pdu[1:],
+                aszmic=0,
+                is_dev_key=False,
+                ccm=self._app_ccm4,
+            )
+            return cand_dec if cand_acc is not None else None
+
+        for cand_iv in range(self.iv_index + 1, self.iv_index + 9):
+            if (cand_iv & 1) != ivi:
+                continue
+            cand_dec = _try_iv(cand_iv)
+            if cand_dec is not None:
+                self.iv_index = cand_iv
+                self.iv_update_in_progress = False
+                self.seq = 1
+                self._raw_adv_dedup.clear()
+                self._last_beacon22 = b""
+                self.detected_iv_index = cand_iv
+                self.suggested_iv_index = None
+                return cand_dec
+
+        if self.iv_index > 0:
+            for cand_iv in range(min(self.iv_index, 5)):
+                if (cand_iv & 1) != ivi:
+                    continue
+                if _try_iv(cand_iv) is not None:
+                    self.suggested_iv_index = cand_iv
+                    return None
+        return None
+
     def _process_network_pdu(self, payload: bytes, *, source_bearer: str) -> list[dict]:
         dec = decrypt_network_pdu(
             payload,
@@ -2350,12 +2559,20 @@ class MeshEngine:
             iv_index=self.iv_index,
             enc_ccm4=self._enc_ccm4,
             enc_ccm8=self._enc_ccm8,
-            priv_ecb=self._priv_ecb,
+            priv_enc=self._priv_enc,
+            scratch_in=self._priv_in,
+            scratch_out=self._priv_out,
         )
         if dec is None:
-            if source_bearer in ("adv_0x2a", "adv_0x2b"):
-                self.rx_adv_unmatched += 1
-            return []
+            if source_bearer == "adv_0x2a":
+                dec = self._probe_iv_index_from_adv(payload)
+            if dec is None:
+                if source_bearer == "adv_0x2a":
+                    self.rx_adv_mic_failed += 1
+                    self.rx_adv_unmatched += 1
+                return []
+        if source_bearer == "adv_0x2a":
+            self.rx_adv_decrypted += 1
         if not dec.transport_pdu or dec.src == self.unicast_address:
             return []
         if dec.ctl:
@@ -2380,6 +2597,8 @@ class MeshEngine:
         upper_key = self.app_key
         if akf:
             if aid != self.aid:
+                if source_bearer == "adv_0x2a":
+                    self.rx_adv_app_failed += 1
                 return []
         else:
             if aid != 0:
@@ -2406,6 +2625,8 @@ class MeshEngine:
                 ccm=None if is_dev_key else self._app_ccm4,
             )
             if access is None:
+                if source_bearer == "adv_0x2a" and not is_dev_key:
+                    self.rx_adv_app_failed += 1
                 return []
             if not self._check_replay(dec.src, dec.iv_index, dec.seq):
                 return []
@@ -2485,6 +2706,8 @@ class MeshEngine:
             ccm=seg_ccm,
         )
         if access is None:
+            if source_bearer == "adv_0x2a" and not buf.is_dev_key:
+                self.rx_adv_app_failed += 1
             return []
         if not self._check_replay(buf.src, buf.iv_index, buf.seq_auth):
             return []
@@ -2507,6 +2730,7 @@ class MeshEngine:
         self.rx_adv_pdus += 1
         if len(net_pdu) < 14 or (net_pdu[0] & 0x7F) != (self.nid & 0x7F):
             self.rx_adv_unmatched += 1
+            self.rx_adv_foreign_nid += 1
             return []
         raw_key = net_pdu if type(net_pdu) is bytes else bytes(net_pdu)
         if raw_key in self._raw_adv_dedup:
@@ -2519,11 +2743,21 @@ class MeshEngine:
 
     def ingest_adv_beacon(self, beacon: bytes) -> dict | None:
         """Process a passive `AD Type 0x2B` Secure Network Beacon to track IV Index & IV Update state."""
-        if not self.keys_ready:
+        if not self.keys_ready or len(beacon) < 22 or beacon[0] != 0x01:
             return None
-        info = verify_secure_network_beacon(beacon, self.network_id, self.beacon_key)
+        b22 = beacon if (type(beacon) is bytes and len(beacon) == 22) else bytes(beacon[:22])
+        if b22 == self._last_beacon22:
+            flags = b22[1]
+            return {
+                "flags": flags,
+                "key_refresh": bool(flags & 0x01),
+                "iv_update": bool(flags & 0x02),
+                "iv_index": _ST_U32_BE.unpack_from(b22, 10)[0],
+            }
+        info = verify_secure_network_beacon(b22, self.network_id, self.beacon_key)
         if info is None:
             return None
+        self._last_beacon22 = b22
         new_iv = int(info["iv_index"])
         iv_upd = bool(info["iv_update"])
         # SIG Mesh 3.10.5.1: ignore beacons behind current IV or >42 steps ahead (IV Recovery bound)
@@ -2565,7 +2799,9 @@ class MeshEngine:
                 is_proxy_config=True,
                 enc_ccm4=self._enc_ccm4,
                 enc_ccm8=self._enc_ccm8,
-                priv_ecb=self._priv_ecb,
+                priv_enc=self._priv_enc,
+                scratch_in=self._priv_in,
+                scratch_out=self._priv_out,
             )
             if dec is not None and len(dec.transport_pdu) >= 4 and dec.transport_pdu[0] == PROXY_CFG_FILTER_STATUS:
                 return [
@@ -2658,7 +2894,7 @@ class MeshEngine:
                         shifted_rules: dict[tuple[int, int], MeshSpecRule] = {}
                         c5_keys: set[tuple[int, int]] = set()
                         for k, rr in mac_dev.learned_rules.items():
-                            if rr.notify.upper() == "C5":
+                            if rr.notify == "C5":
                                 shifted_rules[k] = rr
                                 c5_keys.add(k)
                         shifted_sig_keys: dict[tuple[int, int], tuple[int, int]] = {}
@@ -2732,14 +2968,48 @@ class MeshEngine:
                 meta_changed = True
 
         dev.seen_addrs.add(src)
+        adv_rssi = evt.get("adv_rssi")
+        if isinstance(adv_rssi, int) and not isinstance(adv_rssi, bool) and -127 <= adv_rssi <= 0:
+            dev.last_rssi = adv_rssi
+        bearer_val = evt.get("bearer")
+        if bearer_val:
+            dev.last_bearer = str(bearer_val)
+        proxy_val = evt.get("proxy")
+        if proxy_val:
+            dev.last_proxy = str(proxy_val)
         props: list[dict] = []
         ev_out: dict | None = None
 
-        def _set_learned_rule(key: tuple[int, int], new_rule: MeshSpecRule) -> None:
+        def _ensure_learned_rule(
+            key: tuple[int, int],
+            s_id: int,
+            p_id: int,
+            fmt: str,
+            index: int,
+            notify: str,
+            name: str,
+        ) -> None:
             nonlocal meta_changed
-            if dev.learned_rules.get(key) != new_rule:
-                dev.learned_rules[key] = new_rule
-                meta_changed = True
+            cur = dev.learned_rules.get(key)
+            if (
+                cur is not None
+                and cur.siid == s_id
+                and cur.piid == p_id
+                and cur.fmt == fmt
+                and cur.index == index
+                and cur.notify == notify
+                and cur.name == name
+            ):
+                return
+            dev.learned_rules[key] = MeshSpecRule(
+                siid=s_id,
+                piid=p_id,
+                fmt=fmt,
+                index=index,
+                notify=notify,
+                name=name,
+            )
+            meta_changed = True
 
         def _apply_sig_prop(
             notify: str,
@@ -2753,16 +3023,17 @@ class MeshEngine:
             write_value: bool = True,
         ) -> None:
             nonlocal meta_changed
+            notify_u = notify.upper()
             if not dev.learned_proto:
                 dev.learned_proto = "sig"
                 meta_changed = True
-            rule = self.rules_by_notify.get((dev.pdid, elem_idx, notify))
+            rule = self.rules_by_notify.get((dev.pdid, elem_idx, notify_u))
             if rule is None and alt_notify:
-                rule = self.rules_by_notify.get((dev.pdid, elem_idx, alt_notify))
+                rule = self.rules_by_notify.get((dev.pdid, elem_idx, alt_notify.upper()))
             if rule is not None:
                 s_id = rule.siid
                 p_id = rule.piid
-            elif (sig_target := _single_light_sig_target(dev, notify, default_piid)) is not None:
+            elif (sig_target := _single_light_sig_target(dev, notify_u, default_piid)) is not None:
                 s_id, p_id = sig_target
                 stale_key = (2 + elem_idx, default_piid)
                 if stale_key != (s_id, p_id):
@@ -2770,17 +3041,11 @@ class MeshEngine:
                         dev.learned_rules.pop(stale_key, None)
                         meta_changed = True
                     dev.last_values.pop(stale_key, None)
-                _set_learned_rule(
-                    (s_id, p_id),
-                    MeshSpecRule(siid=s_id, piid=p_id, fmt=fmt, index=elem_idx, notify=notify, name=name),
-                )
+                _ensure_learned_rule((s_id, p_id), s_id, p_id, fmt, elem_idx, notify_u, name)
             else:
                 s_id = 2 + elem_idx
                 p_id = default_piid
-                _set_learned_rule(
-                    (s_id, p_id),
-                    MeshSpecRule(siid=s_id, piid=p_id, fmt=fmt, index=elem_idx, notify=notify, name=name),
-                )
+                _ensure_learned_rule((s_id, p_id), s_id, p_id, fmt, elem_idx, notify_u, name)
             eff_val = (
                 _lightness_to_spec(int(raw_val or 0), rule.fmt if rule is not None else fmt)  # type: ignore[arg-type]
                 if is_lightness
@@ -2802,17 +3067,6 @@ class MeshEngine:
             if isinstance(siid, int) and isinstance(piid, int) and raw:
                 spec_prop = dev.spec.get_property(siid, piid) if dev.spec is not None else None
                 is_primary_spec = spec_prop is None or spec_prop.entity_kind == "primary"
-                # Promote device-wide learned_proto='miot' only on primary properties.
-                if (
-                    is_primary_spec
-                    and (
-                        (piid == 1 and 2 <= siid <= 9 and dev.learned_proto != "sig")
-                        or (not dev.learned_proto and dev.category == "sensor")
-                    )
-                    and dev.learned_proto != "miot"
-                ):
-                    dev.learned_proto = "miot"
-                    meta_changed = True
                 known_rule = self.rules_by_pdid.get(dev.pdid, {}).get((siid, piid))
                 prev_learned = dev.learned_rules.get((siid, piid))
                 inferred_fmt = spec_prop.fmt if (spec_prop is not None and spec_prop.fmt) else ""
@@ -2843,17 +3097,39 @@ class MeshEngine:
                             inferred_fmt = "uint32"
                     else:
                         inferred_fmt = "bool" if (piid == 1 and dev.category != "curtain") else ""
+                eff_fmt = known_rule.fmt if known_rule is not None else inferred_fmt
+                if not dev.saved and dev.spec is None:
+                    if eff_fmt == "float":
+                        if dev.category == "switch":
+                            dev.category = "sensor"
+                            meta_changed = True
+                    elif siid == 2 and piid == 4:
+                        if dev.category in ("switch", "light", "cct_light"):
+                            dev.category = "rgb_light"
+                            meta_changed = True
+                    elif siid == 2 and piid in (2, 3) and dev.category in ("switch", "light"):
+                        dev.category = "cct_light"
+                        meta_changed = True
+                # Promote device-wide learned_proto='miot' only on primary properties.
+                if (
+                    is_primary_spec
+                    and (
+                        (piid == 1 and 2 <= siid <= 9 and dev.learned_proto != "sig")
+                        or (not dev.learned_proto and dev.category == "sensor")
+                    )
+                    and dev.learned_proto != "miot"
+                ):
+                    dev.learned_proto = "miot"
+                    meta_changed = True
                 if known_rule is None:
-                    _set_learned_rule(
+                    _ensure_learned_rule(
                         (siid, piid),
-                        MeshSpecRule(
-                            siid=siid,
-                            piid=piid,
-                            fmt=inferred_fmt,
-                            index=elem_idx,
-                            notify="C5",
-                            name=spec_prop.name if spec_prop is not None else "",
-                        ),
+                        siid,
+                        piid,
+                        inferred_fmt,
+                        elem_idx,
+                        "C5",
+                        spec_prop.name if spec_prop is not None else "",
                     )
                 if (
                     not dev.saved
@@ -2866,8 +3142,7 @@ class MeshEngine:
                 ):
                     dev.ele_num = siid - 1
                     meta_changed = True
-                decode_fmt = known_rule.fmt if known_rule is not None else inferred_fmt
-                val = decode_miot_value(decode_fmt, raw)
+                val = decode_miot_value(eff_fmt, raw)
                 if val is not None:
                     dev.last_values[(siid, piid)] = val
                     props.append({"did": dev.did, "siid": siid, "piid": piid, "value": val, "src": src})
@@ -2886,15 +3161,27 @@ class MeshEngine:
                 onoff_val = bool(evt.get("present_onoff"))
             _apply_sig_prop("8204", 1, "bool", "on", onoff_val)
         elif kind == "lightness_status":
+            if not dev.saved and dev.category == "switch":
+                dev.category = "light"
+                meta_changed = True
             _apply_sig_prop("824E", 2, "uint8", "brightness", evt.get("present_lightness"), is_lightness=True)
         elif kind == "ctl_temp_status":
+            if not dev.saved and dev.category in ("switch", "light"):
+                dev.category = "cct_light"
+                meta_changed = True
             _apply_sig_prop("8266", 3, "uint16", "color_temp", int(evt.get("present_temperature") or 0))
         elif kind == "ctl_status":
+            if not dev.saved and dev.category in ("switch", "light"):
+                dev.category = "cct_light"
+                meta_changed = True
             _apply_sig_prop("824E", 2, "uint8", "brightness", evt.get("present_lightness"), is_lightness=True)
             _apply_sig_prop(
                 "8266", 3, "uint16", "color_temp", int(evt.get("present_temperature") or 0), alt_notify="8260"
             )
         elif kind == "light_hsl_status":
+            if not dev.saved and dev.category in ("switch", "light", "cct_light"):
+                dev.category = "rgb_light"
+                meta_changed = True
             present_l = int(evt.get("present_lightness") or 0)
             _apply_sig_prop("824E", 2, "uint8", "brightness", present_l, is_lightness=True)
             _apply_sig_prop(
@@ -2928,7 +3215,161 @@ class MeshEngine:
                     ev_out["event_slug"] = spec_ev.slug
                     ev_out["event_name"] = spec_ev.name
                     ev_out["service_type"] = spec_ev.service_type
+        if not dev.saved and not self.is_provisioner_address(src):
+            self._record_unknown_source(src, dev, kind, props, now)
         return dev, props, ev_out, meta_changed, tuple(removed_orphans)
+
+    def _record_unknown_source(
+        self,
+        src: int,
+        dev: MeshDevice,
+        kind: str,
+        props: list[dict],
+        now: float,
+    ) -> None:
+        """Record an unmapped or unsaved non-provisioner source hit for onboarding clustering."""
+        prev = self.recent_unknown_sources.get(src)
+        siids: set[int] = set(prev["siids"]) if prev is not None else set()
+        for p in props:
+            if p.get("piid") == 1 and isinstance(p.get("siid"), int):
+                siids.add(int(p["siid"]))
+        saw_miot = (prev is not None and prev["saw_miot"]) or kind == "miot_status" or dev.learned_proto == "miot"
+        saw_sig = (
+            (prev is not None and prev["saw_sig"])
+            or kind in ("gen_onoff_status", "gen_level_status", "lightness_status", "ctl_status", "ctl_temp_status", "light_hsl_status")
+            or dev.learned_proto == "sig"
+        )
+        summary = ", ".join(f"{p['siid']}:{p['piid']}={p['value']}" for p in props) if props else kind
+        self.recent_unknown_sources[src] = {
+            "src": src,
+            "ts": now,
+            "mac": dev.mac or (prev["mac"] if prev is not None else ""),
+            "kind": kind,
+            "category": dev.category,
+            "siids": siids,
+            "saw_miot": saw_miot,
+            "saw_sig": saw_sig,
+            "rssi": dev.last_rssi,
+            "bearer": dev.last_bearer,
+            "proxy": dev.last_proxy,
+            "did": dev.did,
+            "summary": summary,
+        }
+        self.recent_unknown_sources.move_to_end(src)
+        while len(self.recent_unknown_sources) > _UNKNOWN_SOURCES_MAX:
+            self.recent_unknown_sources.popitem(last=False)
+
+    def recent_onboarding_candidates(self, now: float | None = None, *, window_s: float = 120.0) -> list[dict]:
+        """Cluster recent unmapped/unsaved switch-press hits into onboarding candidates."""
+        ref_now = time.monotonic() if now is None else float(now)
+        win = max(1.0, float(window_s))
+        active: list[dict[str, Any]] = []
+        for h in self.recent_unknown_sources.values():
+            src = int(h["src"])
+            if self.is_provisioner_address(src):
+                continue
+            occ = self.addr_to_dev.get(src)
+            if occ is not None and occ[0].saved:
+                continue
+            if (ref_now - float(h["ts"])) <= win:
+                active.append(h)
+        if not active:
+            return []
+
+        active.sort(key=lambda item: float(item["ts"]), reverse=True)
+        remaining: dict[int, dict[str, Any]] = {int(h["src"]): h for h in active}
+        candidates: list[dict] = []
+
+        for anchor_hit in active:
+            anchor = int(anchor_hit["src"])
+            if anchor not in remaining:
+                continue
+            cluster_mac = str(anchor_hit.get("mac") or "")
+            anchor_cat = str(anchor_hit.get("category") or "switch")
+            matched: list[dict[str, Any]] = [anchor_hit]
+            for h in active:
+                h_src = int(h["src"])
+                if h_src == anchor or h_src not in remaining:
+                    continue
+                if abs(h_src - anchor) > 3:
+                    continue
+                h_mac = str(h.get("mac") or "")
+                if cluster_mac and h_mac and h_mac != cluster_mac:
+                    continue
+                h_cat = str(h.get("category") or "switch")
+                same_mac = bool(cluster_mac and h_mac and h_mac == cluster_mac)
+                if not _categories_compatible(anchor_cat, h_cat, same_mac=same_mac):
+                    continue
+                if not cluster_mac and h_mac:
+                    cluster_mac = h_mac
+                matched.append(h)
+
+            matched.sort(key=lambda item: int(item["src"]))
+            while len(matched) > 1 and (int(matched[-1]["src"]) - int(matched[0]["src"])) > 3:
+                if abs(int(matched[0]["src"]) - anchor) >= abs(int(matched[-1]["src"]) - anchor):
+                    matched.pop(0)
+                else:
+                    matched.pop()
+
+            for m in matched:
+                remaining.pop(int(m["src"]), None)
+
+            lo = int(matched[0]["src"])
+            hi = int(matched[-1]["src"])
+            cat = anchor_cat
+            best_prio = _CATEGORY_PRIORITY.get(cat, 0)
+            mac = cluster_mac
+            miot_gangs = 1
+            saw_miot = False
+            saw_sig = False
+            latest_hit = max(matched, key=lambda item: float(item["ts"]))
+            for m in matched:
+                m_cat = str(m.get("category") or "switch")
+                m_prio = _CATEGORY_PRIORITY.get(m_cat, 0)
+                if m_prio > best_prio:
+                    best_prio = m_prio
+                    cat = m_cat
+                if not mac and m.get("mac"):
+                    mac = str(m["mac"])
+                if m.get("saw_miot"):
+                    saw_miot = True
+                if m.get("saw_sig"):
+                    saw_sig = True
+                for s_id in m.get("siids") or ():
+                    if isinstance(s_id, int) and 2 <= s_id <= 9:
+                        miot_gangs = max(miot_gangs, s_id - 1)
+
+            if saw_miot and saw_sig:
+                proto = "auto"
+            elif saw_miot:
+                proto = "miot"
+            elif saw_sig:
+                proto = "sig"
+            else:
+                proto = "auto"
+
+            latest_ts = float(latest_hit["ts"])
+            candidates.append(
+                {
+                    "did": str(matched[0].get("did") or f"mesh_{lo:04x}"),
+                    "pri_address": lo,
+                    "pri_address_hex": f"0x{lo:04X}",
+                    "ele_num": max(1, hi - lo + 1, miot_gangs if cat in ("switch", "plug") else 1),
+                    "mac": mac,
+                    "category": cat,
+                    "proto": proto,
+                    "channels_seen": [f"0x{int(m['src']):04X}" for m in matched],
+                    "last_seen": latest_ts,
+                    "age_s": round(max(0.0, ref_now - latest_ts), 1),
+                    "rssi": latest_hit.get("rssi", -75),
+                    "bearer": str(latest_hit.get("bearer") or ""),
+                    "proxy": str(latest_hit.get("proxy") or ""),
+                    "summary": str(latest_hit.get("summary") or ""),
+                }
+            )
+
+        candidates.sort(key=lambda item: float(item["last_seen"]), reverse=True)
+        return candidates
 
 
 @dataclass(slots=True)

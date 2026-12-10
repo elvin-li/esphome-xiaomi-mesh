@@ -20,6 +20,7 @@ from .const import DOMAIN
 from .core import (
     XiaomiMeshConfigEntry,
     XiaomiMeshCoordinator,
+    is_group_device,
     mesh_device_info,
     prune_unexposed_keys,
 )
@@ -27,11 +28,8 @@ from .core._entity_base import XiaomiMeshEntityMixin, async_setup_mesh_platform
 from .mesh import MeshDevice
 from .mesh._miot_spec import MiotCurtainSpec
 
+PARALLEL_UPDATES = 0
 _DEFAULT_CURTAIN_SPEC = MiotCurtainSpec()
-
-
-def _is_group_device(dev: MeshDevice) -> bool:
-    return bool(getattr(dev, "is_group", False) or (0xC000 <= int(dev.pri_address or 0) <= 0xFEFF))
 
 
 async def async_setup_entry(
@@ -100,6 +98,8 @@ class XiaomiMeshCover(XiaomiMeshEntityMixin, RestoreEntity, CoverEntity):
         self._did = dev.did
         self._cspec = cspec if cspec is not None else _DEFAULT_CURTAIN_SPEC
         self._siid = self._cspec.siid
+        self._cached_dev_spec: Any = None
+        self._cached_cspec: MiotCurtainSpec = self._cspec
         self._restored_position: int | None = None
         self._attr_unique_id = (
             f"{DOMAIN}_{dev.did}_cover"
@@ -110,10 +110,11 @@ class XiaomiMeshCover(XiaomiMeshEntityMixin, RestoreEntity, CoverEntity):
             self._attr_name = None
             self._label = dev.name or dev.did
         else:
-            kind_lbl = "Window" if self._cspec.device_class == "window" else "Curtain"
-            ch_name = f"{kind_lbl} {self._cspec.siid}"
-            self._attr_name = ch_name
-            self._label = f"{dev.name or dev.did} {ch_name}"
+            is_window = self._cspec.device_class == "window"
+            self._attr_translation_key = "window_channel" if is_window else "curtain_channel"
+            self._attr_translation_placeholders = {"channel": str(self._cspec.siid)}
+            kind_lbl = "Window" if is_window else "Curtain"
+            self._label = f"{dev.name or dev.did} {kind_lbl} {self._cspec.siid}"
 
         self._attr_device_class = (
             CoverDeviceClass.WINDOW if self._cspec.device_class == "window" else CoverDeviceClass.CURTAIN
@@ -124,16 +125,24 @@ class XiaomiMeshCover(XiaomiMeshEntityMixin, RestoreEntity, CoverEntity):
         if self._cspec.target_position_piid is not None:
             features |= CoverEntityFeature.SET_POSITION | CoverEntityFeature.OPEN | CoverEntityFeature.CLOSE
         self._attr_supported_features = features
-        if _is_group_device(dev):
+        if is_group_device(dev):
             self._attr_assumed_state = True
         self._attr_device_info = mesh_device_info(dev, default_model="BLE Mesh Curtain")
 
     def _curtain_spec(self, dev: MeshDevice | None) -> MiotCurtainSpec:
-        if dev is not None and dev.spec is not None:
-            for item in dev.spec.curtain_specs():
-                if item.siid == self._siid:
-                    return item
-        return self._cspec
+        spec_obj = dev.spec if dev is not None else None
+        if spec_obj is None:
+            return self._cspec
+        if spec_obj is self._cached_dev_spec:
+            return self._cached_cspec
+        resolved = self._cspec
+        for item in spec_obj.curtain_specs():
+            if item.siid == self._siid:
+                resolved = item
+                break
+        self._cached_dev_spec = spec_obj
+        self._cached_cspec = resolved
+        return resolved
 
     @property
     def current_cover_position(self) -> int | None:

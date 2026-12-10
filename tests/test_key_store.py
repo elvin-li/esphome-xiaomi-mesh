@@ -280,6 +280,81 @@ class TestKeyStore(unittest.TestCase):
             assert kept is not None
             self.assertEqual(kept[1], bytes.fromhex(real_key))
 
+    def test_v0120_offline_mesh_guard_backup_unicast_and_dirty_elision(self) -> None:
+        """Verify dev_key guard, force=True .bak creation, non-colliding unicast, and _last_saved_raw elision."""
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            bak_path = cfg_path.with_name("config.json.bak")
+
+            # 1. dev_key device without mesh keys still blocks generate_offline_mesh(force=False)
+            ks_partial = KeyStore(cfg_path)
+            ks_partial.upsert_mesh_device(
+                {
+                    "did": "xm_dev1",
+                    "name": "Xiaomi Switch",
+                    "pri_address": "0x0010",
+                    "dev_key": "11" * 16,
+                }
+            )
+            with self.assertRaises(ValueError):
+                ks_partial.generate_offline_mesh(force=False)
+            self.assertFalse(bak_path.exists())
+
+            # 2. Existing keys + dev_key devices occupying 0x0001 and 0x7E88
+            cfg2_path = Path(td) / "config2.json"
+            bak2_path = cfg2_path.with_name("config2.json.bak")
+            ks = KeyStore(cfg2_path)
+            ks.generate_offline_mesh()
+            orig_nk = ks.config["mesh"]["net_key"]
+            orig_ak = ks.config["mesh"]["app_key"]
+            ks.rotate_controller_address(0x7E50)
+            ks.upsert_mesh_device({"did": "dev_0001", "name": "Node 1", "pri_address": 0x0001, "dev_key": "22" * 16})
+            ks.upsert_mesh_device({"did": "dev_7e88", "name": "Node 7E88", "pri_address": 0x7E88})
+
+            # force=False blocks overwrite when keys/dev_key exist
+            with self.assertRaises(ValueError):
+                ks.generate_offline_mesh(force=False)
+            self.assertEqual(ks.config["mesh"]["net_key"], orig_nk)
+            self.assertEqual(ks.config["mesh"]["app_key"], orig_ak)
+            self.assertFalse(bak2_path.exists())
+
+            # force=True writes <path>.bak with 0600 permissions and allocates non-colliding unicast (0x7E00)
+            new_keys = ks.generate_offline_mesh(force=True)
+            self.assertTrue(bak2_path.exists())
+            self.assertEqual(stat.S_IMODE(os.stat(bak2_path).st_mode), 0o600)
+            bak_data = json.loads(bak2_path.read_text(encoding="utf-8"))
+            self.assertEqual(bak_data["mesh"]["net_key"], orig_nk)
+            self.assertEqual(bak_data["mesh"]["app_key"], orig_ak)
+            self.assertNotEqual(new_keys["net_key"], orig_nk)
+            self.assertNotIn(new_keys["unicast_address"], {0x0001, 0x7E88})
+            self.assertEqual(new_keys["unicast_address"], 0x7E00)
+            self.assertEqual(ks.config["mesh"]["unicast_address"], 0x7E00)
+
+            # Subsequent force=False still blocks and preserves existing .bak contents unchanged
+            bak_snapshot = bak2_path.read_bytes()
+            with self.assertRaises(ValueError):
+                ks.generate_offline_mesh(force=False)
+            self.assertEqual(bak2_path.read_bytes(), bak_snapshot)
+
+            # 3. _last_saved_raw dirty elision skips redundant disk writes
+            self.assertIsNotNone(ks._last_saved_raw)
+            inode_before = os.stat(cfg2_path).st_ino
+            with patch("xiaomi_mesh.key_store._atomic_write_bytes", wraps=__import__("xiaomi_mesh.key_store", fromlist=["_atomic_write_bytes"])._atomic_write_bytes) as spy_write:
+                ks.save()
+                ks.save(fsync=False)
+                self.assertEqual(spy_write.call_count, 0)
+            self.assertEqual(os.stat(cfg2_path).st_ino, inode_before)
+
+            # Mutating config triggers a real atomic write and updates _last_saved_raw
+            prev_raw = ks._last_saved_raw
+            ks.config["web"]["host"] = "127.0.0.1"
+            with patch("xiaomi_mesh.key_store._atomic_write_bytes", wraps=__import__("xiaomi_mesh.key_store", fromlist=["_atomic_write_bytes"])._atomic_write_bytes) as spy_write:
+                ks.save()
+                self.assertEqual(spy_write.call_count, 1)
+            self.assertNotEqual(ks._last_saved_raw, prev_raw)
+
 
 if __name__ == "__main__":
     unittest.main()

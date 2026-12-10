@@ -153,8 +153,20 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
             super().__init_subclass__(**kwargs)
             cls.DOMAIN = domain
 
-        def async_create_entry(self, *, title: str, data: dict[str, Any]) -> dict[str, Any]:
-            return {"type": "create_entry", "title": title, "data": data}
+        def async_create_entry(
+            self,
+            *,
+            title: str,
+            data: dict[str, Any],
+            description: str | None = None,
+            description_placeholders: dict[str, str] | None = None,
+        ) -> dict[str, Any]:
+            res: dict[str, Any] = {"type": "create_entry", "title": title, "data": data}
+            if description is not None:
+                res["description"] = description
+            if description_placeholders is not None:
+                res["description_placeholders"] = description_placeholders
+            return res
 
         def async_update_reload_and_abort(
             self,
@@ -216,8 +228,20 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
                 "description_placeholders": description_placeholders or {},
             }
 
-        def async_create_entry(self, *, title: str, data: dict[str, Any]) -> dict[str, Any]:
-            return {"type": "create_entry", "title": title, "data": data}
+        def async_create_entry(
+            self,
+            *,
+            title: str,
+            data: dict[str, Any],
+            description: str | None = None,
+            description_placeholders: dict[str, str] | None = None,
+        ) -> dict[str, Any]:
+            res: dict[str, Any] = {"type": "create_entry", "title": title, "data": data}
+            if description is not None:
+                res["description"] = description
+            if description_placeholders is not None:
+                res["description_placeholders"] = description_placeholders
+            return res
 
         def async_update_reload_and_abort(
             self,
@@ -236,8 +260,11 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         def _get_reconfigure_entry(self) -> Any:
             return self.hass.config_entries.async_get_known_entry(getattr(self, "_reconfigure_entry_id", ""))
 
-        def async_abort(self, *, reason: str) -> dict[str, Any]:
-            return {"type": "abort", "reason": reason}
+        def async_abort(self, *, reason: str, description_placeholders: dict[str, str] | None = None) -> dict[str, Any]:
+            res: dict[str, Any] = {"type": "abort", "reason": reason}
+            if description_placeholders is not None:
+                res["description_placeholders"] = description_placeholders
+            return res
 
     ha_ce.ConfigEntry = ConfigEntry  # type: ignore[attr-defined]
     ha_ce.ConfigFlow = ConfigFlow  # type: ignore[attr-defined]
@@ -361,6 +388,7 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     ha_cv_helper = _reg("homeassistant.helpers.config_validation", types.ModuleType("homeassistant.helpers.config_validation"))
     ha_cv_helper.entity_id_or_uuid = lambda v: str(v)  # type: ignore[attr-defined]
     ha_cv_helper.entity_ids_or_uuids = lambda v: [str(x) for x in (v if isinstance(v, (list, tuple)) else [v])]  # type: ignore[attr-defined]
+    ha_cv_helper.config_entry_only_config_schema = lambda domain: (lambda cfg: cfg)  # type: ignore[attr-defined]
     ha_helpers.config_validation = ha_cv_helper  # type: ignore[attr-defined]
 
     ha_er = _reg("homeassistant.helpers.entity_registry", types.ModuleType("homeassistant.helpers.entity_registry"))
@@ -560,6 +588,11 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         VOLTAGE="voltage",
         ENERGY="energy",
         CURRENT="current",
+        WEIGHT="weight",
+        MOISTURE="moisture",
+        CONDUCTIVITY="conductivity",
+        VOLATILE_ORGANIC_COMPOUNDS="volatile_organic_compounds",
+        VOLATILE_ORGANIC_COMPOUNDS_PARTS="volatile_organic_compounds_parts",
         ENUM="enum",
     )  # type: ignore[attr-defined]
     ha_sn.DEVICE_CLASS_UNITS = {  # type: ignore[attr-defined]
@@ -578,6 +611,11 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         "voltage": {"V", "mV"},
         "energy": {"Wh", "kWh"},
         "current": {"A", "mA"},
+        "weight": {"kg", "g", "lb", "oz"},
+        "moisture": {"%"},
+        "conductivity": {"µS/cm", "μS/cm", "mS/cm"},
+        "volatile_organic_compounds": {"μg/m³", "mg/m³"},
+        "volatile_organic_compounds_parts": {"ppb", "ppm"},
     }
     ha_sn.SensorStateClass = SimpleNamespace(
         MEASUREMENT="measurement",
@@ -591,6 +629,8 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         native_unit_of_measurement: str | None = None
         state_class: Any = None
         suggested_display_precision: int | None = None
+        entity_category: Any = None
+        icon: str | None = None
 
     ha_sn.SensorEntityDescription = SensorEntityDescription  # type: ignore[attr-defined]
     ha_sn.SensorEntity = _BaseEntity  # type: ignore[attr-defined]
@@ -607,6 +647,9 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         TAMPER="tamper",
         VIBRATION="vibration",
         GAS="gas",
+        BATTERY="battery",
+        POWER="power",
+        RUNNING="running",
     )  # type: ignore[attr-defined]
 
     @dataclass(frozen=True)
@@ -614,6 +657,8 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         key: str
         translation_key: str | None = None
         device_class: Any = None
+        entity_category: Any = None
+        icon: str | None = None
 
     ha_bs.BinarySensorEntityDescription = BinarySensorEntityDescription  # type: ignore[attr-defined]
     ha_bs.BinarySensorEntity = _BaseEntity  # type: ignore[attr-defined]
@@ -636,6 +681,7 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         HUMIDITY="humidity",
     )  # type: ignore[attr-defined]
     ha_num.NumberMode = SimpleNamespace(AUTO="auto", BOX="box", SLIDER="slider")  # type: ignore[attr-defined]
+    ha_num.DEVICE_CLASS_UNITS = dict(ha_sn.DEVICE_CLASS_UNITS)  # type: ignore[attr-defined]
 
     ha_diag = _reg("homeassistant.components.diagnostics", types.ModuleType("homeassistant.components.diagnostics"))
     ha_diag.REDACTED = "**REDACTED**"  # type: ignore[attr-defined]
@@ -1015,6 +1061,7 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
             ("miot_mesh_catalog.json.gz", "mesh/_miot_mesh_catalog.json.gz"),
             ("esphome_api.py", "esphome/_esphome_api.py"),
             ("esphome_pool.py", "esphome/_esphome_pool.py"),
+            ("deploy_gen.py", "esphome/_deploy_gen.py"),
             ("mi_cloud.py", "cloud/_mi_cloud.py"),
         ):
             self.assertEqual(
@@ -1036,12 +1083,16 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "0.11.1")
+        self.assertEqual(manifest["version"], "0.12.0")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.11.1"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.11.1"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.11.1"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.12.0"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.12.0"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.12.0"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        deploy_mod = importlib.import_module("xiaomi_mesh.deploy_gen")
+        adv_dir = root / "esphome" / "components" / "xiaomi_mesh_adv"
+        for fname, embedded in deploy_mod._EMBEDDED_COMPONENT_FILES.items():
+            self.assertEqual(embedded, (adv_dir / fname).read_text(encoding="utf-8"), f"Embedded drift: {fname}")
         web_ui_mod = importlib.import_module("xiaomi_mesh.web_ui")
         self.assertIn(f"v{manifest['version']}", web_ui_mod._INDEX_HTML)
         self.assertIn(f"const APP_VER = '{manifest['version']}';", web_ui_mod._INDEX_HTML)
@@ -3098,6 +3149,358 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         dev.last_values[(2, 2)] = 32768
         self.assertAlmostEqual(lamp.brightness or 0, 128, delta=1)
         await cc.async_unload_entry(hass, entry)
+
+    async def test_v012_ble_noise_guard_iv_persist_platform_guards_and_unrecorded_attrs(self) -> None:
+        cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
+        const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+        crypto = importlib.import_module("custom_components.esphome_xiaomi_mesh.mesh._mesh_crypto")
+        mibeacon_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.mesh._mibeacon")
+        sn_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.sensor")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+        ha_bt = sys.modules["homeassistant.components.bluetooth"]
+        ha_bt.async_register_callback = lambda *_a, **_kw: (lambda: None)
+        ha_bt.async_register_advertisement_callback = lambda *_a, **_kw: (lambda: None)
+        ha_bt.async_discovered_service_info = lambda *_a, **_kw: []
+        ha_bt.async_ble_device_from_address = lambda *_a, **_kw: None
+
+        # 1. PARALLEL_UPDATES == 0 across all 9 entity platforms
+        for plat in (
+            "binary_sensor",
+            "climate",
+            "cover",
+            "event",
+            "light",
+            "number",
+            "select",
+            "sensor",
+            "switch",
+        ):
+            mod = importlib.import_module(f"custom_components.esphome_xiaomi_mesh.{plat}")
+            self.assertEqual(getattr(mod, "PARALLEL_UPDATES", None), 0, f"{plat}.PARALLEL_UPDATES must be 0")
+
+        # 2. _unrecorded_attributes set on diagnostic & high-churn sensors
+        self.assertEqual(
+            sn_mod.XiaomiMeshProxyStatusSensor._unrecorded_attributes,
+            frozenset(
+                {
+                    "rx_adv_pdus",
+                    "nearby_unprov_xiaomi_macs",
+                    "mismatched_network_ids",
+                    "last_gatt_error",
+                    "direct_proxies_online",
+                    "subscription_conflicts",
+                    "discovered_count",
+                }
+            ),
+        )
+        self.assertEqual(sn_mod.XiaomiMeshSpecSensor._unrecorded_attributes, frozenset({"full_value"}))
+        self.assertEqual(sn_mod.XiaomiMiBeaconSensor._unrecorded_attributes, frozenset({"full_value"}))
+
+        # 3. Unconfigured neighbor passive BLE ads do not flood mibeacon_states or trigger discover=True storms
+        net_key_hex = "00112233445566778899aabbccddeeff"
+        app_key_hex = "ffeeddccbbaa99887766554433221100"
+        hass = _FakeHass(asyncio.get_running_loop())
+        entry = ha_ce.ConfigEntry(
+            "entry_v012_noise",
+            {
+                const.CONF_NET_KEY: net_key_hex,
+                const.CONF_APP_KEY: app_key_hex,
+                const.CONF_IV_INDEX: 5,
+                const.CONF_UNICAST_ADDRESS: 0x0001,
+                const.CONF_AUTO_DISCOVER: True,
+                const.CONF_PROXIES: [],
+                const.CONF_DEVICES: [],
+                const.CONF_MIBEACON_DEVICES: [],
+            },
+        )
+        self.assertTrue(await cc.async_setup_entry(hass, entry))
+        coord = entry.runtime_data
+        try:
+            disc_wakeups = 0
+
+            def _on_disc() -> None:
+                nonlocal disc_wakeups
+                disc_wakeups += 1
+
+            unsub_disc = coord.async_add_discovery_listener(_on_disc)
+            notify_calls: list[dict[str, Any]] = []
+            orig_notify = coord._notify_listeners
+
+            def _spy_notify(*, did: str | None = None, mac: str | None = None, discover: bool | None = None) -> None:
+                notify_calls.append({"did": did, "mac": mac, "discover": discover})
+                orig_notify(did=did, mac=mac, discover=discover)
+
+            coord._notify_listeners = _spy_notify  # type: ignore[method-assign]
+
+            # Plaintext neighbor MiBeacon frame with temperature object (0x1004)
+            # Plaintext neighbor BTHome v2 frame (UUID 0xFCD2)
+            neighbor_bthome = bytes.fromhex("4002ca0903bf13")
+            for idx in range(5):
+                nmac = f"AA:BB:CC:99:88:{idx:02X}"
+                neighbor_mb_raw = bytes.fromhex(f"50585b0501{idx:02x}2211998877041002dc00")
+                coord._ingest_ha_service_info(
+                    SimpleNamespace(
+                        address=nmac,
+                        rssi=-74,
+                        connectable=False,
+                        service_data={"0000fe95-0000-1000-8000-00805f9b34fb": neighbor_mb_raw},
+                        service_uuids=[],
+                        manufacturer_data={},
+                        name=f"Neighbor-{idx}",
+                        raw=b"",
+                    ),
+                    include_raw=True,
+                )
+                coord._handle_pool_mibeacon(
+                    "127.0.0.1:6053",
+                    mibeacon_mod.ParsedBleAdv(
+                        mac=f"DD:EE:FF:77:66:{idx:02X}",
+                        rssi=-79,
+                        local_name=f"BTHome-{idx}",
+                        service_data_16={0xFCD2: neighbor_bthome},
+                    ),
+                )
+
+            self.assertEqual(len(coord.mibeacon_states), 0)
+            self.assertEqual(disc_wakeups, 0)
+            self.assertFalse(any(c["discover"] is True for c in notify_calls))
+            self.assertEqual(len(coord.nearby_mibeacon), 5)
+            unsub_disc()
+
+            # 4. mesh_beacon with unchanged iv_index does NOT force .storage disk write
+            save_calls = 0
+            delay_save_calls = 0
+            orig_save = coord._store.async_save
+            orig_delay_save = coord._store.async_delay_save
+
+            async def _spy_save(data: Any) -> None:
+                nonlocal save_calls
+                save_calls += 1
+                await orig_save(data)
+
+            def _spy_delay_save(data_func: Any, delay: float = 0.0) -> None:
+                nonlocal delay_save_calls
+                delay_save_calls += 1
+                orig_delay_save(data_func, delay=delay)
+
+            coord._store.async_save = _spy_save  # type: ignore[method-assign]
+            coord._store.async_delay_save = _spy_delay_save  # type: ignore[method-assign]
+            coord._pending_store_flush = False
+            coord._runtime_dirty = False
+
+            def _make_beacon(iv_val: int) -> bytes:
+                body13 = bytes([0x00]) + coord.mesh.network_id + struct.pack(">I", iv_val)
+                return b"\x01" + body13 + crypto.aes_cmac(coord.mesh.beacon_key, body13)[:8]
+
+            same_beacon = _make_beacon(5)
+            coord._handle_pool_mesh_event({"kind": "mesh_beacon", "iv_index": 5})
+            coord._ingest_ha_service_info(
+                SimpleNamespace(
+                    address="AA:BB:CC:00:00:99",
+                    rssi=-55,
+                    connectable=False,
+                    service_data={},
+                    service_uuids=[],
+                    manufacturer_data={},
+                    name="",
+                    raw=bytes([1 + len(same_beacon), 0x2B]) + same_beacon,
+                ),
+                include_raw=True,
+            )
+            coord._process_gatt_chunk(
+                crypto.ProxySarAssembler(),
+                crypto.sar_encode(crypto.PROXY_MSG_BEACON, same_beacon, mtu=69)[0],
+            )
+
+            self.assertEqual(coord.mesh.iv_index, 5)
+            self.assertEqual(save_calls, 0)
+            self.assertEqual(delay_save_calls, 0)
+            self.assertFalse(coord._pending_store_flush)
+
+            # Advancing iv_index to 6 schedules a forced store flush
+            new_beacon = _make_beacon(6)
+            coord._ingest_ha_service_info(
+                SimpleNamespace(
+                    address="AA:BB:CC:00:00:99",
+                    rssi=-55,
+                    connectable=False,
+                    service_data={},
+                    service_uuids=[],
+                    manufacturer_data={},
+                    name="",
+                    raw=bytes([1 + len(new_beacon), 0x2B]) + new_beacon,
+                ),
+                include_raw=True,
+            )
+            self.assertEqual(coord.mesh.iv_index, 6)
+            self.assertEqual(delay_save_calls, 1)
+            self.assertEqual(coord._persisted_iv, 6)
+        finally:
+            await cc.async_unload_entry(hass, entry)
+
+    async def test_v012_options_flow_yaml_learn_batch_mibeacon_and_split_names(self) -> None:
+        cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
+        cf_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.config_flow")
+        const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+        crypto = importlib.import_module("custom_components.esphome_xiaomi_mesh.mesh._mesh_crypto")
+        sw_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.switch")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+        ha_bt = sys.modules["homeassistant.components.bluetooth"]
+        ha_bt.async_register_callback = lambda *_a, **_kw: (lambda: None)
+        ha_bt.async_register_advertisement_callback = lambda *_a, **_kw: (lambda: None)
+        ha_bt.async_discovered_service_info = lambda *_a, **_kw: []
+        ha_bt.async_ble_device_from_address = lambda *_a, **_kw: None
+
+        net_key_hex = "00112233445566778899aabbccddeeff"
+        app_key_hex = "ffeeddccbbaa99887766554433221100"
+        hass = _FakeHass(asyncio.get_running_loop())
+        entry = ha_ce.ConfigEntry(
+            "entry_v012_opts",
+            {
+                const.CONF_NET_KEY: net_key_hex,
+                const.CONF_APP_KEY: app_key_hex,
+                const.CONF_IV_INDEX: 0,
+                const.CONF_UNICAST_ADDRESS: 0x0001,
+                const.CONF_AUTO_DISCOVER: True,
+                const.CONF_PROXIES: [],
+                const.CONF_DEVICES: [
+                    {
+                        "did": "sw_split_2gang",
+                        "name": "Hall Wall Switch",
+                        "mac": "AA:BB:CC:11:22:33",
+                        "pri_address": 0x0010,
+                        "ele_num": 2,
+                        "category": "switch",
+                        "proto": "miot",
+                        "split_names": {"2": "Main Light", "3": "Desk Spot"},
+                    },
+                    {
+                        "did": "sw_split_1based",
+                        "name": "Bedside Switch",
+                        "mac": "AA:BB:CC:11:22:44",
+                        "pri_address": 0x0020,
+                        "ele_num": 2,
+                        "category": "switch",
+                        "proto": "miot",
+                        "split_names": {"1": "Top Lamp", "2": "Bottom Lamp"},
+                    },
+                ],
+                const.CONF_MIBEACON_DEVICES: [],
+            },
+        )
+        hass.register_entry(entry)
+        self.assertTrue(await cc.async_setup_entry(hass, entry))
+        coord = entry.runtime_data
+        try:
+            # 1. split_names switch naming (both SIID-keyed and 1-based fallback)
+            sw_entities: list[Any] = []
+            await sw_mod.async_setup_entry(hass, entry, sw_entities.extend)
+            names_by_uid = {e._attr_unique_id: e._attr_name for e in sw_entities}
+            self.assertEqual(names_by_uid[f"{const.DOMAIN}_sw_split_2gang_ch2"], "Main Light")
+            self.assertEqual(names_by_uid[f"{const.DOMAIN}_sw_split_2gang_ch3"], "Desk Spot")
+            self.assertEqual(names_by_uid[f"{const.DOMAIN}_sw_split_1based_ch2"], "Top Lamp")
+            self.assertEqual(names_by_uid[f"{const.DOMAIN}_sw_split_1based_ch3"], "Bottom Lamp")
+
+            opt_flow = cf_mod.EspHomeXiaomiMeshOptionsFlow()
+            opt_flow.hass = hass
+            opt_flow.handler = entry.entry_id
+
+            # 2. OptionsFlow generate_esphome_yaml -> generate_esphome_yaml_result -> abort
+            yaml_form = await opt_flow.async_step_generate_esphome_yaml(None)
+            self.assertEqual(yaml_form["type"], "form")
+            self.assertEqual(yaml_form["step_id"], "generate_esphome_yaml")
+            yaml_res = await opt_flow.async_step_generate_esphome_yaml(
+                {
+                    "board_profile": "esp32s3",
+                    "node_name": "study-proxy",
+                    "friendly_name": "Study Proxy",
+                    "mode": "full",
+                    "source_mode": "offline_local",
+                    "api_syntax": "actions",
+                    "tx_duration_ms": 140,
+                    "repeat_count": 2,
+                    "active_scan": True,
+                }
+            )
+            self.assertEqual(yaml_res["type"], "form")
+            self.assertEqual(yaml_res["step_id"], "generate_esphome_yaml_result")
+            self.assertEqual(yaml_res["description_placeholders"]["node_name"], "study-proxy")
+            self.assertIn("type: esp-idf", opt_flow._generated_yaml["yaml"])
+            self.assertIn("path: my_components", opt_flow._generated_yaml["yaml"])
+            yaml_done = await opt_flow.async_step_generate_esphome_yaml_result({})
+            self.assertEqual(yaml_done["type"], "abort")
+            self.assertEqual(yaml_done["reason"], "esphome_yaml_generated")
+
+            # 3. OptionsFlow learn_mesh_switch
+            node = crypto.MeshEngine()
+            node.configure(net_key_hex=net_key_hex, app_key_hex=app_key_hex, iv_index=0, unicast_address=0x0044)
+            pdu_44 = node.build_network_pdus_for_access(
+                0xFFFF, crypto.OP_MIOT_STATUS + bytes([2, 1, 1])
+            )[0]
+            for evt in coord.mesh.ingest_adv_mesh_pdu(pdu_44):
+                coord._apply_resolved_event_did_info(evt, time.monotonic())
+
+            learn_form = await opt_flow.async_step_learn_mesh_switch(None)
+            self.assertEqual(learn_form["type"], "form")
+            self.assertEqual(learn_form["step_id"], "learn_mesh_switch")
+            self.assertEqual(learn_form["description_placeholders"]["count"], "1")
+            learned = await opt_flow.async_step_learn_mesh_switch(
+                {
+                    "pick_candidate": str(0x0044),
+                    "device_name": "Learned Dining Switch",
+                    "category": "switch",
+                    "ele_num": 2,
+                    "pri_address": "0x0044",
+                    "proto": "miot",
+                }
+            )
+            self.assertEqual(learned["type"], "create_entry")
+            learned_devs = {d["did"]: d for d in learned["data"][const.CONF_DEVICES]}
+            self.assertIn("mesh_0044", learned_devs)
+            self.assertEqual(learned_devs["mesh_0044"]["name"], "Learned Dining Switch")
+            self.assertEqual(learned_devs["mesh_0044"]["ele_num"], 2)
+
+            # 4. OptionsFlow batch add_mibeacon (pick_nearby)
+            now = time.monotonic()
+            coord.nearby_mibeacon["AA:BB:CC:00:11:01"] = {
+                "mac": "AA:BB:CC:00:11:01",
+                "pdid": 0x055B,
+                "rssi": -54,
+                "encrypted": False,
+                "protocol": "mibeacon",
+                "brand": "Xiaomi",
+                "local_name": "Room TH",
+                "last_seen": now,
+            }
+            coord.nearby_mibeacon["AA:BB:CC:00:11:02"] = {
+                "mac": "AA:BB:CC:00:11:02",
+                "pdid": 0x055B,
+                "rssi": -61,
+                "encrypted": False,
+                "protocol": "bthome",
+                "brand": "BTHome",
+                "local_name": "Bath TH",
+                "last_seen": now,
+            }
+            mb_form = await opt_flow.async_step_add_mibeacon(None)
+            self.assertEqual(mb_form["type"], "form")
+            self.assertEqual(mb_form["step_id"], "add_mibeacon")
+            mb_created = await opt_flow.async_step_add_mibeacon(
+                {
+                    "pick_nearby": ["AA:BB:CC:00:11:01", "AA:BB:CC:00:11:02"],
+                    "mac": "",
+                    "device_name": "",
+                    "beaconkey": "",
+                }
+            )
+            self.assertEqual(mb_created["type"], "create_entry")
+            saved_mb = {d["mac"]: d for d in mb_created["data"][const.CONF_MIBEACON_DEVICES]}
+            self.assertIn("AA:BB:CC:00:11:01", saved_mb)
+            self.assertIn("AA:BB:CC:00:11:02", saved_mb)
+            self.assertEqual(saved_mb["AA:BB:CC:00:11:01"]["name"], "Room TH")
+            self.assertEqual(saved_mb["AA:BB:CC:00:11:02"]["name"], "Bath TH")
+        finally:
+            await cc.async_unload_entry(hass, entry)
 
 
 if __name__ == "__main__":

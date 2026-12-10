@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import time
 from collections.abc import Mapping
 from typing import Any
 
@@ -120,6 +121,25 @@ def _redact_layered(obj: Any) -> Any:
     return obj
 
 
+def _device_rssi_summary(coordinator: XiaomiMeshCoordinator, dev: Any) -> dict[str, dict[str, Any]]:
+    raw_map = getattr(coordinator.pool, "_device_proxy_rssi", None)
+    if not isinstance(raw_map, Mapping):
+        return {}
+    pmap = raw_map.get(dev.did) or (raw_map.get(dev.mac) if dev.mac else None)
+    if not isinstance(pmap, Mapping):
+        return {}
+    now = time.monotonic()
+    out: dict[str, dict[str, Any]] = {}
+    for pkey, sample in pmap.items():
+        out[str(pkey)] = {
+            "ema_rssi": round(sample.ema_rssi, 1),
+            "last_rssi": sample.last_rssi,
+            "age_s": round(max(0.0, now - sample.last_seen), 1),
+            "source": sample.source,
+        }
+    return out
+
+
 def _build_mesh_device_diag(coordinator: XiaomiMeshCoordinator, did: str) -> dict[str, Any] | None:
     dev = coordinator.mesh.devices_by_did.get(did)
     if dev is None:
@@ -138,6 +158,10 @@ def _build_mesh_device_diag(coordinator: XiaomiMeshCoordinator, did: str) -> dic
         "saved": dev.saved,
         "exposed": coordinator.is_device_exposed(dev),
         "has_dev_key": bool(dev.dev_key),
+        "last_rssi": dev.last_rssi,
+        "last_bearer": dev.last_bearer,
+        "last_proxy": dev.last_proxy,
+        "device_rssi": _device_rssi_summary(coordinator, dev),
         "last_event": dev.last_event,
         "last_values": {f"{s}:{p}": v for (s, p), v in dev.last_values.items()},
         "learned_rule_keys": [f"{s}:{p}" for s, p in sorted(dev.learned_rules.keys())],
@@ -157,72 +181,8 @@ def _build_mesh_device_diag(coordinator: XiaomiMeshCoordinator, did: str) -> dic
     }
 
 
-def _fallback_runtime_snapshot(coordinator: XiaomiMeshCoordinator) -> dict[str, Any]:
-    mesh = coordinator.mesh
-    reg = coordinator.spec_registry
-    return {
-        "mesh": {
-            "keys_ready": mesh.keys_ready,
-            "network_id": mesh.network_id.hex() if mesh.keys_ready else "",
-            "unicast_address": f"0x{mesh.unicast_address:04X}",
-            "iv_index": mesh.iv_index,
-            "seq": mesh.seq,
-            "next_free_address": f"0x{coordinator.suggest_next_unicast_address():04X}",
-            "device_count": len(mesh.devices_by_did),
-        },
-        "proxy": {
-            "active_proxy_mac": coordinator.active_proxy_mac or "",
-            "active_proxy_source": coordinator.active_proxy_source or "none",
-            "direct_proxies_online": coordinator.direct_proxies_online,
-            "subscription_conflicts": coordinator.pool.subscription_conflicts,
-            "auto_discover": coordinator.auto_discover,
-            "last_gatt_error": coordinator.last_gatt_error or coordinator.pool.last_gatt_error,
-            "mismatched_network_ids": sorted(coordinator.all_mismatched_network_ids),
-            "nearby_unprov_sig_count": len(coordinator.all_nearby_unprov_sig),
-            "nearby_unprov_xiaomi_count": len(coordinator.all_nearby_unprov_xiaomi),
-            "nearby_mibeacon_count": len(coordinator.all_nearby_mibeacon),
-        },
-        "repair_issues": sorted(getattr(coordinator, "_active_repair_issues", ())),
-        "catalog": {
-            "loaded": getattr(reg, "_catalog_loaded", False),
-            "models": reg.catalog_model_count if getattr(reg, "_catalog_loaded", False) else None,
-            "bundled_specs": reg.bundled_spec_count if getattr(reg, "_catalog_loaded", False) else None,
-        },
-        "discovered_unsaved_devices": [
-            {
-                "did": d.did,
-                "pri_address": f"0x{d.pri_address:04X}",
-                "category": d.category,
-                "ele_num": d.ele_num,
-            }
-            for d in coordinator.discovered_unsaved_devices
-        ],
-        "mesh_devices": [
-            diag
-            for did in sorted(mesh.devices_by_did.keys())
-            if (diag := _build_mesh_device_diag(coordinator, did)) is not None
-        ],
-        "mibeacon_devices": [
-            {
-                "mac": mac,
-                "name": str(meta.get("name") or ""),
-                "model": str(meta.get("model") or ""),
-                "has_beaconkey": bool(meta.get("beaconkey")) and not is_placeholder_beaconkey(meta.get("beaconkey")),
-                "placeholder_beaconkey": is_placeholder_beaconkey(meta.get("beaconkey")),
-                "state_keys": sorted(coordinator.mibeacon_states.get(mac, {}).keys()),
-            }
-            for mac, meta in sorted(coordinator.mibeacon_keys.items())
-        ],
-    }
-
-
 def _collect_runtime_snapshot(coordinator: XiaomiMeshCoordinator) -> dict[str, Any]:
-    snap_fn = getattr(coordinator, "get_diagnostics_snapshot", None)
-    if callable(snap_fn):
-        snap = snap_fn()
-        if isinstance(snap, dict):
-            return snap
-    return _fallback_runtime_snapshot(coordinator)
+    return coordinator.get_diagnostics_snapshot()
 
 
 async def async_get_config_entry_diagnostics(
