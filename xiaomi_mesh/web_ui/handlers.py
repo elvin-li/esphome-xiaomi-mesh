@@ -394,11 +394,37 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                             noise_psk=str(body.get("noise_psk") or ""),
                             name=str(body.get("name") or ""),
                             enabled=bool(body.get("enabled", True)),
+                            room=str(body["room"]) if "room" in body else None,
                         )
 
                     entry = _call_in_loop(loop, _upsert_proxy)
                     _run_coro_sync(loop, app.reload_proxies())
-                    self._send_json(200, {"ok": True, "host": entry["host"], "port": entry["port"]})
+                    self._send_json(
+                        200,
+                        {"ok": True, "host": entry["host"], "port": entry["port"], "room": entry.get("room", "")},
+                    )
+                    return
+                if path == "/api/discovery/options":
+                    def _update_disc_opts() -> dict:
+                        opts = app.store.set_discovery_options(
+                            auto_assign_room=(
+                                _parse_bool(body["auto_assign_room"])
+                                if "auto_assign_room" in body
+                                else None
+                            ),
+                            auto_discover_ble=(
+                                _parse_bool(body["auto_discover_ble"])
+                                if "auto_discover_ble" in body
+                                else None
+                            ),
+                        )
+                        assigned = 0
+                        if _parse_bool(body.get("run_assign", False), default=False):
+                            assigned = app.auto_assign_rooms()
+                        app.bump_rev()
+                        return {"ok": True, **opts, "assigned_rooms": assigned}
+
+                    self._send_json(200, _call_in_loop(loop, _update_disc_opts))
                     return
                 if path == "/api/proxies/test-tx":
                     proxy_key = str(body.get("proxy_key") or "").strip()
@@ -696,12 +722,15 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                             name=str(body.get("name") or ""),
                             beaconkey=str(body.get("beaconkey") or ""),
                             model=str(body.get("model") or ""),
+                            room=str(body["room"]) if "room" in body else None,
                         )
+                        if "room" in body:
+                            app._republish_all_mqtt()
                         app.bump_rev()
                         return res
 
                     rec = _call_in_loop(loop, _upsert_mb)
-                    self._send_json(200, {"ok": True, "mac": rec["mac"]})
+                    self._send_json(200, {"ok": True, "mac": rec["mac"], "room": rec.get("room", "")})
                     return
                 if path == "/api/mqtt":
                     def _update_mqtt() -> None:
@@ -778,6 +807,8 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                             app.mqtt.unregister_mibeacon_device(did)
                             app.discard_mibeacon_state(norm)
                         app.store.remove_mibeacon_device(raw_mac)
+                        if norm:
+                            app.store.suppress_mibeacon_mac(norm)
                         app.bump_rev()
 
                     _call_in_loop(loop, _del_mb)

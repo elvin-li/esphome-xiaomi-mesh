@@ -769,7 +769,8 @@ class XiaomiMiBeaconSensor(XiaomiMiBeaconEntityMixin, RestoreEntity, SensorEntit
         if description.key == "action":
             self._attr_force_update = True
         self._attr_unique_id = unique_id or f"{DOMAIN}_{mac.replace(':', '').lower()}_{description.key}"
-        self._attr_device_info = mibeacon_device_info(mac, dev_name, model=model)
+        room = str((coordinator.mibeacon_keys.get(mac) or {}).get("room") or "")
+        self._attr_device_info = mibeacon_device_info(mac, dev_name, model=model, suggested_area=room)
 
     def _raw_value(self) -> Any:
         val = self._coordinator.mibeacon_states.get(self._mac, {}).get(self.entity_description.key)

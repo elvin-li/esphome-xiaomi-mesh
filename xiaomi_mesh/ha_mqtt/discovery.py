@@ -634,7 +634,7 @@ def climate_specs_for_dev(dev: MeshDevice) -> list[dict[str, Any]]:
 def mesh_device_obj(node: str, dev: MeshDevice) -> dict[str, object]:
     """Build Home Assistant MQTT discovery `device` block for a Mesh device."""
     is_grp = bool(dev.is_group or is_group_address(dev.pri_address))
-    return {
+    obj: dict[str, object] = {
         "identifiers": [node],
         "name": dev.name or dev.did,
         "manufacturer": infer_brand_manufacturer(
@@ -642,6 +642,9 @@ def mesh_device_obj(node: str, dev: MeshDevice) -> dict[str, object]:
         ),
         "model": dev.model or f"BLE Mesh ({dev.category})",
     }
+    if dev.room and not is_grp:
+        obj["suggested_area"] = dev.room
+    return obj
 
 
 def base_discovery_doc(

@@ -282,19 +282,102 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     class _FakeDevReg:
         def __init__(self) -> None:
             self.removed: list[str] = []
+            self.devices: dict[str, Any] = {}
+            self.updated: list[tuple[str, str | None]] = []
 
-        def async_get_device(self, *, identifiers: set[tuple[str, str]]):
-            ident = next(iter(identifiers))
-            return SimpleNamespace(id=f"dev_{ident[1]}", identifiers=identifiers)
+        def register(
+            self,
+            dev_id: str,
+            *,
+            identifiers: set[tuple[str, str]] | None = None,
+            connections: set[tuple[str, str]] | None = None,
+            name: str = "",
+            area_id: str | None = None,
+        ) -> Any:
+            entry = SimpleNamespace(
+                id=dev_id,
+                identifiers=set(identifiers or ()),
+                connections=set(connections or ()),
+                name=name,
+                name_by_user=None,
+                area_id=area_id,
+            )
+            self.devices[dev_id] = entry
+            return entry
+
+        def async_get_device(
+            self,
+            *,
+            identifiers: set[tuple[str, str]] | None = None,
+            connections: set[tuple[str, str]] | None = None,
+        ):
+            if identifiers:
+                for entry in self.devices.values():
+                    if getattr(entry, "identifiers", set()) & identifiers:
+                        return entry
+                ident = next(iter(identifiers))
+                return SimpleNamespace(
+                    id=f"dev_{ident[1]}",
+                    identifiers=identifiers,
+                    connections=set(),
+                    area_id=None,
+                )
+            if connections:
+                low_conns = {(str(k), str(v).lower()) for k, v in connections}
+                for entry in self.devices.values():
+                    e_conns = {(str(k), str(v).lower()) for k, v in getattr(entry, "connections", ())}
+                    if e_conns & low_conns:
+                        return entry
+            return None
+
+        def async_update_device(self, dev_id: str, *, area_id: str | None = None) -> Any:
+            entry = self.devices.get(dev_id)
+            if entry is not None:
+                entry.area_id = area_id
+            self.updated.append((dev_id, area_id))
+            return entry
 
         def async_remove_device(self, dev_id: str) -> None:
             self.removed.append(dev_id)
+            self.devices.pop(dev_id, None)
 
     _fake_dr = _FakeDevReg()
     ha_dr.DeviceInfo = DeviceInfo  # type: ignore[attr-defined]
     ha_dr.DeviceEntry = object  # type: ignore[attr-defined]
     ha_dr.async_get = lambda _hass: _fake_dr  # type: ignore[attr-defined]
     ha_helpers.device_registry = ha_dr  # type: ignore[attr-defined]
+
+    ha_ar = _reg("homeassistant.helpers.area_registry", types.ModuleType("homeassistant.helpers.area_registry"))
+
+    class _FakeAreaReg:
+        def __init__(self) -> None:
+            self.areas: dict[str, Any] = {}
+
+        def async_list_areas(self) -> list[Any]:
+            return list(self.areas.values())
+
+        def async_get_area(self, area_id: str) -> Any:
+            return self.areas.get(area_id)
+
+        def async_get_area_by_name(self, name: str) -> Any:
+            low = name.strip().lower()
+            for area in self.areas.values():
+                if str(area.name).strip().lower() == low:
+                    return area
+            return None
+
+        def async_get_or_create(self, name: str) -> Any:
+            existing = self.async_get_area_by_name(name)
+            if existing is not None:
+                return existing
+            aid = f"area_{len(self.areas) + 1}_{name.strip().lower().replace(' ', '_')}"
+            entry = SimpleNamespace(id=aid, name=name.strip())
+            self.areas[aid] = entry
+            return entry
+
+    _fake_ar = _FakeAreaReg()
+    ha_ar.async_get = lambda _hass: _fake_ar  # type: ignore[attr-defined]
+    ha_helpers.area_registry = ha_ar  # type: ignore[attr-defined]
 
     ha_ep = _reg("homeassistant.helpers.entity_platform", types.ModuleType("homeassistant.helpers.entity_platform"))
     ha_ep.AddEntitiesCallback = Any  # type: ignore[attr-defined]
@@ -1059,6 +1142,7 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
             ("mibeacon.py", "mesh/_mibeacon.py"),
             ("miot_spec.py", "mesh/_miot_spec.py"),
             ("miot_mesh_catalog.json.gz", "mesh/_miot_mesh_catalog.json.gz"),
+            ("proximity_room.py", "mesh/_proximity_room.py"),
             ("esphome_api.py", "esphome/_esphome_api.py"),
             ("esphome_pool.py", "esphome/_esphome_pool.py"),
             ("deploy_gen.py", "esphome/_deploy_gen.py"),
@@ -1083,12 +1167,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "0.12.1")
+        self.assertEqual(manifest["version"], "0.12.2")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.12.1"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.12.1"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.12.1"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.12.2"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.12.2"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.12.2"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         deploy_mod = importlib.import_module("xiaomi_mesh.deploy_gen")
         adv_dir = root / "esphome" / "components" / "xiaomi_mesh_adv"
         for fname, embedded in deploy_mod._EMBEDDED_COMPONENT_FILES.items():
@@ -3546,6 +3630,128 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
             self.assertIn("AA:BB:CC:00:11:02", saved_mb)
             self.assertEqual(saved_mb["AA:BB:CC:00:11:01"]["name"], "Room TH")
             self.assertEqual(saved_mb["AA:BB:CC:00:11:02"]["name"], "Bath TH")
+        finally:
+            await cc.async_unload_entry(hass, entry)
+
+    async def test_v0122_proximity_room_and_auto_discover_ble(self) -> None:
+        """Verify suggested_area, AreaRegistry RSSI room assignment, and optional auto_discover_ble."""
+        import time
+
+        cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
+        const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+        dr_mod = sys.modules["homeassistant.helpers.device_registry"]
+        ar_mod = sys.modules["homeassistant.helpers.area_registry"]
+        hass = _FakeHass(asyncio.get_running_loop())
+        dev_reg = dr_mod.async_get(hass)
+        area_reg = ar_mod.async_get(hass)
+        area_lr = area_reg.async_get_or_create("Living Room")
+        area_br = area_reg.async_get_or_create("Bedroom")
+        area_keep = area_reg.async_get_or_create("Kitchen")
+
+        # Register HA ESPHome scanner devices in different HA areas
+        dev_reg.register(
+            "scanner_lr",
+            connections={("bluetooth", "10:20:30:40:50:01")},
+            name="proxy_living",
+            area_id=area_lr.id,
+        )
+        dev_reg.register(
+            "scanner_br",
+            connections={("bluetooth", "10:20:30:40:50:02")},
+            name="proxy_bed",
+            area_id=area_br.id,
+        )
+
+        # Mesh devices: d_room (suggested_area from bundle), d_manual (existing HA area), d_auto (roomless)
+        entry = ha_ce.ConfigEntry(
+            "entry_v0122_room",
+            {
+                const.CONF_NET_KEY: "00112233445566778899aabbccddeeff",
+                const.CONF_APP_KEY: "ffeeddccbbaa99887766554433221100",
+                const.CONF_IV_INDEX: 0,
+                const.CONF_UNICAST_ADDRESS: 0x7E88,
+                const.CONF_AUTO_ASSIGN_ROOM: True,
+                const.CONF_AUTO_DISCOVER_BLE: False,
+                const.CONF_DEVICES: [
+                    {"did": "d_room", "name": "Hall Light", "mac": "AA:00:00:00:00:01", "pri_address": 0x0010, "category": "light", "room": "Living Room"},
+                    {"did": "d_manual", "name": "Kitchen Plug", "mac": "AA:00:00:00:00:02", "pri_address": 0x0011, "category": "plug"},
+                    {"did": "d_auto", "name": "Bed Switch", "mac": "AA:00:00:00:00:03", "pri_address": 0x0012, "category": "switch"},
+                ],
+                const.CONF_MIBEACON_DEVICES: [
+                    {"mac": "BB:00:00:00:00:01", "name": "Study TH", "room": "Study", "beaconkey": ""},
+                ],
+            },
+        )
+        dev_reg.register("dev_d_room", identifiers={(const.DOMAIN, "d_room")}, area_id=None)
+        dev_reg.register("dev_d_manual", identifiers={(const.DOMAIN, "d_manual")}, area_id=area_keep.id)
+        dev_reg.register("dev_d_auto", identifiers={(const.DOMAIN, "d_auto")}, area_id=None)
+        dev_reg.register("dev_mb_study", identifiers={(const.DOMAIN, "ble_bb0000000001")}, area_id=None)
+
+        hass.register_entry(entry)
+        ok = await cc.async_setup_entry(hass, entry)
+        self.assertTrue(ok)
+        try:
+            coord = entry.runtime_data
+            # 1. DeviceInfo suggested_area propagates from MeshDevice.room and MiBeacon room
+            from custom_components.esphome_xiaomi_mesh.core._entity_base import mesh_device_info, mibeacon_device_info
+
+            dinfo_m = mesh_device_info(coord.mesh.devices_by_did["d_room"])
+            self.assertEqual(dinfo_m["suggested_area"], "Living Room")
+            dinfo_mb = mibeacon_device_info("BB:00:00:00:00:01", "Study TH", suggested_area="Study")
+            self.assertEqual(dinfo_mb["suggested_area"], "Study")
+
+            # 2. RSSI from Bedroom scanner assigns d_auto -> Bedroom, creates Study area, preserves d_manual=Kitchen
+            coord._record_ha_source_rssi("AA:00:00:00:00:03", "10:20:30:40:50:02", -54)
+            coord._record_ha_source_rssi("AA:00:00:00:00:03", "10:20:30:40:50:01", -84)
+            coord._record_ha_source_rssi("AA:00:00:00:00:02", "10:20:30:40:50:01", -45)
+            assigned = await coord.async_assign_device_rooms()
+            self.assertGreaterEqual(assigned, 3)
+            self.assertEqual(dev_reg.devices["dev_d_auto"].area_id, area_br.id)
+            self.assertEqual(dev_reg.devices["dev_d_manual"].area_id, area_keep.id)
+            self.assertEqual(dev_reg.devices["dev_d_room"].area_id, area_lr.id)
+            self.assertIsNotNone(area_reg.async_get_area_by_name("Study"))
+
+            # 3. auto_discover_ble=False ignores unknown passive BLE; True hot-joins decoded rssi>=-75 only
+            from custom_components.esphome_xiaomi_mesh.mesh import ParsedBleAdv
+
+            bthome_ok = ParsedBleAdv(
+                mac="CC:11:22:33:44:55",
+                rssi=-62,
+                local_name="Bed TH",
+                service_data_16={0xFCD2: bytes([0x40, 0x02, 0x64, 0x09])},
+            )
+            bthome_weak = ParsedBleAdv(
+                mac="CC:11:22:33:44:66",
+                rssi=-82,
+                local_name="Far Neighbor",
+                service_data_16={0xFCD2: bytes([0x40, 0x02, 0x64, 0x09])},
+            )
+            bthome_enc = ParsedBleAdv(
+                mac="CC:11:22:33:44:77",
+                rssi=-55,
+                local_name="Enc Sensor",
+                service_data_16={0xFCD2: bytes([0x41, 0x01, 0x02, 0x03, 0x04])},
+            )
+            coord._handle_passive_ble_adv(bthome_ok, time.monotonic())
+            self.assertNotIn("CC:11:22:33:44:55", coord.mibeacon_keys)
+
+            coord.auto_discover_ble = True
+            coord._record_ha_source_rssi("CC:11:22:33:44:55", "10:20:30:40:50:02", -62)
+            coord._handle_passive_ble_adv(bthome_ok, time.monotonic())
+            coord._handle_passive_ble_adv(bthome_weak, time.monotonic())
+            coord._handle_passive_ble_adv(bthome_enc, time.monotonic())
+            self.assertIn("CC:11:22:33:44:55", coord.mibeacon_keys)
+            self.assertEqual(coord.mibeacon_keys["CC:11:22:33:44:55"].get("room"), "Bedroom")
+            self.assertNotIn("CC:11:22:33:44:66", coord.mibeacon_keys)
+            self.assertNotIn("CC:11:22:33:44:77", coord.mibeacon_keys)
+
+            # 4. Deleting a hot-joined MiBeacon sensor suppresses re-discovery
+            await coord.async_remove_device_identifiers({"ble_cc1122334455"})
+            self.assertNotIn("CC:11:22:33:44:55", coord.mibeacon_keys)
+            self.assertIn("CC:11:22:33:44:55", coord.suppressed_mibeacon_macs)
+            coord._handle_passive_ble_adv(bthome_ok, time.monotonic())
+            self.assertNotIn("CC:11:22:33:44:55", coord.mibeacon_keys)
         finally:
             await cc.async_unload_entry(hass, entry)
 

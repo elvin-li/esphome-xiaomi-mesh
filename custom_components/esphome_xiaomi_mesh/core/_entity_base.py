@@ -37,24 +37,36 @@ def hub_device_info(entry_id: str) -> DeviceInfo:
 
 def mesh_device_info(dev: MeshDevice, *, default_model: str | None = None) -> DeviceInfo:
     """Build Home Assistant `DeviceInfo` for a BLE Mesh device."""
-    return DeviceInfo(
-        identifiers={(DOMAIN, dev.did)},
-        name=dev.name or dev.did,
-        manufacturer=infer_brand_manufacturer(
+    kwargs: dict[str, Any] = {
+        "identifiers": {(DOMAIN, dev.did)},
+        "name": dev.name or dev.did,
+        "manufacturer": infer_brand_manufacturer(
             dev.model, protocol=dev.proto or dev.learned_proto, is_group=dev.is_group
         ),
-        model=dev.model or default_model or f"BLE Mesh ({dev.category})",
-    )
+        "model": dev.model or default_model or f"BLE Mesh ({dev.category})",
+    }
+    if dev.room and not dev.is_group:
+        kwargs["suggested_area"] = dev.room
+    return DeviceInfo(**kwargs)
 
 
-def mibeacon_device_info(mac: str, dev_name: str, *, model: str = "") -> DeviceInfo:
+def mibeacon_device_info(
+    mac: str,
+    dev_name: str,
+    *,
+    model: str = "",
+    suggested_area: str = "",
+) -> DeviceInfo:
     """Build Home Assistant `DeviceInfo` for a passive BLE / MiBeacon device."""
-    return DeviceInfo(
-        identifiers={(DOMAIN, f"ble_{mac.replace(':', '').lower()}")},
-        name=dev_name,
-        manufacturer=infer_brand_manufacturer(model, protocol="mibeacon"),
-        model=model or "BLE Passive Sensor",
-    )
+    kwargs: dict[str, Any] = {
+        "identifiers": {(DOMAIN, f"ble_{mac.replace(':', '').lower()}")},
+        "name": dev_name,
+        "manufacturer": infer_brand_manufacturer(model, protocol="mibeacon"),
+        "model": model or "BLE Passive Sensor",
+    }
+    if suggested_area:
+        kwargs["suggested_area"] = suggested_area
+    return DeviceInfo(**kwargs)
 
 
 def parse_restored_number(raw_state: str) -> int | float | str:

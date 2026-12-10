@@ -819,6 +819,95 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(struct.unpack_from("<I", ops[1], 5)[0], 32437)
             await app.stop()
 
+    async def test_v0122_room_assignment_discovery_options_and_auto_discover_ble(self) -> None:
+        """Verify Web UI discovery options, proxy room prediction, and passive BLE auto-join/suppression."""
+        import time
+
+        from xiaomi_mesh.mibeacon import ParsedBleAdv
+
+        with tempfile.TemporaryDirectory() as td:
+            app = BridgeApp(Path(td) / "cfg.json")
+            app.store.generate_offline_mesh()
+            app.reload_mesh_config()
+
+            loop = asyncio.get_running_loop()
+            server = create_web_server(app, loop, "127.0.0.1", 0)
+            port = server.server_address[1]
+            start_web_thread(server)
+            base = f"http://127.0.0.1:{port}"
+
+            def req(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+                data = json.dumps(body).encode() if body is not None else None
+                headers = {"Origin": base}
+                if data is not None:
+                    headers["Content-Type"] = "application/json"
+                r = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+                with urllib.request.urlopen(r, timeout=5.0) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+
+            try:
+                # 1. Configure proxy with room and add a roomless Mesh device seen via that proxy
+                code, p_res = await asyncio.to_thread(
+                    req,
+                    "POST",
+                    "/api/proxies",
+                    {"host": "198.51.100.88", "port": 6053, "name": "esp-lr", "room": "客厅"},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(p_res["room"], "客厅")
+
+                code, _m_res = await asyncio.to_thread(
+                    req,
+                    "POST",
+                    "/api/mesh/devices",
+                    {"name": "客厅壁灯", "pri_address": "0x0031", "category": "light"},
+                )
+                self.assertEqual(code, 200)
+                app.pool._observe_device_rssi("mesh_0031", "198.51.100.88:6053", -52, time.monotonic(), "adv")
+
+                snap = app.status_snapshot()
+                by_did = {d["did"]: d for d in snap["mesh"]["devices"]}
+                self.assertEqual(by_did["mesh_0031"]["predicted_room"], "客厅")
+
+                # 2. Trigger discovery options + run_assign and verify persisted room
+                code, d_res = await asyncio.to_thread(
+                    req,
+                    "POST",
+                    "/api/discovery/options",
+                    {"auto_assign_room": True, "auto_discover_ble": True, "run_assign": True},
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(d_res["auto_assign_room"])
+                self.assertTrue(d_res["auto_discover_ble"])
+                self.assertEqual(d_res["assigned_rooms"], 1)
+                self.assertEqual(app.mesh.devices_by_did["mesh_0031"].room, "客厅")
+
+                # 3. Unencrypted decoded BTHome packet hot-joins when auto_discover_ble=True
+                bthome_payload = bytes([0x40, 0x02, 0x64, 0x09])  # unencrypted temp 24.04 C
+                adv = ParsedBleAdv(
+                    mac="AA:BB:CC:99:88:77",
+                    rssi=-60,
+                    local_name="客厅BTHome",
+                    service_data_16={0xFCD2: bthome_payload},
+                )
+                app.pool._observe_device_rssi("AA:BB:CC:99:88:77", "198.51.100.88:6053", -60, time.monotonic(), "mibeacon")
+                app._on_mibeacon_adv("198.51.100.88:6053", adv)
+                saved_mb = app.store.mibeacon_keys_by_mac()
+                self.assertIn("AA:BB:CC:99:88:77", saved_mb)
+                self.assertEqual(saved_mb["AA:BB:CC:99:88:77"]["room"], "客厅")
+
+                # 4. Deleting a MiBeacon device suppresses it from auto re-joining
+                code, _del_res = await asyncio.to_thread(
+                    req, "DELETE", "/api/mibeacon/devices", {"mac": "AA:BB:CC:99:88:77"}
+                )
+                self.assertEqual(code, 200)
+                app._on_mibeacon_adv("198.51.100.88:6053", adv)
+                self.assertNotIn("AA:BB:CC:99:88:77", app.store.mibeacon_keys_by_mac())
+            finally:
+                server.shutdown()
+                server.server_close()
+                await app.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

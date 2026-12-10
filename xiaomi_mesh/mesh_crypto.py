@@ -769,6 +769,7 @@ class MeshDevice:
     proto: str = "auto"  # auto | sig | miot (0x038F Vendor Model)
     learned_proto: str = ""  # "" | sig | miot (auto-detected from device reports)
     dev_key: str = ""  # Optional 32-hex DeviceKey (never leaked in to_dict)
+    room: str = ""
     saved: bool = True  # False when auto-discovered from live traffic before user saves
     last_rssi: int = -75
     last_seen: float = 0.0
@@ -818,6 +819,7 @@ class MeshDevice:
             "category": self.category,
             "proto": self.proto,
             "learned_proto": self.learned_proto,
+            "room": self.room,
             "saved": self.saved,
             "has_dev_key": bool(self.dev_key),
             "last_rssi": self.last_rssi,

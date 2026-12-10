@@ -384,6 +384,7 @@ class ProxyConfig:
     noise_psk: str = ""
     name: str = ""
     enabled: bool = True
+    room: str = ""
 
     @property
     def key(self) -> str:
@@ -1214,6 +1215,8 @@ class EspHomeProxyPool:
             dev_gap = self.mesh.devices_by_mac.get(norm_adv_mac)
             if dev_gap is not None:
                 self._observe_device_rssi(dev_gap.did, proxy_key, adv.rssi, now, "gap")
+            if adv.has_passive_ble or adv.mesh_proxy_data is not None or adv.is_sig_unprovisioned:
+                self._observe_device_rssi(norm_adv_mac, proxy_key, adv.rssi, now, "ble")
 
         # 1. Passive AD Type 0x2B Secure Network Beacon -> track IV index
         if self.mesh.keys_ready and adv.mesh_beacons:
@@ -2369,12 +2372,14 @@ class EspHomeProxyPool:
             services = getattr(client, "services", None) if client else None
             svc = services.get("send_mesh_pdu") if isinstance(services, Mapping) else None
             adv_tx_args = [a[0] for a in getattr(svc, "args", ())] if svc is not None else []
+            dev_info = getattr(client, "device_info", None) if client else None
             proxies_out.append(
                 {
                     "key": key,
                     "name": client.name if client else (cfg.name or key),
                     "host": cfg.host,
                     "port": cfg.port,
+                    "room": cfg.room,
                     "encrypted": bool(cfg.noise_psk),
                     "connected": bool(client and client.connected),
                     "connections_free": client.connections_free if client else 0,
@@ -2382,7 +2387,9 @@ class EspHomeProxyPool:
                     "supports_adv_tx": bool(client and client.supports_adv_tx),
                     "adv_tx_args": adv_tx_args,
                     "adv_count": client.adv_count if client else 0,
-                    "esphome_version": client.device_info.esphome_version if client else "",
+                    "esphome_version": str(getattr(dev_info, "esphome_version", "") or "") if dev_info else "",
+                    "mac_address": str(getattr(dev_info, "mac_address", "") or "") if dev_info else "",
+                    "bluetooth_mac_address": str(getattr(dev_info, "bluetooth_mac_address", "") or "") if dev_info else "",
                     "rtt_ms": round(rtt, 1) if isinstance(rtt, (int, float)) else None,
                     "ema_rssi": round(float(ema_rssi), 1) if isinstance(ema_rssi, (int, float)) else None,
                     "success_rate": round(float(sr), 4),

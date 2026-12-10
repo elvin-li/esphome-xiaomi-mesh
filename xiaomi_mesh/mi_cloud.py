@@ -576,14 +576,17 @@ def _lookup_mapped_key(key_map: dict[str, tuple[str, str]], target_id: str) -> t
     return None
 
 
-def _make_mibeacon_entry(mac: str, name: str, bkey: str, model: str) -> dict[str, Any]:
-    return {
+def _make_mibeacon_entry(mac: str, name: str, bkey: str, model: str, *, room: str = "") -> dict[str, Any]:
+    out: dict[str, Any] = {
         "did": f"ble_{mac.replace(':', '').lower()}",
         "mac": mac,
         "name": (name or f"MiBeacon {mac[-5:]}")[:64],
         "beaconkey": bkey,
         "model": model[:64],
     }
+    if room:
+        out["room"] = room[:64]
+    return out
 
 
 class _KeepAliveHostPool:
@@ -1057,6 +1060,9 @@ class MiCloudQrManager:
                 did_home_id: dict[str, str] = {}
                 home_dids: dict[str, set[str]] = {}
                 homes_meta: list[tuple[str, str, bool]] = []
+                did_room_name: dict[str, str] = {}
+                known_rooms: list[str] = []
+                seen_rooms: set[str] = set()
                 uid_norm = str(user_id or "").strip()
 
                 def _append_rows(
@@ -1117,6 +1123,25 @@ class MiCloudQrManager:
                             is_shared_hm = bool(uid_norm and str(owner).strip() != uid_norm)
                             homes_meta.append((hid_s, hm_name, is_shared_hm))
                             home_dids.setdefault(hid_s, set())
+                            for rm in hm.get("roomlist") or ():
+                                if not isinstance(rm, dict):
+                                    continue
+                                rname = str(rm.get("name") or "").strip()[:64]
+                                if not rname:
+                                    continue
+                                if not target_home_id or target_home_id == hid_s:
+                                    if rname not in seen_rooms:
+                                        seen_rooms.add(rname)
+                                        known_rooms.append(rname)
+                                for rdid in rm.get("dids") or ():
+                                    rdid_s = str(rdid or "").strip()
+                                    if not rdid_s:
+                                        continue
+                                    home_dids[hid_s].add(rdid_s)
+                                    if not target_home_id or target_home_id == hid_s:
+                                        did_room_name.setdefault(rdid_s, rname)
+                                        if (ms := _SPLIT_DID_RE.match(rdid_s)) is not None:
+                                            did_room_name.setdefault(ms.group(1), rname)
                             home_futs.append(
                                 (
                                     hid_s,
@@ -1465,6 +1490,10 @@ class MiCloudQrManager:
                     urn = str(r.get("spec_type") or r.get("urn") or "").strip()
                     mac = normalize_mac(str(r.get("mac") or ""))
                     pdid = _extract_row_pdid(r)
+                    row_room = (did_room_name.get(did) or str(r.get("room_name") or r.get("room") or "")).strip()[:64]
+                    if row_room and row_room not in seen_rooms:
+                        seen_rooms.add(row_room)
+                        known_rooms.append(row_room)
 
                     if idx in mesh_idx_set:
                         qdev = qdev_results.get(idx, {})
@@ -1519,6 +1548,8 @@ class MiCloudQrManager:
                             "proto": "auto",
                             "dev_key": dkey,
                         }
+                        if row_room:
+                            mesh_rec["room"] = row_room
                         s_names = split_names_by_did.get(did)
                         if s_names:
                             mesh_rec["split_names"] = dict(sorted(s_names.items(), key=lambda kv: int(kv[0])))
@@ -1527,7 +1558,7 @@ class MiCloudQrManager:
                         # Dual-mode Mesh + MiBeacon sensor (if non-placeholder beaconkey returned)
                         bkey = _parse_hex_key(qdev.get("beaconkey") or r.get("beaconkey"), _HEX24_OR_32_RE)
                         if bkey and not is_placeholder_beaconkey(bkey) and mac and len(mibeacon_devices) < _MAX_DEVICES_DETAIL:
-                            mibeacon_devices.append(_make_mibeacon_entry(mac, name, bkey, model))
+                            mibeacon_devices.append(_make_mibeacon_entry(mac, name, bkey, model, room=row_room))
                             imported_mb_cloud_dids.add(did)
                     elif idx in mibeacon_init and mac and len(mibeacon_devices) < _MAX_DEVICES_DETAIL:
                         bkey = mibeacon_init[idx] or bkey_results.get(idx, "")
@@ -1539,7 +1570,7 @@ class MiCloudQrManager:
                             if model:
                                 label = f"{label} ({model})"
                             placeholder_bkey_labels.append(label)
-                        mibeacon_devices.append(_make_mibeacon_entry(mac, name, bkey, model))
+                        mibeacon_devices.append(_make_mibeacon_entry(mac, name, bkey, model, room=row_room))
                         imported_mb_cloud_dids.add(did)
                     else:
                         _record_skipped(r)
@@ -1592,6 +1623,8 @@ class MiCloudQrManager:
             },
             "mibeacon": {"devices": mibeacon_devices},
         }
+        if known_rooms:
+            bundle["rooms"] = known_rooms
         if net_key and app_key:
             bundle["mesh"]["net_key"] = net_key
             bundle["mesh"]["app_key"] = app_key
@@ -1607,6 +1640,7 @@ class MiCloudQrManager:
             "mibeacon_devices": len(mibeacon_devices),
             "mibeacon_with_key": mb_with_key,
             "mibeacon_without_key": mb_without_key,
+            "rooms_count": len(known_rooms),
             "total_cloud_devices": len(real_rows),
             "skipped_wifi_devices": skipped_wifi_cnt,
             "skipped_other_devices": skipped_other_cnt,

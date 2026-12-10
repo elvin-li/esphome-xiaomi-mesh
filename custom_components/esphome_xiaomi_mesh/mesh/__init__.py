@@ -63,6 +63,12 @@ from ._miot_spec import (
     infer_brand_manufacturer,
     query_props_for_device,
 )
+from ._proximity_room import (
+    PeerRoomSample,
+    canonicalize_room_name,
+    infer_nearest_room,
+    normalize_room_key,
+)
 
 __all__ = [
     "GATT_PROV_DATA_IN_UUID",
@@ -94,10 +100,12 @@ __all__ = [
     "ParsedBleAdv",
     "PassiveBleResult",
     "PbGattProvisioner",
+    "PeerRoomSample",
     "PendingCommandVerify",
     "ProvisioningError",
     "ProvisioningResult",
     "ProxySarAssembler",
+    "canonicalize_room_name",
     "clean_spec_label",
     "configure_provisioned_node",
     "decode_access_message",
@@ -109,10 +117,12 @@ __all__ = [
     "frame_prov_pdu",
     "generate_local_mesh_keys",
     "infer_brand_manufacturer",
+    "infer_nearest_room",
     "is_placeholder_beaconkey",
     "mac_int_to_str",
     "mac_str_to_int",
     "make_prov_sar_assembler",
+    "normalize_room_key",
     "normalize_single_light_sig_rules",
     "parse_mibeacon",
     "parse_mibeacon_objects",

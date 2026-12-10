@@ -61,6 +61,11 @@ from .mibeacon import (
     parse_mibeacon_objects,
 )
 from .miot_spec import MiotSpecRegistry, query_props_for_device
+from .proximity_room import (
+    PeerRoomSample,
+    canonicalize_room_name,
+    infer_nearest_room,
+)
 from .web_ui import create_web_server, start_web_thread
 
 _LOGGER = logging.getLogger(__name__)
@@ -306,12 +311,13 @@ class BridgeApp:
             model = (
                 str(saved_row.get("model") or "") if saved_row else ""
             ) or str(meta_rec.get("model") or "Xiaomi MiBeacon")
+            room = str(saved_row.get("room") or "") if saved_row else ""
             key_specs = meta_rec.get("key_specs") or {}
             for key, val in list(bucket.items()):
                 if key == "action":
                     continue
                 comp, meta = key_specs.get(key, ("sensor", {}))
-                self.mqtt.publish_mibeacon_reading(did, name, key, val, comp, meta, model=model)
+                self.mqtt.publish_mibeacon_reading(did, name, key, val, comp, meta, model=model, room=room)
 
     def _on_mqtt_connect(self) -> None:
         if self._loop is not None and self._loop.is_running():
@@ -461,6 +467,7 @@ class BridgeApp:
                 noise_psk=str(p.get("noise_psk") or ""),
                 name=str(p.get("name") or ""),
                 enabled=bool(p.get("enabled", True)),
+                room=str(p.get("room") or ""),
             )
             for p in self.store.config.get("proxies", [])
             if isinstance(p, dict)
@@ -619,6 +626,7 @@ class BridgeApp:
                         "ele_num": dev.ele_num,
                         "category": dev.category,
                         "proto": dev.proto,
+                        "room": dev.room,
                     },
                     fsync=False,
                 )
@@ -780,6 +788,248 @@ class BridgeApp:
             meta_rec["last_seen"] = now
         return meta_rec
 
+    def _build_room_context(
+        self,
+        pool_snap: dict | None = None,
+    ) -> tuple[dict[str, str], dict[str, dict[str, float]], list[PeerRoomSample], list[str]]:
+        """Collect proxy->room map, per-device proxy RSSI map, labeled peer samples, and known rooms."""
+        snap = pool_snap if pool_snap is not None else self.pool.snapshot()
+        proxies_list = snap.get("proxies") or []
+        proxy_rooms: dict[str, str] = {}
+        known_rooms: list[str] = []
+        for p in self.store.config.get("proxies", []):
+            if not isinstance(p, dict):
+                continue
+            r = str(p.get("room") or "").strip()
+            if r:
+                known_rooms.append(r)
+                host = str(p.get("host") or "").strip()
+                port = int(p.get("port") or 6053)
+                if host:
+                    proxy_rooms[f"{host}:{port}"] = r
+        for p in proxies_list:
+            if not isinstance(p, dict):
+                continue
+            pkey = str(p.get("key") or "")
+            pr = str(p.get("room") or "").strip()
+            if pkey and pr:
+                proxy_rooms[pkey] = pr
+                known_rooms.append(pr)
+
+        raw_rssi = snap.get("device_rssi")
+        dev_rssi: dict[str, dict[str, float]] = {}
+        if isinstance(raw_rssi, dict):
+            for k, pmap in raw_rssi.items():
+                if not isinstance(pmap, dict):
+                    continue
+                scores: dict[str, float] = {}
+                for pkey, sample in pmap.items():
+                    if not isinstance(sample, dict):
+                        continue
+                    rv = sample.get("ema_rssi")
+                    if not isinstance(rv, (int, float)):
+                        rv = sample.get("last_rssi")
+                    if isinstance(rv, (int, float)):
+                        scores[str(pkey)] = float(rv)
+                if scores:
+                    dev_rssi[str(k)] = scores
+
+        peers: list[PeerRoomSample] = []
+        for dev in self.mesh.devices_by_did.values():
+            if not dev.room:
+                continue
+            known_rooms.append(dev.room)
+            combined: dict[str, float] = {}
+            if dev.mac and dev.mac in dev_rssi:
+                combined.update(dev_rssi[dev.mac])
+            if dev.did in dev_rssi:
+                combined.update(dev_rssi[dev.did])
+            if dev.last_proxy and isinstance(dev.last_rssi, (int, float)):
+                combined.setdefault(str(dev.last_proxy), float(dev.last_rssi))
+            if combined:
+                peers.append(PeerRoomSample(key=dev.mac or dev.did, room=dev.room, proxy_rssi=combined))
+
+        for mb in self.store.config.get("mibeacon", {}).get("devices", []):
+            if not isinstance(mb, dict):
+                continue
+            r = str(mb.get("room") or "").strip()
+            if not r:
+                continue
+            known_rooms.append(r)
+            mac = normalize_mac(str(mb.get("mac") or ""))
+            did = str(mb.get("did") or (f"ble_{mac.replace(':', '').lower()}" if mac else ""))
+            combined_mb: dict[str, float] = {}
+            if mac and mac in dev_rssi:
+                combined_mb.update(dev_rssi[mac])
+            if did and did in dev_rssi:
+                combined_mb.update(dev_rssi[did])
+            meta_info = self._mb_meta.get(mac) or {}
+            if meta_info.get("proxy") and isinstance(meta_info.get("rssi"), (int, float)):
+                combined_mb.setdefault(str(meta_info["proxy"]), float(meta_info["rssi"]))
+            if combined_mb:
+                peers.append(PeerRoomSample(key=mac or did, room=r, proxy_rssi=combined_mb))
+
+        return proxy_rooms, dev_rssi, peers, known_rooms
+
+    def _predict_room_with_ctx(
+        self,
+        ctx: tuple[dict[str, str], dict[str, dict[str, float]], list[PeerRoomSample], list[str]],
+        *,
+        did: str = "",
+        mac: str = "",
+        proxy_key: str = "",
+        rssi: int | float | None = None,
+    ) -> tuple[str, str] | None:
+        proxy_rooms, dev_rssi, peers, known_rooms = ctx
+        norm_mac = normalize_mac(mac) if mac else ""
+        scores: dict[str, float] = {}
+        if norm_mac and norm_mac in dev_rssi:
+            scores.update(dev_rssi[norm_mac])
+        if did and did in dev_rssi:
+            scores.update(dev_rssi[did])
+        if did and did in self.mesh.devices_by_did:
+            dev = self.mesh.devices_by_did[did]
+            if dev.mac and dev.mac in dev_rssi:
+                scores.update(dev_rssi[dev.mac])
+            if not scores and dev.last_proxy and isinstance(dev.last_rssi, (int, float)):
+                scores[str(dev.last_proxy)] = float(dev.last_rssi)
+        if not scores and norm_mac and norm_mac in self._mb_meta:
+            mrec = self._mb_meta[norm_mac]
+            if mrec.get("proxy") and isinstance(mrec.get("rssi"), (int, float)):
+                scores[str(mrec["proxy"])] = float(mrec["rssi"])
+        if proxy_key and isinstance(rssi, (int, float)):
+            scores.setdefault(str(proxy_key), float(rssi))
+        if not scores:
+            return None
+        return infer_nearest_room(
+            target_key=norm_mac or did,
+            proxy_scores=scores,
+            proxy_rooms=proxy_rooms,
+            peers=peers,
+            known_rooms=known_rooms,
+        )
+
+    def predict_room_for(
+        self,
+        *,
+        did: str = "",
+        mac: str = "",
+        proxy_key: str = "",
+        rssi: int | float | None = None,
+    ) -> tuple[str, str] | None:
+        """Predict the nearest room `(room, reason)` for a device from ESPHome proxy RSSI & peers."""
+        return self._predict_room_with_ctx(
+            self._build_room_context(),
+            did=did,
+            mac=mac,
+            proxy_key=proxy_key,
+            rssi=rssi,
+        )
+
+    def auto_assign_rooms(self) -> int:
+        """Infer and persist nearest rooms for saved Mesh & passive BLE devices lacking a room."""
+        ctx = self._build_room_context()
+        _, _, _, known_rooms = ctx
+        assigned = 0
+        mesh_assigned_dids: set[str] = set()
+        mesh_updates: dict[str, str] = {}
+        mb_updates: dict[str, str] = {}
+
+        for dev in list(self.mesh.devices_by_did.values()):
+            if not dev.saved or dev.room or dev.is_group or is_group_address(dev.pri_address):
+                continue
+            pred = self._predict_room_with_ctx(ctx, did=dev.did, mac=dev.mac)
+            if pred is not None:
+                room_name = canonicalize_room_name(pred[0], known_rooms) or pred[0]
+                if room_name:
+                    mesh_updates[dev.did] = room_name
+                    mesh_assigned_dids.add(dev.did)
+
+        for mb in self.store.config.get("mibeacon", {}).get("devices", []):
+            if not isinstance(mb, dict) or str(mb.get("room") or "").strip():
+                continue
+            nmac = normalize_mac(str(mb.get("mac") or ""))
+            did = str(mb.get("did") or (f"ble_{nmac.replace(':', '').lower()}" if nmac else ""))
+            pred = self._predict_room_with_ctx(ctx, did=did, mac=nmac)
+            if pred is not None and nmac:
+                room_name = canonicalize_room_name(pred[0], known_rooms) or pred[0]
+                if room_name:
+                    mb_updates[nmac] = room_name
+
+        if not mesh_updates and not mb_updates:
+            return 0
+
+        with self.store._lock:
+            for d in self.store.config.get("mesh", {}).get("devices", []):
+                if not isinstance(d, dict):
+                    continue
+                did = str(d.get("did") or "")
+                if did in mesh_updates and not str(d.get("room") or "").strip():
+                    d["room"] = mesh_updates[did]
+                    assigned += 1
+            for d in self.store.config.get("mibeacon", {}).get("devices", []):
+                if not isinstance(d, dict):
+                    continue
+                nmac = normalize_mac(str(d.get("mac") or ""))
+                if nmac in mb_updates and not str(d.get("room") or "").strip():
+                    d["room"] = mb_updates[nmac]
+                    assigned += 1
+            if assigned > 0:
+                self.store._mb_cache = None
+                self.store.save(fsync=True)
+
+        if assigned > 0:
+            for did, rname in mesh_updates.items():
+                dev = self.mesh.devices_by_did.get(did)
+                if dev is not None:
+                    dev.room = rname
+                    self.mqtt.register_mesh_device(dev, force=True)
+            if mb_updates:
+                self._republish_all_mqtt()
+            self._log_event("discover", f"已为 {assigned} 台未分配房间设备自动匹配最近房间")
+            self.bump_rev()
+        return assigned
+
+    def _maybe_auto_discover_ble(
+        self,
+        *,
+        mac: str,
+        did: str,
+        name: str,
+        model: str,
+        encrypted: bool,
+        has_items: bool,
+        rssi: int,
+        proxy_key: str,
+    ) -> str:
+        """Auto-save an unencrypted passive BLE sensor when `auto_discover_ble` is enabled."""
+        if encrypted or not has_items or rssi < -75:
+            return ""
+        mb_cfg = self.store.config.get("mibeacon", {})
+        if not bool(mb_cfg.get("auto_discover_ble", False)):
+            return ""
+        nmac = normalize_mac(mac)
+        if not nmac:
+            return ""
+        suppressed = {normalize_mac(str(x)) for x in mb_cfg.get("suppressed_macs", [])}
+        if nmac in suppressed or self.store.mibeacon_entry_for_mac(nmac) is not None:
+            return ""
+        pred_room = ""
+        if bool(self.store.config.get("mesh", {}).get("auto_assign_room", True)):
+            pred = self.predict_room_for(did=did, mac=nmac, proxy_key=proxy_key, rssi=rssi)
+            if pred is not None:
+                pred_room = pred[0]
+        self.store.upsert_mibeacon_device(
+            nmac,
+            name=name[:64],
+            model=model[:64],
+            room=pred_room,
+        )
+        room_note = f" -> 房间 {pred_room}" if pred_room else ""
+        self._log_event("discover", f"自动免密发现并加入 BLE 传感器: {name} ({nmac}) via {proxy_key}{room_note}")
+        self.bump_rev()
+        return pred_room
+
     def _record_passive_items(
         self,
         *,
@@ -788,6 +1038,7 @@ class BridgeApp:
         mac: str,
         model: str,
         brand: str = "",
+        room: str = "",
         proxy_key: str,
         protocol: str,
         encrypted: bool = False,
@@ -831,7 +1082,7 @@ class BridgeApp:
             )
             bucket[key] = val
             key_specs[key] = (comp, meta)
-            self.mqtt.publish_mibeacon_reading(did, name, key, val, comp, meta, model=model)
+            self.mqtt.publish_mibeacon_reading(did, name, key, val, comp, meta, model=model, room=room)
             if not unchanged:
                 changed_parts.append(f"{key}={val}")
         if changed_parts:
@@ -887,12 +1138,23 @@ class BridgeApp:
                                             continue
                                         items.extend(decoded)
                                     if items:
+                                        known_room = str(known.get("room") or "") if known is not None else self._maybe_auto_discover_ble(
+                                            mac=frame.mac,
+                                            did=did,
+                                            name=name,
+                                            model=model,
+                                            encrypted=bool(frame.is_encrypted),
+                                            has_items=True,
+                                            rssi=adv.rssi,
+                                            proxy_key=proxy_key,
+                                        )
                                         self._record_passive_items(
                                             did=did,
                                             name=name,
                                             mac=frame.mac,
                                             model=model,
                                             brand="Xiaomi",
+                                            room=known_room,
                                             proxy_key=proxy_key,
                                             protocol="mibeacon",
                                             encrypted=bool(frame.is_encrypted),
@@ -927,12 +1189,23 @@ class BridgeApp:
                 now=now,
             )
             if res.items:
+                known_room = str(known.get("room") or "") if known is not None else self._maybe_auto_discover_ble(
+                    mac=res.mac,
+                    did=did,
+                    name=name,
+                    model=model,
+                    encrypted=bool(res.encrypted),
+                    has_items=True,
+                    rssi=adv.rssi,
+                    proxy_key=proxy_key,
+                )
                 self._record_passive_items(
                     did=did,
                     name=name,
                     mac=res.mac,
                     model=model,
                     brand=res.brand,
+                    room=known_room,
                     proxy_key=proxy_key,
                     protocol=res.protocol,
                     encrypted=bool(res.encrypted),
@@ -1948,6 +2221,7 @@ class BridgeApp:
 
         redacted = self.store.redacted_config()
         saved_mb = self.store.mibeacon_keys_by_mac()
+        room_ctx = self._build_room_context(pool_snap)
         now_mono = time.monotonic()
         nearby_mb_list = pool_snap.get("nearby", {}).get("mibeacon", [])
         nearby_mb_by_mac: dict[str, dict] = {}
@@ -1964,6 +2238,18 @@ class BridgeApp:
             nb["has_beaconkey"] = bool(raw_bk) and not is_placeholder_beaconkey(raw_bk)
             nb["placeholder_beaconkey"] = is_placeholder_beaconkey(raw_bk)
             nb["saved_name"] = str(meta.get("name") or "") if meta else ""
+            nb["room"] = str(meta.get("room") or "") if meta else ""
+            if not nb["room"]:
+                pred_mb = self._predict_room_with_ctx(
+                    room_ctx,
+                    did=str(nb.get("did") or meta_info.get("did") or ""),
+                    mac=mac,
+                    proxy_key=str(nb.get("proxy") or meta_info.get("proxy") or ""),
+                    rssi=nb.get("rssi") if isinstance(nb.get("rssi"), (int, float)) else meta_info.get("rssi"),
+                )
+                nb["predicted_room"] = pred_mb[0] if pred_mb else ""
+            else:
+                nb["predicted_room"] = ""
             nb["readings"] = dict(self._mb_readings.get(mac, {}))
             nb["brand"] = str(nb.get("brand") or meta_info.get("brand") or "")
             nb["protocol"] = str(nb.get("protocol") or meta_info.get("protocol") or "")
@@ -2050,6 +2336,17 @@ class BridgeApp:
             d_dict["proxy_rssi"] = pmap
             d_dict["best_proxy"] = best_proxy
             d_dict["best_adv_tx_proxy"] = best_adv_tx_proxy
+            if not d_dict.get("room") and not dev.is_group and not is_group_address(dev.pri_address):
+                pred_mesh = self._predict_room_with_ctx(
+                    room_ctx,
+                    did=dev.did,
+                    mac=dev.mac,
+                    proxy_key=best_proxy or dev.last_proxy,
+                    rssi=dev.last_rssi,
+                )
+                d_dict["predicted_room"] = pred_mesh[0] if pred_mesh else ""
+            else:
+                d_dict["predicted_room"] = ""
 
             spec_obj = d_dict.get("spec") if isinstance(d_dict.get("spec"), dict) else None
             if dev.category in ("light", "dimmer", "cct_light", "rgb_light"):
@@ -2153,6 +2450,17 @@ class BridgeApp:
             mesh_devs_out.append(d_dict)
 
         next_addr = self.store.next_free_unicast_address(extra_used=set(self.mesh.addr_to_dev.keys()))
+        learn_snap = self.learn_snapshot()
+        for cand in learn_snap.get("candidates") or []:
+            if isinstance(cand, dict) and not cand.get("room"):
+                pred_c = self._predict_room_with_ctx(
+                    room_ctx,
+                    did=str(cand.get("did") or ""),
+                    mac=str(cand.get("mac") or ""),
+                    proxy_key=str(cand.get("proxy") or ""),
+                    rssi=cand.get("rssi"),
+                )
+                cand["predicted_room"] = pred_c[0] if pred_c else ""
         return {
             "version": __version__,
             "rev": self._rev,
@@ -2177,7 +2485,7 @@ class BridgeApp:
                 "command_verify": self._cmd_verify_enabled,
                 "command_retries": self._cmd_verify_retries,
                 "command_verify_stats": dict(self._cmd_verify_stats),
-                "learn": self.learn_snapshot(),
+                "learn": learn_snap,
                 "devices": mesh_devs_out,
             },
             "mibeacon": mb_list,
@@ -2248,6 +2556,8 @@ class BridgeApp:
         saved_mesh = 0
         saved_mibeacon = 0
         saved_mb_macs: list[str] = []
+        auto_assign = bool(self.store.config.get("mesh", {}).get("auto_assign_room", True))
+        room_ctx = self._build_room_context(pool_snap) if auto_assign else None
 
         with self.store._lock:
             mesh_devs = [dict(d) for d in self.store.config["mesh"].get("devices", []) if isinstance(d, dict)]
@@ -2275,6 +2585,17 @@ class BridgeApp:
                     if span_hi > 0x7FFF or any(not (span_hi < u_lo or pri > u_hi) for u_lo, u_hi in used_spans):
                         continue
                     used_spans.append((pri, span_hi))
+                dev_room = str(dev.room or "").strip()
+                if not dev_room and room_ctx is not None and not is_group_address(pri):
+                    pred_m = self._predict_room_with_ctx(
+                        room_ctx,
+                        did=dev.did,
+                        mac=mac,
+                        proxy_key=dev.last_proxy,
+                        rssi=dev.last_rssi,
+                    )
+                    if pred_m is not None:
+                        dev_room = pred_m[0]
                 rec: dict[str, Any] = {
                     "did": dev.did,
                     "name": (dev.name or (f"Mesh {mac[-5:]}" if mac else f"Mesh 0x{pri:04X}")).strip()[:64],
@@ -2288,6 +2609,7 @@ class BridgeApp:
                     "category": _norm_category(dev.category, "switch"),
                     "proto": _norm_proto(dev.proto, "auto"),
                     "dev_key": "",
+                    "room": dev_room,
                 }
                 mesh_devs.append(rec)
                 existing_dids.add(dev.did)
@@ -2308,6 +2630,17 @@ class BridgeApp:
                 if not raw_name:
                     raw_name = f"{brand} {nmac[-5:]}" if brand else f"MiBeacon {nmac[-5:]}"
                 raw_model = str(meta_rec.get("model") or "").strip()
+                mb_room = ""
+                if room_ctx is not None:
+                    pred_b = self._predict_room_with_ctx(
+                        room_ctx,
+                        did=f"ble_{nmac.replace(':', '').lower()}",
+                        mac=nmac,
+                        proxy_key=str(nb_row.get("proxy") or meta_rec.get("proxy") or ""),
+                        rssi=nb_row.get("rssi") if isinstance(nb_row.get("rssi"), (int, float)) else meta_rec.get("rssi"),
+                    )
+                    if pred_b is not None:
+                        mb_room = pred_b[0]
                 mb_devs.append(
                     {
                         "mac": nmac,
@@ -2315,6 +2648,7 @@ class BridgeApp:
                         "name": raw_name[:64],
                         "beaconkey": "",
                         "model": raw_model[:64],
+                        "room": mb_room,
                     }
                 )
                 existing_mb_macs.add(nmac)

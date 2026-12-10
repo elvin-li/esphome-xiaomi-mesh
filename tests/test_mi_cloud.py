@@ -200,7 +200,9 @@ def _make_fake_mi_cloud_server(state: dict[str, Any]) -> tuple[ThreadingHTTPServ
                 )
                 resp_obj = {"code": 0, "result": {"list": dev_items}}
             elif api_path == "/v2/homeroom/gethome":
-                if state.get("shared_home_only"):
+                if state.get("custom_homelist") is not None:
+                    hl = list(state["custom_homelist"])
+                elif state.get("shared_home_only"):
                     hl = [{"id": "889900", "uid": 200099999, "name": "他人共享家庭"}]
                 elif state.get("extra_home_device"):
                     hl = [{"id": "778899", "uid": 100012345}]
@@ -613,6 +615,55 @@ class TestMiCloudQrExtractor(unittest.IsolatedAsyncioTestCase):
             mgr.cancel_session("missing_flow_id")
             ev_hold.set()
             mgr.clear()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    async def test_v0122_cloud_roomlist_and_keystore_room_persistence(self) -> None:
+        """Verify roomlist extraction from /v2/homeroom/gethome and KeyStore room/discovery fields."""
+        import tempfile
+        from pathlib import Path
+
+        from xiaomi_mesh.key_store import KeyStore
+        from xiaomi_mesh.mi_cloud import MiCloudQrManager
+
+        state: dict[str, Any] = {
+            "confirm_on_call": 1,
+            "custom_homelist": [
+                {
+                    "id": "778899",
+                    "uid": 100012345,
+                    "roomlist": [
+                        {"name": "客厅", "dids": ["900001", "900001.s2"]},
+                        {"name": "卧室", "dids": ["blt.3.es3test"]},
+                    ],
+                }
+            ],
+        }
+        srv, base = _make_fake_mi_cloud_server(state)
+        try:
+            mgr = MiCloudQrManager()
+            sess = mgr.start_session("cn", account_base=base, api_base=f"{base}/app", auto_poll=False)
+            res = await asyncio.to_thread(mgr.poll_and_extract, sess.flow_id, poll_timeout=4.0)
+            self.assertEqual(res["state"], "done")
+            self.assertEqual(res["bundle"]["rooms"], ["客厅", "卧室"])
+            self.assertEqual(res["summary"]["rooms_count"], 2)
+            mesh_by_did = {d["did"]: d for d in res["bundle"]["mesh"]["devices"]}
+            mb_by_mac = {d["mac"]: d for d in res["bundle"]["mibeacon"]["devices"]}
+            self.assertEqual(mesh_by_did["900001"]["room"], "客厅")
+            self.assertEqual(mb_by_mac["11:22:33:44:55:66"]["room"], "卧室")
+
+            with tempfile.TemporaryDirectory() as td:
+                ks = KeyStore(Path(td) / "cfg.json")
+                ks.import_bundle(res["bundle"])
+                self.assertEqual({d.did: d.room for d in ks.mesh_devices()}["900001"], "客厅")
+                self.assertEqual(ks.mibeacon_keys_by_mac()["11:22:33:44:55:66"]["room"], "卧室")
+                opts = ks.set_discovery_options(auto_assign_room=False, auto_discover_ble=True)
+                self.assertEqual(opts, {"auto_assign_room": False, "auto_discover_ble": True})
+                ks.suppress_mibeacon_mac("11:22:33:44:55:66")
+                self.assertIn("11:22:33:44:55:66", ks.config["mibeacon"]["suppressed_macs"])
+                ks.upsert_proxy("198.51.100.12", 6053, name="esp-lr", room="客厅")
+                self.assertEqual(ks.config["proxies"][0]["room"], "客厅")
         finally:
             srv.shutdown()
             srv.server_close()

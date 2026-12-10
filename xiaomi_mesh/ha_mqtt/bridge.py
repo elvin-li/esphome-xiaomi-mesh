@@ -86,6 +86,7 @@ class HaMqttBridge:
         self._node_climate_specs: dict[str, list[dict[str, Any]]] = {}
         self._node_climate_on: dict[tuple[str, int], bool] = {}
         self._node_ble_event_types: dict[str, list[str]] = {}
+        self._node_ble_room: dict[str, str] = {}
         self._node_disc_sig: dict[str, tuple] = {}
         self._stop = threading.Event()
         self._wake_w: socket.socket | None = None
@@ -108,6 +109,7 @@ class HaMqttBridge:
             self._node_climate_specs.clear()
             self._node_climate_on.clear()
             self._node_ble_event_types.clear()
+            self._node_ble_room.clear()
             self._node_disc_sig.clear()
             enabled = bool(self._cfg.get("enabled") and self._cfg.get("host"))
         self.stop()
@@ -169,6 +171,7 @@ class HaMqttBridge:
             self._node_light_specs.pop(node, None)
             self._node_climate_specs.pop(node, None)
             self._node_ble_event_types.pop(node, None)
+            self._node_ble_room.pop(node, None)
             for k in [key for key in self._node_climate_on if key[0] == node]:
                 self._node_climate_on.pop(k, None)
             for k in [key for key in self._node_spec_props if key[0] == node]:
@@ -203,6 +206,7 @@ class HaMqttBridge:
         meta: Mapping[str, object],
         *,
         model: str = "Xiaomi MiBeacon",
+        room: str = "",
     ) -> None:
         """Publish HA Auto-Discovery (once per entity) and telemetry/event state for a passive BLE device."""
         with self._lock:
@@ -220,6 +224,27 @@ class HaMqttBridge:
             state_topic = f"{topic_prefix}/ble/{node}/{eff_key}"
             is_event = eff_key == "action"
             disc_key = (node, f"ble_{eff_key}")
+            clean_room = str(room or "").strip()
+            prev_room = self._node_ble_room.get(node, "")
+            if clean_room != prev_room:
+                self._node_ble_room[node] = clean_room
+                if prev_room or any(k[0] == node for k in self._discovered):
+                    for dkey, dtopic in list(self._discovered.items()):
+                        if dkey[0] != node:
+                            continue
+                        raw_old = self._discovery_docs.get(dtopic)
+                        if not raw_old:
+                            continue
+                        with contextlib.suppress(ValueError, TypeError):
+                            parsed = json.loads(raw_old.decode("utf-8"))
+                            if isinstance(parsed, dict) and isinstance(parsed.get("device"), dict):
+                                if clean_room:
+                                    parsed["device"]["suggested_area"] = clean_room
+                                else:
+                                    parsed["device"].pop("suggested_area", None)
+                                raw_new = encode_discovery_doc(parsed)
+                                self._discovery_docs[dtopic] = raw_new
+                                self._pending_discovery[dtopic] = raw_new
             device_obj: dict[str, object] | None = None
 
             def _get_device_obj() -> dict[str, object]:
@@ -231,6 +256,8 @@ class HaMqttBridge:
                         "manufacturer": infer_brand_manufacturer(model, protocol="mibeacon"),
                         "model": model or "BLE Passive Sensor",
                     }
+                    if clean_room:
+                        device_obj["suggested_area"] = clean_room
                 return device_obj
 
             if disc_key not in self._discovered:
@@ -312,6 +339,9 @@ class HaMqttBridge:
             dev.ele_num,
             id(dev.spec),
             is_grp,
+            dev.proto,
+            dev.learned_proto,
+            dev.room,
             disc_prefix,
             topic_prefix,
         )
@@ -323,6 +353,7 @@ class HaMqttBridge:
             self._node_light_specs.pop(node, None)
             self._node_climate_specs.pop(node, None)
             self._node_ble_event_types.pop(node, None)
+            self._node_ble_room.pop(node, None)
             for k in [key for key in self._node_climate_on if key[0] == node]:
                 self._node_climate_on.pop(k, None)
             for k in [key for key in self._node_spec_props if key[0] == node]:

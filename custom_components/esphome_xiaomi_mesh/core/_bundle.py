@@ -202,13 +202,17 @@ def merge_proxy_lists(base: list[dict[str, Any]], extra: list[dict[str, Any]]) -
         key = f"{host.lower()}:{port}"
         prev = merged.get(key, {})
         psk = str(item.get("noise_psk") or prev.get("noise_psk") or "").strip()
-        merged[key] = {
+        p_entry: dict[str, Any] = {
             "host": host,
             "port": port,
             "noise_psk": psk,
             "name": str(item.get("name") or prev.get("name") or host).strip()[:64],
             "enabled": bool(item.get("enabled", True)),
         }
+        room_s = str(item.get("room") or prev.get("room") or "").strip()[:64]
+        if room_s:
+            p_entry["room"] = room_s
+        merged[key] = p_entry
     return list(merged.values())
 
 
@@ -342,6 +346,9 @@ def parse_bundle_dict(obj: Any) -> dict[str, Any]:
                 "proto": proto,
                 "dev_key": dkey,
             }
+            room_s = str(d.get("room") or d.get("room_name") or "").strip()[:64]
+            if room_s:
+                rec["room"] = room_s
             s_names = _norm_split_names(d.get("split_names"))
             if s_names:
                 rec["split_names"] = s_names
@@ -369,15 +376,17 @@ def parse_bundle_dict(obj: Any) -> dict[str, Any]:
                 raise ValueError("invalid beaconkey")
             if is_placeholder_beaconkey(bkey):
                 bkey = ""
-            parsed_mb.append(
-                {
-                    "mac": mac,
-                    "did": str(item.get("did") or f"ble_{mac.replace(':', '').lower()}").strip(),
-                    "name": str(item.get("name") or f"MiBeacon {mac[-5:]}").strip()[:64],
-                    "beaconkey": bkey,
-                    "model": str(item.get("model") or "").strip()[:64],
-                }
-            )
+            mb_entry: dict[str, Any] = {
+                "mac": mac,
+                "did": str(item.get("did") or f"ble_{mac.replace(':', '').lower()}").strip(),
+                "name": str(item.get("name") or f"MiBeacon {mac[-5:]}").strip()[:64],
+                "beaconkey": bkey,
+                "model": str(item.get("model") or "").strip()[:64],
+            }
+            mb_room = str(item.get("room") or item.get("room_name") or "").strip()[:64]
+            if mb_room:
+                mb_entry["room"] = mb_room
+            parsed_mb.append(mb_entry)
         if parsed_mb:
             out["mibeacon"] = parsed_mb
 
@@ -395,15 +404,17 @@ def parse_bundle_dict(obj: Any) -> dict[str, Any]:
                 port = 6053
             if not (1 <= port <= 65535):
                 port = 6053
-            parsed_proxies.append(
-                {
-                    "host": host,
-                    "port": port,
-                    "noise_psk": str(item.get("noise_psk") or "").strip(),
-                    "name": str(item.get("name") or host).strip()[:64],
-                    "enabled": bool(item.get("enabled", True)),
-                }
-            )
+            px_entry: dict[str, Any] = {
+                "host": host,
+                "port": port,
+                "noise_psk": str(item.get("noise_psk") or "").strip(),
+                "name": str(item.get("name") or host).strip()[:64],
+                "enabled": bool(item.get("enabled", True)),
+            }
+            px_room = str(item.get("room") or "").strip()[:64]
+            if px_room:
+                px_entry["room"] = px_room
+            parsed_proxies.append(px_entry)
         if parsed_proxies:
             out["proxies"] = parsed_proxies
     return out
@@ -465,6 +476,8 @@ def merge_parsed_bundle(updated: dict[str, Any], parsed: dict[str, Any]) -> dict
                     d_copy["mesh_type"] = int(prev["mesh_type"])
                 if d_copy.get("proto") == "auto" and prev.get("proto") in ("miot", "sig"):
                     d_copy["proto"] = str(prev["proto"])
+                if not d_copy.get("room") and prev.get("room"):
+                    d_copy["room"] = str(prev["room"]).strip()[:64]
                 prev_sn = _norm_split_names(prev.get("split_names"))
                 new_sn = _norm_split_names(d_copy.get("split_names"))
                 merged_sn = {**prev_sn, **new_sn}
@@ -501,6 +514,8 @@ def merge_parsed_bundle(updated: dict[str, Any], parsed: dict[str, Any]) -> dict
                     d_copy["beaconkey"] = prev_bk
                 if not d_copy.get("model") and prev_mb.get("model"):
                     d_copy["model"] = str(prev_mb["model"]).strip()[:64]
+                if not d_copy.get("room") and prev_mb.get("room"):
+                    d_copy["room"] = str(prev_mb["room"]).strip()[:64]
             by_mac[d_copy["mac"]] = d_copy
         out[CONF_MIBEACON_DEVICES] = list(by_mac.values())
     if "proxies" in parsed:

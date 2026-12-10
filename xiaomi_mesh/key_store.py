@@ -64,9 +64,12 @@ def default_config() -> dict:
             "iv_index": 0,
             "unicast_address": 1,
             "seq": 1,
+            "auto_assign_room": True,
             "devices": [],
         },
         "mibeacon": {
+            "auto_discover_ble": False,
+            "suppressed_macs": [],
             "devices": [],
         },
         "mqtt": {
@@ -395,6 +398,9 @@ def parse_import_bundle(payload: dict) -> dict:
             "proto": proto,
             "dev_key": dkey,
         }
+        room_s = str(item.get("room") or item.get("room_name") or "").strip()[:64]
+        if room_s:
+            rec["room"] = room_s
         s_names = _norm_split_names(item.get("split_names"))
         if s_names:
             rec["split_names"] = s_names
@@ -423,15 +429,17 @@ def parse_import_bundle(payload: dict) -> dict:
             raise ValueError(f"invalid beaconkey for {mac}: expected 24 or 32 hex chars")
         if is_placeholder_beaconkey(key):
             key = ""
-        parsed_mb.append(
-            {
-                "mac": mac,
-                "name": str(item.get("name") or f"MiBeacon {mac[-5:]}").strip()[:64],
-                "beaconkey": key,
-                "did": str(item.get("did") or f"ble_{mac.replace(':', '').lower()}").strip(),
-                "model": str(item.get("model") or "").strip()[:64],
-            }
-        )
+        mb_item = {
+            "mac": mac,
+            "name": str(item.get("name") or f"MiBeacon {mac[-5:]}").strip()[:64],
+            "beaconkey": key,
+            "did": str(item.get("did") or f"ble_{mac.replace(':', '').lower()}").strip(),
+            "model": str(item.get("model") or "").strip()[:64],
+        }
+        mb_room = str(item.get("room") or item.get("room_name") or "").strip()[:64]
+        if mb_room:
+            mb_item["room"] = mb_room
+        parsed_mb.append(mb_item)
 
     out: dict = {}
     if mesh_out:
@@ -692,6 +700,8 @@ class KeyStore:
                                     dev_copy["mesh_type"] = int(prev["mesh_type"])
                                 if dev_copy.get("proto") == "auto" and prev.get("proto") in ("miot", "sig"):
                                     dev_copy["proto"] = str(prev["proto"])
+                                if not dev_copy.get("room") and prev.get("room"):
+                                    dev_copy["room"] = str(prev["room"]).strip()[:64]
                                 prev_sn = _norm_split_names(prev.get("split_names"))
                                 new_sn = _norm_split_names(dev_copy.get("split_names"))
                                 merged_sn = {**prev_sn, **new_sn}
@@ -752,6 +762,8 @@ class KeyStore:
                                 dev_copy["beaconkey"] = prev_bk
                             if not dev_copy.get("model") and prev_mb.get("model"):
                                 dev_copy["model"] = str(prev_mb["model"]).strip()[:64]
+                            if not dev_copy.get("room") and prev_mb.get("room"):
+                                dev_copy["room"] = str(prev_mb["room"]).strip()[:64]
                         by_mac[dev_copy["mac"]] = dev_copy
                     self.config["mibeacon"]["devices"] = list(by_mac.values())
                     self._mb_cache = None
@@ -763,7 +775,16 @@ class KeyStore:
                 self._last_saved_raw = raw_bytes
             return parsed
 
-    def upsert_proxy(self, host: str, port: int = 6053, *, noise_psk: str = "", name: str = "", enabled: bool = True) -> dict:
+    def upsert_proxy(
+        self,
+        host: str,
+        port: int = 6053,
+        *,
+        noise_psk: str = "",
+        name: str = "",
+        enabled: bool = True,
+        room: str | None = None,
+    ) -> dict:
         with self._lock:
             h = host.strip()
             if not h:
@@ -778,6 +799,12 @@ class KeyStore:
                 existing["enabled"] = bool(enabled)
                 if noise_psk.strip():
                     existing["noise_psk"] = noise_psk.strip()
+                if room is not None:
+                    clean_r = str(room).strip()[:64]
+                    if clean_r:
+                        existing["room"] = clean_r
+                    else:
+                        existing.pop("room", None)
                 entry = existing
             else:
                 entry = {
@@ -787,6 +814,8 @@ class KeyStore:
                     "name": name.strip() or f"{h}:{p}",
                     "enabled": bool(enabled),
                 }
+                if room is not None and str(room).strip():
+                    entry["room"] = str(room).strip()[:64]
                 proxies.append(entry)
             self.config["proxies"] = proxies
         self.save()
@@ -1039,6 +1068,12 @@ class KeyStore:
                 "proto": proto,
                 "dev_key": dkey,
             }
+            if "room" in dev:
+                clean_room = str(dev.get("room") or "").strip()[:64]
+                if clean_room:
+                    rec["room"] = clean_room
+            elif existing is not None and existing.get("room"):
+                rec["room"] = str(existing["room"]).strip()[:64]
             if "split_names" in dev:
                 s_names = _norm_split_names(dev.get("split_names"))
             elif existing is not None:
@@ -1107,6 +1142,8 @@ class KeyStore:
                     "category": d.get("category", "switch"),
                     "proto": str(d.get("proto") or "auto"),
                 }
+                if d.get("room"):
+                    item["room"] = str(d["room"]).strip()[:64]
                 s_names = _norm_split_names(d.get("split_names"))
                 if s_names:
                     item["split_names"] = s_names
@@ -1133,13 +1170,23 @@ class KeyStore:
                     "name": d.get("name", ""),
                     "model": d.get("model", ""),
                 }
+                if d.get("room"):
+                    mb_item["room"] = str(d["room"]).strip()[:64]
                 if include_secrets and d.get("beaconkey") and not is_placeholder_beaconkey(d.get("beaconkey")):
                     mb_item["beaconkey"] = d["beaconkey"]
                 mb_devs.append(mb_item)
 
             return {"mesh": mesh_out, "mibeacon": {"devices": mb_devs}}
 
-    def upsert_mibeacon_device(self, mac: str, *, name: str = "", beaconkey: str = "", model: str = "") -> dict:
+    def upsert_mibeacon_device(
+        self,
+        mac: str,
+        *,
+        name: str = "",
+        beaconkey: str = "",
+        model: str = "",
+        room: str | None = None,
+    ) -> dict:
         with self._lock:
             norm = normalize_mac(mac)
             if not norm:
@@ -1160,6 +1207,12 @@ class KeyStore:
                     existing["beaconkey"] = ""
                 if model.strip():
                     existing["model"] = model.strip()[:64]
+                if room is not None:
+                    clean_r = str(room).strip()[:64]
+                    if clean_r:
+                        existing["room"] = clean_r
+                    else:
+                        existing.pop("room", None)
                 rec = existing
             else:
                 rec = {
@@ -1169,8 +1222,13 @@ class KeyStore:
                     "beaconkey": key,
                     "model": model.strip()[:64],
                 }
+                if room is not None and str(room).strip():
+                    rec["room"] = str(room).strip()[:64]
                 devs.append(rec)
             self.config["mibeacon"]["devices"] = devs
+            supp = self.config["mibeacon"].get("suppressed_macs")
+            if isinstance(supp, list) and norm in supp:
+                self.config["mibeacon"]["suppressed_macs"] = [m for m in supp if normalize_mac(str(m)) != norm]
             self._mb_cache = None
         self.save()
         return rec
@@ -1195,6 +1253,7 @@ class KeyStore:
                         category=str(d.get("category") or "switch"),
                         proto=str(d.get("proto") or "auto"),
                         dev_key=str(d.get("dev_key") or "").strip().lower(),
+                        room=str(d.get("room") or "").strip()[:64],
                         saved=True,
                     )
                 )
@@ -1243,6 +1302,7 @@ class KeyStore:
                         "host": p.get("host", ""),
                         "port": int(p.get("port", 6053)),
                         "name": p.get("name", ""),
+                        "room": p.get("room", ""),
                         "enabled": bool(p.get("enabled", True)),
                         "has_noise_psk": bool(p.get("noise_psk")),
                     }
@@ -1255,6 +1315,7 @@ class KeyStore:
                     "has_app_key": bool(mesh.get("app_key")),
                     "iv_index": int(mesh.get("iv_index", 0)),
                     "unicast_address": int(mesh.get("unicast_address", 1)),
+                    "auto_assign_room": bool(mesh.get("auto_assign_room", True)),
                     "devices": [
                         {
                             **{k: v for k, v in d.items() if k != "dev_key"},
@@ -1266,12 +1327,14 @@ class KeyStore:
                     ],
                 },
                 "mibeacon": {
+                    "auto_discover_ble": bool(cfg.get("mibeacon", {}).get("auto_discover_ble", False)),
                     "devices": [
                         {
                             "mac": d.get("mac", ""),
                             "did": d.get("did", ""),
                             "name": d.get("name", ""),
                             "model": d.get("model", ""),
+                            "room": d.get("room", ""),
                             "has_beaconkey": bool(d.get("beaconkey")) and not is_placeholder_beaconkey(d.get("beaconkey")),
                             "placeholder_beaconkey": is_placeholder_beaconkey(d.get("beaconkey")),
                         }
@@ -1301,5 +1364,37 @@ class KeyStore:
                 "adapter": clean_adapter,
             }
             res = dict(self.config["local_ble"])
+        self.save()
+        return res
+
+    def suppress_mibeacon_mac(self, mac: str) -> None:
+        """Remember a deleted passive BLE MAC so optional auto-discovery does not re-add it."""
+        norm = normalize_mac(mac)
+        if not norm:
+            return
+        with self._lock:
+            supp = self.config["mibeacon"].get("suppressed_macs")
+            items = [normalize_mac(str(x)) for x in supp if normalize_mac(str(x))] if isinstance(supp, list) else []
+            if norm not in items:
+                items.append(norm)
+            self.config["mibeacon"]["suppressed_macs"] = items[-128:]
+        self.save()
+
+    def set_discovery_options(
+        self,
+        *,
+        auto_assign_room: bool | None = None,
+        auto_discover_ble: bool | None = None,
+    ) -> dict[str, bool]:
+        """Update and persist nearest-room assignment and optional passive BLE auto-join flags."""
+        with self._lock:
+            if auto_assign_room is not None:
+                self.config["mesh"]["auto_assign_room"] = bool(auto_assign_room)
+            if auto_discover_ble is not None:
+                self.config["mibeacon"]["auto_discover_ble"] = bool(auto_discover_ble)
+            res = {
+                "auto_assign_room": bool(self.config["mesh"].get("auto_assign_room", True)),
+                "auto_discover_ble": bool(self.config["mibeacon"].get("auto_discover_ble", False)),
+            }
         self.save()
         return res

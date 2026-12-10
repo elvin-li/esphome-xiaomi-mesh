@@ -16,7 +16,9 @@ import voluptuous as vol
 from .cloud import CLOUD_REGIONS, MiCloudError, MiCloudQrManager, MiCloudQrSession
 from .const import (
     CONF_APP_KEY,
+    CONF_AUTO_ASSIGN_ROOM,
     CONF_AUTO_DISCOVER,
+    CONF_AUTO_DISCOVER_BLE,
     CONF_COMMAND_RETRIES,
     CONF_COMMAND_VERIFY,
     CONF_DEVICES,
@@ -177,12 +179,19 @@ def _apply_proxy_form_input(
         ]
     proxy_raw = str(user_input.get("esphome_proxy") or "").strip()
     noise_psk = str(user_input.get("noise_psk") or "").strip()
+    proxy_room = str(user_input.get("proxy_room") or "").strip()[:64]
     if proxy_raw:
         host, port = _parse_proxy_host_port(proxy_raw)
-        updated = _merge_proxy_lists(
-            updated,
-            [{"host": host, "port": port, "noise_psk": noise_psk, "name": host, "enabled": True}],
-        )
+        rec_p: dict[str, Any] = {
+            "host": host,
+            "port": port,
+            "noise_psk": noise_psk,
+            "name": host,
+            "enabled": True,
+        }
+        if proxy_room:
+            rec_p["room"] = proxy_room
+        updated = _merge_proxy_lists(updated, [rec_p])
     return updated, auto_discover
 
 
@@ -205,7 +214,10 @@ async def _build_proxy_form(
     """Build proxy management form schema and description placeholders."""
     mdns_found = await _discover_mdns_cached(hass)
     cur_text = (
-        ", ".join(f"{p['host']}:{int(p.get('port') or 6053)}" for p in proxies)
+        ", ".join(
+            f"{p['host']}:{int(p.get('port') or 6053)}" + (f" [{p['room']}]" if p.get("room") else "")
+            for p in proxies
+        )
         if proxies
         else _NONE_DISPLAY
     )
@@ -218,9 +230,12 @@ async def _build_proxy_form(
     _, default_retries = _parse_command_options(cur, {})
     fields: dict[Any, Any] = {
         vol.Optional(CONF_AUTO_DISCOVER, default=bool(cur.get(CONF_AUTO_DISCOVER, True))): bool,
+        vol.Optional(CONF_AUTO_DISCOVER_BLE, default=bool(cur.get(CONF_AUTO_DISCOVER_BLE, False))): bool,
+        vol.Optional(CONF_AUTO_ASSIGN_ROOM, default=bool(cur.get(CONF_AUTO_ASSIGN_ROOM, True))): bool,
         vol.Optional(CONF_COMMAND_VERIFY, default=bool(cur.get(CONF_COMMAND_VERIFY, True))): bool,
         vol.Optional(CONF_COMMAND_RETRIES, default=default_retries): int,
         vol.Optional("esphome_proxy", default=suggested_proxy): str,
+        vol.Optional("proxy_room", default=""): str,
         vol.Optional("noise_psk", default=""): _password_field(),
     }
     if proxies:
@@ -537,23 +552,40 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     user_input,
                     default_auto_discover=bool(cur.get(CONF_AUTO_DISCOVER, True)),
                 )
+                auto_discover_ble = bool(
+                    user_input.get(CONF_AUTO_DISCOVER_BLE, cur.get(CONF_AUTO_DISCOVER_BLE, False))
+                )
+                auto_assign_room = bool(
+                    user_input.get(CONF_AUTO_ASSIGN_ROOM, cur.get(CONF_AUTO_ASSIGN_ROOM, True))
+                )
                 cmd_verify, cmd_retries = _parse_command_options(cur, user_input)
                 kwargs: dict[str, Any] = {
                     "data_updates": {
                         CONF_PROXIES: updated_proxies,
                         CONF_AUTO_DISCOVER: auto_discover,
+                        CONF_AUTO_DISCOVER_BLE: auto_discover_ble,
+                        CONF_AUTO_ASSIGN_ROOM: auto_assign_room,
                         CONF_COMMAND_VERIFY: cmd_verify,
                         CONF_COMMAND_RETRIES: cmd_retries,
                     }
                 }
                 if any(
                     k in entry.options
-                    for k in (CONF_PROXIES, CONF_AUTO_DISCOVER, CONF_COMMAND_VERIFY, CONF_COMMAND_RETRIES)
+                    for k in (
+                        CONF_PROXIES,
+                        CONF_AUTO_DISCOVER,
+                        CONF_AUTO_DISCOVER_BLE,
+                        CONF_AUTO_ASSIGN_ROOM,
+                        CONF_COMMAND_VERIFY,
+                        CONF_COMMAND_RETRIES,
+                    )
                 ):
                     kwargs["options"] = {
                         **entry.options,
                         CONF_PROXIES: updated_proxies,
                         CONF_AUTO_DISCOVER: auto_discover,
+                        CONF_AUTO_DISCOVER_BLE: auto_discover_ble,
+                        CONF_AUTO_ASSIGN_ROOM: auto_assign_room,
                         CONF_COMMAND_VERIFY: cmd_verify,
                         CONF_COMMAND_RETRIES: cmd_retries,
                     }
@@ -769,20 +801,31 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                         if d.get("did") not in exclude_dids
                         and (not mac or str(d.get("mac") or "").upper() != mac)
                     ]
-                    devices.append(
-                        {
-                            "did": did,
-                            "name": name[:64],
-                            "mac": mac or (str(existing.get("mac") or "").upper() if existing else ""),
-                            "model": model_raw or (str(existing.get("model") or "").strip()[:64] if existing else ""),
-                            "urn": str(existing.get("urn") or "").strip()[:128] if existing else "",
-                            "pri_address": pri,
-                            "category": cat if cat in _VALID_CATEGORIES else "switch",
-                            "ele_num": ele_num,
-                            "proto": proto if proto in _VALID_PROTOS else "auto",
-                            "dev_key": str(existing.get("dev_key") or "").strip().lower() if existing else "",
-                        }
-                    )
+                    item_learn: dict[str, Any] = {
+                        "did": did,
+                        "name": name[:64],
+                        "mac": mac or (str(existing.get("mac") or "").upper() if existing else ""),
+                        "model": model_raw or (str(existing.get("model") or "").strip()[:64] if existing else ""),
+                        "urn": str(existing.get("urn") or "").strip()[:128] if existing else "",
+                        "pri_address": pri,
+                        "category": cat if cat in _VALID_CATEGORIES else "switch",
+                        "ele_num": ele_num,
+                        "proto": proto if proto in _VALID_PROTOS else "auto",
+                        "dev_key": str(existing.get("dev_key") or "").strip().lower() if existing else "",
+                    }
+                    learn_room = str(existing.get("room") or "").strip()[:64] if existing else ""
+                    if not learn_room and coord is not None and picked is not None:
+                        pred_l = coord.predict_nearest_room(
+                            did=did,
+                            mac=mac,
+                            fallback_proxy=str(picked.get("proxy") or ""),
+                            fallback_rssi=picked.get("rssi"),
+                        )
+                        if pred_l is not None:
+                            learn_room = pred_l[0][:64]
+                    if learn_room:
+                        item_learn["room"] = learn_room
+                    devices.append(item_learn)
                     return self.async_create_entry(title="", data={**cur, CONF_DEVICES: devices})
             except Exception:
                 errors["base"] = "invalid_device"
@@ -803,8 +846,18 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
             c_addr = str(c.get("pri_address_hex") or f"0x{int(c.get('pri_address') or 0):04X}")
             c_mac = f" · {c['mac']}" if c.get("mac") else ""
             c_age = f"{c.get('age_s', 0)}s"
+            pred_tag = ""
+            if coord is not None:
+                pred_c = coord.predict_nearest_room(
+                    did=str(c.get("did") or ""),
+                    mac=str(c.get("mac") or ""),
+                    fallback_proxy=str(c.get("proxy") or ""),
+                    fallback_rssi=c.get("rssi"),
+                )
+                if pred_c is not None:
+                    pred_tag = f" · [{pred_c[0]}]"
             cand_choices[str(c["pri_address"])] = (
-                f"{c_addr}{c_mac} · {c.get('category', 'switch')} · {c.get('ele_num', 1)}ch ({c.get('proto', 'auto')}, {c_age})"
+                f"{c_addr}{c_mac} · {c.get('category', 'switch')} · {c.get('ele_num', 1)}ch ({c.get('proto', 'auto')}, {c_age}){pred_tag}"
             )
         top_cat = str(top.get("category") or "switch").lower()
         if top_cat not in _VALID_CATEGORIES:
@@ -861,8 +914,15 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         disc_by_did = {d.did: d for d in discovered}
         disc_choices: dict[str, str] = {"": _NONE_DISPLAY}
         for d in discovered[:12]:
+            pred_d = (
+                coord.predict_nearest_room(did=d.did, mac=d.mac, fallback_proxy=d.last_proxy, fallback_rssi=d.last_rssi)
+                if (coord is not None and not d.room and not d.is_group)
+                else None
+            )
+            room_label = d.room or (pred_d[0] if pred_d else "")
+            room_suffix = f" · [{room_label}]" if room_label else ""
             disc_choices[d.did] = (
-                f"{d.name} ({d.mac + ' / ' if d.mac else ''}0x{d.pri_address:04X} · {d.category})"
+                f"{d.name} ({d.mac + ' / ' if d.mac else ''}0x{d.pri_address:04X} · {d.category}){room_suffix}"
             )
 
         if user_input is not None:
@@ -932,20 +992,28 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                         if d.get("did") not in exclude_dids
                         and (not mac or str(d.get("mac") or "").upper() != mac)
                     ]
-                    devices.append(
-                        {
-                            "did": did,
-                            "name": name,
-                            "mac": mac or (str(existing.get("mac") or "").upper() if existing else ""),
-                            "model": model_raw or (str(existing.get("model") or "").strip()[:64] if existing else ""),
-                            "urn": str(existing.get("urn") or "").strip()[:128] if existing else "",
-                            "pri_address": pri,
-                            "category": cat if cat in _VALID_CATEGORIES else "switch",
-                            "ele_num": ele_num,
-                            "proto": proto if proto in _VALID_PROTOS else "auto",
-                            "dev_key": str(existing.get("dev_key") or "").strip().lower() if existing else "",
-                        }
-                    )
+                    item_add: dict[str, Any] = {
+                        "did": did,
+                        "name": name,
+                        "mac": mac or (str(existing.get("mac") or "").upper() if existing else ""),
+                        "model": model_raw or (str(existing.get("model") or "").strip()[:64] if existing else ""),
+                        "urn": str(existing.get("urn") or "").strip()[:128] if existing else "",
+                        "pri_address": pri,
+                        "category": cat if cat in _VALID_CATEGORIES else "switch",
+                        "ele_num": ele_num,
+                        "proto": proto if proto in _VALID_PROTOS else "auto",
+                        "dev_key": str(existing.get("dev_key") or "").strip().lower() if existing else "",
+                    }
+                    add_room = str(existing.get("room") or "").strip()[:64] if existing else ""
+                    if not add_room and picked is not None:
+                        add_room = str(picked.room or "").strip()[:64]
+                    if not add_room and coord is not None and not _is_group_address(pri):
+                        pred_a = coord.predict_nearest_room(did=did, mac=mac)
+                        if pred_a is not None:
+                            add_room = pred_a[0][:64]
+                    if add_room:
+                        item_add["room"] = add_room
+                    devices.append(item_add)
                     return self.async_create_entry(title="", data={**cur, CONF_DEVICES: devices})
             except Exception:
                 errors["base"] = "invalid_device"
@@ -1245,6 +1313,12 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                     user_input,
                     default_auto_discover=bool(cur.get(CONF_AUTO_DISCOVER, True)),
                 )
+                auto_discover_ble = bool(
+                    user_input.get(CONF_AUTO_DISCOVER_BLE, cur.get(CONF_AUTO_DISCOVER_BLE, False))
+                )
+                auto_assign_room = bool(
+                    user_input.get(CONF_AUTO_ASSIGN_ROOM, cur.get(CONF_AUTO_ASSIGN_ROOM, True))
+                )
                 cmd_verify, cmd_retries = _parse_command_options(cur, user_input)
                 return self.async_create_entry(
                     title="",
@@ -1252,6 +1326,8 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                         **cur,
                         CONF_PROXIES: proxies,
                         CONF_AUTO_DISCOVER: auto_discover,
+                        CONF_AUTO_DISCOVER_BLE: auto_discover_ble,
+                        CONF_AUTO_ASSIGN_ROOM: auto_assign_room,
                         CONF_COMMAND_VERIFY: cmd_verify,
                         CONF_COMMAND_RETRIES: cmd_retries,
                     },
@@ -1380,7 +1456,19 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 else "[Plaintext · Ready]"
             )
             title_part = b_name or (f"PDID {b_pdid}" if b_pdid else b_proto)
-            label = f"{title_part} ({b_mac} · {b_proto}, {b_rssi}dBm) {status_tag}"
+            pred_room = ""
+            if coord is not None:
+                pred_mb = coord.predict_nearest_room(
+                    did=f"ble_{b_mac.replace(':', '').lower()}",
+                    mac=b_mac,
+                    fallback_rssi=b_rssi,
+                )
+                if pred_mb is not None:
+                    pred_room = pred_mb[0]
+            room_tag = f" [{pred_room}]" if pred_room else ""
+            if pred_room:
+                b["predicted_room"] = pred_room
+            label = f"{title_part} ({b_mac} · {b_proto}, {b_rssi}dBm){room_tag} {status_tag}"
             nearby_options.append(selector.SelectOptionDict(value=b_mac, label=label))
             if len(nearby_summary_parts) < 8:
                 nearby_summary_parts.append(f"{b_mac} ({title_part})")
@@ -1430,6 +1518,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                                 "device_name": entry_name,
                                 "beaconkey": bkey,
                                 "model": str(nb_meta.get("brand") or "").strip(),
+                                "room": str(nb_meta.get("predicted_room") or "").strip(),
                             }
                         )
                     if coord is not None:
@@ -1503,13 +1592,19 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_remove_mibeacon(self, user_input: dict[str, Any] | None = None):
         cur = self._current()
+        coord = self._coordinator()
         devices = [d for d in cur.get(CONF_MIBEACON_DEVICES, []) if isinstance(d, dict) and d.get("mac")]
-        if not devices:
-            return self.async_abort(reason="no_mibeacon")
         choices = {
             str(d["mac"]).upper(): f"{d.get('name') or d['mac']} ({str(d['mac']).upper()})"
             for d in devices
         }
+        if coord is not None:
+            for mac, meta in coord.mibeacon_keys.items():
+                if mac not in choices:
+                    disp = meta.get("name") if isinstance(meta, dict) else mac
+                    choices[mac] = f"{disp or mac} ({mac})"
+        if not choices:
+            return self.async_abort(reason="no_mibeacon")
         if user_input is not None:
             target = str(user_input.get("mac") or "").upper()
             kept = [d for d in devices if str(d.get("mac") or "").upper() != target]

@@ -165,7 +165,8 @@ class XiaomiMiBeaconButtonEventEntity(XiaomiMiBeaconEntityMixin, EventEntity):
         self._initial_action = initial_action
         mac_flat = mac.replace(":", "").lower()
         self._attr_unique_id = f"{DOMAIN}_mb_{mac_flat}_button"
-        self._attr_device_info = mibeacon_device_info(mac, dev_name, model=model)
+        room = str((coordinator.mibeacon_keys.get(mac) or {}).get("room") or "")
+        self._attr_device_info = mibeacon_device_info(mac, dev_name, model=model, suggested_area=room)
         ev_types = list(_BASE_MIBEACON_BUTTON_EVENTS)
         if initial_action and initial_action not in ev_types:
             ev_types.append(initial_action)

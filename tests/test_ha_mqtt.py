@@ -828,6 +828,63 @@ class TestHaMqttBridge(unittest.TestCase):
         st_payload_sig = json.loads(bridge._queue[-1][1].decode("utf-8"))
         self.assertEqual(st_payload_sig["brightness"], 50)
 
+    def test_v0122_mqtt_discovery_suggested_area_and_room_updates(self) -> None:
+        """Verify suggested_area is emitted on non-group Mesh & MiBeacon discovery and updates cleanly."""
+        bridge = HaMqttBridge({"enabled": True, "host": "127.0.0.1"}, on_mesh_command=lambda *a: None)
+        dev_lr = MeshDevice(
+            did="lr_sw",
+            name="Living Switch",
+            pri_address=0x0041,
+            ele_num=1,
+            category="switch",
+            room="Living Room",
+        )
+        grp_lr = MeshDevice(
+            did="lr_grp",
+            name="All Lights",
+            pri_address=0xC001,
+            ele_num=1,
+            category="light",
+            room="Living Room",
+        )
+        bridge.register_mesh_device(dev_lr, force=True)
+        bridge.register_mesh_device(grp_lr, force=True)
+
+        node_lr = node_id_for_did("lr_sw")
+        node_grp = node_id_for_did("lr_grp")
+        node_mb = node_id_for_did("ble_aabbcc001122")
+        doc_lr = json.loads(bridge._discovery_docs[f"homeassistant/switch/{node_lr}/switch_2/config"].decode("utf-8"))
+        doc_grp = json.loads(bridge._discovery_docs[f"homeassistant/light/{node_grp}/light/config"].decode("utf-8"))
+        self.assertEqual(doc_lr["device"]["suggested_area"], "Living Room")
+        self.assertNotIn("suggested_area", doc_grp["device"])
+
+        bridge.publish_mibeacon_reading(
+            "ble_aabbcc001122",
+            "Bedroom Sensor",
+            "temperature",
+            23.5,
+            "sensor",
+            {"unit_of_measurement": "°C"},
+            model="LYWSD03MMC",
+            room="Bedroom",
+        )
+        mb_topic = f"homeassistant/sensor/{node_mb}/temperature/config"
+        doc_mb = json.loads(bridge._discovery_docs[mb_topic].decode("utf-8"))
+        self.assertEqual(doc_mb["device"]["suggested_area"], "Bedroom")
+
+        bridge.publish_mibeacon_reading(
+            "ble_aabbcc001122",
+            "Bedroom Sensor",
+            "temperature",
+            24.0,
+            "sensor",
+            {"unit_of_measurement": "°C"},
+            model="LYWSD03MMC",
+            room="Study",
+        )
+        doc_mb_updated = json.loads(bridge._discovery_docs[mb_topic].decode("utf-8"))
+        self.assertEqual(doc_mb_updated["device"]["suggested_area"], "Study")
+
 
 if __name__ == "__main__":
     unittest.main()

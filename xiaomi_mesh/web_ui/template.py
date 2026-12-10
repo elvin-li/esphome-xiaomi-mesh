@@ -319,6 +319,10 @@ dialog h1{margin:0;font-size:16px}
                       <span class="hint">米家扫码提取会自动填入；手填后自动匹配内置 MIoT-Spec 规格库（指示灯/模式/按键事件等）。</span>
                     </div>
                     <div class="field">
+                      <label for="dRoom">房间（可选）</label>
+                      <input id="dRoom" name="room" placeholder="如 客厅 / 主卧（留空可由代理信号自动匹配）">
+                    </div>
+                    <div class="field">
                       <details id="advAddrDetails" style="border:1px solid var(--border);border-radius:8px;padding:8px 10px;background:var(--card)">
                         <summary style="cursor:pointer;font-size:12px;color:var(--muted)">高级选项：底层单播 / 组控地址 &amp; 控制协议（单播可留空自动识别）</summary>
                         <div class="field" style="margin-top:8px">
@@ -371,6 +375,10 @@ dialog h1{margin:0;font-size:16px}
                     <div class="field">
                       <label for="mbName">设备名称</label>
                       <input id="mbName" name="name" placeholder="如 客厅温湿度计">
+                    </div>
+                    <div class="field">
+                      <label for="mbRoom">房间（可选）</label>
+                      <input id="mbRoom" name="room" placeholder="如 客厅 / 卧室">
                     </div>
                     <div class="field">
                       <label for="mbKey">BeaconKey / Bindkey（32 位或 24 位 Hex，明文传感器可留空）</label>
@@ -444,6 +452,17 @@ dialog h1{margin:0;font-size:16px}
             <p class="hint" style="margin:0 0 10px">
               自动识别 <code>MiBeacon</code>、<code>Xiaomi Scale</code>、<code>BTHome</code>、<code>Qingping</code>、<code>ATC/PVVX</code>、<code>SwitchBot</code> 等被动广播；明文与已解密传感器可点击行内「立即接入」或右上角一键批量接入。
             </p>
+            <div class="local-ble-bar" aria-label="房间与免密自动发现设置" style="margin-bottom:10px">
+              <label class="local-ble-toggle">
+                <input type="checkbox" id="chkAutoAssignRoom" switch checked>
+                <span>自动就近匹配房间</span>
+              </label>
+              <label class="local-ble-toggle">
+                <input type="checkbox" id="chkAutoDiscoverBle" switch>
+                <span>免密蓝牙传感器自动发现加入</span>
+              </label>
+              <button type="button" class="sm" id="btnRunRoomAssign">立即就近分配房间</button>
+            </div>
             <div tabindex="0" role="region" aria-label="附近被动 BLE 与 MiBeacon 传感器" class="table-wrapper">
               <table class="resp-table">
                 <thead><tr><th scope="col">MAC / 品牌协议</th><th scope="col">实时解码预览</th><th scope="col">信号质量</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
@@ -707,10 +726,14 @@ dialog h1{margin:0;font-size:16px}
                   <input id="pPort" name="port" inputmode="numeric" value="6053" placeholder="6053">
                 </div>
               </div>
-              <div class="row">
+              <div class="row3">
                 <div class="field">
                   <label for="pName">备注名称（可选）</label>
                   <input id="pName" name="name" placeholder="如 客厅蓝牙代理">
+                </div>
+                <div class="field">
+                  <label for="pRoom">所在房间（可选，用于设备就近分配）</label>
+                  <input id="pRoom" name="room" placeholder="如 客厅">
                 </div>
                 <div class="field">
                   <label for="pPsk">Noise 加密密钥（无加密可留空）</label>
@@ -1904,7 +1927,7 @@ function patchMeshDevices(devices, statusObj){
     if(catFilter && d.category !== catFilter) return false;
     if(unsavedOnly && d.saved) return false;
     if(q){
-      const hay = [d.name, d.mac, d.model, d.did, fmtHexAddr(d.pri_address)].filter(Boolean).join(' ').toLowerCase();
+      const hay = [d.name, d.mac, d.model, d.did, d.room, d.predicted_room, fmtHexAddr(d.pri_address)].filter(Boolean).join(' ').toLowerCase();
       if(!hay.includes(q)) return false;
     }
     return true;
@@ -1945,6 +1968,8 @@ function patchMeshDevices(devices, statusObj){
     const badges = [];
     if(isGroup) badges.push('<span class="pill info">组控</span>');
     if(!d.saved) badges.push('<span class="pill warn">自动发现·未保存</span>');
+    if(d.room) badges.push(`<span class="pill ok">${esc(d.room)}</span>`);
+    else if(d.predicted_room) badges.push(`<span class="pill info">预计: ${esc(d.predicted_room)}</span>`);
     if(pending) badges.push('<span class="pill warn">待按键绑定</span>');
     const effProto = (d.proto && d.proto !== 'auto') ? d.proto : (d.learned_proto || '');
     if(!isGroup && effProto === 'miot') badges.push('<span class="pill info">MIoT 0x038F</span>');
@@ -2211,8 +2236,9 @@ function applyStatus(s){
       const srTxt = typeof p.success_rate === 'number' ? `成功率 ${Math.round(p.success_rate * 100)}%` : '';
       const metrics = [rttTxt, emaTxt, srTxt].filter(Boolean).join(' · ');
       const pKey = p.key || `${p.host}:${p.port}`;
+      const roomTag = p.room ? ` <span class="pill info">${esc(p.room)}</span>` : '';
       return [
-        `<div>${esc(p.name)}${p.supports_adv_tx ? ` <span class="pill ok">0x2A TX${esc(txArgs)}</span>` : ''}</div>`,
+        `<div>${esc(p.name)}${roomTag}${p.supports_adv_tx ? ` <span class="pill ok">0x2A TX${esc(txArgs)}</span>` : ''}</div>`,
         `<div class="mono">${esc(p.host)}:${p.port}</div>${metrics ? `<div class="muted mono">${esc(metrics)}</div>` : ''}`,
         `<div class="btn-group"><span class="pill ${p.connected ? 'ok' : 'warn'}">${p.connected ? `在线 · 广播 ${p.adv_count} · 槽 ${p.connections_free}/${p.connections_limit}` : esc(p.last_error || '连接中')}</span>${conflictBadge}</div>`,
         `<div class="btn-group"><button type="button" class="sm" data-act="test-tx" data-proxy="${esc(pKey)}">⚡ 自检</button><button type="button" class="sm danger" data-act="del-proxy" data-host="${esc(p.host)}" data-port="${p.port}">删</button></div>`,
@@ -2245,6 +2271,15 @@ function applyStatus(s){
     }else{
       batchBanner.hidden = true;
     }
+  }
+
+  const aarChk = $('chkAutoAssignRoom');
+  const adbChk = $('chkAutoDiscoverBle');
+  if(aarChk && document.activeElement !== aarChk){
+    aarChk.checked = !(s.config && s.config.mesh && s.config.mesh.auto_assign_room === false);
+  }
+  if(adbChk && document.activeElement !== adbChk){
+    adbChk.checked = !!(s.config && s.config.mibeacon && s.config.mibeacon.auto_discover_ble);
   }
 
   // Nearby discovery tables
@@ -2308,16 +2343,20 @@ function applyStatus(s){
       const dispName = b.saved_name || b.local_name || `${info.brand} ${String(b.mac || '').slice(-5)}`;
       const age = fmtAgeShort(b.age_s);
       const sigExtra = [b.proxy, age].filter(Boolean).join(' · ');
+      const roomBadge = b.room
+        ? `<span class="pill ok">房间: ${esc(b.room)}</span>`
+        : (b.predicted_room ? `<span class="pill info">预计: ${esc(b.predicted_room)}</span>` : '');
+      const roomTarget = esc(b.room || b.predicted_room || '');
       return [
-        `<div class="mono">${esc(b.mac)}</div><div class="btn-group" style="margin-top:3px"><span class="pill info">${esc(info.brand)}</span><span class="pill mono">${esc(info.proto)}</span>${b.pdid ? `<span class="muted mono">PDID ${b.pdid}</span>` : ''}</div>`,
+        `<div class="mono">${esc(b.mac)}</div><div class="btn-group" style="margin-top:3px"><span class="pill info">${esc(info.brand)}</span><span class="pill mono">${esc(info.proto)}</span>${b.pdid ? `<span class="muted mono">PDID ${b.pdid}</span>` : ''}${roomBadge}</div>`,
         `<div class="btn-group">${formatReadingsPreview(b.readings)}</div>`,
         `<div>${rssiQualityBadge(b.rssi)}</div>${sigExtra ? `<div class="muted mono" style="margin-top:3px">${esc(sigExtra)}</div>` : ''}`,
         b.saved ? '<span class="pill ok">已添加</span>' : (b.encrypted ? '<span class="pill warn">加密·缺Key</span>' : '<span class="pill info">明文·可免密直连</span>'),
         b.saved
-          ? `<button type="button" class="sm" data-act="fill-mb" data-mac="${esc(b.mac)}" data-name="${esc(dispName)}">编辑密钥</button>`
+          ? `<button type="button" class="sm" data-act="fill-mb" data-mac="${esc(b.mac)}" data-name="${esc(dispName)}" data-room="${roomTarget}">编辑密钥</button>`
           : (b.encrypted
-            ? `<button type="button" class="sm" data-act="fill-mb" data-mac="${esc(b.mac)}" data-name="${esc(dispName)}">填入表单</button>`
-            : `<div class="btn-group"><button type="button" class="sm primary" data-act="quick-save-mb" data-mac="${esc(b.mac)}" data-name="${esc(dispName)}">立即接入</button><button type="button" class="sm" data-act="fill-mb" data-mac="${esc(b.mac)}" data-name="${esc(dispName)}">填入表单</button></div>`),
+            ? `<button type="button" class="sm" data-act="fill-mb" data-mac="${esc(b.mac)}" data-name="${esc(dispName)}" data-room="${roomTarget}">填入表单</button>`
+            : `<div class="btn-group"><button type="button" class="sm primary" data-act="quick-save-mb" data-mac="${esc(b.mac)}" data-name="${esc(dispName)}" data-room="${roomTarget}">立即接入</button><button type="button" class="sm" data-act="fill-mb" data-mac="${esc(b.mac)}" data-name="${esc(dispName)}" data-room="${roomTarget}">填入表单</button></div>`),
       ];
     },
   );
@@ -2334,7 +2373,7 @@ function applyStatus(s){
   for(const item of (nb.mibeacon || [])) nbByMac[item.mac] = item;
   const mbFiltered = (s.mibeacon || []).filter(b => {
     if(!q) return true;
-    return [b.name, b.mac, b.model].filter(Boolean).join(' ').toLowerCase().includes(q);
+    return [b.name, b.mac, b.model, b.room].filter(Boolean).join(' ').toLowerCase().includes(q);
   });
   patchKeyedRows(
     'mbDevs',
@@ -2346,11 +2385,11 @@ function applyStatus(s){
       const nbMatch = nbByMac[b.mac];
       const rssiSample = bestRssiForKeys(s, [b.mac]) || (nbMatch ? { rssi: nbMatch.rssi, last_rssi: nbMatch.rssi, proxy: nbMatch.proxy, age_s: nbMatch.age_s, source: 'ble_passive' } : null);
       return [
-        `<div>${esc(b.name)}</div>${b.model ? `<div class="muted mono">${esc(b.model)}</div>` : ''}`,
+        `<div>${esc(b.name)}${b.room ? ` <span class="pill ok">${esc(b.room)}</span>` : ''}</div>${b.model ? `<div class="muted mono">${esc(b.model)}</div>` : ''}`,
         `<div class="mono">${esc(b.mac)}</div><div style="margin-top:3px">${b.has_beaconkey ? '<span class="pill ok">已配Key</span>' : '<span class="pill">明文</span>'}</div>`,
         formatSignalCell(rssiSample),
         `<div class="btn-group">${formatReadingsPreview(b.readings)}</div>`,
-        `<button type="button" class="sm danger" data-act="del-mb" data-mac="${esc(b.mac)}">删</button>`,
+        `<div class="btn-group"><button type="button" class="sm" data-act="fill-mb" data-mac="${esc(b.mac)}" data-name="${esc(b.name || '')}" data-room="${esc(b.room || '')}">编辑</button><button type="button" class="sm danger" data-act="del-mb" data-mac="${esc(b.mac)}">删</button></div>`,
       ];
     },
   );
@@ -2835,6 +2874,7 @@ $('proxyForm').addEventListener('submit', async e => {
         host,
         port: +$('pPort').value || 6053,
         name: $('pName').value,
+        room: $('pRoom').value.trim(),
         noise_psk: $('pPsk').value,
       }),
     });
@@ -3095,6 +3135,7 @@ function resetDevForm(){
   $('dEle').value = '1';
   $('dMac').value = '';
   $('dModel').value = '';
+  $('dRoom').value = '';
   $('dProto').value = 'auto';
   $('btnSaveDev').textContent = '添加设备';
   $('btnCancelEdit').hidden = true;
@@ -3174,6 +3215,7 @@ $('meshDevForm').addEventListener('submit', async e => {
     name,
     mac,
     model: $('dModel').value.trim(),
+    room: $('dRoom').value.trim(),
     pri_address: addrRaw || 0,
     category: $('dCat').value,
     ele_num: +$('dEle').value || 1,
@@ -3198,6 +3240,7 @@ $('mbForm').addEventListener('submit', async e => {
       body: JSON.stringify({
         mac: $('mbMac').value,
         name: $('mbName').value,
+        room: $('mbRoom').value.trim(),
         beaconkey: $('mbKey').value,
       }),
     });
@@ -3206,6 +3249,29 @@ $('mbForm').addEventListener('submit', async e => {
     refresh();
   }catch(err){ setMsg('mbMsg', '错误: ' + err.message, true); }
 });
+
+async function saveDiscoveryOptions(runAssign=false){
+  const aarEl = $('chkAutoAssignRoom');
+  const adbEl = $('chkAutoDiscoverBle');
+  try{
+    const r = await api('api/discovery/options', {
+      method: 'POST',
+      body: JSON.stringify({
+        auto_assign_room: aarEl ? !!aarEl.checked : true,
+        auto_discover_ble: adbEl ? !!adbEl.checked : false,
+        run_assign: !!runAssign,
+      }),
+    });
+    const note = runAssign ? `（已为 ${Number(r.assigned_rooms || 0)} 台设备匹配房间）` : '';
+    setMsg('onboardBleMsg', `发现与房间策略已更新${note}`);
+    refresh();
+  }catch(err){
+    setMsg('onboardBleMsg', '保存发现设置失败: ' + err.message, true);
+  }
+}
+if($('chkAutoAssignRoom')) $('chkAutoAssignRoom').addEventListener('change', () => saveDiscoveryOptions(false));
+if($('chkAutoDiscoverBle')) $('chkAutoDiscoverBle').addEventListener('change', () => saveDiscoveryOptions(false));
+if($('btnRunRoomAssign')) $('btnRunRoomAssign').addEventListener('click', () => saveDiscoveryOptions(true));
 
 $('mqttForm').addEventListener('submit', async e => {
   e.preventDefault();
@@ -3440,7 +3506,7 @@ document.addEventListener('click', async e => {
       if(!d) return;
       await api('api/mesh/devices', {
         method: 'POST',
-        body: JSON.stringify({ did: d.did, name: d.name, pri_address: d.pri_address, category: d.category, ele_num: d.ele_num, mac: d.mac, proto: d.proto || 'auto' }),
+        body: JSON.stringify({ did: d.did, name: d.name, pri_address: d.pri_address, category: d.category, ele_num: d.ele_num, mac: d.mac, proto: d.proto || 'auto', room: d.room || d.predicted_room || '' }),
       });
       setMsg('devMsg', `已将自动发现的设备 ${fmtHexAddr(d.pri_address)} 持久化保存`);
       refresh();
@@ -3467,6 +3533,7 @@ document.addEventListener('click', async e => {
       $('dEle').value = String(d.ele_num || 1);
       $('dMac').value = d.mac || '';
       $('dModel').value = d.model || '';
+      $('dRoom').value = d.room || '';
       $('dProto').value = d.proto || 'auto';
       $('btnSaveDev').textContent = '更新设备';
       $('btnCancelEdit').hidden = false;
@@ -3491,6 +3558,7 @@ document.addEventListener('click', async e => {
         body: JSON.stringify({
           mac: btn.dataset.mac || '',
           name: btn.dataset.name || '',
+          room: btn.dataset.room || '',
           beaconkey: '',
         }),
       });
@@ -3501,6 +3569,7 @@ document.addEventListener('click', async e => {
       $('mbFormDrawer').open = true;
       $('mbMac').value = btn.dataset.mac || '';
       $('mbName').value = btn.dataset.name || '';
+      $('mbRoom').value = btn.dataset.room || '';
       $('mbKey').focus();
     }else if(act === 'del-mb'){
       if(!window.confirm(`确定删除 MiBeacon 传感器 ${btn.dataset.mac} 吗？`)) return;

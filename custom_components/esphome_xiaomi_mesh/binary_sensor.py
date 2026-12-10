@@ -321,7 +321,8 @@ class XiaomiMiBeaconBinarySensor(XiaomiMiBeaconEntityMixin, RestoreEntity, Binar
         self._invert = invert
         self._restored: bool | None = None
         self._attr_unique_id = unique_id or f"{DOMAIN}_{mac.replace(':', '').lower()}_{description.key}"
-        self._attr_device_info = mibeacon_device_info(mac, dev_name, model=model)
+        room = str((coordinator.mibeacon_keys.get(mac) or {}).get("room") or "")
+        self._attr_device_info = mibeacon_device_info(mac, dev_name, model=model, suggested_area=room)
 
     @property
     def is_on(self) -> bool | None:
