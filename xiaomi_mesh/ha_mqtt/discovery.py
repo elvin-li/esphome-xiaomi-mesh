@@ -449,27 +449,46 @@ def mqtt_brightness_range(
     return effective_brightness_range_for_device(dev, siid, piid, raw_range)
 
 
-def light_ranges(dev: MeshDevice) -> tuple[int, int, int, int]:
-    """Return `(bri_min, bri_max, ct_min_k, ct_max_k)` from `dev.spec` with safe defaults."""
-    bri_lo, bri_hi = 1, 100
-    ct_lo, ct_hi = 2700, 6500
+def rescale_mqtt_brightness(
+    value: float, src_range: tuple[int, int], dst_range: tuple[int, int]
+) -> int:
+    """Linearly rescale a brightness value from `src_range` into `dst_range` (clamped)."""
+    dst_max = max(1, int(dst_range[1]))
+    if value <= 0:
+        return 0
+    src_max = int(src_range[1])
+    if (int(src_range[0]), src_max) == (int(dst_range[0]), dst_max) or src_max <= 0:
+        return max(0, min(dst_max, round(value)))
+    dst_min = max(1, int(dst_range[0]))
+    return max(dst_min, min(dst_max, round(float(value) * dst_max / src_max)))
+
+
+def _raw_light_brightness_range(dev: MeshDevice) -> tuple[int, int]:
     spec = dev.spec
     if spec is None:
-        return *mqtt_brightness_range(dev, 2, 2, (bri_lo, bri_hi)), ct_lo, ct_hi
+        return (1, 100)
     bri_fn = getattr(spec, "light_brightness_range", None)
     if callable(bri_fn):
         try:
             lo, hi = bri_fn()
             if int(hi) >= 1:
-                bri_lo, bri_hi = max(0, int(lo)), int(hi)
+                return max(0, int(lo)), int(hi)
         except (TypeError, ValueError):
             pass
-    else:
-        bprop = spec.get_property(2, 2)
-        if bprop is not None and bprop.value_range is not None and bprop.value_range[1] >= 1:
-            bri_lo, bri_hi = max(0, round(bprop.value_range[0])), round(bprop.value_range[1])
+    bprop = spec.get_property(2, 2)
+    if bprop is not None and bprop.value_range is not None and bprop.value_range[1] >= 1:
+        return max(0, round(bprop.value_range[0])), round(bprop.value_range[1])
+    return (1, 100)
 
-    bri_lo, bri_hi = mqtt_brightness_range(dev, 2, 2, (bri_lo, bri_hi))
+
+def light_ranges(dev: MeshDevice) -> tuple[int, int, int, int]:
+    """Return `(bri_min, bri_max, ct_min_k, ct_max_k)` from `dev.spec` with safe defaults."""
+    raw_bri = _raw_light_brightness_range(dev)
+    bri_lo, bri_hi = mqtt_brightness_range(dev, 2, 2, raw_bri)
+    ct_lo, ct_hi = 2700, 6500
+    spec = dev.spec
+    if spec is None:
+        return bri_lo, bri_hi, ct_lo, ct_hi
 
     ct_fn = getattr(spec, "light_color_temp_range", None)
     if callable(ct_fn):
@@ -500,14 +519,16 @@ def light_specs_for_dev(dev: MeshDevice) -> list[dict[str, Any]]:
                 for ls in items:
                     ls_siid = int(getattr(ls, "siid", 2))
                     bri_piid = getattr(ls, "brightness_piid", None)
+                    bri_piid_int = int(bri_piid) if bri_piid is not None else None
                     br = getattr(ls, "brightness_range", None)
                     raw_bri_range = (
                         (max(0, int(br[0])), max(1, int(br[1])))
                         if isinstance(br, (list, tuple)) and len(br) >= 2 and int(br[1]) >= 1
                         else (1, 100)
                     )
-                    bri_range = mqtt_brightness_range(
-                        dev, ls_siid, int(bri_piid) if bri_piid is not None else None, raw_bri_range
+                    bri_range = mqtt_brightness_range(dev, ls_siid, bri_piid_int, raw_bri_range)
+                    eff_bri_range = effective_brightness_range_for_device(
+                        dev, ls_siid, bri_piid_int, raw_bri_range
                     )
                     cr = getattr(ls, "color_temp_range", None)
                     ct_range = (
@@ -524,12 +545,16 @@ def light_specs_for_dev(dev: MeshDevice) -> list[dict[str, Any]]:
                             "color_piid": getattr(ls, "color_piid", None),
                             "mode_piid": getattr(ls, "mode_piid", None),
                             "brightness_range": bri_range,
+                            "raw_brightness_range": raw_bri_range,
+                            "effective_brightness_range": eff_bri_range,
                             "color_temp_range": ct_range,
                             "effects": coerce_int_label_pairs(getattr(ls, "effects", ())),
                         }
                     )
                 return out
+    raw_bri_range = _raw_light_brightness_range(dev)
     bri_lo, bri_hi, ct_lo, ct_hi = light_ranges(dev)
+    eff_bri_range = effective_brightness_range_for_device(dev, 2, 2, raw_bri_range)
     return [
         {
             "siid": 2,
@@ -539,6 +564,8 @@ def light_specs_for_dev(dev: MeshDevice) -> list[dict[str, Any]]:
             "color_piid": 4 if dev.category == "rgb_light" else None,
             "mode_piid": None,
             "brightness_range": (bri_lo, bri_hi),
+            "raw_brightness_range": raw_bri_range,
+            "effective_brightness_range": eff_bri_range,
             "color_temp_range": (ct_lo, ct_hi),
             "effects": [],
         }

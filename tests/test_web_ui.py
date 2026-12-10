@@ -697,6 +697,128 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
                 server.server_close()
                 await app.stop()
 
+    async def test_yeelink_light3_web_ui_snapshot_and_group_brightness_scale(self) -> None:
+        import struct
+
+        from xiaomi_mesh.mesh_crypto import (
+            OP_LIGHTNESS_SET_UNACK,
+            OP_MIOT_SET_UNACK,
+            decrypt_access_payload,
+            decrypt_network_pdu,
+        )
+        from xiaomi_mesh.miot_spec import build_device_spec
+
+        spec = build_device_spec(
+            {
+                "s": [
+                    {
+                        "i": 2,
+                        "t": "light",
+                        "p": [
+                            {"i": 1, "t": "on", "f": "bool", "a": "rwn"},
+                            {"i": 2, "t": "brightness", "f": "uint16", "u": "percentage", "a": "rwn", "vr": [1, 65535, 1]},
+                            {"i": 3, "t": "color-temperature", "f": "uint16", "u": "kelvin", "a": "rwn", "vr": [2700, 6500, 1]},
+                        ],
+                    }
+                ]
+            },
+            urn="urn:miot-spec-v2:device:light:0000A001:yeelink-light3:1:0000C802",
+            model="yeelink.light.light3",
+        )
+        assert spec is not None
+
+        with tempfile.TemporaryDirectory() as td:
+            app = BridgeApp(Path(td) / "light3_ui.json")
+            nk = "00112233445566778899aabbccddeeff"
+            ak = "ffeeddccbbaa99887766554433221100"
+            app.store.config["mesh"]["net_key"] = nk
+            app.store.config["mesh"]["app_key"] = ak
+            app.reload_mesh_config()
+
+            dev_auto = MeshDevice(
+                did="l3_auto",
+                name="Downlight Auto",
+                pri_address=0x0060,
+                ele_num=2,
+                category="cct_light",
+                proto="auto",
+                model="yeelink.light.light3",
+                spec=spec,
+                saved=True,
+            )
+            dev_miot = MeshDevice(
+                did="l3_miot",
+                name="Downlight MIoT",
+                pri_address=0x0062,
+                ele_num=2,
+                category="cct_light",
+                proto="miot",
+                model="yeelink.light.light3",
+                spec=spec,
+                saved=True,
+            )
+            dev_grp = MeshDevice(
+                did="l3_grp",
+                name="Downlight Group",
+                pri_address=0xC000,
+                ele_num=1,
+                category="cct_light",
+                proto="auto",
+                model="yeelink.light.light3",
+                spec=spec,
+                saved=True,
+            )
+            for d in (dev_auto, dev_miot, dev_grp):
+                app.mesh.register_device(d)
+
+            snap = app.status_snapshot()
+            by_did = {d["did"]: d for d in snap["mesh"]["devices"]}
+
+            # Auto / SIG device uses [1, 100] in Web UI without mutating shared spec summary for pure MIoT device
+            self.assertEqual(by_did["l3_auto"]["spec"]["brightness_range"], [1, 100])
+            self.assertEqual(by_did["l3_auto"]["spec"]["lights"][0]["brightness_range"], [1, 100])
+            self.assertEqual(by_did["l3_grp"]["spec"]["brightness_range"], [1, 100])
+            self.assertEqual(by_did["l3_grp"]["spec"]["lights"][0]["brightness_range"], [1, 100])
+            self.assertEqual(by_did["l3_miot"]["spec"]["brightness_range"], [1, 65535])
+            self.assertEqual(by_did["l3_miot"]["spec"]["lights"][0]["brightness_range"], [1, 65535])
+
+            # Group brightness 50% sends SIG Lightness ~32768 (NOT 0!) and MIoT C5 ~32437, and keeps state=50
+            captured_pdus: list[bytes] = []
+
+            async def _fake_dispatch(pdus: list[bytes], **_kw: object) -> tuple[bool, str, str]:
+                captured_pdus.extend(pdus)
+                return True, "mock_adv", "ok"
+
+            app._dispatch_mesh_pdus = _fake_dispatch  # type: ignore[method-assign]
+            res = await app.send_mesh_property_detailed("l3_grp", 2, 2, 50)
+            self.assertTrue(res["sent"])
+            self.assertEqual(dev_grp.last_values[(2, 2)], 50)
+            ops = []
+            for pdu in captured_pdus:
+                dec = decrypt_network_pdu(
+                    pdu,
+                    nid=app.mesh.nid,
+                    enc_key=app.mesh.enc_key,
+                    priv_key=app.mesh.priv_key,
+                    iv_index=app.mesh.iv_index,
+                )
+                assert dec is not None
+                acc = decrypt_access_payload(
+                    app_key=app.mesh.app_key,
+                    iv_index=app.mesh.iv_index,
+                    seq=dec.seq,
+                    src=dec.src,
+                    dst=dec.dst,
+                    enc_access=dec.transport_pdu[1:],
+                )
+                assert acc is not None
+                ops.append(acc)
+            self.assertTrue(ops[0].startswith(OP_LIGHTNESS_SET_UNACK))
+            self.assertAlmostEqual(struct.unpack_from("<H", ops[0], 2)[0], 32768, delta=700)
+            self.assertTrue(ops[1].startswith(OP_MIOT_SET_UNACK))
+            self.assertEqual(struct.unpack_from("<I", ops[1], 5)[0], 32437)
+            await app.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

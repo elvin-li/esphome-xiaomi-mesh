@@ -1191,8 +1191,21 @@ class TestAsyncCommandVerifier(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(props[0]["piid"], 3)
         self.assertEqual(dev.last_values[(2, 3)], 4100)
         self.assertNotIn((3, 3), dev.learned_rules)
+        self.assertEqual(dev.learned_rules[(2, 3)].index, 1)
+
+        # Subsequent Element-0 CTL Status (0x8260) preserves Element-1 CTL Temperature index=1
+        from xiaomi_mesh.mesh_crypto import OP_CTL_STATUS
+
+        ctl_pdu = elem0.build_network_pdus_for_access(0xFFFF, OP_CTL_STATUS + struct.pack("<HH", 16384, 3800))[0]
+        ctl_evt = ctrl.ingest_adv_mesh_pdu(ctl_pdu)[0]
+        _, ctl_props, _ = ctrl.resolve_decoded_event(ctl_evt, 101.0)
+        by_piid = {p["piid"]: p["value"] for p in ctl_props}
+        self.assertEqual(by_piid[2], 25)
+        self.assertEqual(by_piid[3], 3800)
+        self.assertEqual(dev.learned_rules[(2, 3)].index, 1)
 
         # Runtime switch to MIoT restores spec range (1, 65535) and relative match tolerance works
+        dev.learned_rules.pop((2, 2), None)
         dev.learned_proto = "miot"
         self.assertEqual(ctrl.effective_brightness_range(dev, 2, 2, (1, 65535)), (1, 65535))
         self.assertTrue(mesh_values_match(32768, 32896, category="cct_light", piid=2))

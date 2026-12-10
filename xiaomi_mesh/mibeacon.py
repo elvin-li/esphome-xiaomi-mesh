@@ -246,6 +246,10 @@ def _passive_sig(proto_id: int, raw: bytes) -> int:
     return zlib.crc32(raw, proto_id) & 0x7FFFFFFFFFFFFFFF
 
 
+def _empty_int_bytes_map() -> Mapping[int, bytes]:
+    return _EMPTY_DICT
+
+
 @dataclass(frozen=True, slots=True)
 class ParsedBleAdv:
     """Extracted passive BLE & SIG Mesh fields from raw BLE advertising bytes."""
@@ -255,11 +259,11 @@ class ParsedBleAdv:
     address_type: int = 0
     address: int = 0
     local_name: str = ""
-    service_data_16: Mapping[int, bytes] = _EMPTY_DICT
+    service_data_16: Mapping[int, bytes] = field(default_factory=_empty_int_bytes_map)
     mesh_pdus: Sequence[bytes] = ()  # AD Type 0x2A (Mesh Message)
     mesh_beacons: Sequence[bytes] = ()  # AD Type 0x2B (Mesh Beacon)
     service_uuids_16: tuple[int, ...] = ()
-    manufacturer_data: Mapping[int, bytes] = _EMPTY_DICT
+    manufacturer_data: Mapping[int, bytes] = field(default_factory=_empty_int_bytes_map)
 
     @property
     def mibeacon_raw(self) -> bytes | None:

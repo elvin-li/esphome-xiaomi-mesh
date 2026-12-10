@@ -3021,6 +3021,7 @@ class MeshEngine:
             alt_notify: str = "",
             is_lightness: bool = False,
             write_value: bool = True,
+            preserve_nonzero_index: bool = False,
         ) -> None:
             nonlocal meta_changed
             notify_u = notify.upper()
@@ -3041,11 +3042,21 @@ class MeshEngine:
                         dev.learned_rules.pop(stale_key, None)
                         meta_changed = True
                     dev.last_values.pop(stale_key, None)
-                _ensure_learned_rule((s_id, p_id), s_id, p_id, fmt, elem_idx, notify_u, name)
+                eff_idx = elem_idx
+                if preserve_nonzero_index and elem_idx == 0:
+                    cur_rule = dev.learned_rules.get((s_id, p_id))
+                    if cur_rule is not None and cur_rule.notify == notify_u and cur_rule.index > 0:
+                        eff_idx = cur_rule.index
+                _ensure_learned_rule((s_id, p_id), s_id, p_id, fmt, eff_idx, notify_u, name)
             else:
                 s_id = 2 + elem_idx
                 p_id = default_piid
-                _ensure_learned_rule((s_id, p_id), s_id, p_id, fmt, elem_idx, notify_u, name)
+                eff_idx = elem_idx
+                if preserve_nonzero_index and elem_idx == 0:
+                    cur_rule = dev.learned_rules.get((s_id, p_id))
+                    if cur_rule is not None and cur_rule.notify == notify_u and cur_rule.index > 0:
+                        eff_idx = cur_rule.index
+                _ensure_learned_rule((s_id, p_id), s_id, p_id, fmt, eff_idx, notify_u, name)
             eff_val = (
                 _lightness_to_spec(int(raw_val or 0), rule.fmt if rule is not None else fmt)  # type: ignore[arg-type]
                 if is_lightness
@@ -3176,7 +3187,13 @@ class MeshEngine:
                 meta_changed = True
             _apply_sig_prop("824E", 2, "uint8", "brightness", evt.get("present_lightness"), is_lightness=True)
             _apply_sig_prop(
-                "8266", 3, "uint16", "color_temp", int(evt.get("present_temperature") or 0), alt_notify="8260"
+                "8266",
+                3,
+                "uint16",
+                "color_temp",
+                int(evt.get("present_temperature") or 0),
+                alt_notify="8260",
+                preserve_nonzero_index=True,
             )
         elif kind == "light_hsl_status":
             if not dev.saved and dev.category in ("switch", "light", "cct_light"):

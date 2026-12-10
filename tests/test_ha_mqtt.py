@@ -759,6 +759,75 @@ class TestHaMqttBridge(unittest.TestCase):
         bridge.publish_mibeacon_reading(ble_did, "TH", "temperature", 25.0, "sensor", {})
         self.assertEqual(len(bridge._queue), 1)
 
+    def test_yeelink_light3_mqtt_auto_command_and_state_rescaling(self) -> None:
+        cmds: list[tuple[str, int, int, object]] = []
+        bridge = HaMqttBridge(
+            {
+                "enabled": True,
+                "host": "192.0.2.25",
+                "port": 1883,
+                "discovery_prefix": "homeassistant",
+                "topic_prefix": "exm",
+            },
+            on_mesh_command=lambda did, s, p, v: cmds.append((did, s, p, v)),
+        )
+        l3_spec = build_device_spec(
+            {
+                "s": [
+                    {
+                        "i": 2,
+                        "t": "light",
+                        "p": [
+                            {"i": 1, "t": "on", "f": "bool", "a": "rwn"},
+                            {"i": 2, "t": "brightness", "f": "uint16", "u": "percentage", "a": "rwn", "vr": [1, 65535, 1]},
+                            {"i": 3, "t": "color-temperature", "f": "uint16", "u": "kelvin", "a": "rwn", "vr": [2700, 6500, 1]},
+                        ],
+                    }
+                ]
+            },
+            urn="urn:miot-spec-v2:device:light:0000A001:yeelink-light3:1:0000C802",
+            model="yeelink.light.light3",
+        )
+        dev = MeshDevice(
+            did="l3_mqtt",
+            name="Yeelight L3",
+            pri_address=0x0060,
+            ele_num=2,
+            category="cct_light",
+            proto="auto",
+            model="yeelink.light.light3",
+            spec=l3_spec,
+        )
+        bridge.register_mesh_device(dev, force=True)
+        node = node_id_for_did("l3_mqtt")
+        disc_doc = json.loads(bridge._discovery_docs[f"homeassistant/light/{node}/light/config"].decode("utf-8"))
+        self.assertEqual(disc_doc["brightness_scale"], 65535)
+
+        # Unlearned auto command in 1..65535 is rescaled to 1..100 for SIG 824E + verification
+        bridge._handle_incoming_publish(
+            f"exm/mesh/{node}/set",
+            json.dumps({"state": "ON", "brightness": 32896}).encode("utf-8"),
+        )
+        self.assertIn(("l3_mqtt", 2, 1, True), cmds)
+        self.assertIn(("l3_mqtt", 2, 2, 50), cmds)
+
+        # While unlearned discovery scale is still 65535, published state 50 scales back to ~32768
+        bridge._queue.clear()
+        dev.last_values[(2, 2)] = 50
+        bridge.publish_mesh_state(dev, 2, 2, 50)
+        st_payload = json.loads(bridge._queue[-1][1].decode("utf-8"))
+        self.assertAlmostEqual(st_payload["brightness"], 32768, delta=400)
+
+        # After learning sig proto, re-discovery switches scale to 100 and state publishes 50 verbatim
+        dev.learned_proto = "sig"
+        bridge.register_mesh_device(dev, force=True)
+        disc_doc_sig = json.loads(bridge._discovery_docs[f"homeassistant/light/{node}/light/config"].decode("utf-8"))
+        self.assertEqual(disc_doc_sig["brightness_scale"], 100)
+        bridge._queue.clear()
+        bridge.publish_mesh_state(dev, 2, 2, 50)
+        st_payload_sig = json.loads(bridge._queue[-1][1].decode("utf-8"))
+        self.assertEqual(st_payload_sig["brightness"], 50)
+
 
 if __name__ == "__main__":
     unittest.main()

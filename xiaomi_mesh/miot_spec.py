@@ -512,7 +512,7 @@ def _user_agent() -> str:
                     return f"esphome-xiaomi-mesh/{ver}"
             except (OSError, ValueError):
                 pass
-    return "esphome-xiaomi-mesh/0.12.0"
+    return "esphome-xiaomi-mesh/0.12.1"
 
 
 def clean_float(

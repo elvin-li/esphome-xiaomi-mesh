@@ -1083,12 +1083,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "0.12.0")
+        self.assertEqual(manifest["version"], "0.12.1")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.12.0"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.12.0"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.12.0"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.12.1"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.12.1"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.12.1"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         deploy_mod = importlib.import_module("xiaomi_mesh.deploy_gen")
         adv_dir = root / "esphome" / "components" / "xiaomi_mesh_adv"
         for fname, embedded in deploy_mod._EMBEDDED_COMPONENT_FILES.items():
@@ -3053,7 +3053,16 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
                         "category": "cct_light",
                         "proto": "auto",
                         "model": "yeelink.light.light3",
-                    }
+                    },
+                    {
+                        "did": "light3_grp",
+                        "name": "筒灯分组",
+                        "pri_address": 0xC000,
+                        "ele_num": 1,
+                        "category": "cct_light",
+                        "proto": "auto",
+                        "model": "yeelink.light.light3",
+                    },
                 ],
             },
             options={},
@@ -3065,6 +3074,8 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         dev = coord.mesh.devices_by_did["light3_did"]
         dev.spec = spec
         dev.learned_proto = "sig"
+        grp_dev = coord.mesh.devices_by_did["light3_grp"]
+        grp_dev.spec = spec
         # Legacy persisted 3:3 rule self-heals on _restore_learned_rules
         from custom_components.esphome_xiaomi_mesh.core.coordinator import _restore_learned_rules
 
@@ -3148,6 +3159,42 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         dev.learned_proto = "miot"
         dev.last_values[(2, 2)] = 32768
         self.assertAlmostEqual(lamp.brightness or 0, 128, delta=1)
+
+        # Group light (0xC000, unlearned proto=auto) sends ~32768 SIG + 32437 MIoT at 50% and keeps brightness=128
+        grp_lamp = next(e for e in lights if e._did == "light3_grp")
+        grp_lamp.hass = hass
+        await grp_lamp.async_added_to_hass()
+        sent_grp_pdus: list[bytes] = []
+
+        async def _mock_grp_send(pdus: list[bytes], **_kw: Any) -> tuple[bool, str]:
+            sent_grp_pdus.extend(pdus)
+            return True, "mock_grp"
+
+        coord._send_any_mesh_pdus = _mock_grp_send  # type: ignore[method-assign]
+        grp_dev.last_values[(2, 1)] = True
+        await grp_lamp.async_turn_on(**{ha_lt.ATTR_BRIGHTNESS: 128})
+        self.assertEqual(grp_dev.last_values[(2, 2)], 50)
+        self.assertEqual(grp_lamp.brightness, 128)
+        grp_accs = []
+        for pdu in sent_grp_pdus:
+            dec = crypto.decrypt_network_pdu(
+                pdu, nid=elem0.nid, enc_key=elem0.enc_key, priv_key=elem0.priv_key, iv_index=0
+            )
+            assert dec is not None
+            acc = crypto.decrypt_access_payload(
+                app_key=elem0.app_key,
+                iv_index=0,
+                seq=dec.seq,
+                src=dec.src,
+                dst=dec.dst,
+                enc_access=dec.transport_pdu[1:],
+            )
+            assert acc is not None
+            grp_accs.append(acc)
+        self.assertTrue(grp_accs[0].startswith(crypto.OP_LIGHTNESS_SET_UNACK))
+        self.assertAlmostEqual(struct.unpack_from("<H", grp_accs[0], 2)[0], 32768, delta=700)
+        self.assertTrue(grp_accs[1].startswith(crypto.OP_MIOT_SET_UNACK))
+        self.assertEqual(struct.unpack_from("<I", grp_accs[1], 5)[0], 32437)
         await cc.async_unload_entry(hass, entry)
 
     async def test_v012_ble_noise_guard_iv_persist_platform_guards_and_unrecorded_attrs(self) -> None:

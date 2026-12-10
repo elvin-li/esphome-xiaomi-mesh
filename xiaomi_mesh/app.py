@@ -1152,24 +1152,56 @@ class BridgeApp:
             bri_arg: int | None = None
             ct_arg: int | None = None
             rgb_arg: int | None = None
+            ls_match: dict[str, Any] | None = None
+            lspecs = (
+                light_specs_for_dev(dev)
+                if dev.category in ("light", "dimmer", "cct_light", "rgb_light")
+                else []
+            )
+            for ls_item in lspecs:
+                if int(ls_item["siid"]) == siid:
+                    ls_match = ls_item
+                    break
+            if ls_match is None and lspecs and siid == 2:
+                ls_match = lspecs[0]
+            grp_prop_val = value
             if dev.proto != "miot":
-                if dev.category in ("light", "dimmer", "cct_light", "rgb_light") and siid == 2:
-                    if piid == 1:
+                if ls_match is not None:
+                    on_p = ls_match.get("on_piid")
+                    bri_p = ls_match.get("brightness_piid")
+                    ct_p = ls_match.get("color_temp_piid")
+                    col_p = ls_match.get("color_piid")
+                    if on_p is not None and piid == int(on_p):
                         onoff_arg = bool(value)
-                    elif piid == 2:
-                        _bri_lo, bri_hi, _ct_lo, _ct_hi = light_ranges(dev)
+                    elif bri_p is not None and piid == int(bri_p):
+                        raw_lo, raw_hi = ls_match.get("raw_brightness_range", (1, 100))
+                        _eff_lo, eff_hi = self.mesh.effective_brightness_range(
+                            dev, siid, piid, (raw_lo, raw_hi)
+                        )
                         with contextlib.suppress(ValueError, TypeError):
-                            bri_arg = max(0, min(100, round(float(value) * 100.0 / max(1, bri_hi))))  # type: ignore[arg-type]
-                    elif piid == 3:
+                            fval = float(value)  # type: ignore[arg-type]
+                            bri_arg = max(0, min(100, round(fval * 100.0 / max(1, eff_hi))))
+                            if eff_hi == 100 and raw_hi > 100:
+                                if fval <= 0.0:
+                                    grp_prop_val = 0
+                                elif raw_lo >= 1:
+                                    pct = max(1.0, min(100.0, fval))
+                                    grp_prop_val = max(
+                                        raw_lo,
+                                        min(raw_hi, round(raw_lo + (pct - 1.0) * (raw_hi - raw_lo) / 99.0)),
+                                    )
+                                else:
+                                    grp_prop_val = max(0, min(raw_hi, round(fval * raw_hi / 100.0)))
+                    elif ct_p is not None and piid == int(ct_p):
                         with contextlib.suppress(ValueError, TypeError):
                             ct_arg = round(float(value))  # type: ignore[arg-type]
-                    elif piid == 4:
+                    elif col_p is not None and piid == int(col_p):
                         with contextlib.suppress(ValueError, TypeError):
                             rgb_arg = int(value)  # type: ignore[arg-type]
                 elif dev.category in ("switch", "plug") and siid == 2 and piid == 1:
                     onoff_arg = bool(value)
             has_sig_grp = any(x is not None for x in (onoff_arg, bri_arg, ct_arg, rgb_arg))
-            grp_props = [(siid, piid, value)] if (has_sig_grp and dev.proto == "auto") else None
+            grp_props = [(siid, piid, grp_prop_val)] if (has_sig_grp and dev.proto == "auto") else None
             pdus = self.mesh.build_group_command_pdus(
                 dev.pri_address,
                 siid=siid,
@@ -1180,6 +1212,7 @@ class BridgeApp:
                 brightness_pct=bri_arg,
                 color_temp_k=ct_arg,
                 rgb_u32=rgb_arg,
+                color_piid=int(ls_match["color_piid"]) if (ls_match and ls_match.get("color_piid") is not None) else None,
                 sig_hsl=(dev.category == "rgb_light" and rgb_arg is not None),
             )
             proto_label = "GROUP-UNACK"
@@ -2020,27 +2053,73 @@ class BridgeApp:
 
             spec_obj = d_dict.get("spec") if isinstance(d_dict.get("spec"), dict) else None
             if dev.category in ("light", "dimmer", "cct_light", "rgb_light"):
-                bri_lo, bri_hi, ct_lo, ct_hi = light_ranges(dev)
+                ls_spec_items = light_specs_for_dev(dev)
                 if spec_obj is None:
                     spec_obj = {}
                     d_dict["spec"] = spec_obj
-                spec_obj.setdefault("brightness_range", [bri_lo, bri_hi])
-                spec_obj.setdefault("color_temp_range", [ct_lo, ct_hi])
-                if "lights" not in spec_obj:
-                    spec_obj["lights"] = [
-                        {
-                            "siid": ls["siid"],
-                            "on_piid": ls["on_piid"],
-                            "brightness_piid": ls["brightness_piid"],
-                            "color_temp_piid": ls["color_temp_piid"],
-                            "color_piid": ls["color_piid"],
-                            "mode_piid": ls["mode_piid"],
-                            "brightness_range": list(ls["brightness_range"]),
-                            "color_temp_range": list(ls["color_temp_range"]),
-                            "effects": [{"value": v, "label": lbl} for v, lbl in ls["effects"]],
-                        }
-                        for ls in light_specs_for_dev(dev)
+                existing_lights = spec_obj.get("lights")
+                src_lights = existing_lights if isinstance(existing_lights, list) and existing_lights else ls_spec_items
+                eff_lights: list[dict[str, Any]] = []
+                for idx, ls in enumerate(src_lights):
+                    if not isinstance(ls, dict):
+                        continue
+                    ls_siid = int(ls.get("siid", 2))
+                    bri_piid_raw = ls.get("brightness_piid")
+                    bri_piid_int = int(bri_piid_raw) if bri_piid_raw is not None else None
+                    raw_pair = ls.get("raw_brightness_range") or ls.get("brightness_range")
+                    if (
+                        isinstance(raw_pair, (list, tuple))
+                        and len(raw_pair) >= 2
+                        and int(raw_pair[1]) >= 1
+                    ):
+                        raw_bri_tuple = (max(0, int(raw_pair[0])), int(raw_pair[1]))
+                    elif idx < len(ls_spec_items):
+                        raw_bri_tuple = ls_spec_items[idx].get("raw_brightness_range", (1, 100))
+                    else:
+                        raw_bri_tuple = (1, 100)
+                    eff_bri = list(
+                        self.mesh.effective_brightness_range(dev, ls_siid, bri_piid_int, raw_bri_tuple)
+                    )
+                    effects_raw = ls.get("effects") or ()
+                    effects_norm = [
+                        eff if isinstance(eff, dict) else {"value": eff[0], "label": eff[1]}
+                        for eff in effects_raw
                     ]
+                    cr_raw = ls.get("color_temp_range")
+                    ct_list = (
+                        [int(cr_raw[0]), int(cr_raw[1])]
+                        if isinstance(cr_raw, (list, tuple)) and len(cr_raw) >= 2
+                        else [2700, 6500]
+                    )
+                    item = {
+                        k: v
+                        for k, v in ls.items()
+                        if k not in ("raw_brightness_range", "effective_brightness_range")
+                    }
+                    item.update(
+                        {
+                            "siid": ls_siid,
+                            "on_piid": ls.get("on_piid"),
+                            "brightness_piid": bri_piid_raw,
+                            "color_temp_piid": ls.get("color_temp_piid"),
+                            "color_piid": ls.get("color_piid"),
+                            "mode_piid": ls.get("mode_piid"),
+                            "brightness_range": eff_bri,
+                            "color_temp_range": ct_list,
+                            "effects": effects_norm,
+                        }
+                    )
+                    eff_lights.append(item)
+                if eff_lights:
+                    spec_obj["lights"] = eff_lights
+                    spec_obj["brightness_range"] = list(eff_lights[0]["brightness_range"])
+                    spec_obj.setdefault("color_temp_range", list(eff_lights[0]["color_temp_range"]))
+                else:
+                    bri_lo, bri_hi, ct_lo, ct_hi = light_ranges(dev)
+                    spec_obj["brightness_range"] = list(
+                        self.mesh.effective_brightness_range(dev, 2, 2, (bri_lo, bri_hi))
+                    )
+                    spec_obj.setdefault("color_temp_range", [ct_lo, ct_hi])
             if dev.category == "curtain":
                 curtain_summary = curtain_spec_for_dev(dev)
                 curtains_summary = curtain_specs_for_dev(dev)

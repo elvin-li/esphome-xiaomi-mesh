@@ -38,6 +38,7 @@ from .discovery import (
     prop_entity_category,
     prop_number_mode,
     prop_state_class,
+    rescale_mqtt_brightness,
 )
 from .wire import (
     KEEPALIVE_S,
@@ -759,9 +760,12 @@ class HaMqttBridge:
                 }
                 if bri_piid is not None and (ls_siid, bri_piid) in dev.last_values:
                     with contextlib.suppress(ValueError, TypeError):
-                        state_doc["brightness"] = max(
-                            0,
-                            min(bri_hi, round(float(dev.last_values[(ls_siid, bri_piid)]))),  # type: ignore[arg-type]
+                        mqtt_bri_range = tuple(ls.get("brightness_range") or (1, bri_hi))
+                        eff_bri_range = tuple(ls.get("effective_brightness_range") or mqtt_bri_range)
+                        state_doc["brightness"] = rescale_mqtt_brightness(
+                            float(dev.last_values[(ls_siid, bri_piid)]),  # type: ignore[arg-type]
+                            eff_bri_range,  # type: ignore[arg-type]
+                            mqtt_bri_range,  # type: ignore[arg-type]
                         )
                 if ct_piid is not None and (ls_siid, ct_piid) in dev.last_values:
                     with contextlib.suppress(ValueError, TypeError):
@@ -975,6 +979,9 @@ class HaMqttBridge:
             "color_temp_piid": 3,
             "color_piid": None,
             "mode_piid": None,
+            "brightness_range": (1, 100),
+            "raw_brightness_range": (1, 100),
+            "effective_brightness_range": (1, 100),
             "effects": [],
         }
 
@@ -1181,7 +1188,14 @@ class HaMqttBridge:
                 self._on_mesh_command(did, ls_siid, on_piid, str(obj["state"]).upper() == "ON")
             if "brightness" in obj and bri_piid is not None:
                 with contextlib.suppress(ValueError, TypeError):
-                    self._on_mesh_command(did, ls_siid, int(bri_piid), round(float(obj["brightness"])))
+                    mqtt_bri_range = tuple(ls.get("brightness_range") or (1, 100))
+                    eff_bri_range = tuple(ls.get("effective_brightness_range") or mqtt_bri_range)
+                    bri_cmd = rescale_mqtt_brightness(
+                        float(obj["brightness"]),
+                        mqtt_bri_range,  # type: ignore[arg-type]
+                        eff_bri_range,  # type: ignore[arg-type]
+                    )
+                    self._on_mesh_command(did, ls_siid, int(bri_piid), bri_cmd)
             ct_val = obj.get("color_temp_kelvin")
             if ct_val is None:
                 ct_val = obj.get("color_temp")
