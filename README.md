@@ -236,7 +236,28 @@ api:
 | **组控服务 / API** | 除可将组控地址保存为设备实体（`optimistic` / `assumed_state`）外，还可直接调用 HA 服务 `esphome_xiaomi_mesh.send_group_command`（支持 `group_address`、`on`、`brightness_pct`、`color_temp_k` 或任意 `siid`/`piid`/`value`）或独立版 `POST /api/mesh/group`。 |
 | **自动防冲突** | Web UI 与 HACS 都会自动计算并展示 **建议空闲单播地址**，保存时自动拦截与网关或已有单播设备地址段重叠的输入（组控地址独立校验，不占用单播分配池）。 |
 
-> **隐私与安全**：所有密钥（`net_key`、`app_key`、`dev_key`、`noise_psk`、`beaconkey`、MQTT 密码）仅以 `0600` 权限原子写入本地 `/data/config.json`（或 HA ConfigEntry），`/api/status` 与日志均自动脱敏，不向任何第三方上传。
+> **隐私与安全**：所有密钥（`net_key`、`app_key`、`dev_key`、`noise_psk`、`beaconkey`、MQTT 密码与网关 `token`）仅以 `0600` 权限原子写入本地 `/data/config.json`（或 HA ConfigEntry），`/api/status`、配置导出与 HA 诊断包均自动脱敏，不向任何第三方上传。
+
+---
+
+## 开关误重置自动自愈与凌动 / 上电状态恢复（v0.12.3）
+
+日常使用中，墙壁开关或通断器（如乐式 `lemesh.switch.*`、领普 `linp.switch.*`、灵驹 `linju.switch.*` 等）常因连续开关断电浪涌、家人误触或长按按键意外恢复出厂设置而离线。设备重新入网分配新单播地址后，还常出现 `seq=1` 防重放丢包、产生重复幽灵实体导致已有自动化失效，以及复位前开启的 **凌动开关（Flex Mode）** 被恢复成普通断电模式从而导致智能灯具断电离线等问题。`v0.12.3` 对此提供完整闭环自愈能力：
+
+1. **三种误重置广播实时识别（Web UI 独立版 + HACS 原生集成全覆盖）**：
+   - 自动监测已保存 Mesh 开关 / 通断器 MAC 发出的未配网恢复出厂广播：`0xFE95`（小米 Mesh v5 未配网帧）、`0x1827`（标准 SIG Mesh PB-GATT）及 `AD Type 0x2B`（`0x00` 未配网信标）；
+   - Web UI 设备卡片实时标记 `疑似误重置·自愈中`，收到设备正常加密 Mesh 报文后自动清除。
+2. **双通道自动自愈重绑**：
+   - **通道 A — 标准 `0x1827` PB-GATT 无网关本地原地重配**：无需任何小米硬件网关，直接通过 ESPHome 蓝牙代理或 Home Assistant 蓝牙栈在本地自动完成重配网。
+   - **通道 B — `0xFE95` 小米私有开关局域网网关自动回绑（零持久化云端凭据）**：内置纯 Python `miIO v2`（UDP `:54321` AES-128-CBC）局域网客户端，自动向同家庭局域网小米多模网关 / 中枢网关 / 带蓝牙网关路由器发送 `miIO.miot_scan_device`，按实测 RSSI 择优挑选信号最强网关调用 `miIO.miot_bind_device` 自动回绑（含 60 秒单 MAC 冷却与不支持网关 1 小时负缓存）。
+3. **防重放缓存自动清理 + 原地单播地址接管（零幽灵设备）**：
+   - 检测到误重置与回绑后自动清空 `MeshEngine` 对应单播地址的 `_replay` / `_net_dedup` / `_segs` / `_raw_adv_dedup` 缓存窗口，使复位后从 `seq=1` 起步的状态报文立即生效；
+   - 设备重新上线获得新单播地址后，通过被动 `0x2A` 广播或 `0x1828 Node Identity` 自动原地更新已保存设备的 `pri_address` 并清理孤立重复实体，**完整保留已有的 `did`、房间归属、自定义名称及全部 Home Assistant `entity_id`**。
+4. **冻结快照与凌动开关（Flex Mode）/ 通电默认状态无感恢复**：
+   - 检测到未配网广播时自动冻结复位前的 **凌动开关（`flex-switch` / `inteligent-switch`）** 与 **通电默认状态（`default-power-on-state`）** 持久化快照，不被设备刚入网上报的默认 `flex=0` 覆盖，并在设备恢复通信后自动写回。
+5. **配置与手动触发入口**：
+   - **HACS 原生集成**：进入 **设置 → 设备与服务 → ESPHome Xiaomi BLE Mesh → 配置 → ESPHome 蓝牙代理与自动发现设置**，默认已启用 **「开关误重置自动自愈（自动重绑并恢复凌动开关与上电状态）」**（同页也可配置 **「按蓝牙代理信号就近自动分配房间 / HA 区域」**）；米家扫码提取会自动写入同家庭局域网小米网关 `IP + Token`，也可在此手动新增或删除网关 `IP` 与 32 位 `Token`。
+   - **独立版 Web UI 2.0**：在 **「接入向导」** 顶部默认开启 **「开关误重置自动自愈（重绑并恢复凌动 / 上电状态）」**，可展开 **「局域网小米网关自愈」** 管理本地网关 `IP/Token`，支持点击 **「立即扫描自愈」**（`POST /api/mesh/self-heal`）手动扫描并查看最近自愈记录。
 
 ---
 
