@@ -17,6 +17,8 @@ CONF_PROXIES = "proxies"
 CONF_AUTO_DISCOVER = "auto_discover"
 CONF_AUTO_DISCOVER_BLE = "auto_discover_ble"
 CONF_AUTO_ASSIGN_ROOM = "auto_assign_room"
+CONF_AUTO_SELF_HEAL = "auto_self_heal"
+CONF_MESH_GATEWAYS = "mesh_gateways"
 CONF_COMMAND_VERIFY = "command_verify"
 CONF_COMMAND_RETRIES = "command_retries"
 

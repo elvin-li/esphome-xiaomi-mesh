@@ -417,7 +417,14 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                                 if "auto_discover_ble" in body
                                 else None
                             ),
+                            auto_self_heal=(
+                                _parse_bool(body["auto_self_heal"])
+                                if "auto_self_heal" in body
+                                else None
+                            ),
                         )
+                        if opts.get("auto_self_heal"):
+                            app._ensure_self_heal_watchdog()
                         assigned = 0
                         if _parse_bool(body.get("run_assign", False), default=False):
                             assigned = app.auto_assign_rooms()
@@ -425,6 +432,31 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                         return {"ok": True, **opts, "assigned_rooms": assigned}
 
                     self._send_json(200, _call_in_loop(loop, _update_disc_opts))
+                    return
+                if path == "/api/mesh/self-heal":
+                    heal_res = _invoke_app_method(
+                        loop,
+                        app.async_run_self_heal,
+                        target_mac=str(body.get("mac") or ""),
+                        pb_gatt=_parse_bool(body.get("pb_gatt", False), default=False),
+                        force=True,
+                        timeout=25.0,
+                    )
+                    self._send_json(200, dict(heal_res))
+                    return
+                if path == "/api/mesh/gateways":
+                    gw_entry = _call_in_loop(
+                        loop,
+                        lambda: app.upsert_mesh_gateway(
+                            str(body.get("ip") or body.get("host") or ""),
+                            str(body.get("token") or ""),
+                            name=str(body.get("name") or ""),
+                            did=str(body.get("did") or ""),
+                            model=str(body.get("model") or ""),
+                            enabled=_parse_bool(body.get("enabled", True), default=True),
+                        ),
+                    )
+                    self._send_json(200, {"ok": True, "gateway": gw_entry})
                     return
                 if path == "/api/proxies/test-tx":
                     proxy_key = str(body.get("proxy_key") or "").strip()
@@ -813,6 +845,11 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
 
                     _call_in_loop(loop, _del_mb)
                     self._send_json(200, {"ok": True})
+                    return
+                if path == "/api/mesh/gateways":
+                    key = str(body.get("ip") or body.get("did") or "").strip()
+                    removed = _call_in_loop(loop, lambda: app.remove_mesh_gateway(key))
+                    self._send_json(200, {"ok": True, "removed": bool(removed)})
                     return
                 self._send_json(404, {"error": "not found"})
             except Exception as exc:

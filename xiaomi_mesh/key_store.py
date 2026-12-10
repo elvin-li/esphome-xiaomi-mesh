@@ -37,6 +37,13 @@ from .mesh_crypto import (
     normalize_mac,
     parse_mesh_address,
 )
+from .mesh_self_heal import (
+    is_valid_gateway_ip,
+    is_valid_miio_token,
+    merge_gateway_lists,
+    normalize_gateway_list,
+    redact_gateway_list,
+)
 from .mibeacon import is_placeholder_beaconkey
 
 _LOGGER = logging.getLogger(__name__)
@@ -65,8 +72,10 @@ def default_config() -> dict:
             "unicast_address": 1,
             "seq": 1,
             "auto_assign_room": True,
+            "auto_self_heal": True,
             "devices": [],
         },
+        "mesh_gateways": [],
         "mibeacon": {
             "auto_discover_ble": False,
             "suppressed_macs": [],
@@ -220,6 +229,28 @@ def _norm_split_names(raw: object) -> dict[str, str]:
         vs = str(v or "").strip()[:64]
         if ks.isdigit() and int(ks) >= 1 and vs:
             out[str(int(ks))] = vs
+    return out
+
+
+def _norm_restore_prefs(raw: object) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    allowed = (
+        "flex_siid",
+        "flex_piid",
+        "flex_enable_val",
+        "flex_enabled",
+        "power_on_siid",
+        "power_on_piid",
+        "power_on_val",
+    )
+    out: dict[str, Any] = {}
+    for k in allowed:
+        if k not in raw or raw[k] is None:
+            continue
+        v = raw[k]
+        if isinstance(v, (bool, int, float, str)):
+            out[k] = v
     return out
 
 
@@ -404,6 +435,9 @@ def parse_import_bundle(payload: dict) -> dict:
         s_names = _norm_split_names(item.get("split_names"))
         if s_names:
             rec["split_names"] = s_names
+        r_prefs = _norm_restore_prefs(item.get("restore_prefs"))
+        if r_prefs:
+            rec["restore_prefs"] = r_prefs
         parsed_mesh_devs.append(rec)
     if parsed_mesh_devs:
         mesh_out["devices"] = parsed_mesh_devs
@@ -446,6 +480,9 @@ def parse_import_bundle(payload: dict) -> dict:
         out["mesh"] = mesh_out
     if parsed_mb:
         out["mibeacon"] = {"devices": parsed_mb}
+    gws = normalize_gateway_list(payload.get("mesh_gateways"))
+    if gws:
+        out["mesh_gateways"] = gws
     return out
 
 
@@ -474,6 +511,8 @@ class KeyStore:
                         base[section].update(raw[section])
                 if isinstance(raw.get("proxies"), list):
                     base["proxies"] = raw["proxies"]
+                if isinstance(raw.get("mesh_gateways"), list):
+                    base["mesh_gateways"] = normalize_gateway_list(raw["mesh_gateways"])
             elif self.path.exists() and not self.path.is_symlink():
                 backup = self.path.with_name(f"{self.path.name}.corrupt.{int(time.time())}")
                 try:
@@ -707,6 +746,11 @@ class KeyStore:
                                 merged_sn = {**prev_sn, **new_sn}
                                 if merged_sn:
                                     dev_copy["split_names"] = merged_sn
+                                prev_rp = _norm_restore_prefs(prev.get("restore_prefs"))
+                                new_rp = _norm_restore_prefs(dev_copy.get("restore_prefs"))
+                                merged_rp = {**prev_rp, **new_rp}
+                                if merged_rp:
+                                    dev_copy["restore_prefs"] = merged_rp
                                 old_mac = normalize_mac(str(prev.get("mac") or ""))
                                 if old_mac and did_by_mac.get(old_mac) == prev["did"]:
                                     did_by_mac.pop(old_mac, None)
@@ -767,6 +811,11 @@ class KeyStore:
                         by_mac[dev_copy["mac"]] = dev_copy
                     self.config["mibeacon"]["devices"] = list(by_mac.values())
                     self._mb_cache = None
+                if "mesh_gateways" in parsed:
+                    self.config["mesh_gateways"] = merge_gateway_lists(
+                        self.config.get("mesh_gateways", []),
+                        parsed["mesh_gateways"],
+                    )
                 raw_bytes = _serialize_json_bytes(self.config)
             if bak_bytes is not None:
                 _atomic_write_bytes(self._backup_path(), bak_bytes, mode=0o600, fsync=True)
@@ -1082,6 +1131,11 @@ class KeyStore:
                 s_names = {}
             if s_names:
                 rec["split_names"] = s_names
+            r_prefs = _norm_restore_prefs(
+                dev.get("restore_prefs") if "restore_prefs" in dev else (existing.get("restore_prefs") if existing else None)
+            )
+            if r_prefs:
+                rec["restore_prefs"] = r_prefs
             devs = [
                 d
                 for d in self.config["mesh"].get("devices", [])
@@ -1147,6 +1201,9 @@ class KeyStore:
                 s_names = _norm_split_names(d.get("split_names"))
                 if s_names:
                     item["split_names"] = s_names
+                r_prefs = _norm_restore_prefs(d.get("restore_prefs"))
+                if r_prefs:
+                    item["restore_prefs"] = r_prefs
                 if include_secrets and d.get("dev_key"):
                     item["dev_key"] = d["dev_key"]
                 mesh_devs.append(item)
@@ -1176,7 +1233,13 @@ class KeyStore:
                     mb_item["beaconkey"] = d["beaconkey"]
                 mb_devs.append(mb_item)
 
-            return {"mesh": mesh_out, "mibeacon": {"devices": mb_devs}}
+            out_bundle: dict[str, Any] = {"mesh": mesh_out, "mibeacon": {"devices": mb_devs}}
+            gws = self.config.get("mesh_gateways", [])
+            if gws:
+                out_bundle["mesh_gateways"] = (
+                    normalize_gateway_list(gws) if include_secrets else redact_gateway_list(gws)
+                )
+            return out_bundle
 
     def upsert_mibeacon_device(
         self,
@@ -1254,6 +1317,7 @@ class KeyStore:
                         proto=str(d.get("proto") or "auto"),
                         dev_key=str(d.get("dev_key") or "").strip().lower(),
                         room=str(d.get("room") or "").strip()[:64],
+                        restore_prefs=_norm_restore_prefs(d.get("restore_prefs")),
                         saved=True,
                     )
                 )
@@ -1316,6 +1380,7 @@ class KeyStore:
                     "iv_index": int(mesh.get("iv_index", 0)),
                     "unicast_address": int(mesh.get("unicast_address", 1)),
                     "auto_assign_room": bool(mesh.get("auto_assign_room", True)),
+                    "auto_self_heal": bool(mesh.get("auto_self_heal", True)),
                     "devices": [
                         {
                             **{k: v for k, v in d.items() if k != "dev_key"},
@@ -1353,6 +1418,7 @@ class KeyStore:
                     "topic_prefix": mqtt.get("topic_prefix", "esphome_xiaomi_mesh"),
                 },
                 "web": dict(cfg.get("web", {})),
+                "mesh_gateways": redact_gateway_list(cfg.get("mesh_gateways", [])),
             }
 
     def set_local_ble(self, *, enabled: bool, adapter: str = "") -> dict[str, Any]:
@@ -1385,16 +1451,72 @@ class KeyStore:
         *,
         auto_assign_room: bool | None = None,
         auto_discover_ble: bool | None = None,
+        auto_self_heal: bool | None = None,
     ) -> dict[str, bool]:
-        """Update and persist nearest-room assignment and optional passive BLE auto-join flags."""
+        """Update and persist nearest-room assignment, BLE auto-join, and self-heal flags."""
         with self._lock:
             if auto_assign_room is not None:
                 self.config["mesh"]["auto_assign_room"] = bool(auto_assign_room)
             if auto_discover_ble is not None:
                 self.config["mibeacon"]["auto_discover_ble"] = bool(auto_discover_ble)
+            if auto_self_heal is not None:
+                self.config["mesh"]["auto_self_heal"] = bool(auto_self_heal)
             res = {
                 "auto_assign_room": bool(self.config["mesh"].get("auto_assign_room", True)),
                 "auto_discover_ble": bool(self.config["mibeacon"].get("auto_discover_ble", False)),
             }
+            if auto_self_heal is not None:
+                res["auto_self_heal"] = bool(self.config["mesh"].get("auto_self_heal", True))
         self.save()
         return res
+
+    def upsert_mesh_gateway(
+        self,
+        ip: str,
+        token: str = "",
+        *,
+        name: str = "",
+        did: str = "",
+        model: str = "",
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        """Add or update a LAN Xiaomi BLE Mesh gateway (`IP` + 32-hex `token`)."""
+        clean_ip = str(ip or "").strip()
+        if not is_valid_gateway_ip(clean_ip):
+            raise ValueError("网关 IP 格式无效（需为局域网 IPv4 地址）")
+        clean_tok = str(token or "").strip().lower()
+        if clean_tok and not is_valid_miio_token(clean_tok):
+            raise ValueError("网关 Token 必须为 32 位有效十六进制字符")
+        with self._lock:
+            existing_list = [dict(x) for x in self.config.get("mesh_gateways", []) if isinstance(x, dict)]
+            cur = next((x for x in existing_list if str(x.get("ip") or "").strip() == clean_ip), None)
+            if not clean_tok and cur is not None:
+                clean_tok = str(cur.get("token") or "").strip().lower()
+            if not is_valid_miio_token(clean_tok):
+                raise ValueError("首次添加局域网小米网关需要填写 32 位 Token")
+            entry = {
+                "did": str(did or (cur.get("did") if cur else "") or "").strip()[:64],
+                "name": str(name or (cur.get("name") if cur else "") or model or clean_ip).strip()[:64],
+                "model": str(model or (cur.get("model") if cur else "") or "").strip()[:64],
+                "ip": clean_ip,
+                "token": clean_tok,
+                "enabled": bool(enabled),
+            }
+            self.config["mesh_gateways"] = merge_gateway_lists(existing_list, [entry])
+        self.save()
+        return redact_gateway_list([entry])[0]
+
+    def remove_mesh_gateway(self, ip_or_did: str) -> bool:
+        """Remove a saved LAN Xiaomi gateway by IP or DID."""
+        key = str(ip_or_did or "").strip()
+        if not key:
+            return False
+        with self._lock:
+            cur = [x for x in self.config.get("mesh_gateways", []) if isinstance(x, dict)]
+            kept = [x for x in cur if str(x.get("ip") or "").strip() != key and str(x.get("did") or "").strip() != key]
+            changed = len(kept) != len(cur)
+            if changed:
+                self.config["mesh_gateways"] = kept
+        if changed:
+            self.save()
+        return changed

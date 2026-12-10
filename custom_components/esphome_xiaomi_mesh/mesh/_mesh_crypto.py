@@ -779,6 +779,9 @@ class MeshDevice:
     last_values: dict[tuple[int, int], object] = field(default_factory=dict)
     learned_rules: dict[tuple[int, int], MeshSpecRule] = field(default_factory=dict)
     seen_addrs: set[int] = field(default_factory=set)
+    restore_prefs: dict[str, Any] = field(default_factory=dict)
+    factory_reset_pending: bool = False
+    factory_reset_at: float = 0.0
     spec: Any = field(default=None, repr=False, compare=False)
 
     @property
@@ -821,6 +824,7 @@ class MeshDevice:
             "learned_proto": self.learned_proto,
             "room": self.room,
             "saved": self.saved,
+            "factory_reset_pending": self.factory_reset_pending,
             "has_dev_key": bool(self.dev_key),
             "last_rssi": self.last_rssi,
             "last_seen": self.last_seen,
@@ -1590,6 +1594,7 @@ class MeshEngine:
         "_last_beacon22",
         "_last_iv_probe_ts",
         "_net_dedup",
+        "_pending_rebinds",
         "_pending_seg_acks",
         "_priv_enc",
         "_priv_in",
@@ -1680,6 +1685,7 @@ class MeshEngine:
         self._sar = ProxySarAssembler()
         self._segs: collections.OrderedDict[tuple[int, int], _SegBuffer] = collections.OrderedDict()
         self._tx_segs: collections.OrderedDict[tuple[int, int], _TxSegSession] = collections.OrderedDict()
+        self._pending_rebinds: collections.deque[dict[str, Any]] = collections.deque(maxlen=32)
         self._pending_seg_acks: collections.deque[bytes] = collections.deque(maxlen=64)
         self._net_dedup: collections.OrderedDict[tuple[int, int, int, bytes], None] = collections.OrderedDict()
         self._raw_adv_dedup: collections.OrderedDict[bytes, None] = collections.OrderedDict()
@@ -1778,6 +1784,7 @@ class MeshEngine:
         self._raw_adv_dedup.clear()
         self._segs.clear()
         self._tx_segs.clear()
+        self._pending_rebinds.clear()
         self._pending_seg_acks.clear()
         self._sar.reset()
         self._derived_rule_cache.clear()
@@ -1811,7 +1818,105 @@ class MeshEngine:
         raw = bytes.fromhex(dev_key.strip()) if isinstance(dev_key, str) else bytes(dev_key)
         if len(raw) == 16:
             self.dev_keys_by_addr[pri_address] = raw
-            self._raw_adv_dedup.clear()
+            self.purge_replay_cache_for_addrs((pri_address,))
+
+    def purge_replay_cache_for_addrs(self, addrs: Iterable[int]) -> None:
+        """Clear replay/dedup/SAR state for *addrs* so reset or re-provisioned `seq=1` frames pass."""
+        addr_set = {int(a) for a in addrs if 1 <= int(a) <= 0x7FFF}
+        if not addr_set:
+            return
+        for addr in addr_set:
+            self._replay.pop(addr, None)
+        for key in [k for k in self._net_dedup if k[2] in addr_set]:
+            self._net_dedup.pop(key, None)
+        for skey in [k for k in self._segs if k[0] in addr_set]:
+            self._segs.pop(skey, None)
+        self._raw_adv_dedup.clear()
+
+    def mark_device_factory_reset(
+        self,
+        mac_or_did: str,
+        now: float | None = None,
+    ) -> tuple[MeshDevice | None, bool]:
+        """Flag a saved non-group device as reset-pending and clear its replay window."""
+        key = str(mac_or_did or "").strip()
+        if not key:
+            return None, False
+        norm = normalize_mac(key)
+        dev = self.devices_by_mac.get(norm) if norm else None
+        if dev is None:
+            dev = self.devices_by_did.get(key)
+        if dev is None or not dev.saved or dev.is_group:
+            return None, False
+        newly_marked = not dev.factory_reset_pending
+        dev.factory_reset_pending = True
+        dev.factory_reset_at = time.monotonic() if now is None else float(now)
+        if 1 <= dev.pri_address <= 0x7FFF:
+            self.purge_replay_cache_for_addrs(range(dev.pri_address, dev.pri_address + max(1, dev.ele_num)))
+        return dev, newly_marked
+
+    def clear_device_factory_reset(self, dev: MeshDevice) -> bool:
+        """Clear *dev*'s factory-reset flag and purge its replay window."""
+        was_pending = bool(dev.factory_reset_pending)
+        dev.factory_reset_pending = False
+        if 1 <= dev.pri_address <= 0x7FFF:
+            self.purge_replay_cache_for_addrs(range(dev.pri_address, dev.pri_address + max(1, dev.ele_num)))
+        return was_pending
+
+    def rebind_device_unicast_in_place(
+        self,
+        dev: MeshDevice,
+        new_pri: int,
+    ) -> tuple[bool, tuple[str, ...]]:
+        """Re-assign a reset saved device to *new_pri* in-place while preserving `did`, name & room."""
+        n_ele = max(1, min(16, int(dev.ele_num or 1)))
+        if (
+            not (1 <= new_pri <= 0x7FFF)
+            or new_pri + n_ele - 1 > 0x7FFF
+            or self.is_provisioner_address(new_pri)
+            or (new_pri <= self.unicast_address <= new_pri + n_ele - 1)
+        ):
+            return False, ()
+        for addr in range(new_pri, new_pri + n_ele):
+            occ = self.addr_to_dev.get(addr)
+            if occ is not None and occ[0] is not dev and occ[0].saved:
+                return False, ()
+        removed_orphans: list[str] = []
+        for addr in range(new_pri, new_pri + n_ele):
+            occ = self.addr_to_dev.get(addr)
+            if occ is not None and occ[0] is not dev and not occ[0].saved:
+                orphan_did = occ[0].did
+                if self.remove_device(orphan_did):
+                    removed_orphans.append(orphan_did)
+        old_pri = int(dev.pri_address or 0)
+        old_span = self._registered_spans.get(dev.did)
+        self._unlink_device_indexes(dev, old_span)
+        purge_addrs: list[int] = list(range(new_pri, new_pri + n_ele))
+        if 1 <= old_pri <= 0x7FFF:
+            purge_addrs.extend(range(old_pri, old_pri + n_ele))
+        self.purge_replay_cache_for_addrs(purge_addrs)
+        dev.pri_address = new_pri
+        dev.seen_addrs = {new_pri}
+        dev.factory_reset_pending = False
+        self.register_device(dev)
+        self._pending_rebinds.append(
+            {
+                "did": dev.did,
+                "mac": dev.mac,
+                "old_pri": old_pri,
+                "new_pri": new_pri,
+                "removed_orphans": tuple(removed_orphans),
+            }
+        )
+        return True, tuple(removed_orphans)
+
+    def pop_pending_rebinds(self) -> list[dict[str, Any]]:
+        """Drain and return metadata for devices recently rebound after reset."""
+        if not self._pending_rebinds:
+            return []
+        items = list(self._pending_rebinds)
+        self._pending_rebinds.clear()
+        return items
 
     def suggest_next_unicast_address(self, start: int = 0x0010, ele_num: int = 1) -> int:
         """Find the lowest unused contiguous unicast block of `ele_num` addresses."""
@@ -1943,23 +2048,53 @@ class MeshEngine:
             return True
         return False
 
-    def match_proxy_adv(self, service_data: bytes) -> tuple[bool, int | None]:
+    def match_proxy_adv(
+        self,
+        service_data: bytes,
+        *,
+        adv_mac: str = "",
+    ) -> tuple[bool, int | None]:
         """Return `(True, addr)` if `0x1828` Service Data belongs to our Mesh network."""
         if not self.keys_ready or not service_data:
             return False, None
         id_type = service_data[0]
         if id_type == 0x00:
             return (len(service_data) >= 9 and service_data[1:9] == self.network_id), None
-        if id_type == 0x01 and self.addr_to_dev:
-            return match_proxy_service_data(
-                service_data,
-                self.network_id,
-                identity_key=self.identity_key,
-                known_addresses=self.addr_to_dev.keys(),
-                id_enc=self._id_enc,
-                scratch_in=self._id_in,
-                scratch_out=self._id_out,
-            )
+        if id_type == 0x01:
+            if self.addr_to_dev:
+                matched, found_addr = match_proxy_service_data(
+                    service_data,
+                    self.network_id,
+                    identity_key=self.identity_key,
+                    known_addresses=self.addr_to_dev.keys(),
+                    id_enc=self._id_enc,
+                    scratch_in=self._id_in,
+                    scratch_out=self._id_out,
+                )
+                if matched:
+                    return True, found_addr
+            norm_adv = normalize_mac(adv_mac) if adv_mac else ""
+            mac_dev = self.devices_by_mac.get(norm_adv) if norm_adv else None
+            if (
+                mac_dev is not None
+                and mac_dev.saved
+                and not mac_dev.is_group
+                and (mac_dev.factory_reset_pending or mac_dev.pri_address == 0)
+                and len(service_data) >= 17
+            ):
+                max_probe = max(0x0200, max(self.addr_to_dev.keys(), default=0x0020) + 128)
+                matched, found_addr = match_proxy_service_data(
+                    service_data,
+                    self.network_id,
+                    identity_key=self.identity_key,
+                    known_addresses=range(2, min(0x7F00, max_probe)),
+                    id_enc=self._id_enc,
+                    scratch_in=self._id_in,
+                    scratch_out=self._id_out,
+                )
+                if matched and found_addr is not None:
+                    self.rebind_device_unicast_in_place(mac_dev, found_addr)
+                    return True, found_addr
         return False, None
 
     def _build_proxy_set_filter_net_pdu(self, filter_type: int = PROXY_FILTER_BLACKLIST) -> bytes:
@@ -2856,10 +2991,25 @@ class MeshEngine:
             mac_dev = self.devices_by_mac.get(adv_mac) if (adv_mac and not is_prov) else None
             if mac_dev is not None and mac_dev.pri_address == 0:
                 mac_dev.pri_address = src
+                mac_dev.factory_reset_pending = False
                 mac_dev.last_seen = now
                 self.register_device(mac_dev)
                 dev, elem_idx = mac_dev, 0
                 meta_changed = True
+            elif (
+                mac_dev is not None
+                and mac_dev.saved
+                and not mac_dev.is_group
+                and mac_dev.factory_reset_pending
+            ):
+                ok_reb, reb_orphans = self.rebind_device_unicast_in_place(mac_dev, src)
+                if ok_reb:
+                    removed_orphans.extend(reb_orphans)
+                    mac_dev.last_seen = now
+                    dev, elem_idx = mac_dev, 0
+                    meta_changed = True
+                else:
+                    mac_dev = None
             elif (
                 mac_dev is not None
                 and mac_dev.pri_address > 0
@@ -2964,6 +3114,9 @@ class MeshEngine:
         else:
             dev, elem_idx = entry
             dev.last_seen = now
+            if dev.factory_reset_pending:
+                dev.factory_reset_pending = False
+                meta_changed = True
             if adv_mac and not dev.mac and adv_mac not in self.devices_by_mac:
                 dev.mac = adv_mac
                 self.devices_by_mac[adv_mac] = dev

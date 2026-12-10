@@ -40,9 +40,11 @@ from typing import Any
 
 try:
     from .mesh_crypto import k3, normalize_mac, parse_mesh_address
+    from .mesh_self_heal import is_ble_mesh_gateway_model, is_valid_gateway_ip, is_valid_miio_token
     from .mibeacon import is_placeholder_beaconkey
 except ImportError:
     from ..mesh._mesh_crypto import k3, normalize_mac, parse_mesh_address
+    from ..mesh._mesh_self_heal import is_ble_mesh_gateway_model, is_valid_gateway_ip, is_valid_miio_token
     from ..mesh._mibeacon import is_placeholder_beaconkey
 
 CLOUD_REGIONS: tuple[str, ...] = ("cn", "de", "us", "ru", "sg", "in", "tw")
@@ -1463,6 +1465,8 @@ class MiCloudQrManager:
 
                 mesh_devices: list[dict[str, Any]] = []
                 mibeacon_devices: list[dict[str, Any]] = []
+                mesh_gateways: list[dict[str, Any]] = []
+                seen_gw_ips: set[str] = set()
                 placeholder_bkey_labels: list[str] = []
                 imported_mesh_dids: set[str] = set()
                 imported_mb_cloud_dids: set[str] = set()
@@ -1494,6 +1498,26 @@ class MiCloudQrManager:
                     if row_room and row_room not in seen_rooms:
                         seen_rooms.add(row_room)
                         known_rooms.append(row_room)
+
+                    local_ip = str(r.get("localip") or "").strip()
+                    miio_token = str(r.get("token") or "").strip().lower()
+                    if (
+                        is_ble_mesh_gateway_model(model)
+                        and is_valid_gateway_ip(local_ip)
+                        and is_valid_miio_token(miio_token)
+                        and local_ip not in seen_gw_ips
+                    ):
+                        seen_gw_ips.add(local_ip)
+                        mesh_gateways.append(
+                            {
+                                "did": did[:64],
+                                "name": (name or model or local_ip)[:64],
+                                "model": model[:64],
+                                "ip": local_ip,
+                                "token": miio_token,
+                                "enabled": True,
+                            }
+                        )
 
                     if idx in mesh_idx_set:
                         qdev = qdev_results.get(idx, {})
@@ -1625,6 +1649,8 @@ class MiCloudQrManager:
         }
         if known_rooms:
             bundle["rooms"] = known_rooms
+        if mesh_gateways:
+            bundle["mesh_gateways"] = mesh_gateways
         if net_key and app_key:
             bundle["mesh"]["net_key"] = net_key
             bundle["mesh"]["app_key"] = app_key
@@ -1641,6 +1667,7 @@ class MiCloudQrManager:
             "mibeacon_with_key": mb_with_key,
             "mibeacon_without_key": mb_without_key,
             "rooms_count": len(known_rooms),
+            "mesh_gateways_count": len(mesh_gateways),
             "total_cloud_devices": len(real_rows),
             "skipped_wifi_devices": skipped_wifi_cnt,
             "skipped_other_devices": skipped_other_cnt,

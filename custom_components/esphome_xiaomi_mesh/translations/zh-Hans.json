@@ -31,12 +31,16 @@
           "auto_discover": "开启 Mesh 设备自动发现并生成实体",
           "auto_discover_ble": "免密被动蓝牙传感器自动发现并加入 (RSSI ≥ -75dBm)",
           "auto_assign_room": "按蓝牙代理信号就近自动分配房间 / HA 区域",
+          "auto_self_heal": "开关误重置自动自愈（自动重绑并恢复凌动开关与上电状态）",
           "command_verify": "开关/灯控兜底校验（未收到回执时自动重试并回查真实状态）",
           "command_retries": "控制未确认自动重试次数（0–3 次；0 = 仅超时后回查一次状态）",
           "esphome_proxy": "新增 / 更新直连 ESPHome 代理（IP 或 IP:6053）",
           "proxy_room": "代理所在区域 / 房间（可选，用于设备就近分配房间）",
           "noise_psk": "ESPHome API 加密密钥 Noise PSK（可选）",
-          "remove_proxy": "删除已保存的直连代理（选 — 则不删除）"
+          "gateway_ip": "新增 / 更新局域网小米蓝牙网关 IP（可选，用于 0xFE95 私有开关误重置自动重绑）",
+          "gateway_token": "局域网小米网关 Token（32 位十六进制，可选）",
+          "remove_proxy": "删除已保存的直连代理（选 — 则不删除）",
+          "remove_gateway": "删除已保存的局域网小米网关（选 — 则不删除）"
         }
       }
     },
@@ -141,12 +145,16 @@
           "auto_discover": "开启 Mesh 设备自动发现并生成实体",
           "auto_discover_ble": "免密被动蓝牙传感器自动发现并加入 (RSSI ≥ -75dBm)",
           "auto_assign_room": "按蓝牙代理信号就近自动分配房间 / HA 区域",
+          "auto_self_heal": "开关误重置自动自愈（自动重绑并恢复凌动开关与上电状态）",
           "command_verify": "开关/灯控兜底校验（未收到回执时自动重试并回查真实状态）",
           "command_retries": "控制未确认自动重试次数（0–3 次；0 = 仅超时后回查一次状态）",
           "esphome_proxy": "新增 / 更新直连 ESPHome 代理（IP 或 IP:6053）",
           "proxy_room": "代理所在区域 / 房间（可选，用于设备就近分配房间）",
           "noise_psk": "ESPHome API 加密密钥 Noise PSK（可选）",
-          "remove_proxy": "删除已保存的直连代理（选 — 则不删除）"
+          "gateway_ip": "新增 / 更新局域网小米蓝牙网关 IP（可选，用于 0xFE95 私有开关误重置自动重绑）",
+          "gateway_token": "局域网小米网关 Token（32 位十六进制，可选）",
+          "remove_proxy": "删除已保存的直连代理（选 — 则不删除）",
+          "remove_gateway": "删除已保存的局域网小米网关（选 — 则不删除）"
         }
       },
       "generate_esphome_yaml": {

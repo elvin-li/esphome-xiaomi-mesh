@@ -10,12 +10,13 @@ from ..const import (
     CONF_APP_KEY,
     CONF_DEVICES,
     CONF_IV_INDEX,
+    CONF_MESH_GATEWAYS,
     CONF_MIBEACON_DEVICES,
     CONF_NET_KEY,
     CONF_PROXIES,
     CONF_UNICAST_ADDRESS,
 )
-from ..mesh import is_placeholder_beaconkey
+from ..mesh import is_placeholder_beaconkey, merge_gateway_lists, normalize_gateway_list
 from ..mesh._mesh_crypto import (
     is_group_address,
     normalize_mac as _mc_normalize_mac,
@@ -61,6 +62,28 @@ def _norm_split_names(raw: object) -> dict[str, str]:
         vs = str(v or "").strip()[:64]
         if ks.isdigit() and int(ks) >= 1 and vs:
             out[str(int(ks))] = vs
+    return out
+
+
+def _norm_restore_prefs(raw: object) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    allowed = (
+        "flex_siid",
+        "flex_piid",
+        "flex_enable_val",
+        "flex_enabled",
+        "power_on_siid",
+        "power_on_piid",
+        "power_on_val",
+    )
+    out: dict[str, Any] = {}
+    for k in allowed:
+        if k not in raw or raw[k] is None:
+            continue
+        v = raw[k]
+        if isinstance(v, (bool, int, float, str)):
+            out[k] = v
     return out
 
 
@@ -352,6 +375,9 @@ def parse_bundle_dict(obj: Any) -> dict[str, Any]:
             s_names = _norm_split_names(d.get("split_names"))
             if s_names:
                 rec["split_names"] = s_names
+            r_prefs = _norm_restore_prefs(d.get("restore_prefs"))
+            if r_prefs:
+                rec["restore_prefs"] = r_prefs
             devs.append(rec)
         out["devices"] = devs
 
@@ -417,6 +443,9 @@ def parse_bundle_dict(obj: Any) -> dict[str, Any]:
             parsed_proxies.append(px_entry)
         if parsed_proxies:
             out["proxies"] = parsed_proxies
+    gws = normalize_gateway_list(obj.get("mesh_gateways"))
+    if gws:
+        out["mesh_gateways"] = gws
     return out
 
 
@@ -483,6 +512,11 @@ def merge_parsed_bundle(updated: dict[str, Any], parsed: dict[str, Any]) -> dict
                 merged_sn = {**prev_sn, **new_sn}
                 if merged_sn:
                     d_copy["split_names"] = merged_sn
+                prev_rp = _norm_restore_prefs(prev.get("restore_prefs"))
+                new_rp = _norm_restore_prefs(d_copy.get("restore_prefs"))
+                merged_rp = {**prev_rp, **new_rp}
+                if merged_rp:
+                    d_copy["restore_prefs"] = merged_rp
                 old_mac = _mc_normalize_mac(str(prev.get("mac") or ""))
                 if old_mac and did_by_mac.get(old_mac) == prev["did"]:
                     did_by_mac.pop(old_mac, None)
@@ -520,4 +554,6 @@ def merge_parsed_bundle(updated: dict[str, Any], parsed: dict[str, Any]) -> dict
         out[CONF_MIBEACON_DEVICES] = list(by_mac.values())
     if "proxies" in parsed:
         out[CONF_PROXIES] = merge_proxy_lists(out.get(CONF_PROXIES, []), parsed["proxies"])
+    if "mesh_gateways" in parsed:
+        out[CONF_MESH_GATEWAYS] = merge_gateway_lists(out.get(CONF_MESH_GATEWAYS, []), parsed["mesh_gateways"])
     return out

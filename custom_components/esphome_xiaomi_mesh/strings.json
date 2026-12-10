@@ -31,12 +31,16 @@
           "auto_discover": "Auto-Discover Mesh Devices & Create Entities",
           "auto_discover_ble": "Auto-Discover Unencrypted Passive BLE Sensors (RSSI >= -75dBm)",
           "auto_assign_room": "Auto-Assign Nearest Room / HA Area Using Proxy RSSI",
+          "auto_self_heal": "Auto Self-Heal Factory-Reset Switches (Re-bind & Restore Flex Mode)",
           "command_verify": "Verify & Retry Mesh Commands (query real status if unacknowledged)",
           "command_retries": "Command Auto-Retries (0–3; 0 = query status once after timeout)",
           "esphome_proxy": "Add / Update Direct ESPHome Proxy (host or host:6053)",
           "proxy_room": "Proxy Area / Room (optional, used for proximity room inference)",
           "noise_psk": "ESPHome API Noise Encryption PSK (optional)",
-          "remove_proxy": "Remove Direct ESPHome Proxy (leave — to keep all)"
+          "gateway_ip": "Add / Update LAN Xiaomi Mesh Gateway IP (optional, for 0xFE95 reset recovery)",
+          "gateway_token": "LAN Xiaomi Gateway Token (32 hex chars, optional)",
+          "remove_proxy": "Remove Direct ESPHome Proxy (leave — to keep all)",
+          "remove_gateway": "Remove LAN Xiaomi Mesh Gateway (leave — to keep all)"
         }
       }
     },
@@ -141,12 +145,16 @@
           "auto_discover": "Auto-Discover Mesh Devices & Create Entities",
           "auto_discover_ble": "Auto-Discover Unencrypted Passive BLE Sensors (RSSI >= -75dBm)",
           "auto_assign_room": "Auto-Assign Nearest Room / HA Area Using Proxy RSSI",
+          "auto_self_heal": "Auto Self-Heal Factory-Reset Switches (Re-bind & Restore Flex Mode)",
           "command_verify": "Verify & Retry Mesh Commands (query real status if unacknowledged)",
           "command_retries": "Command Auto-Retries (0–3; 0 = query status once after timeout)",
           "esphome_proxy": "Add / Update Direct ESPHome Proxy (host or host:6053)",
           "proxy_room": "Proxy Area / Room (optional, used for proximity room inference)",
           "noise_psk": "ESPHome API Noise Encryption PSK (optional)",
-          "remove_proxy": "Remove Direct ESPHome Proxy (leave — to keep all)"
+          "gateway_ip": "Add / Update LAN Xiaomi Mesh Gateway IP (optional, for 0xFE95 reset recovery)",
+          "gateway_token": "LAN Xiaomi Gateway Token (32 hex chars, optional)",
+          "remove_proxy": "Remove Direct ESPHome Proxy (leave — to keep all)",
+          "remove_gateway": "Remove LAN Xiaomi Mesh Gateway (leave — to keep all)"
         }
       },
       "generate_esphome_yaml": {

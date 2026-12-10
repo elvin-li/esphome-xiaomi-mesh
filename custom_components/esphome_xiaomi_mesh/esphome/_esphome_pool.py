@@ -1111,13 +1111,15 @@ class EspHomeProxyPool:
         for mac, rec in list(self._nearby_proxies.items()):
             raw_svc = rec.get("_raw_svc")
             if isinstance(raw_svc, bytes) and self.mesh.keys_ready:
-                matched, matched_addr = self.mesh.match_proxy_adv(raw_svc)
+                matched, matched_addr = self.mesh.match_proxy_adv(raw_svc, adv_mac=mac)
             else:
                 matched, matched_addr = False, None
             rec["matches_network"] = bool(matched)
             rec["matched_addr"] = matched_addr
             if matched:
                 self._promote_matched_proxy(mac, rec, matched_addr, now)
+                for reb in self.mesh.pop_pending_rebinds():
+                    self._emit_mesh_event({"kind": "self_heal_rebind", **reb}, str(rec.get("proxy") or "esphome"))
 
     def recheck_node_identity_matches(self) -> int:
         """Re-check nearby `0x1828` Node Identity ads after new `src` addresses are discovered."""
@@ -1131,13 +1133,15 @@ class EspHomeProxyPool:
             raw_svc = rec.get("_raw_svc")
             if not isinstance(raw_svc, bytes) or not raw_svc or raw_svc[0] != 0x01:
                 continue
-            matched, matched_addr = self.mesh.match_proxy_adv(raw_svc)
+            matched, matched_addr = self.mesh.match_proxy_adv(raw_svc, adv_mac=mac)
             if matched:
                 rec["matches_network"] = True
                 rec["matched_addr"] = matched_addr
                 newly_matched += 1
                 self.mesh.bind_node_identity_mac(matched_addr, mac)
                 self._promote_matched_proxy(mac, rec, matched_addr, now)
+                for reb in self.mesh.pop_pending_rebinds():
+                    self._emit_mesh_event({"kind": "self_heal_rebind", **reb}, str(rec.get("proxy") or "esphome"))
         return newly_matched
 
     def _upsert_nearby(
@@ -1265,11 +1269,15 @@ class EspHomeProxyPool:
             raw_svc = adv.mesh_proxy_data or b""
             prev = self._nearby_proxies.get(adv.mac)
             if raw_svc:
-                matched, matched_addr = self.mesh.match_proxy_adv(raw_svc) if self.mesh.keys_ready else (False, None)
+                matched, matched_addr = (
+                    self.mesh.match_proxy_adv(raw_svc, adv_mac=adv.mac) if self.mesh.keys_ready else (False, None)
+                )
             else:
                 matched = bool(prev and prev.get("matches_network"))
                 matched_addr = prev.get("matched_addr") if prev is not None else None
             if matched:
+                for reb in self.mesh.pop_pending_rebinds():
+                    self._emit_mesh_event({"kind": "self_heal_rebind", **reb}, proxy_key)
                 self.mesh.bind_node_identity_mac(matched_addr, adv.mac)
                 entry_1828 = self.mesh.addr_to_dev.get(matched_addr) if matched_addr is not None else None
                 if entry_1828 is not None:
@@ -1313,6 +1321,15 @@ class EspHomeProxyPool:
                 sig_fields,
                 local_name=adv.local_name or "",
             )
+            if norm_adv_mac and norm_adv_mac in self.mesh.devices_by_mac:
+                self._emit_mesh_event(
+                    {
+                        "kind": "unprov_sig",
+                        "mac": norm_adv_mac,
+                        "pb_gatt": bool((0x1827 in adv.service_data_16) or (0x1827 in adv.service_uuids_16)),
+                    },
+                    proxy_key,
+                )
 
         # 5. Passive BLE telemetry (0xFE95 MiBeacon & Qingping/ATC/BTHome/SwitchBot) + unprov Xiaomi Mesh
         if adv.has_passive_ble:

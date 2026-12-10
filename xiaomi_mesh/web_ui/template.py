@@ -463,6 +463,13 @@ dialog h1{margin:0;font-size:16px}
               </label>
               <button type="button" class="sm" id="btnRunRoomAssign">立即就近分配房间</button>
             </div>
+            <div class="local-ble-bar" aria-label="开关误重置自愈设置" style="margin-bottom:10px">
+              <label class="local-ble-toggle">
+                <input type="checkbox" id="chkAutoSelfHeal" switch checked>
+                <span>开关误重置自动自愈（重绑并恢复凌动 / 上电状态）</span>
+              </label>
+              <button type="button" class="sm" id="btnRunSelfHeal">立即扫描自愈</button>
+            </div>
             <div tabindex="0" role="region" aria-label="附近被动 BLE 与 MiBeacon 传感器" class="table-wrapper">
               <table class="resp-table">
                 <thead><tr><th scope="col">MAC / 品牌协议</th><th scope="col">实时解码预览</th><th scope="col">信号质量</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
@@ -515,6 +522,35 @@ dialog h1{margin:0;font-size:16px}
               </div>
               <button type="submit">一键导入 JSON</button>
             </form>
+
+            <details id="selfHealGatewayDetails" class="drawer-box" style="margin-top:12px">
+              <summary>局域网小米网关自愈（0xFE95 私有开关误重置自动重绑 · 仅存本地 IP/Token）</summary>
+              <div class="drawer-body">
+                <p class="hint" style="margin:0 0 8px">
+                  标准 <code>0x1827</code> 设备通过 ESPHome 代理直接无网关自动自愈；小米/乐式 <code>0xFE95</code> 私有开关可通过同家庭局域网小米路由器/多模网关 UDP 54321 自动重绑。小米扫码提取会自动写入网关，也可在此手动管理。
+                </p>
+                <div id="gwList" class="btn-group" style="margin-bottom:8px;flex-wrap:wrap"></div>
+                <form id="gwForm" class="row" novalidate style="align-items:end">
+                  <div class="field">
+                    <label for="gwIp">网关局域网 IP</label>
+                    <input id="gwIp" name="ip" placeholder="192.168.x.x" autocorrect="off" autocapitalize="none" spellcheck="false">
+                  </div>
+                  <div class="field">
+                    <label for="gwToken">网关 Token（32 位十六进制）</label>
+                    <input id="gwToken" name="token" type="password" placeholder="32 hex chars" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+                  </div>
+                  <div class="field">
+                    <label for="gwName">备注名称（可选）</label>
+                    <input id="gwName" name="name" placeholder="客厅网关">
+                  </div>
+                  <div>
+                    <button type="submit" class="sm primary">添加 / 更新网关</button>
+                  </div>
+                </form>
+                <div id="selfHealHistory" class="muted" style="margin-top:8px"></div>
+                <div class="msg" id="selfHealMsg" role="status" aria-live="polite"></div>
+              </div>
+            </details>
 
             <details id="dangerGenDetails" class="drawer-box danger-zone" style="margin-top:14px">
               <summary>危险操作区：纯离线新建私有 SIG Mesh 网络密钥 (会备份并覆盖当前密钥)</summary>
@@ -1970,6 +2006,7 @@ function patchMeshDevices(devices, statusObj){
     if(!d.saved) badges.push('<span class="pill warn">自动发现·未保存</span>');
     if(d.room) badges.push(`<span class="pill ok">${esc(d.room)}</span>`);
     else if(d.predicted_room) badges.push(`<span class="pill info">预计: ${esc(d.predicted_room)}</span>`);
+    if(d.factory_reset_pending) badges.push('<span class="pill warn">疑似误重置·自愈中</span>');
     if(pending) badges.push('<span class="pill warn">待按键绑定</span>');
     const effProto = (d.proto && d.proto !== 'auto') ? d.proto : (d.learned_proto || '');
     if(!isGroup && effProto === 'miot') badges.push('<span class="pill info">MIoT 0x038F</span>');
@@ -2275,11 +2312,44 @@ function applyStatus(s){
 
   const aarChk = $('chkAutoAssignRoom');
   const adbChk = $('chkAutoDiscoverBle');
+  const ashChk = $('chkAutoSelfHeal');
   if(aarChk && document.activeElement !== aarChk){
     aarChk.checked = !(s.config && s.config.mesh && s.config.mesh.auto_assign_room === false);
   }
   if(adbChk && document.activeElement !== adbChk){
     adbChk.checked = !!(s.config && s.config.mibeacon && s.config.mibeacon.auto_discover_ble);
+  }
+  if(ashChk && document.activeElement !== ashChk){
+    ashChk.checked = !(s.config && s.config.mesh && s.config.mesh.auto_self_heal === false);
+  }
+
+  const gwListEl = $('gwList');
+  if(gwListEl){
+    const gws = (s.self_heal && s.self_heal.gateways) || (s.config && s.config.mesh_gateways) || [];
+    if(!gws.length){
+      setHtmlIfChanged(gwListEl, '<span class="muted">未配置局域网小米网关（仅标准 0x1827 设备自动 PB-GATT 自愈）</span>');
+    }else{
+      setHtmlIfChanged(gwListEl, gws.map(g => (
+        `<span class="pill ok">${esc(g.name || g.ip)} · ${esc(g.ip)}${g.model ? ' · ' + esc(g.model) : ''}`
+        + ` <button type="button" class="sm" data-act="del-gw" data-ip="${esc(g.ip)}" aria-label="删除网关">×</button></span>`
+      )).join(' '));
+    }
+  }
+  const shHistEl = $('selfHealHistory');
+  if(shHistEl){
+    const hist = (s.self_heal && s.self_heal.history) || [];
+    if(!hist.length){
+      setTextIfChanged('selfHealHistory', '近期无自愈记录');
+    }else{
+      const recent = hist.slice(-4).reverse().map(h => {
+        const extras = [];
+        if(h.restored_flex) extras.push('凌动已恢复');
+        if(h.restored_power_on) extras.push('上电状态已恢复');
+        const extraTxt = extras.length ? `（${extras.join('、')}）` : '';
+        return `${h.name || h.mac} [${h.path}]${extraTxt}`;
+      });
+      setTextIfChanged('selfHealHistory', '最近自愈: ' + recent.join(' | '));
+    }
   }
 
   // Nearby discovery tables
@@ -3253,17 +3323,19 @@ $('mbForm').addEventListener('submit', async e => {
 async function saveDiscoveryOptions(runAssign=false){
   const aarEl = $('chkAutoAssignRoom');
   const adbEl = $('chkAutoDiscoverBle');
+  const ashEl = $('chkAutoSelfHeal');
   try{
     const r = await api('api/discovery/options', {
       method: 'POST',
       body: JSON.stringify({
         auto_assign_room: aarEl ? !!aarEl.checked : true,
         auto_discover_ble: adbEl ? !!adbEl.checked : false,
+        auto_self_heal: ashEl ? !!ashEl.checked : true,
         run_assign: !!runAssign,
       }),
     });
     const note = runAssign ? `（已为 ${Number(r.assigned_rooms || 0)} 台设备匹配房间）` : '';
-    setMsg('onboardBleMsg', `发现与房间策略已更新${note}`);
+    setMsg('onboardBleMsg', `发现与自愈策略已更新${note}`);
     refresh();
   }catch(err){
     setMsg('onboardBleMsg', '保存发现设置失败: ' + err.message, true);
@@ -3271,7 +3343,38 @@ async function saveDiscoveryOptions(runAssign=false){
 }
 if($('chkAutoAssignRoom')) $('chkAutoAssignRoom').addEventListener('change', () => saveDiscoveryOptions(false));
 if($('chkAutoDiscoverBle')) $('chkAutoDiscoverBle').addEventListener('change', () => saveDiscoveryOptions(false));
+if($('chkAutoSelfHeal')) $('chkAutoSelfHeal').addEventListener('change', () => saveDiscoveryOptions(false));
 if($('btnRunRoomAssign')) $('btnRunRoomAssign').addEventListener('click', () => saveDiscoveryOptions(true));
+if($('btnRunSelfHeal')) $('btnRunSelfHeal').addEventListener('click', async () => {
+  try{
+    setMsg('onboardBleMsg', '正在扫描并自愈误重置设备...');
+    const r = await api('api/mesh/self-heal', { method: 'POST', body: JSON.stringify({}) });
+    const pbN = (r.pb_gatt_healed || []).length;
+    const gwN = (r.gateway_bound || []).length;
+    setMsg('onboardBleMsg', `自愈扫描完成：PB-GATT 恢复 ${pbN} 台，局域网网关重绑 ${gwN} 台`);
+    refresh();
+  }catch(err){
+    setMsg('onboardBleMsg', '自愈执行失败: ' + err.message, true);
+  }
+});
+if($('gwForm')) $('gwForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  try{
+    await api('api/mesh/gateways', {
+      method: 'POST',
+      body: JSON.stringify({
+        ip: $('gwIp').value.trim(),
+        token: $('gwToken').value.trim(),
+        name: $('gwName').value.trim(),
+      }),
+    });
+    $('gwToken').value = '';
+    setMsg('selfHealMsg', '已保存局域网小米网关配置');
+    refresh();
+  }catch(err){
+    setMsg('selfHealMsg', '保存网关失败: ' + err.message, true);
+  }
+});
 
 $('mqttForm').addEventListener('submit', async e => {
   e.preventDefault();
@@ -3574,6 +3677,10 @@ document.addEventListener('click', async e => {
     }else if(act === 'del-mb'){
       if(!window.confirm(`确定删除 MiBeacon 传感器 ${btn.dataset.mac} 吗？`)) return;
       await api('api/mibeacon/devices', { method: 'DELETE', body: JSON.stringify({ mac: btn.dataset.mac }) });
+      refresh();
+    }else if(act === 'del-gw'){
+      await api('api/mesh/gateways', { method: 'DELETE', body: JSON.stringify({ ip: btn.dataset.ip || '' }) });
+      setMsg('selfHealMsg', `已移除网关 ${btn.dataset.ip || ''}`);
       refresh();
     }else if(act === 'open-prov'){
       $('provMac').value = btn.dataset.mac || '';

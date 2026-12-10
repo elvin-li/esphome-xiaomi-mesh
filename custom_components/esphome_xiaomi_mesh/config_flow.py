@@ -19,11 +19,13 @@ from .const import (
     CONF_AUTO_ASSIGN_ROOM,
     CONF_AUTO_DISCOVER,
     CONF_AUTO_DISCOVER_BLE,
+    CONF_AUTO_SELF_HEAL,
     CONF_COMMAND_RETRIES,
     CONF_COMMAND_VERIFY,
     CONF_DEVICES,
     CONF_IMPORT_JSON,
     CONF_IV_INDEX,
+    CONF_MESH_GATEWAYS,
     CONF_MIBEACON_DEVICES,
     CONF_NET_KEY,
     CONF_PROXIES,
@@ -54,7 +56,14 @@ from .core._bundle import (
     pick_rotated_controller_addr as _pick_rotated_controller_addr,
 )
 from .esphome import BOARD_PROFILES, discover_esphome_mdns, generate_esphome_adv_yaml
-from .mesh import generate_local_mesh_keys, is_placeholder_beaconkey
+from .mesh import (
+    generate_local_mesh_keys,
+    is_placeholder_beaconkey,
+    is_valid_gateway_ip,
+    is_valid_miio_token,
+    merge_gateway_lists,
+    normalize_gateway_list,
+)
 from .mesh._mesh_crypto import k3
 
 _LOGGER = logging.getLogger(__name__)
@@ -206,6 +215,45 @@ def _parse_command_options(cur: Mapping[str, Any], user_input: Mapping[str, Any]
     return cmd_verify, max(0, min(3, cmd_retries))
 
 
+def _apply_gateway_form_input(
+    gateways: list[dict[str, Any]],
+    user_input: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Apply optional LAN Xiaomi Mesh gateway removal/add inputs cleanly."""
+    updated = normalize_gateway_list(gateways)
+    rm_gw = str(user_input.get("remove_gateway") or "").strip()
+    if rm_gw:
+        updated = [
+            g
+            for g in updated
+            if str(g.get("ip") or "").strip() != rm_gw and str(g.get("did") or "").strip() != rm_gw
+        ]
+    gw_ip = str(user_input.get("gateway_ip") or "").strip()
+    gw_tok = str(user_input.get("gateway_token") or "").strip().lower()
+    if gw_ip or gw_tok:
+        if not is_valid_gateway_ip(gw_ip):
+            raise ValueError("invalid gateway ip")
+        existing = next((g for g in updated if g.get("ip") == gw_ip), None)
+        if not gw_tok and existing is not None:
+            gw_tok = str(existing.get("token") or "")
+        if not is_valid_miio_token(gw_tok):
+            raise ValueError("invalid gateway token")
+        updated = merge_gateway_lists(
+            updated,
+            [
+                {
+                    "did": str(existing.get("did") or "") if existing else "",
+                    "name": str(existing.get("name") or gw_ip) if existing else gw_ip,
+                    "model": str(existing.get("model") or "") if existing else "",
+                    "ip": gw_ip,
+                    "token": gw_tok,
+                    "enabled": True,
+                }
+            ],
+        )
+    return updated
+
+
 async def _build_proxy_form(
     hass: HomeAssistant,
     cur: dict[str, Any],
@@ -228,15 +276,19 @@ async def _build_proxy_form(
     )
     suggested_proxy = f"{mdns_found[0].host}:{mdns_found[0].port}" if (not proxies and mdns_found) else ""
     _, default_retries = _parse_command_options(cur, {})
+    gateways = normalize_gateway_list(cur.get(CONF_MESH_GATEWAYS, []))
     fields: dict[Any, Any] = {
         vol.Optional(CONF_AUTO_DISCOVER, default=bool(cur.get(CONF_AUTO_DISCOVER, True))): bool,
         vol.Optional(CONF_AUTO_DISCOVER_BLE, default=bool(cur.get(CONF_AUTO_DISCOVER_BLE, False))): bool,
         vol.Optional(CONF_AUTO_ASSIGN_ROOM, default=bool(cur.get(CONF_AUTO_ASSIGN_ROOM, True))): bool,
+        vol.Optional(CONF_AUTO_SELF_HEAL, default=bool(cur.get(CONF_AUTO_SELF_HEAL, True))): bool,
         vol.Optional(CONF_COMMAND_VERIFY, default=bool(cur.get(CONF_COMMAND_VERIFY, True))): bool,
         vol.Optional(CONF_COMMAND_RETRIES, default=default_retries): int,
         vol.Optional("esphome_proxy", default=suggested_proxy): str,
         vol.Optional("proxy_room", default=""): str,
         vol.Optional("noise_psk", default=""): _password_field(),
+        vol.Optional("gateway_ip", default=""): str,
+        vol.Optional("gateway_token", default=""): _password_field(),
     }
     if proxies:
         rm_choices: dict[str, str] = {"": _NONE_DISPLAY}
@@ -244,6 +296,13 @@ async def _build_proxy_form(
             k = f"{str(p['host']).lower()}:{int(p.get('port') or 6053)}"
             rm_choices[k] = f"{p.get('name') or p['host']} ({k})"
         fields[vol.Optional("remove_proxy", default="")] = _select_field(rm_choices)
+    if gateways:
+        gw_rm_choices: dict[str, str] = {"": _NONE_DISPLAY}
+        for gw in gateways:
+            gw_ip = str(gw["ip"])
+            gw_label = f"{gw.get('name') or gw_ip} ({gw_ip})"
+            gw_rm_choices[gw_ip] = gw_label
+        fields[vol.Optional("remove_gateway", default="")] = _select_field(gw_rm_choices)
     return vol.Schema(fields), {"configured_proxies": cur_text, "mdns_proxies": mdns_text}
 
 
@@ -418,6 +477,7 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             devices: list[dict[str, Any]] = []
             mb_devices: list[dict[str, Any]] = []
             proxies: list[dict[str, Any]] = []
+            mesh_gateways: list[dict[str, Any]] = []
 
             try:
                 if proxy_raw:
@@ -449,6 +509,8 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         mb_devices = list(parsed["mibeacon"])
                     if "proxies" in parsed:
                         proxies = _merge_proxy_lists(parsed["proxies"], proxies)
+                    if "mesh_gateways" in parsed:
+                        mesh_gateways = list(parsed["mesh_gateways"])
 
                 if not net_key and not app_key:
                     gen = generate_local_mesh_keys()
@@ -469,6 +531,7 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         CONF_MIBEACON_DEVICES: mb_devices,
                         CONF_PROXIES: proxies,
                         CONF_AUTO_DISCOVER: auto_discover,
+                        **({CONF_MESH_GATEWAYS: mesh_gateways} if mesh_gateways else {}),
                     },
                 )
             except MiCloudError as exc:
@@ -513,6 +576,7 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 nk = gen["net_key"]
                 ak = gen["app_key"]
             proxies = _merge_proxy_lists(parsed.get("proxies", []), self._pending_proxies)
+            mesh_gws = list(parsed.get("mesh_gateways", []))
             return self.async_create_entry(
                 title="ESPHome Xiaomi BLE Mesh",
                 data={
@@ -524,6 +588,7 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_MIBEACON_DEVICES: list(parsed.get("mibeacon", [])),
                     CONF_PROXIES: proxies,
                     CONF_AUTO_DISCOVER: self._pending_auto_discover,
+                    **({CONF_MESH_GATEWAYS: mesh_gws} if mesh_gws else {}),
                 },
                 description="cloud_qr_summary",
                 description_placeholders=qr_summary,
@@ -558,6 +623,10 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 auto_assign_room = bool(
                     user_input.get(CONF_AUTO_ASSIGN_ROOM, cur.get(CONF_AUTO_ASSIGN_ROOM, True))
                 )
+                auto_self_heal = bool(
+                    user_input.get(CONF_AUTO_SELF_HEAL, cur.get(CONF_AUTO_SELF_HEAL, True))
+                )
+                updated_gateways = _apply_gateway_form_input(cur.get(CONF_MESH_GATEWAYS, []), user_input)
                 cmd_verify, cmd_retries = _parse_command_options(cur, user_input)
                 kwargs: dict[str, Any] = {
                     "data_updates": {
@@ -565,6 +634,8 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         CONF_AUTO_DISCOVER: auto_discover,
                         CONF_AUTO_DISCOVER_BLE: auto_discover_ble,
                         CONF_AUTO_ASSIGN_ROOM: auto_assign_room,
+                        CONF_AUTO_SELF_HEAL: auto_self_heal,
+                        CONF_MESH_GATEWAYS: updated_gateways,
                         CONF_COMMAND_VERIFY: cmd_verify,
                         CONF_COMMAND_RETRIES: cmd_retries,
                     }
@@ -576,6 +647,8 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         CONF_AUTO_DISCOVER,
                         CONF_AUTO_DISCOVER_BLE,
                         CONF_AUTO_ASSIGN_ROOM,
+                        CONF_AUTO_SELF_HEAL,
+                        CONF_MESH_GATEWAYS,
                         CONF_COMMAND_VERIFY,
                         CONF_COMMAND_RETRIES,
                     )
@@ -586,6 +659,8 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         CONF_AUTO_DISCOVER: auto_discover,
                         CONF_AUTO_DISCOVER_BLE: auto_discover_ble,
                         CONF_AUTO_ASSIGN_ROOM: auto_assign_room,
+                        CONF_AUTO_SELF_HEAL: auto_self_heal,
+                        CONF_MESH_GATEWAYS: updated_gateways,
                         CONF_COMMAND_VERIFY: cmd_verify,
                         CONF_COMMAND_RETRIES: cmd_retries,
                     }
@@ -1229,26 +1304,39 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                     name = str(user_input.get("device_name") or "").strip()
                     pri = _parse_unicast(str(user_input.get("pri_address") or default_addr))
                     cat = str(user_input.get("category") or "switch").strip()
+                    existing_devs = [d for d in cur.get(CONF_DEVICES, []) if isinstance(d, dict)]
+                    existing_by_mac = next(
+                        (d for d in existing_devs if str(d.get("mac") or "").upper() == mac),
+                        None,
+                    )
+                    excl_did = str(existing_by_mac["did"]) if (existing_by_mac and existing_by_mac.get("did")) else ""
                     if mac in coord.all_nearby_unprov_xiaomi and mac not in coord.all_nearby_unprov_sig:
                         errors["base"] = "xiaomi_unprov_not_sig"
-                    elif _has_addr_conflict(cur, pri, 1):
+                    elif _has_addr_conflict(cur, pri, 1, exclude_did=excl_did):
                         errors["base"] = "address_conflict"
                     else:
                         res = await coord.async_provision_sig_device(mac, pri_address=pri, category=cat)
-                        did = f"mesh_{res['pri_address']:04x}"
-                        devices = [d for d in cur.get(CONF_DEVICES, []) if isinstance(d, dict) and d.get("did") != did]
-                        devices.append(
-                            {
-                                "did": did,
-                                "name": name or f"SIG Mesh 0x{res['pri_address']:04X}",
-                                "mac": mac,
-                                "pri_address": res["pri_address"],
-                                "ele_num": res["ele_num"],
-                                "category": res["category"],
-                                "proto": "auto",
-                                "dev_key": res["dev_key"],
-                            }
-                        )
+                        did = excl_did or f"mesh_{res['pri_address']:04x}"
+                        devices = [
+                            d
+                            for d in existing_devs
+                            if d.get("did") != did and str(d.get("mac") or "").upper() != mac
+                        ]
+                        prov_item: dict[str, Any] = {
+                            "did": did,
+                            "name": name or (str(existing_by_mac.get("name") or "") if existing_by_mac else "") or f"SIG Mesh 0x{res['pri_address']:04X}",
+                            "mac": mac,
+                            "pri_address": res["pri_address"],
+                            "ele_num": res["ele_num"],
+                            "category": res["category"],
+                            "proto": str(existing_by_mac.get("proto") or "auto") if existing_by_mac else "auto",
+                            "dev_key": res["dev_key"],
+                        }
+                        if existing_by_mac:
+                            for keep_k in ("room", "model", "urn", "split_names", "restore_prefs"):
+                                if existing_by_mac.get(keep_k):
+                                    prov_item[keep_k] = existing_by_mac[keep_k]
+                        devices.append(prov_item)
                         return self.async_create_entry(title="", data={**cur, CONF_DEVICES: devices})
                 except Exception:
                     errors["base"] = "provision_failed"
@@ -1319,6 +1407,10 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 auto_assign_room = bool(
                     user_input.get(CONF_AUTO_ASSIGN_ROOM, cur.get(CONF_AUTO_ASSIGN_ROOM, True))
                 )
+                auto_self_heal = bool(
+                    user_input.get(CONF_AUTO_SELF_HEAL, cur.get(CONF_AUTO_SELF_HEAL, True))
+                )
+                updated_gateways = _apply_gateway_form_input(cur.get(CONF_MESH_GATEWAYS, []), user_input)
                 cmd_verify, cmd_retries = _parse_command_options(cur, user_input)
                 return self.async_create_entry(
                     title="",
@@ -1328,6 +1420,8 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                         CONF_AUTO_DISCOVER: auto_discover,
                         CONF_AUTO_DISCOVER_BLE: auto_discover_ble,
                         CONF_AUTO_ASSIGN_ROOM: auto_assign_room,
+                        CONF_AUTO_SELF_HEAL: auto_self_heal,
+                        CONF_MESH_GATEWAYS: updated_gateways,
                         CONF_COMMAND_VERIFY: cmd_verify,
                         CONF_COMMAND_RETRIES: cmd_retries,
                     },

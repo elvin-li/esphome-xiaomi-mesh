@@ -304,12 +304,16 @@ class LocalBleakBackend:
         for mac, rec in list(self._nearby_proxies.items()):
             raw_svc = rec.get("_raw_svc")
             if isinstance(raw_svc, bytes) and self.mesh.keys_ready and raw_svc:
-                matched, matched_addr = self.mesh.match_proxy_adv(raw_svc)
+                matched, matched_addr = self.mesh.match_proxy_adv(raw_svc, adv_mac=mac)
             else:
                 matched, matched_addr = False, None
             rec["matches_network"] = bool(matched)
             rec["matched_addr"] = matched_addr
             if matched:
+                if self._on_mesh_event is not None:
+                    for reb in self.mesh.pop_pending_rebinds():
+                        with contextlib.suppress(Exception):
+                            self._on_mesh_event({"kind": "self_heal_rebind", "proxy": "local_ble", **reb})
                 self.mesh.bind_node_identity_mac(matched_addr, mac)
                 ts = float(rec.get("last_seen", now))
                 if mac and (now - ts) <= _CANDIDATE_TTL_S:
@@ -419,9 +423,13 @@ class LocalBleakBackend:
         if parsed.mesh_proxy_data or (0x1828 in parsed.service_uuids_16):
             raw_svc = parsed.mesh_proxy_data or b""
             matched, matched_addr = (
-                self.mesh.match_proxy_adv(raw_svc) if (self.mesh.keys_ready and raw_svc) else (False, None)
+                self.mesh.match_proxy_adv(raw_svc, adv_mac=mac) if (self.mesh.keys_ready and raw_svc) else (False, None)
             )
             if matched:
+                if self._on_mesh_event is not None:
+                    for reb in self.mesh.pop_pending_rebinds():
+                        with contextlib.suppress(Exception):
+                            self._on_mesh_event({"kind": "self_heal_rebind", "proxy": "local_ble", **reb})
                 self.mesh.bind_node_identity_mac(matched_addr, mac)
                 if mac:
                     is_new_cand = mac not in self._candidates
@@ -456,6 +464,18 @@ class LocalBleakBackend:
                 sig_fields,
                 local_name=parsed.local_name,
             )
+            if mac in self.mesh.devices_by_mac and self._on_mesh_event is not None:
+                with contextlib.suppress(Exception):
+                    self._on_mesh_event(
+                        {
+                            "kind": "unprov_sig",
+                            "mac": mac,
+                            "proxy": "local_ble",
+                            "pb_gatt": bool(
+                                (0x1827 in parsed.service_data_16) or (0x1827 in parsed.service_uuids_16)
+                            ),
+                        }
+                    )
 
         if parsed.has_passive_ble:
             if parsed.mibeacon_raw is not None:

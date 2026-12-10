@@ -15,7 +15,8 @@
 ## 核心特性
 
 - **零固件魔改，直接复用标准 ESPHome `bluetooth_proxy`**：家中已有的 ESP32 / ESP32-S3 / ESP32-C3 蓝牙代理无需单独刷写专有固件，**与 Home Assistant / BTHome 完美共存**。
-- **Web UI 2.0 工作台、SSE 实时流与内置 ESP 发射器部署中心 (`v0.12.0`)**：Web UI 采用四标签页结构（设备控制 / 接入向导 / ESP 发射组件与代理部署 / MQTT 与日志），支持 `GET /api/events` SSE 毫秒级事件推送；无论在 Web UI 还是 HACS 集成「选项 → 生成 ESPHome 发射器 YAML」中，均内置支持 ESP32 / C3 / S3 / C6 / WT32-ETH01 / Olimex PoE 的一键固件配置生成、离线 `xiaomi_mesh_adv.zip` 组件包下载、`docker-compose.proxy.yml` 生成与一键 `0x2A TX` 发射自检。
+- **Web UI 2.0 工作台、SSE 实时流与内置 ESP 发射器部署中心 (`v0.12.3`)**：Web UI 采用四标签页结构（设备控制 / 接入向导 / ESP 发射组件与代理部署 / MQTT 与日志），支持 `GET /api/events` SSE 毫秒级事件推送；无论在 Web UI 还是 HACS 集成「选项 → 生成 ESPHome 发射器 YAML」中，均内置支持 ESP32 / C3 / S3 / C6 / WT32-ETH01 / Olimex PoE 的一键固件配置生成、离线 `xiaomi_mesh_adv.zip` 组件包下载、`docker-compose.proxy.yml` 生成与一键 `0x2A TX` 发射自检。
+- **开关误重置自动自愈 + 凌动 / 上电状态无感恢复 (`v0.12.3`)**：自动监测已保存开关/通断器意外恢复出厂广播（`0xFE95` / `0x1827` / AD `0x2B`）：标准 `0x1827` 设备直接通过 ESPHome 代理本地 PB-GATT 无网关原地重配；`0xFE95` 私有开关支持通过同家庭局域网小米蓝牙网关（UDP `:54321` `miIO.miot_scan_device` / `miot_bind_device`，择优挑选信号最强网关）自动重新入网。设备重入网分配新单播地址后，自动清理防重放窗口、原地更新单播映射（完整保留原 `did` 与所有 Home Assistant 实体 ID / 房间与个性化名称，不产生重复幽灵设备），并自动恢复复位前的 **凌动开关（Flex Mode）** 与 **通电默认状态**。
 - **双通道覆盖 Mesh 1.0 & Mesh 2.0 + 链路自愈**：
   1. **GATT Proxy (`0x1828` / `0x2ADD` / `0x2ADE`)**：自动匹配属于你自家网络的 `NetworkID = k3(NetKey)`（支持 `Node Identity`、完整 `0x2902` CCCD 订阅与无 CCCD 容错），建链后自动下发 **Mesh Proxy Filter (`Blacklist`)**，支持 **Outbound/Inbound SAR 分段选择重传（Selective Retransmit）与 12 ms 节流发包**及自动回送 **Segment Ack**；多代理按断路器/槽位/RSSI/RTT 综合选优（并持久化健康种子），遇 HCI `0x3E` 僵尸连接自动断开重试并无缝切换。
   2. **被动 `AD Type 0x2A` 实时解密 + 异网/密钥诊断 + `IV Index` 双密钥自动纠偏 + 广播订阅自愈**：严格遵循蓝牙官方 Assigned Numbers（`0x2A` = Mesh Message，`0x2B` = Mesh Beacon），拆分辨别异网邻居 `NID` 与本网 `NetMIC` 失败，并通过 `NetKey` + `AppKey` 双密钥认证自动纠偏前向漂移的 `IV Index`；实时统计单设备跨代理 RSSI 矩阵，定向优先从信号最强的 `0x2A TX` 代理发包；结合 ESPHome `BluetoothScannerStateResponse` 监测与看门狗，断流或冲突时自动重订阅并在 UI / 诊断页及 **HA Repairs 修复中心** 告警。
