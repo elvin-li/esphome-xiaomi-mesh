@@ -23,6 +23,7 @@ import asyncio
 import collections
 import contextlib
 import hashlib
+import json
 import logging
 import math
 import re
@@ -80,7 +81,7 @@ from ..esphome import (
     discover_esphome_mdns,
 )
 from ..esphome._esphome_api import finish_cleanup
-from ..esphome._esphome_pool import ConnectionBackoff, put_lru
+from ..esphome._esphome_pool import ConnectionBackoff, proxy_seeds_within_epsilon, put_lru
 from ..mesh import (
     WATCHDOG_INTERVAL_S,
     GATT_PROV_DATA_IN_UUID,
@@ -333,8 +334,14 @@ class XiaomiMeshCoordinator:
         self._ha_source_rssi: collections.OrderedDict[str, dict[str, float]] = collections.OrderedDict()
         self._ha_adv_health: dict[str, dict[str, float]] = {}
         self._ha_adv_affinity: collections.OrderedDict[str, tuple[str, float, float]] = collections.OrderedDict()
+        self._ha_adv_primary: str = ""
+        self._ha_adv_secondary: str = ""
+        self._ha_adv_epoch: int = 0
+        self._ha_adv_elected_at: float = 0.0
         self._last_tx_meta: collections.OrderedDict[str, tuple[float, str, str]] = collections.OrderedDict()
         self.avg_ack_ms: float | None = None
+        self._last_saved_proxy_seeds: dict[str, dict[str, float]] | None = None
+        self._last_saved_runtime_digest: bytes | None = None
         self._proxy_configs: list[ProxyConfig] = []
 
         # Post-command ACK verification, retry & fallback GET state sync
@@ -606,6 +613,7 @@ class XiaomiMeshCoordinator:
             "active_proxy_source": self.active_proxy_source or "none",
             "has_adv_tx": self.has_adv_tx_ready,
             "avg_ack_ms": round(self.avg_ack_ms, 1) if self.avg_ack_ms is not None else None,
+            "cluster": self.cluster_summary,
             "last_gatt_error": self.last_gatt_error or self.pool.last_gatt_error,
             "auto_discover": self.auto_discover,
             "auto_discover_ble": self.auto_discover_ble,
@@ -766,7 +774,17 @@ class XiaomiMeshCoordinator:
             return True
         return key in self.mibeacon_seen_keys.get(mac, ())
 
-    def _serialize_runtime_state(self) -> dict[str, Any]:
+    @staticmethod
+    def _runtime_state_digest(payload: dict[str, Any]) -> bytes:
+        raw = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return hashlib.blake2b(raw, digest_size=16).digest()
+
+    def _serialize_runtime_state(self, *, update_digest: bool = True) -> dict[str, Any]:
         self._pending_store_flush = False
         self._runtime_dirty = False
         self._persisted_seq = self.mesh.seq
@@ -822,7 +840,17 @@ class XiaomiMeshCoordinator:
                     }
                 )
         export_seeds = getattr(self.pool, "export_health_seeds", None)
-        return {
+        seeds_out = export_seeds() if callable(export_seeds) else {}
+        if isinstance(seeds_out, dict):
+            if self._last_saved_proxy_seeds is not None and proxy_seeds_within_epsilon(
+                seeds_out, self._last_saved_proxy_seeds
+            ):
+                seeds_out = {k: dict(v) for k, v in self._last_saved_proxy_seeds.items()}
+            elif seeds_out:
+                self._last_saved_proxy_seeds = {
+                    str(k): dict(v) for k, v in seeds_out.items() if isinstance(v, dict)
+                }
+        payload = {
             "scope": self._scope_fingerprint,
             "seq": self.mesh.seq,
             "iv_index": self.mesh.iv_index,
@@ -836,7 +864,7 @@ class XiaomiMeshCoordinator:
                 if m in self._mibeacon_keys and m not in self.suppressed_mibeacon_macs
             ],
             "miot_spec_cache": self.spec_registry.export_cache_dict(),
-            "proxy_seeds": export_seeds() if callable(export_seeds) else {},
+            "proxy_seeds": seeds_out,
             "mibeacon_seen_keys": {
                 mac: sorted(keys)
                 for mac, keys in self.mibeacon_seen_keys.items()
@@ -844,6 +872,9 @@ class XiaomiMeshCoordinator:
             },
             "mibeacon_dynamic_v1": bool(self._mibeacon_dynamic_migrated),
         }
+        if update_digest:
+            self._last_saved_runtime_digest = self._runtime_state_digest(payload)
+        return payload
 
     async def async_save_runtime_state(self) -> None:
         """Persist current runtime state (Mesh seq/devices and seen MiBeacon keys) to HA Store."""
@@ -851,7 +882,12 @@ class XiaomiMeshCoordinator:
         self._persisted_iv = self.mesh.iv_index
         self._runtime_dirty = False
         self._pending_store_flush = False
-        await self._store.async_save(self._serialize_runtime_state())
+        payload = self._serialize_runtime_state(update_digest=False)
+        digest = self._runtime_state_digest(payload)
+        if self._last_saved_runtime_digest is not None and digest == self._last_saved_runtime_digest:
+            return
+        await self._store.async_save(payload)
+        self._last_saved_runtime_digest = digest
 
     def _apply_saved_dev_meta(self, dev: MeshDevice, meta: dict[str, Any]) -> None:
         changed_dev = False
@@ -906,6 +942,9 @@ class XiaomiMeshCoordinator:
                 import_seeds = getattr(self.pool, "import_health_seeds", None)
                 if callable(import_seeds):
                     import_seeds(raw_seeds)
+                self._last_saved_proxy_seeds = {
+                    str(k): dict(v) for k, v in raw_seeds.items() if isinstance(v, dict)
+                }
             raw_mb_supp = stored.get("suppressed_mibeacon_macs")
             if isinstance(raw_mb_supp, list):
                 cfg_mb_macs = set(self._mibeacon_keys.keys())
@@ -3328,6 +3367,112 @@ class XiaomiMeshCoordinator:
                         out[svc] = float(rssi)
         return out
 
+    def _elect_ha_adv_roles(
+        self,
+        adv_svcs: list[str],
+        now: float | None = None,
+    ) -> tuple[str, str]:
+        """Elect deterministic `(primary, secondary)` HA `esphome.*_send_mesh_pdu` services."""
+        if not adv_svcs:
+            self._ha_adv_primary = ""
+            self._ha_adv_secondary = ""
+            return ("", "")
+        if len(adv_svcs) == 1:
+            svc = adv_svcs[0]
+            if self._ha_adv_primary != svc:
+                self._ha_adv_epoch += 1
+                self._ha_adv_elected_at = time.monotonic() if now is None else now
+            self._ha_adv_primary = svc
+            self._ha_adv_secondary = ""
+            return (svc, "")
+
+        t = time.monotonic() if now is None else now
+        svc_bases = {svc: self._norm_slug_token(svc.removesuffix("_send_mesh_pdu")) for svc in adv_svcs}
+        cov_counts: dict[str, int] = {}
+        dev_rssi_by_svc: dict[str, dict[str, float]] = {}
+        for mac_key, src_map in self._ha_source_rssi.items():
+            for ha_src, rssi in src_map.items():
+                src_slugs = self._ha_source_slugs(ha_src)
+                for svc, base in svc_bases.items():
+                    if not base:
+                        continue
+                    if any(s == base or base.endswith(f"_{s}") or s.endswith(f"_{base}") for s in src_slugs):
+                        by_d = dev_rssi_by_svc.setdefault(svc, {})
+                        prev_v = by_d.get(mac_key)
+                        if prev_v is None or float(rssi) > prev_v:
+                            by_d[mac_key] = float(rssi)
+        for svc, by_d in dev_rssi_by_svc.items():
+            cov_counts[svc] = len(by_d)
+
+        scores: dict[str, float] = {}
+        for svc in adv_svcs:
+            st = self._ha_adv_health.get(svc, {})
+            ok = float(st.get("ok", 0.0))
+            err = float(st.get("err", 0.0))
+            sr = (ok + 3.0) / (ok + err + 4.0)
+            ack_ms = float(st.get("ema_ack_ms", 250.0))
+            ack_score = max(-10.0, 8.0 - min(ack_ms, 2000.0) * 0.008)
+            cov_bonus = min(10.0, cov_counts.get(svc, 0) * 1.2)
+            scores[svc] = 50.0 + (sr - 0.5) * 24.0 + ack_score + cov_bonus
+
+        ranked = sorted(adv_svcs, key=lambda s: (scores[s], s), reverse=True)
+        top_svc = ranked[0]
+        prev_pri = self._ha_adv_primary
+        new_pri = top_svc
+        if prev_pri and prev_pri in scores:
+            if (
+                prev_pri == top_svc
+                or (t - self._ha_adv_elected_at) < 60.0
+                or scores[top_svc] < (scores[prev_pri] + 12.0)
+            ):
+                new_pri = prev_pri
+        elif prev_pri and prev_pri not in scores and self._ha_adv_secondary in scores:
+            if scores[self._ha_adv_secondary] >= (scores[top_svc] - 2.0):
+                new_pri = self._ha_adv_secondary
+
+        if new_pri != prev_pri:
+            self._ha_adv_epoch += 1
+            self._ha_adv_elected_at = t
+
+        pri_devs = dev_rssi_by_svc.get(new_pri, {})
+        new_sec = ""
+        best_sec_score = -1e9
+        for svc in ranked:
+            if svc == new_pri:
+                continue
+            disjoint = sum(1 for dkey in dev_rssi_by_svc.get(svc, {}) if dkey not in pri_devs or pri_devs[dkey] < -75.0)
+            zscore = scores[svc] + min(8.0, disjoint * 2.0)
+            if zscore > best_sec_score:
+                best_sec_score = zscore
+                new_sec = svc
+
+        self._ha_adv_primary = new_pri
+        self._ha_adv_secondary = new_sec
+        return (new_pri, new_sec)
+
+    @property
+    def cluster_summary(self) -> dict[str, Any]:
+        """Return active cluster coordinator election summary (direct pool or HA proxies)."""
+        if self.pool.running and self.pool.connected_proxy_keys:
+            snap = self.pool.cluster_snapshot()
+            snap["source"] = "esphome_pool"
+            return snap
+        adv_svcs = self._ha_esphome_adv_services()
+        if adv_svcs:
+            pri, sec = self._elect_ha_adv_roles(adv_svcs)
+            return {
+                "source": "ha_esphome_adv",
+                "primary": pri,
+                "secondary": sec,
+                "epoch": self._ha_adv_epoch,
+            }
+        return {
+            "source": "none",
+            "primary": self.active_proxy_mac,
+            "secondary": "",
+            "epoch": self.pool.cluster_epoch or self._ha_adv_epoch,
+        }
+
     def _select_ha_adv_services(
         self,
         adv_svcs: list[str],
@@ -3339,7 +3484,13 @@ class XiaomiMeshCoordinator:
         if len(adv_svcs) <= 1:
             return list(adv_svcs)
         now = time.monotonic()
+        cluster_pri, cluster_sec = self._elect_ha_adv_roles(adv_svcs, now=now)
         rssi_by_svc = self._ha_adv_rssi_for_services(adv_svcs, target_mac)
+        akey = target_did.strip() or normalize_mac(target_mac) or target_mac.strip().upper()
+        assign_counts: dict[str, int] = {}
+        for dk, (osvc, _orssi, _ts) in self._ha_adv_affinity.items():
+            if dk != akey and osvc:
+                assign_counts[osvc] = assign_counts.get(osvc, 0) + 1
 
         def _score(svc: str) -> tuple[float, float]:
             rssi = rssi_by_svc.get(svc, -85.0)
@@ -3349,10 +3500,11 @@ class XiaomiMeshCoordinator:
             err_penalty = 20.0 * (err / max(1.0, ok + err)) if err > 0.0 else 0.0
             ack_ms = float(st.get("ema_ack_ms", 250.0))
             ack_penalty = min(8.0, max(0.0, (ack_ms - 250.0) / 150.0))
-            return (rssi - err_penalty - ack_penalty, rssi)
+            extra = max(0, assign_counts.get(svc, 0) - 4)
+            load_penalty = min(4.0, extra * 0.6)
+            return (rssi - err_penalty - ack_penalty - load_penalty, rssi)
 
         ranked = sorted(adv_svcs, key=_score, reverse=True)
-        akey = target_did.strip() or normalize_mac(target_mac) or target_mac.strip().upper()
         selected: list[str]
         if akey and rssi_by_svc:
             prev = self._ha_adv_affinity.get(akey)
@@ -3385,6 +3537,18 @@ class XiaomiMeshCoordinator:
             else:
                 selected = ranked[:2]
                 put_lru(self._ha_adv_affinity, akey, (best, best_rssi, now), 256)
+        elif cluster_pri:
+            selected = [cluster_pri] + ([cluster_sec] if cluster_sec and cluster_sec != cluster_pri else ranked[:1])
+            dedup_sel: list[str] = []
+            for s in selected:
+                if s in adv_svcs and s not in dedup_sel:
+                    dedup_sel.append(s)
+            for s in ranked:
+                if len(dedup_sel) >= 2:
+                    break
+                if s not in dedup_sel:
+                    dedup_sel.append(s)
+            selected = dedup_sel[:2]
         else:
             selected = ranked[:2]
 
@@ -3413,9 +3577,11 @@ class XiaomiMeshCoordinator:
         )
         payload_hex = " ".join(net_pdu.hex() for net_pdu in pdus)
 
-        async def _call_one(svc_name: str) -> str:
+        async def _call_one(svc_name: str, delay_s: float = 0.0) -> str:
             st = self._ha_adv_health.setdefault(svc_name, {"ok": 0.0, "err": 0.0})
             try:
+                if delay_s > 0.0:
+                    await asyncio.sleep(delay_s)
                 await asyncio.wait_for(
                     self.hass.services.async_call(
                         "esphome",
@@ -3436,7 +3602,9 @@ class XiaomiMeshCoordinator:
         if len(selected) == 1:
             winner = await _call_one(selected[0])
         else:
-            pending: set[asyncio.Task[str]] = {asyncio.create_task(_call_one(name)) for name in selected}
+            pending: set[asyncio.Task[str]] = {
+                asyncio.create_task(_call_one(name, idx * 0.025)) for idx, name in enumerate(selected)
+            }
             winners: list[str] = []
             while pending:
                 tmo = 0.15 if winners else None

@@ -141,6 +141,39 @@ def _serialize_json_bytes(
     return (text + "\n").encode("utf-8")
 
 
+def _read_exact_nofollow(path: Path, expected_len: int) -> bytes | None:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd: int | None = None
+    try:
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size != expected_len:
+            return None
+        if expected_len == 0:
+            return b""
+        chunks: list[bytes] = []
+        rem = expected_len
+        while rem > 0:
+            part = os.read(fd, rem)
+            if not part:
+                break
+            chunks.append(part)
+            rem -= len(part)
+        if rem != 0:
+            return None
+        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
 def _atomic_write_bytes(
     path: str | os.PathLike[str],
     raw: bytes,
@@ -149,22 +182,44 @@ def _atomic_write_bytes(
     fsync: bool = True,
 ) -> Path:
     target = Path(path)
-    if target.is_symlink():
-        raise OSError(f"refusing to write symlink: {target.name}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}-", suffix=".tmp", dir=str(target.parent))
-    fd_owned = True
     try:
-        os.fchmod(fd, mode)
-        fd_owned = False
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(raw)
-            fh.flush()
-            if fsync:
-                os.fsync(fh.fileno())
+        st = os.lstat(target)
+    except FileNotFoundError:
+        st = None
+    if st is not None and stat.S_ISLNK(st.st_mode):
+        raise OSError(f"refusing to write symlink: {target.name}")
+    if st is not None and stat.S_ISREG(st.st_mode) and st.st_size == len(raw):
+        existing = _read_exact_nofollow(target, len(raw))
+        if existing == raw:
+            if (st.st_mode & 0o777) != (mode & 0o777):
+                with contextlib.suppress(OSError, AttributeError):
+                    os.chmod(target, mode)
+            return target
+    if st is None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}-", suffix=".tmp", dir=str(target.parent))
+    fd_open = True
+    try:
+        with contextlib.suppress(OSError, AttributeError):
+            os.fchmod(fd, mode)
+        mv = memoryview(raw)
+        try:
+            written = 0
+            total = len(raw)
+            while written < total:
+                n = os.write(fd, mv[written:])
+                if n <= 0:
+                    raise OSError(f"short write on {tmp}")
+                written += n
+        finally:
+            mv.release()
+        if fsync:
+            os.fsync(fd)
+        fd_open = False
+        os.close(fd)
         os.replace(tmp, target)
     except BaseException:
-        if fd_owned:
+        if fd_open:
             with contextlib.suppress(OSError):
                 os.close(fd)
         with contextlib.suppress(OSError):

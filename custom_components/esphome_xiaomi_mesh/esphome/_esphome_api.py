@@ -176,9 +176,17 @@ def pb_encode_varint(val: int) -> bytes:
 
 
 def pb_decode_varint(buf: bytes | memoryview, pos: int) -> tuple[int, int]:
+    n = len(buf)
+    if pos < n:
+        b0 = buf[pos]
+        if b0 < 0x80:
+            return b0, pos + 1
+        if pos + 1 < n:
+            b1 = buf[pos + 1]
+            if b1 < 0x80:
+                return (b0 & 0x7F) | (b1 << 7), pos + 2
     result = 0
     shift = 0
-    n = len(buf)
     while pos < n:
         b = buf[pos]
         pos += 1
@@ -332,28 +340,33 @@ class NoiseCipherState:
         self._aead = ChaCha20Poly1305(key)
         self.n = 0
 
-    def _nonce(self) -> bytes:
-        if self.n >= self._MAX_NONCE:
-            raise ValueError("Noise cipher nonce exhausted; reconnect required")
-        return _ST_NOISE_NONCE.pack(0, self.n)
-
     def encrypt_with_ad(self, ad: bytes, plaintext: bytes) -> bytes:
-        if self._aead is None:
+        aead = self._aead
+        if aead is None:
             return plaintext
-        ct = self._aead.encrypt(self._nonce(), plaintext, ad)
-        self.n += 1
+        n = self.n
+        if n >= self._MAX_NONCE:
+            raise ValueError("Noise cipher nonce exhausted; reconnect required")
+        ct = aead.encrypt(_ST_NOISE_NONCE.pack(0, n), plaintext, ad)
+        self.n = n + 1
         return ct
 
-    def decrypt_with_ad(self, ad: bytes, ciphertext: bytes) -> bytes:
-        if self._aead is None:
-            return ciphertext
-        pt = self._aead.decrypt(self._nonce(), ciphertext, ad)
-        self.n += 1
+    def decrypt_with_ad(self, ad: bytes, ciphertext: bytes | memoryview) -> bytes:
+        aead = self._aead
+        if aead is None:
+            return bytes(ciphertext) if isinstance(ciphertext, memoryview) else ciphertext
+        n = self.n
+        if n >= self._MAX_NONCE:
+            raise ValueError("Noise cipher nonce exhausted; reconnect required")
+        pt = aead.decrypt(_ST_NOISE_NONCE.pack(0, n), ciphertext, ad)
+        self.n = n + 1
         return pt
 
 
 class NoiseNNpsk0Handshake:
     """Noise_NNpsk0_25519_ChaChaPoly_SHA256 handshake (initiator and responder)."""
+
+    __slots__ = ("_ck", "_cs", "_e_priv", "_h", "_initiator", "_psk", "_re_pub")
 
     def __init__(self, psk: bytes, *, initiator: bool = True, prologue: bytes = NOISE_PROLOGUE) -> None:
         if len(psk) != 32:

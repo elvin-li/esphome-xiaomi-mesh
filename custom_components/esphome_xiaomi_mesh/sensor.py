@@ -1,7 +1,9 @@
 """Sensor entities for Xiaomi MiBeacon (0xFE95), BLE Mesh sensors & proxy status."""
 from __future__ import annotations
 
+import asyncio
 import math
+import time
 from typing import Any
 
 from homeassistant.components import sensor as ha_sensor
@@ -41,11 +43,15 @@ from .core import (
     prune_unexposed_keys,
 )
 from .core._entity_base import (
+    _DIAG_SENSOR_COALESCE_S,
+    _NUMERIC_SENSOR_COALESCE_S,
+    _UNSET,
     XiaomiMeshEntityMixin,
     XiaomiMiBeaconEntityMixin,
     async_setup_mesh_platform,
     collect_new_spec_entities,
     entity_category_from_spec,
+    typed_state_snapshot,
 )
 from .mesh import MeshDevice, MiotSpecProperty
 from .mesh._miot_spec import clean_float
@@ -509,6 +515,9 @@ class XiaomiMeshEventSensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
 class XiaomiMeshPropertySensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
     """Numeric/raw MIoT `siid:piid` property sensor for BLE Mesh sensors without a bundled spec."""
 
+    _coalesce_window_s = _NUMERIC_SENSOR_COALESCE_S
+    _unrecorded_attributes = frozenset({"full_value"})
+
     def __init__(self, coordinator: XiaomiMeshCoordinator, dev: MeshDevice, siid: int, piid: int, label: str) -> None:
         self._coordinator = coordinator
         self._did = dev.did
@@ -540,8 +549,8 @@ class XiaomiMeshPropertySensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntit
             return {"full_value": val}
         return None
 
-    def _state_snapshot(self) -> tuple[bool, Any]:
-        return (self.available, self.native_value)
+    def _state_snapshot(self) -> Any:
+        return typed_state_snapshot(self.available, self.native_value)
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -554,6 +563,7 @@ class XiaomiMeshPropertySensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntit
 class XiaomiMeshSpecSensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
     """Read-only MIoT-Spec telemetry/enum sensor with HA-validated unit, device & state classes."""
 
+    _coalesce_window_s = _NUMERIC_SENSOR_COALESCE_S
     _unrecorded_attributes = frozenset({"full_value"})
 
     def __init__(
@@ -633,8 +643,8 @@ class XiaomiMeshSpecSensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
             return {"full_value": val}
         return None
 
-    def _state_snapshot(self) -> tuple[bool, Any]:
-        return (self.available, self.native_value)
+    def _state_snapshot(self) -> Any:
+        return typed_state_snapshot(self.available, self.native_value)
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -679,16 +689,27 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
             "proxy_assignments_count",
             "avg_ack_ms",
             "gatt_sessions_count",
+            "cluster_epoch",
         }
     )
 
     def __init__(self, coordinator: XiaomiMeshCoordinator, entry_id: str) -> None:
         self._coordinator = coordinator
         self._last_snapshot: Any = None
+        self._last_core_snapshot: Any = None
+        self._last_emitted_snapshot: Any = None
+        self._coalesce_handle: asyncio.TimerHandle | None = None
+        self._last_write_ts: float | None = None
         self._attr_unique_id = f"{DOMAIN}_{entry_id}_active_proxy"
         self._attr_device_info = hub_device_info(entry_id)
 
-    def _link_telemetry(self) -> tuple[str, int, list[str], int, float | None]:
+    def _cancel_coalesce(self) -> None:
+        handle = self._coalesce_handle
+        if handle is not None:
+            handle.cancel()
+            self._coalesce_handle = None
+
+    def _link_telemetry(self) -> tuple[str, int, list[str], int, float | None, dict[str, Any]]:
         coord = self._coordinator
         has_gatt = coord._has_any_gatt()
         has_adv = coord.has_adv_tx_ready
@@ -704,7 +725,8 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
         adv_tx_proxies = sorted(set(coord.pool.adv_tx_proxy_keys) | set(coord._ha_esphome_adv_services()))
         proxy_assignments_count = len(coord.pool._device_affinity) + len(coord._ha_adv_affinity)
         avg_ack_ms = round(coord.avg_ack_ms, 1) if coord.avg_ack_ms is not None else None
-        return tx_mode, gatt_sessions_count, adv_tx_proxies, proxy_assignments_count, avg_ack_ms
+        cluster = coord.cluster_summary
+        return tx_mode, gatt_sessions_count, adv_tx_proxies, proxy_assignments_count, avg_ack_ms, cluster
 
     @property
     def native_value(self) -> str:
@@ -718,7 +740,9 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
     def extra_state_attributes(self) -> dict[str, object]:
         mesh = self._coordinator.mesh
         last_err = self._coordinator.last_gatt_error or self._coordinator.pool.last_gatt_error
-        tx_mode, gatt_sessions_count, adv_tx_proxies, proxy_assignments_count, avg_ack_ms = self._link_telemetry()
+        tx_mode, gatt_sessions_count, adv_tx_proxies, proxy_assignments_count, avg_ack_ms, cluster = (
+            self._link_telemetry()
+        )
         return {
             "keys_ready": mesh.keys_ready,
             "network_id": mesh.network_id.hex() if mesh.keys_ready else "",
@@ -729,6 +753,9 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
             "adv_tx_proxies": adv_tx_proxies,
             "proxy_assignments_count": proxy_assignments_count,
             "avg_ack_ms": avg_ack_ms,
+            "cluster_primary": str(cluster.get("primary") or ""),
+            "cluster_secondary": str(cluster.get("secondary") or ""),
+            "cluster_epoch": int(cluster.get("epoch") or 0),
             "direct_proxies_online": self._coordinator.direct_proxies_online,
             "subscription_conflicts": self._coordinator.pool.subscription_conflicts,
             "auto_discover": self._coordinator.auto_discover,
@@ -741,11 +768,13 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
             "last_gatt_error": last_err,
         }
 
-    def _snapshot(self) -> tuple[object, ...]:
+    def _snapshot(self) -> tuple[tuple[object, ...], tuple[object, ...]]:
         mesh = self._coordinator.mesh
         last_err = self._coordinator.last_gatt_error or self._coordinator.pool.last_gatt_error
-        tx_mode, gatt_sessions_count, adv_tx_proxies, proxy_assignments_count, avg_ack_ms = self._link_telemetry()
-        return (
+        tx_mode, gatt_sessions_count, adv_tx_proxies, proxy_assignments_count, avg_ack_ms, cluster = (
+            self._link_telemetry()
+        )
+        core = (
             self.native_value,
             mesh.keys_ready,
             mesh.network_id if mesh.keys_ready else b"",
@@ -754,29 +783,78 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
             tx_mode,
             gatt_sessions_count,
             tuple(adv_tx_proxies),
-            proxy_assignments_count,
-            avg_ack_ms,
             tuple(self._coordinator.direct_proxies_online),
             tuple(self._coordinator.pool.subscription_conflicts),
             self._coordinator.auto_discover,
             len(mesh.devices_by_did),
             len(self._coordinator.mibeacon_keys),
             len(self._coordinator.discovered_unsaved_devices),
-            len(self._coordinator.all_nearby_unprov_xiaomi),
             tuple(sorted(self._coordinator.all_mismatched_network_ids)[:6]),
-            last_err,
+            str(cluster.get("primary") or ""),
+            str(cluster.get("secondary") or ""),
         )
+        volatile = (
+            proxy_assignments_count,
+            avg_ack_ms,
+            len(self._coordinator.all_nearby_unprov_xiaomi),
+            last_err,
+            int(cluster.get("epoch") or 0),
+        )
+        return (core, volatile)
+
+    def _emit_snapshot_now(self, snap: tuple[tuple[object, ...], tuple[object, ...]]) -> None:
+        self._cancel_coalesce()
+        self._last_write_ts = time.monotonic()
+        self._last_emitted_snapshot = snap
+        self._last_core_snapshot = snap[0]
+        self.async_write_ha_state()
+
+    def _flush_coalesced_write(self) -> None:
+        self._coalesce_handle = None
+        if getattr(self, "hass", None) is None:
+            return
+        snap = self._snapshot()
+        self._last_snapshot = snap
+        self._last_core_snapshot = snap[0]
+        if snap == self._last_emitted_snapshot:
+            return
+        self._last_write_ts = time.monotonic()
+        self._last_emitted_snapshot = snap
+        self.async_write_ha_state()
 
     @callback
     def _on_update(self) -> None:
         snap = self._snapshot()
         if snap == self._last_snapshot:
             return
+        core_changed = snap[0] != self._last_core_snapshot
         self._last_snapshot = snap
-        self.async_write_ha_state()
+        last_ts = self._last_write_ts
+        if core_changed or last_ts is None:
+            self._emit_snapshot_now(snap)
+            return
+        now = time.monotonic()
+        elapsed = now - last_ts
+        if elapsed >= _DIAG_SENSOR_COALESCE_S:
+            self._emit_snapshot_now(snap)
+            return
+        if self._coalesce_handle is None:
+            loop = getattr(getattr(self, "hass", None), "loop", None)
+            call_later = getattr(loop, "call_later", None)
+            if callable(call_later):
+                self._coalesce_handle = call_later(
+                    max(0.0, _DIAG_SENSOR_COALESCE_S - elapsed),
+                    self._flush_coalesced_write,
+                )
+            else:
+                self._emit_snapshot_now(snap)
 
     async def async_added_to_hass(self) -> None:
-        self._last_snapshot = self._snapshot()
+        snap = self._snapshot()
+        self._last_snapshot = snap
+        self._last_core_snapshot = snap[0]
+        self._last_emitted_snapshot = snap
+        self.async_on_remove(self._cancel_coalesce)
         add_disc = getattr(
             self._coordinator,
             "async_add_discovery_listener",
@@ -788,6 +866,7 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
 class XiaomiMiBeaconSensor(XiaomiMiBeaconEntityMixin, RestoreEntity, SensorEntity):
     """Passive MiBeacon 0xFE95 sensor entity fed via ESPHome proxies."""
 
+    _coalesce_window_s = _NUMERIC_SENSOR_COALESCE_S
     _unrecorded_attributes = frozenset({"full_value"})
 
     def __init__(
@@ -834,8 +913,8 @@ class XiaomiMiBeaconSensor(XiaomiMiBeaconEntityMixin, RestoreEntity, SensorEntit
     def _state_snapshot(self) -> Any:
         if self.entity_description.key == "action":
             # Always emit action updates so repeated button presses are never suppressed
-            return super()._state_snapshot()
-        return (self.available, self.native_value)
+            return _UNSET
+        return typed_state_snapshot(self.available, self.native_value)
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()

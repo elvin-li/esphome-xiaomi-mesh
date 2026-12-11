@@ -22,7 +22,14 @@ if TYPE_CHECKING:
 
 from . import __version__
 from .ble_bleak import LocalBleakBackend, has_bleak
-from .esphome_pool import ActiveGattSession, EspHomeProxyPool, ProxyConfig, discover_esphome_mdns, put_lru
+from .esphome_pool import (
+    ActiveGattSession,
+    EspHomeProxyPool,
+    ProxyConfig,
+    discover_esphome_mdns,
+    proxy_seeds_within_epsilon,
+    put_lru,
+)
 from .ha_mqtt import (
     HaMqttBridge,
     climate_specs_for_dev,
@@ -172,6 +179,7 @@ class BridgeApp:
         self._cmd_verifier = AsyncCommandVerifier()
         self._cmd_verify_stats = self._cmd_verifier.stats
         self._last_tx_meta: collections.OrderedDict[str, tuple[float, str, str]] = collections.OrderedDict()
+        self._last_saved_proxy_seeds: dict[str, dict[str, float]] | None = None
 
         # Crash-safe startup SEQ stride bump so an abrupt reboot never triggers SIG Mesh replay drops
         if self.store.config["mesh"].get("net_key") and self.store.config["mesh"].get("app_key"):
@@ -257,6 +265,9 @@ class BridgeApp:
             if callable(imp_fn):
                 with contextlib.suppress(Exception):
                     imp_fn(seeds)
+            self._last_saved_proxy_seeds = {
+                str(k): dict(v) for k, v in seeds.items() if isinstance(v, dict)
+            }
 
     def _save_mesh_state(self, *, fsync: bool = True) -> None:
         exp_fn = getattr(self.pool, "export_health_seeds", None)
@@ -268,8 +279,13 @@ class BridgeApp:
             return
         if not isinstance(seeds, dict) or not seeds:
             return
+        if self._last_saved_proxy_seeds is not None and proxy_seeds_within_epsilon(
+            seeds, self._last_saved_proxy_seeds
+        ):
+            return
         with contextlib.suppress(OSError):
             atomic_write_json(self._mesh_state_path, {"proxy_seeds": seeds}, mode=0o600, fsync=fsync)
+            self._last_saved_proxy_seeds = {str(k): dict(v) for k, v in seeds.items() if isinstance(v, dict)}
 
     def _maybe_persist_mesh_state(self, *, force: bool = False) -> None:
         now = time.monotonic()

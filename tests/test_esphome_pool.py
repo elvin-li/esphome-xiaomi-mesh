@@ -928,6 +928,162 @@ class TestEspHomeProxyPool(unittest.IsolatedAsyncioTestCase):
             t.cancel()
         await asyncio.gather(*pool._bg_tasks, return_exceptions=True)
 
+    async def test_cluster_primary_election_failover_zone_secondary_and_load_balance(self) -> None:
+        from xiaomi_mesh.esphome_pool import DeviceProxyAffinity
+
+        nk = "0102030405060708090a0b0c0d0e0f10"
+        ak = "100f0e0d0c0b0a090807060504030201"
+        gw = MeshEngine()
+        gw.configure(net_key_hex=nk, app_key_hex=ak, iv_index=5, unicast_address=0x0001)
+        gw.register_device(MeshDevice(did="grp_all", name="All Lights", pri_address=0xC001, category="light"))
+        pool = EspHomeProxyPool(gw)
+        pk_poe, pk_hall2, pk_bed = "10.0.10.1:6053", "10.0.10.2:6053", "10.0.10.3:6053"
+        pool.set_proxies(
+            [
+                ProxyConfig("10.0.10.1", 6053, name="poe-hall", room="Hall"),
+                ProxyConfig("10.0.10.2", 6053, name="hall-dup", room="Hall"),
+                ProxyConfig("10.0.10.3", 6053, name="bed-proxy", room="Bedroom"),
+            ]
+        )
+        tx_times: list[tuple[str, float]] = []
+
+        class _ClusterClient:
+            def __init__(self, name: str, rtt: float, free: int) -> None:
+                self.name = name
+                self.rtt_ms = rtt
+                self.connected = True
+                self.connections_free = free
+                self.connections_limit = 3
+                self.supports_adv_tx = True
+                self.subscription_conflict = False
+                self.adv_count = 20
+                self.last_error = ""
+
+            async def send_adv_mesh_pdu(self, _pdu: object) -> bool:
+                tx_times.append((self.name, time.monotonic()))
+                return True
+
+        c_poe = _ClusterClient("poe-hall", rtt=4.0, free=3)
+        c_hall2 = _ClusterClient("hall-dup", rtt=25.0, free=2)
+        c_bed = _ClusterClient("bed-proxy", rtt=28.0, free=2)
+        pool._clients = {pk_poe: c_poe, pk_hall2: c_hall2, pk_bed: c_bed}  # type: ignore[dict-item]
+
+        now = time.monotonic()
+        pri, sec = pool.elect_cluster_roles(now=now)
+        self.assertEqual(pri, pk_poe)
+        # Zone diversity: Bedroom beats Hall duplicate even with slightly higher RTT
+        self.assertEqual(sec, pk_bed)
+        self.assertEqual(pool.cluster_epoch, 1)
+        snap = pool.cluster_snapshot(now=now)
+        self.assertEqual(snap["roles"], {pk_poe: "primary", pk_bed: "secondary", pk_hall2: "follower"})
+
+        # Untargeted group command picks [primary, secondary] and staggers secondary co-TX
+        untargeted = pool._select_adv_tx_clients(target_did="", target_mac="")
+        self.assertEqual([k for k, _ in untargeted], [pk_poe, pk_bed])
+        pdus = gw.build_group_command_pdus(0xC001, siid=2, piid=1, value=True)
+        ok, bearer, _detail = await pool.send_mesh_pdus_detailed(pdus)
+        self.assertTrue(ok)
+        self.assertEqual(bearer, "adv_0x2a")
+        self.assertEqual([n for n, _ in tx_times], ["poe-hall", "bed-proxy"])
+        self.assertGreaterEqual(tx_times[1][1] - tx_times[0][1], 0.015)
+
+        # Hysteresis hold prevents preemption within 60s
+        c_hall2.rtt_ms = 1.0
+        c_hall2.connections_free = 4
+        pri_held, _ = pool.elect_cluster_roles(now=now + 10.0)
+        self.assertEqual(pri_held, pk_poe)
+
+        # Subscription conflict on Primary triggers immediate failover to healthy node
+        c_poe.subscription_conflict = True
+        pri2, sec2 = pool.elect_cluster_roles(now=now + 15.0)
+        self.assertIn(pri2, (pk_hall2, pk_bed))
+        self.assertEqual(pool.cluster_epoch, 2)
+        self.assertEqual(pool.cluster_snapshot(now=now + 15.0)["roles"][pk_poe], "standby")
+        self.assertTrue(sec2)
+
+        # Load-balanced affinity assigns equal-RSSI devices away from overloaded proxy (>4)
+        c_poe.subscription_conflict = False
+        for i in range(6):
+            pool._device_affinity[f"existing_{i}"] = DeviceProxyAffinity(owner_proxy=pk_hall2, assigned_at=now)
+        from xiaomi_mesh.mibeacon import ParsedBleAdv
+
+        gw.register_device(MeshDevice(did="lamp_eq", name="Equal Lamp", pri_address=0x0044, mac="AA:BB:CC:00:00:44"))
+        pool._handle_raw_adv(pk_hall2, ParsedBleAdv(mac="AA:BB:CC:00:00:44", rssi=-55))
+        pool._handle_raw_adv(pk_bed, ParsedBleAdv(mac="AA:BB:CC:00:00:44", rssi=-55))
+        chosen, _ = pool.resolve_device_proxy_assignment(target_did="lamp_eq", now=now + 16.0)
+        self.assertEqual(chosen, pk_bed)
+
+    async def test_unihome_v032_match_cache_atomic_write_epsilon_and_codec_fast_paths(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from xiaomi_mesh.esphome_api import NoiseCipherState, pb_decode_varint, pb_encode_varint
+        from xiaomi_mesh.esphome_pool import proxy_seeds_within_epsilon
+        from xiaomi_mesh.key_store import atomic_write_json
+        from xiaomi_mesh.mibeacon import ParsedBleAdv
+
+        # 1. Byte-identical atomic_write_json short-circuit & symlink guard
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "state.json"
+            atomic_write_json(p, {"a": 1, "b": "ok"})
+            st1 = p.stat()
+            await asyncio.sleep(0.02)
+            atomic_write_json(p, {"a": 1, "b": "ok"})
+            st2 = p.stat()
+            self.assertEqual((st1.st_ino, st1.st_mtime_ns), (st2.st_ino, st2.st_mtime_ns))
+            atomic_write_json(p, {"a": 2, "b": "changed"})
+            self.assertIn('"a": 2', p.read_text(encoding="utf-8"))
+            link = Path(tmpdir) / "link.json"
+            os.symlink(p, link)
+            with self.assertRaises(OSError):
+                atomic_write_json(link, {"a": 3})
+
+        # 2. proxy_seeds_within_epsilon
+        s1 = {"10.0.0.1:6053": {"rtt_ms": 10.0, "ema_rssi": -60.0, "success_rate": 0.95}}
+        s_jitter = {"10.0.0.1:6053": {"rtt_ms": 10.4, "ema_rssi": -60.5, "success_rate": 0.96}}
+        s_changed = {"10.0.0.1:6053": {"rtt_ms": 15.0, "ema_rssi": -60.0, "success_rate": 0.95}}
+        self.assertTrue(proxy_seeds_within_epsilon(s_jitter, s1))
+        self.assertFalse(proxy_seeds_within_epsilon(s_changed, s1))
+
+        # 3. 0x1828 Node Identity match cache avoids repeated crypto sweeps
+        from unittest.mock import patch
+        import xiaomi_mesh.mesh_crypto as mc
+
+        nk = "0102030405060708090a0b0c0d0e0f10"
+        ak = "100f0e0d0c0b0a090807060504030201"
+        gw = MeshEngine()
+        gw.configure(net_key_hex=nk, app_key_hex=ak, iv_index=5, unicast_address=0x0001)
+        gw.register_device(MeshDevice(did="sw_id", name="Switch ID", pri_address=0x0015))
+        pool = EspHomeProxyPool(gw)
+        pool.set_proxies([ProxyConfig("10.0.0.5", 6053, name="px-cache")])
+        orig_match = mc.match_proxy_service_data
+        calls = 0
+
+        def _counting_match(*args: object, **kwargs: object) -> tuple[bool, int | None]:
+            nonlocal calls
+            calls += 1
+            return orig_match(*args, **kwargs)  # type: ignore[arg-type]
+
+        raw_id = b"\x01" + bytes(16)
+        adv = ParsedBleAdv(mac="AA:BB:CC:11:22:99", rssi=-62, service_data_16={0x1828: raw_id})
+        with patch.object(mc, "match_proxy_service_data", side_effect=_counting_match):
+            for _ in range(4):
+                pool._handle_raw_adv("10.0.0.5:6053", adv)
+            self.assertEqual(calls, 1)
+            gw.register_device(MeshDevice(did="sw_id2", name="Switch ID 2", pri_address=0x0016))
+            pool._handle_raw_adv("10.0.0.5:6053", adv)
+            self.assertEqual(calls, 2)
+
+        # 4. pb_decode_varint fast paths & NoiseCipherState memoryview decryption
+        for val in (0, 7, 127, 128, 300, 16383, 16384, 123456):
+            enc = pb_encode_varint(val)
+            dec, end_pos = pb_decode_varint(enc, 0)
+            self.assertEqual((dec, end_pos), (val, len(enc)))
+        key = os.urandom(32)
+        c_enc = NoiseCipherState(key)
+        c_dec = NoiseCipherState(key)
+        ct = c_enc.encrypt_with_ad(b"", b"hello-mesh")
+        self.assertEqual(c_dec.decrypt_with_ad(b"", memoryview(ct)), b"hello-mesh")
+
 
 if __name__ == "__main__":
     unittest.main()

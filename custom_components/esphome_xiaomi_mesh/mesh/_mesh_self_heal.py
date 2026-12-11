@@ -512,6 +512,17 @@ class GatewayScanHit:
 class MeshSelfHealCoordinator:
     """Coordinates frozen switch snapshots, LAN gateway `miot_scan_device`/`miot_bind_device`, and history."""
 
+    __slots__ = (
+        "_bad_gateways",
+        "_cooldown_by_mac",
+        "_frozen_prefs",
+        "_lock",
+        "_max_rescans",
+        "_rescan_delay_s",
+        "_rpc_fn",
+        "history",
+    )
+
     def __init__(
         self,
         *,

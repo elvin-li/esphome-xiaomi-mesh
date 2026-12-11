@@ -2198,14 +2198,16 @@ function applyStatus(s){
   const gb = $('gattBadge');
   const gattSessions = Array.isArray(s.pool.gatt_sessions) ? s.pool.gatt_sessions : [];
   const advProxies = Array.isArray(s.pool.adv_tx_proxies) ? s.pool.adv_tx_proxies : [];
+  const cl = s.pool.cluster || {};
+  const clusterTip = cl.primary ? `\n集群主节点: ${cl.primary} (epoch ${cl.epoch || 0})` : '';
   if(gattSessions.length > 1 && s.pool.gatt_session){
     gb.className = 'pill ok';
     setTextIfChanged('gattBadge', `GATT Proxy: ${gattSessions.length} 路协同 (${s.pool.gatt_session.ble_mac} +${gattSessions.length - 1})`);
-    gb.title = gattSessions.map(x => `${x.ble_mac} @ ${x.proxy} (${x.rssi}dBm)`).join('\n');
+    gb.title = gattSessions.map(x => `${x.ble_mac} @ ${x.proxy} (${x.rssi}dBm)`).join('\n') + clusterTip;
   }else if(s.pool.gatt_session){
     gb.className = 'pill ok';
     setTextIfChanged('gattBadge', `GATT Proxy: ${s.pool.gatt_session.ble_mac} (${s.pool.gatt_session.proxy})`);
-    gb.title = '';
+    gb.title = clusterTip.trim();
   }else if(s.local_ble && s.local_ble.connected){
     gb.className = 'pill ok';
     setTextIfChanged('gattBadge', `GATT Proxy: ${s.local_ble.ble_mac || 'local'} (本机 BLE)`);
@@ -2213,7 +2215,7 @@ function applyStatus(s){
   }else if(advProxies.length > 0){
     gb.className = 'pill ok';
     setTextIfChanged('gattBadge', `0x2A 广播直发就绪 (${advProxies.length} 节点)`);
-    gb.title = '已启用 xiaomi_mesh_adv，无需 0x1828 GATT 长连接也可直接下发指令';
+    gb.title = '已启用 xiaomi_mesh_adv，无需 0x1828 GATT 长连接也可直接下发指令' + clusterTip;
   }else{
     gb.className = 'pill warn';
     setTextIfChanged('gattBadge', `GATT Proxy: 未连接 (匹配候选 ${s.pool.candidates})`);
@@ -2286,8 +2288,17 @@ function applyStatus(s){
       const metrics = [rttTxt, ackTxt, emaTxt, assignTxt, srTxt].filter(Boolean).join(' · ');
       const pKey = p.key || `${p.host}:${p.port}`;
       const roomTag = p.room ? ` <span class="pill info">${esc(p.room)}</span>` : '';
+      const roleMap = {
+        primary: ['主节点', 'ok'],
+        secondary: ['备协同', 'info'],
+        follower: ['从节点', ''],
+        standby: ['待命', 'warn'],
+      };
+      const rInfo = p.role && roleMap[p.role] ? roleMap[p.role] : null;
+      const rTitle = rInfo ? `${rInfo[0]}${typeof p.election_score === 'number' ? ` · 评分 ${p.election_score}` : ''}` : '';
+      const roleBadge = rInfo ? ` <span class="pill ${rInfo[1]}" title="${esc(rTitle)}">${esc(rInfo[0])}</span>` : '';
       return [
-        `<div>${esc(p.name)}${roomTag}${p.supports_adv_tx ? ` <span class="pill ok">0x2A TX${esc(txArgs)}</span>` : ''}</div>`,
+        `<div>${esc(p.name)}${roleBadge}${roomTag}${p.supports_adv_tx ? ` <span class="pill ok">0x2A TX${esc(txArgs)}</span>` : ''}</div>`,
         `<div class="mono">${esc(p.host)}:${p.port}</div>${metrics ? `<div class="muted mono">${esc(metrics)}</div>` : ''}`,
         `<div class="btn-group"><span class="pill ${p.connected ? 'ok' : 'warn'}">${p.connected ? `在线 · 广播 ${p.adv_count} · 槽 ${p.connections_free}/${p.connections_limit}` : esc(p.last_error || '连接中')}</span>${conflictBadge}</div>`,
         `<div class="btn-group"><button type="button" class="sm" data-act="test-tx" data-proxy="${esc(pKey)}">⚡ 自检</button><button type="button" class="sm danger" data-act="del-proxy" data-host="${esc(p.host)}" data-port="${p.port}">删</button></div>`,

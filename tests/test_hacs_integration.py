@@ -3326,6 +3326,7 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
                     "proxy_assignments_count",
                     "avg_ack_ms",
                     "gatt_sessions_count",
+                    "cluster_epoch",
                 }
             ),
         )
@@ -3877,6 +3878,164 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         coord._record_ack_latency("did_bath", 44.0, bearer="ha_esphome_adv_0x2a", proxy_key="bedroom_proxy_send_mesh_pdu")
         self.assertEqual(sensor.extra_state_attributes["avg_ack_ms"], 44.0)
         self.assertGreaterEqual(sensor.extra_state_attributes["proxy_assignments_count"], 1)
+
+    def test_no_entity_attr_in_slots(self) -> None:
+        platforms = (
+            "binary_sensor",
+            "climate",
+            "cover",
+            "event",
+            "light",
+            "number",
+            "select",
+            "sensor",
+            "switch",
+        )
+        for plat in platforms:
+            mod = importlib.import_module(f"custom_components.esphome_xiaomi_mesh.{plat}")
+            for cls_name, cls in vars(mod).items():
+                if not isinstance(cls, type):
+                    continue
+                slots = cls.__dict__.get("__slots__")
+                if slots is None:
+                    continue
+                slot_names = (slots,) if isinstance(slots, str) else tuple(slots)
+                bad = [s for s in slot_names if str(s).startswith("_attr_")]
+                self.assertEqual(bad, [], f"{plat}.{cls_name} declares _attr_* in __slots__: {bad}")
+
+    async def test_v012_unihome_coalescing_digest_dedup_and_ha_cluster_election(self) -> None:
+        const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+        coord_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.core.coordinator")
+        sn_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.sensor")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+
+        hass = _FakeHass(asyncio.get_running_loop())
+        entry = ha_ce.ConfigEntry(
+            "entry_v012_unihome",
+            {
+                const.CONF_NET_KEY: "00112233445566778899aabbccddeeff",
+                const.CONF_APP_KEY: "ffeeddccbbaa99887766554433221100",
+                const.CONF_IV_INDEX: 5,
+                const.CONF_UNICAST_ADDRESS: 0x0001,
+                const.CONF_DEVICES: [
+                    {
+                        "did": "did_sens",
+                        "name": "Env Sensor",
+                        "mac": "AA:BB:CC:00:22:11",
+                        "pri_address": 0x0041,
+                        "category": "sensor",
+                    }
+                ],
+                const.CONF_MIBEACON_DEVICES: [
+                    {
+                        "mac": "DD:EE:FF:00:11:22",
+                        "did": "ble_ddeeff001122",
+                        "name": "Temp Meter",
+                        "beaconkey": "",
+                    }
+                ],
+            },
+        )
+        coord = coord_mod.XiaomiMeshCoordinator(hass, entry)
+        save_calls: list[dict[str, Any]] = []
+
+        async def _fake_save(data: dict[str, Any]) -> None:
+            save_calls.append(data)
+
+        coord._store.async_save = _fake_save  # type: ignore[method-assign]
+
+        # 1. Runtime store digest dedup & seed epsilon skip
+        await coord.async_save_runtime_state()
+        self.assertEqual(len(save_calls), 1)
+        await coord.async_save_runtime_state()
+        self.assertEqual(len(save_calls), 1, "unchanged runtime state must skip Store write")
+        coord.pool._health_seeds["10.0.0.1:6053"] = {"rtt_ms": 10.0}
+        await coord.async_save_runtime_state()
+        self.assertEqual(len(save_calls), 2)
+        coord.pool._health_seeds["10.0.0.1:6053"] = {"rtt_ms": 10.2}
+        await coord.async_save_runtime_state()
+        self.assertEqual(len(save_calls), 2, "seed jitter within epsilon must skip Store write")
+        coord.mesh.seq += 1
+        await coord.async_save_runtime_state()
+        self.assertEqual(len(save_calls), 3)
+
+        # 2. Sensor 2.0s numeric coalescing + MiBeacon action immediate emit
+        temp_desc = sn_mod._MIBEACON_SENSOR_DESCRIPTIONS[0]
+        act_desc = next(d for d in sn_mod._MIBEACON_SENSOR_DESCRIPTIONS if d.key == "action")
+        temp_ent = sn_mod.XiaomiMiBeaconSensor(coord, "DD:EE:FF:00:11:22", "Temp Meter", temp_desc)
+        act_ent = sn_mod.XiaomiMiBeaconSensor(coord, "DD:EE:FF:00:11:22", "Temp Meter", act_desc)
+        temp_ent.hass = hass  # type: ignore[assignment]
+        act_ent.hass = hass  # type: ignore[assignment]
+        temp_writes: list[Any] = []
+        act_writes: list[Any] = []
+        temp_ent.async_write_ha_state = lambda: temp_writes.append(temp_ent.native_value)  # type: ignore[method-assign]
+        act_ent.async_write_ha_state = lambda: act_writes.append(act_ent.native_value)  # type: ignore[method-assign]
+
+        async def _no_last_state() -> None:
+            return None
+
+        temp_ent.async_get_last_state = _no_last_state  # type: ignore[method-assign]
+        act_ent.async_get_last_state = _no_last_state  # type: ignore[method-assign]
+        await temp_ent.async_added_to_hass()
+        await act_ent.async_added_to_hass()
+
+        coord.mibeacon_states["DD:EE:FF:00:11:22"] = {"temperature": 21.0, "action": "click"}
+        temp_ent._handle_coordinator_update()
+        act_ent._handle_coordinator_update()
+        self.assertEqual(temp_writes, [21.0])
+        self.assertEqual(act_writes, ["click"])
+        # Repeat button press still emits immediately
+        act_ent._handle_coordinator_update()
+        self.assertEqual(len(act_writes), 2)
+        # Rapid numeric churn within 2.0s coalesces via pending TimerHandle
+        coord.mibeacon_states["DD:EE:FF:00:11:22"]["temperature"] = 21.5
+        temp_ent._handle_coordinator_update()
+        coord.mibeacon_states["DD:EE:FF:00:11:22"]["temperature"] = 22.0
+        temp_ent._handle_coordinator_update()
+        self.assertEqual(len(temp_writes), 1)
+        self.assertIsNotNone(temp_ent._coalesce_handle)
+        temp_ent._flush_coalesced_write()
+        self.assertEqual(temp_writes, [21.0, 22.0])
+        # Cancel timer cleanly on remove
+        coord.mibeacon_states["DD:EE:FF:00:11:22"]["temperature"] = 22.5
+        temp_ent._handle_coordinator_update()
+        self.assertIsNotNone(temp_ent._coalesce_handle)
+        temp_ent._cancel_coalesce()
+        self.assertIsNone(temp_ent._coalesce_handle)
+
+        # 3. HA-native cluster election + XiaomiMeshProxyStatusSensor volatile coalescing
+        hass.services.registered["esphome"] = {
+            "alpha_proxy_send_mesh_pdu": object(),
+            "beta_proxy_send_mesh_pdu": object(),
+        }
+        coord._ha_adv_health["alpha_proxy_send_mesh_pdu"] = {"ok": 10.0, "err": 0.0, "ema_ack_ms": 25.0}
+        coord._ha_adv_health["beta_proxy_send_mesh_pdu"] = {"ok": 2.0, "err": 3.0, "ema_ack_ms": 300.0}
+        ps_ent = sn_mod.XiaomiMeshProxyStatusSensor(coord, entry.entry_id)
+        ps_ent.hass = hass  # type: ignore[assignment]
+        ps_writes: list[Any] = []
+        ps_ent.async_write_ha_state = lambda: ps_writes.append(ps_ent.extra_state_attributes["avg_ack_ms"])  # type: ignore[method-assign]
+        await ps_ent.async_added_to_hass()
+        self.assertEqual(ps_ent.extra_state_attributes["cluster_primary"], "alpha_proxy_send_mesh_pdu")
+        self.assertEqual(ps_ent.extra_state_attributes["cluster_secondary"], "beta_proxy_send_mesh_pdu")
+        self.assertEqual(ps_ent.extra_state_attributes["cluster_epoch"], 1)
+
+        # Volatile avg_ack_ms change writes immediately on first update, then coalesces within 5.0s
+        coord.avg_ack_ms = 30.0
+        ps_ent._on_update()
+        self.assertEqual(ps_writes, [30.0])
+        coord.avg_ack_ms = 31.0
+        ps_ent._on_update()
+        self.assertEqual(ps_writes, [30.0])
+        self.assertIsNotNone(ps_ent._coalesce_handle)
+        ps_ent._flush_coalesced_write()
+        self.assertEqual(ps_writes, [30.0, 31.0])
+
+        # Removing primary HA service triggers immediate failover (epoch=2) and immediate state flush
+        del hass.services.registered["esphome"]["alpha_proxy_send_mesh_pdu"]
+        ps_ent._on_update()
+        self.assertEqual(ps_ent.extra_state_attributes["cluster_primary"], "beta_proxy_send_mesh_pdu")
+        self.assertEqual(ps_ent.extra_state_attributes["cluster_epoch"], 2)
+        self.assertEqual(len(ps_writes), 3)
 
 
 if __name__ == "__main__":

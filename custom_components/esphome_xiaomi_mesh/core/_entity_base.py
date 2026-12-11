@@ -1,6 +1,8 @@
 """Shared entity base mixins, platform discovery, DeviceInfo, state-restore, and ConfigEntry helpers."""
 from __future__ import annotations
 
+import asyncio
+import time
 from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -18,6 +20,15 @@ if TYPE_CHECKING:
 
 _K = TypeVar("_K")
 _UNSET = object()
+_NUMERIC_SENSOR_COALESCE_S = 2.0
+_DIAG_SENSOR_COALESCE_S = 5.0
+
+
+def typed_state_snapshot(available: bool, value: Any) -> Any:
+    """Return a type-strict immutable snapshot `(available, type, value)` for state dedup."""
+    if isinstance(value, str) and len(value) == 255 and value.endswith("..."):
+        return _UNSET
+    return (bool(available), type(value), value)
 
 
 def is_group_device(dev: MeshDevice) -> bool:
@@ -210,7 +221,88 @@ def collect_new_spec_entities(
     return new_entities
 
 
-class XiaomiMeshEntityMixin:
+class _CoalescedEntityMixin:
+    """Shared listener snapshot-diff and numeric state-write coalescing."""
+
+    _coalesce_window_s: float = 0.0
+    _last_snapshot: Any = _UNSET
+    _last_emitted_snap: Any = _UNSET
+    _coalesce_handle: asyncio.TimerHandle | None = None
+    _last_write_ts: float | None = None
+
+    def _state_snapshot(self) -> Any:
+        """Return an immutable snapshot token to skip redundant `async_write_ha_state` calls."""
+        return _UNSET
+
+    def _cancel_coalesce(self) -> None:
+        handle = getattr(self, "_coalesce_handle", None)
+        if handle is not None:
+            handle.cancel()
+            self._coalesce_handle = None
+
+    def _emit_state_now(self, snap: Any) -> None:
+        self._cancel_coalesce()
+        self._last_write_ts = time.monotonic()
+        self._last_emitted_snap = snap
+        self.async_write_ha_state()  # type: ignore[attr-defined]
+
+    def _flush_coalesced_write(self) -> None:
+        self._coalesce_handle = None
+        if getattr(self, "hass", None) is None:
+            return
+        snap = self._state_snapshot()
+        self._last_snapshot = snap
+        if snap is not _UNSET and snap == self._last_emitted_snap:
+            return
+        self._last_write_ts = time.monotonic()
+        self._last_emitted_snap = snap
+        self.async_write_ha_state()  # type: ignore[attr-defined]
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        snap = self._state_snapshot()
+        if snap is not _UNSET and snap == self._last_snapshot:
+            return
+        prev_snap = self._last_snapshot
+        self._last_snapshot = snap
+
+        window = self._coalesce_window_s
+        last_ts = getattr(self, "_last_write_ts", None)
+        if (
+            window <= 0.0
+            or last_ts is None
+            or prev_snap is _UNSET
+            or snap is _UNSET
+            or not isinstance(snap, tuple)
+            or len(snap) != 3
+            or not isinstance(prev_snap, tuple)
+            or len(prev_snap) != 3
+            or snap[0] != prev_snap[0]
+            or snap[2] is None
+            or prev_snap[2] is None
+            or not (isinstance(snap[2], (int, float)) and not isinstance(snap[2], bool))
+        ):
+            self._emit_state_now(snap)
+            return
+
+        now = time.monotonic()
+        elapsed = now - last_ts
+        if elapsed >= window:
+            self._emit_state_now(snap)
+            return
+        if getattr(self, "_coalesce_handle", None) is None:
+            loop = getattr(getattr(self, "hass", None), "loop", None)
+            call_later = getattr(loop, "call_later", None)
+            if callable(call_later):
+                self._coalesce_handle = call_later(
+                    max(0.0, window - elapsed),
+                    self._flush_coalesced_write,
+                )
+            else:
+                self._emit_state_now(snap)
+
+
+class XiaomiMeshEntityMixin(_CoalescedEntityMixin):
     """Shared device lookup, availability, targeted listener, and snapshot-diff update logic."""
 
     _attr_has_entity_name = True
@@ -218,7 +310,6 @@ class XiaomiMeshEntityMixin:
 
     _coordinator: XiaomiMeshCoordinator
     _did: str
-    _last_snapshot: Any = _UNSET
 
     @property
     def _dev(self) -> MeshDevice | None:
@@ -229,20 +320,11 @@ class XiaomiMeshEntityMixin:
         dev = self._dev
         return dev is not None and self._coordinator.is_device_exposed(dev)
 
-    def _state_snapshot(self) -> Any:
-        """Return an immutable snapshot token to skip redundant `async_write_ha_state` calls."""
-        return _UNSET
-
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        snap = self._state_snapshot()
-        if snap is not _UNSET and snap == self._last_snapshot:
-            return
-        self._last_snapshot = snap
-        self.async_write_ha_state()  # type: ignore[attr-defined]
-
     def _subscribe_mesh_updates(self) -> None:
-        self._last_snapshot = self._state_snapshot()
+        snap = self._state_snapshot()
+        self._last_snapshot = snap
+        self._last_emitted_snap = snap
+        self.async_on_remove(self._cancel_coalesce)  # type: ignore[attr-defined]
         self.async_on_remove(  # type: ignore[attr-defined]
             register_coordinator_listener(
                 self._coordinator,
@@ -252,7 +334,7 @@ class XiaomiMeshEntityMixin:
         )
 
 
-class XiaomiMiBeaconEntityMixin:
+class XiaomiMiBeaconEntityMixin(_CoalescedEntityMixin):
     """Shared availability, targeted MAC listener, and snapshot-diff logic for MiBeacon entities."""
 
     _attr_has_entity_name = True
@@ -260,25 +342,16 @@ class XiaomiMiBeaconEntityMixin:
 
     _coordinator: XiaomiMeshCoordinator
     _mac: str
-    _last_snapshot: Any = _UNSET
 
     @property
     def available(self) -> bool:
         return self._mac in self._coordinator.mibeacon_keys
 
-    def _state_snapshot(self) -> Any:
-        return _UNSET
-
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        snap = self._state_snapshot()
-        if snap is not _UNSET and snap == self._last_snapshot:
-            return
-        self._last_snapshot = snap
-        self.async_write_ha_state()  # type: ignore[attr-defined]
-
     def _subscribe_mibeacon_updates(self) -> None:
-        self._last_snapshot = self._state_snapshot()
+        snap = self._state_snapshot()
+        self._last_snapshot = snap
+        self._last_emitted_snap = snap
+        self.async_on_remove(self._cancel_coalesce)  # type: ignore[attr-defined]
         self.async_on_remove(  # type: ignore[attr-defined]
             register_coordinator_listener(
                 self._coordinator,
