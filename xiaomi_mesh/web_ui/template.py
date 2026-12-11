@@ -2196,7 +2196,13 @@ function applyStatus(s){
   setTextIfChanged('nextAddrPill', `建议空闲地址: ${state.nextAddrHex} (${s.mesh.next_free_address || 16})`);
 
   const gb = $('gattBadge');
-  if(s.pool.gatt_session){
+  const gattSessions = Array.isArray(s.pool.gatt_sessions) ? s.pool.gatt_sessions : [];
+  const advProxies = Array.isArray(s.pool.adv_tx_proxies) ? s.pool.adv_tx_proxies : [];
+  if(gattSessions.length > 1 && s.pool.gatt_session){
+    gb.className = 'pill ok';
+    setTextIfChanged('gattBadge', `GATT Proxy: ${gattSessions.length} 路协同 (${s.pool.gatt_session.ble_mac} +${gattSessions.length - 1})`);
+    gb.title = gattSessions.map(x => `${x.ble_mac} @ ${x.proxy} (${x.rssi}dBm)`).join('\n');
+  }else if(s.pool.gatt_session){
     gb.className = 'pill ok';
     setTextIfChanged('gattBadge', `GATT Proxy: ${s.pool.gatt_session.ble_mac} (${s.pool.gatt_session.proxy})`);
     gb.title = '';
@@ -2204,6 +2210,10 @@ function applyStatus(s){
     gb.className = 'pill ok';
     setTextIfChanged('gattBadge', `GATT Proxy: ${s.local_ble.ble_mac || 'local'} (本机 BLE)`);
     gb.title = '';
+  }else if(advProxies.length > 0){
+    gb.className = 'pill ok';
+    setTextIfChanged('gattBadge', `0x2A 广播直发就绪 (${advProxies.length} 节点)`);
+    gb.title = '已启用 xiaomi_mesh_adv，无需 0x1828 GATT 长连接也可直接下发指令';
   }else{
     gb.className = 'pill warn';
     setTextIfChanged('gattBadge', `GATT Proxy: 未连接 (匹配候选 ${s.pool.candidates})`);
@@ -2269,9 +2279,11 @@ function applyStatus(s){
         : '';
       const txArgs = Array.isArray(p.adv_tx_args) && p.adv_tx_args.length ? ` (${p.adv_tx_args.join(',')})` : '';
       const rttTxt = typeof p.rtt_ms === 'number' ? `RTT ${p.rtt_ms}ms` : '';
+      const ackTxt = typeof p.ema_ack_ms === 'number' ? `ACK ${p.ema_ack_ms}ms` : '';
       const emaTxt = typeof p.ema_rssi === 'number' ? `EMA ${p.ema_rssi}dBm` : '';
+      const assignTxt = typeof p.assigned_devices === 'number' && p.assigned_devices > 0 ? `归属 ${p.assigned_devices} 台` : '';
       const srTxt = typeof p.success_rate === 'number' ? `成功率 ${Math.round(p.success_rate * 100)}%` : '';
-      const metrics = [rttTxt, emaTxt, srTxt].filter(Boolean).join(' · ');
+      const metrics = [rttTxt, ackTxt, emaTxt, assignTxt, srTxt].filter(Boolean).join(' · ');
       const pKey = p.key || `${p.host}:${p.port}`;
       const roomTag = p.room ? ` <span class="pill info">${esc(p.room)}</span>` : '';
       return [

@@ -739,6 +739,195 @@ class TestEspHomeProxyPool(unittest.IsolatedAsyncioTestCase):
             await srv_tx.stop()
             await srv_witness.stop()
 
+    async def test_multi_session_gatt_slot_protection_roaming_and_zero_ms_failover(self) -> None:
+        from xiaomi_mesh.esphome_pool import _AFFINITY_HYSTERESIS_DB, _ROAM_COOLDOWN_S, _ROAM_HYSTERESIS_DB
+
+        nk = "0102030405060708090a0b0c0d0e0f10"
+        ak = "100f0e0d0c0b0a090807060504030201"
+        gw = MeshEngine()
+        gw.configure(net_key_hex=nk, app_key_hex=ak, iv_index=5, unicast_address=0x0001)
+        gw.register_device(
+            MeshDevice(did="lamp_z", name="Zone Lamp", pri_address=0x0012, mac="CC:00:00:00:00:02", category="light")
+        )
+        pool = EspHomeProxyPool(gw)
+        pk1, pk2 = "10.0.1.1:6053", "10.0.1.2:6053"
+        pool.set_proxies(
+            [
+                ProxyConfig("10.0.1.1", 6053, name="zone-1"),
+                ProxyConfig("10.0.1.2", 6053, name="zone-2"),
+            ]
+        )
+
+        class _FakeGattClient:
+            def __init__(self, name: str, free: int, fail_write: bool = False) -> None:
+                self.name = name
+                self.connected = True
+                self.connections_free = free
+                self.connections_limit = 3
+                self.supports_adv_tx = False
+                self.adv_count = 10
+                self.rtt_ms = 12.0
+                self.last_error = ""
+                self.fail_write = fail_write
+                self.writes: list[bytes] = []
+
+            async def ble_write_gatt(self, _addr: int, _handle: int, data: bytes, **_kw: object) -> None:
+                if self.fail_write:
+                    raise RuntimeError("tx write error")
+                self.writes.append(data)
+
+            async def ble_disconnect(self, _addr: int) -> None:
+                return None
+
+        cl1 = _FakeGattClient("zone-1", free=2, fail_write=True)
+        cl2 = _FakeGattClient("zone-2", free=1, fail_write=False)
+        pool._clients = {pk1: cl1, pk2: cl2}  # type: ignore[dict-item]
+
+        now = time.monotonic()
+        c1 = ProxyCandidate(proxy_key=pk1, ble_mac="CC:00:00:00:00:01", address_type=0, rssi=-70, last_seen=now)
+        c2 = ProxyCandidate(proxy_key=pk2, ble_mac="CC:00:00:00:00:02", address_type=0, rssi=-52, last_seen=now)
+        pool._candidates[(pk1, c1.ble_mac)] = c1
+        pool._candidates[(pk2, c2.ble_mac)] = c2
+
+        s1 = ActiveGattSession(
+            proxy_key=pk1,
+            ble_mac=c1.ble_mac,
+            ble_addr_int=1,
+            mtu=23,
+            handle_data_in=10,
+            handle_data_out=11,
+            connected_at=now - _ROAM_COOLDOWN_S - 5.0,
+            rssi=-70,
+        )
+        pool._session = s1
+        pool._primary_key = pk1
+        pool._sessions[pk1] = s1
+
+        # connections_free == 1 must be skipped by secondary slot protection
+        self.assertIsNone(pool.select_secondary_candidate())
+        cl2.connections_free = 2
+        sec = pool.select_secondary_candidate()
+        self.assertIsNotNone(sec)
+        self.assertEqual(sec.proxy_key, pk2)
+
+        # Roaming checks: blocked during recent TX < 10s, allowed once idle + margin >= +8 dB
+        s1.last_tx_at = now - 2.0
+        self.assertFalse(pool.should_roam(s1, c2, now=now))
+        s1.last_tx_at = now - 20.0
+        self.assertGreaterEqual(_ROAM_HYSTERESIS_DB, 8.0)
+        self.assertTrue(pool.should_roam(s1, c2, now=now))
+
+        # Attach secondary session and verify direct MAC routing + 0ms failover
+        s2 = ActiveGattSession(
+            proxy_key=pk2,
+            ble_mac=c2.ble_mac,
+            ble_addr_int=2,
+            mtu=23,
+            handle_data_in=20,
+            handle_data_out=21,
+            connected_at=now,
+            rssi=-52,
+        )
+        pool._sessions[pk2] = s2
+        ordered_direct = pool._select_ordered_gatt_sessions(target_mac=c2.ble_mac)
+        self.assertEqual([s.proxy_key for s, _ in ordered_direct], [pk2, pk1])
+
+        pdus = gw.build_set_property_pdus("lamp_z", 2, 1, True)
+        t0 = time.monotonic()
+        ok, bearer, detail = await pool.send_mesh_pdus_detailed(pdus, prefer_adv_fallback=False)
+        elapsed = time.monotonic() - t0
+        self.assertTrue(ok)
+        self.assertEqual(bearer, "gatt_proxy")
+        self.assertIn(c2.ble_mac, detail)
+        self.assertLess(elapsed, 0.5)
+        self.assertGreaterEqual(len(cl2.writes), len(pdus))
+        self.assertGreaterEqual(_AFFINITY_HYSTERESIS_DB, 6.0)
+
+    async def test_device_affinity_ack_latency_batched_adv_and_fail_fast(self) -> None:
+        nk = "0102030405060708090a0b0c0d0e0f10"
+        ak = "100f0e0d0c0b0a090807060504030201"
+        gw = MeshEngine()
+        gw.configure(net_key_hex=nk, app_key_hex=ak, iv_index=5, unicast_address=0x0001)
+        gw.register_device(
+            MeshDevice(did="lamp_a", name="Lamp A", pri_address=0x0021, mac="AA:BB:CC:00:00:21", category="light")
+        )
+        node = MeshEngine()
+        node.configure(net_key_hex=nk, app_key_hex=ak, iv_index=5, unicast_address=0x0021)
+        pool = EspHomeProxyPool(gw)
+
+        # wait_for_gatt_ready with fail_fast_if_empty=True returns immediately when no candidates exist
+        t0 = time.monotonic()
+        self.assertFalse(await pool.wait_for_gatt_ready(timeout=5.0, fail_fast_if_empty=True))
+        self.assertLess(time.monotonic() - t0, 0.25)
+
+        pk_fast, pk_slow = "10.0.2.1:6053", "10.0.2.2:6053"
+        pool.set_proxies(
+            [
+                ProxyConfig("10.0.2.1", 6053, name="fast-px"),
+                ProxyConfig("10.0.2.2", 6053, name="slow-px"),
+            ]
+        )
+        batched_payloads: list[str] = []
+
+        class _FakeClient:
+            def __init__(self, name: str, delay_s: float) -> None:
+                self.name = name
+                self.delay_s = delay_s
+                self.connected = True
+                self.connections_free = 3
+                self.connections_limit = 3
+                self.supports_adv_tx = True
+                self.adv_count = 15
+                self.rtt_ms = 10.0
+                self.last_error = ""
+                self.calls = 0
+
+            async def send_adv_mesh_pdu(self, pdu: object) -> bool:
+                self.calls += 1
+                if isinstance(pdu, list):
+                    batched_payloads.append(" ".join(bytes(p).hex() for p in pdu))
+                if self.delay_s > 0:
+                    await asyncio.sleep(self.delay_s)
+                return True
+
+        cfast = _FakeClient("fast-px", 0.0)
+        cslow = _FakeClient("slow-px", 1.2)
+        pool._clients = {pk_fast: cfast, pk_slow: cslow}  # type: ignore[dict-item]
+
+        from xiaomi_mesh.mibeacon import ParsedBleAdv
+
+        st_pdu = node.build_network_pdus_for_access(0x0001, OP_GEN_ONOFF_STATUS + b"\x01")[0]
+        # Similar RSSI (<6 dB margin) -> co-TX to both fast and slow, but fast-return grace caps wait ~0.15s
+        pool._handle_raw_adv(pk_fast, ParsedBleAdv(mac="AA:BB:CC:00:00:21", rssi=-50, mesh_pdus=(st_pdu,)))
+        pool._handle_raw_adv(pk_slow, ParsedBleAdv(mac="AA:BB:CC:00:00:21", rssi=-52, mesh_pdus=(st_pdu,)))
+
+        pdus = gw.build_set_property_pdus("lamp_a", 2, 1, True, ack=True, dual_fallback=True)
+        self.assertEqual(len(pdus), 2)
+        # Call EspHomeProxyClient.send_adv_mesh_pdu directly via real class behavior check as well
+        t_start = time.monotonic()
+        ok, bearer, detail = await pool.send_mesh_pdus_detailed(pdus, target_did="lamp_a")
+        elapsed = time.monotonic() - t_start
+        self.assertTrue(ok)
+        self.assertEqual(bearer, "adv_0x2a")
+        self.assertIn("fast-px", detail)
+        self.assertLess(elapsed, 0.5)
+
+        # Record ACK latency without passing proxy_key explicitly -> resolves real pk_fast from _last_tx_proxy
+        pool.record_device_ack("lamp_a", 38.0)
+        statuses = {p["key"]: p for p in pool.proxy_status()}
+        self.assertAlmostEqual(statuses[pk_fast]["ema_ack_ms"], 38.0, places=1)
+        self.assertEqual(statuses[pk_fast]["assigned_devices"], 1)
+        self.assertNotIn("fast-px", statuses)
+        self.assertEqual(batched_payloads, [])
+
+        # Clear affinity cache check via 6 dB hysteresis
+        pool._handle_raw_adv(pk_slow, ParsedBleAdv(mac="AA:BB:CC:00:00:21", rssi=-48, mesh_pdus=(st_pdu,)))
+        owner_kept, _ = pool.resolve_device_proxy_assignment(target_did="lamp_a", require_adv_tx=True)
+        self.assertEqual(owner_kept, pk_fast)
+        for t in list(pool._bg_tasks):
+            t.cancel()
+        await asyncio.gather(*pool._bg_tasks, return_exceptions=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -675,6 +675,10 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
             "direct_proxies_online",
             "subscription_conflicts",
             "discovered_count",
+            "adv_tx_proxies",
+            "proxy_assignments_count",
+            "avg_ack_ms",
+            "gatt_sessions_count",
         }
     )
 
@@ -684,19 +688,47 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
         self._attr_unique_id = f"{DOMAIN}_{entry_id}_active_proxy"
         self._attr_device_info = hub_device_info(entry_id)
 
+    def _link_telemetry(self) -> tuple[str, int, list[str], int, float | None]:
+        coord = self._coordinator
+        has_gatt = coord._has_any_gatt()
+        has_adv = coord.has_adv_tx_ready
+        if has_gatt and has_adv:
+            tx_mode = "gatt_and_adv_0x2a"
+        elif has_gatt:
+            tx_mode = "gatt"
+        elif has_adv:
+            tx_mode = "adv_0x2a"
+        else:
+            tx_mode = "none"
+        gatt_sessions_count = (1 if coord._has_ha_bleak_gatt() else 0) + len(coord.pool.active_sessions)
+        adv_tx_proxies = sorted(set(coord.pool.adv_tx_proxy_keys) | set(coord._ha_esphome_adv_services()))
+        proxy_assignments_count = len(coord.pool._device_affinity) + len(coord._ha_adv_affinity)
+        avg_ack_ms = round(coord.avg_ack_ms, 1) if coord.avg_ack_ms is not None else None
+        return tx_mode, gatt_sessions_count, adv_tx_proxies, proxy_assignments_count, avg_ack_ms
+
     @property
     def native_value(self) -> str:
-        return self._coordinator.active_proxy_mac or "disconnected"
+        if self._coordinator.active_proxy_mac:
+            return self._coordinator.active_proxy_mac
+        if self._coordinator.has_adv_tx_ready:
+            return "adv_0x2a_ready"
+        return "disconnected"
 
     @property
     def extra_state_attributes(self) -> dict[str, object]:
         mesh = self._coordinator.mesh
         last_err = self._coordinator.last_gatt_error or self._coordinator.pool.last_gatt_error
+        tx_mode, gatt_sessions_count, adv_tx_proxies, proxy_assignments_count, avg_ack_ms = self._link_telemetry()
         return {
             "keys_ready": mesh.keys_ready,
             "network_id": mesh.network_id.hex() if mesh.keys_ready else "",
             "unicast_address": f"0x{mesh.unicast_address:04X}",
             "active_proxy_source": self._coordinator.active_proxy_source or "none",
+            "tx_mode": tx_mode,
+            "gatt_sessions_count": gatt_sessions_count,
+            "adv_tx_proxies": adv_tx_proxies,
+            "proxy_assignments_count": proxy_assignments_count,
+            "avg_ack_ms": avg_ack_ms,
             "direct_proxies_online": self._coordinator.direct_proxies_online,
             "subscription_conflicts": self._coordinator.pool.subscription_conflicts,
             "auto_discover": self._coordinator.auto_discover,
@@ -712,12 +744,18 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
     def _snapshot(self) -> tuple[object, ...]:
         mesh = self._coordinator.mesh
         last_err = self._coordinator.last_gatt_error or self._coordinator.pool.last_gatt_error
+        tx_mode, gatt_sessions_count, adv_tx_proxies, proxy_assignments_count, avg_ack_ms = self._link_telemetry()
         return (
             self.native_value,
             mesh.keys_ready,
             mesh.network_id if mesh.keys_ready else b"",
             mesh.unicast_address,
             self._coordinator.active_proxy_source,
+            tx_mode,
+            gatt_sessions_count,
+            tuple(adv_tx_proxies),
+            proxy_assignments_count,
+            avg_ack_ms,
             tuple(self._coordinator.direct_proxies_online),
             tuple(self._coordinator.pool.subscription_conflicts),
             self._coordinator.auto_discover,

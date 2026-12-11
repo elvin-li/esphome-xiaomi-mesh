@@ -145,6 +145,9 @@ bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const std::string &pdu_hex, uint1
       }
     }
   }
+  if (this->state_ == AdvTxState::IDLE && this->queue_count_ > 0) {
+    this->start_next_tx_();
+  }
   return true;
 }
 

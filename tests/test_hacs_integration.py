@@ -3322,6 +3322,10 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
                     "direct_proxies_online",
                     "subscription_conflicts",
                     "discovered_count",
+                    "adv_tx_proxies",
+                    "proxy_assignments_count",
+                    "avg_ack_ms",
+                    "gatt_sessions_count",
                 }
             ),
         )
@@ -3755,6 +3759,124 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("CC:11:22:33:44:55", coord.mibeacon_keys)
         finally:
             await cc.async_unload_entry(hass, entry)
+
+    async def test_v012_coordination_adv_fast_path_affinity_and_proxy_status_sensor(self) -> None:
+        const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+        coord_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.core.coordinator")
+        sn_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.sensor")
+        sh_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.system_health")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+
+        hass = _FakeHass(asyncio.get_running_loop())
+        entry = ha_ce.ConfigEntry(
+            "entry_v012_coord",
+            {
+                const.CONF_NET_KEY: "00112233445566778899aabbccddeeff",
+                const.CONF_APP_KEY: "ffeeddccbbaa99887766554433221100",
+                const.CONF_IV_INDEX: 5,
+                const.CONF_UNICAST_ADDRESS: 0x0001,
+                const.CONF_DEVICES: [
+                    {
+                        "did": "did_bath",
+                        "name": "Bath Light",
+                        "mac": "AA:BB:CC:00:11:22",
+                        "pri_address": 0x0033,
+                        "category": "light",
+                    }
+                ],
+            },
+        )
+        coord = coord_mod.XiaomiMeshCoordinator(hass, entry)
+        entry.runtime_data = coord
+        hass.register_entry(entry)
+
+        # 1. Proxy status sensor shows disconnected when neither GATT nor 0x2A TX exists
+        sensor = sn_mod.XiaomiMeshProxyStatusSensor(coord, entry.entry_id)
+        self.assertEqual(sensor.native_value, "disconnected")
+        self.assertEqual(sensor.extra_state_attributes["tx_mode"], "none")
+
+        # 2. Register two HA ESPHome 0x2A TX services and verify MAC->slug resolution, affinity & batched fast path
+        hass.services.registered["esphome"] = {
+            "bedroom_proxy_send_mesh_pdu": object(),
+            "hall_proxy_send_mesh_pdu": object(),
+        }
+        self.assertEqual(sensor.native_value, "adv_0x2a_ready")
+        attrs = sensor.extra_state_attributes
+        self.assertEqual(attrs["tx_mode"], "adv_0x2a")
+        self.assertEqual(attrs["adv_tx_proxies"], ["bedroom_proxy_send_mesh_pdu", "hall_proxy_send_mesh_pdu"])
+        sh = await sh_mod.system_health_info(hass)
+        self.assertEqual(sh["gatt_link"], "adv_0x2a_ready")
+
+        # Map MAC-based HA bluetooth sources -> ESPHome proxy slugs via pool metadata
+        from custom_components.esphome_xiaomi_mesh.esphome._esphome_pool import ProxyConfig
+
+        coord.pool.set_proxies(
+            [
+                ProxyConfig("10.0.5.1", 6053, name="bedroom_proxy"),
+                ProxyConfig("10.0.5.2", 6053, name="hall_proxy"),
+            ]
+        )
+        coord.pool._clients = {
+            "10.0.5.1:6053": SimpleNamespace(
+                connected=True,
+                name="bedroom_proxy",
+                connections_free=3,
+                connections_limit=3,
+                supports_adv_tx=True,
+                adv_count=5,
+                device_info=SimpleNamespace(esphome_version="2026.2.0", mac_address="11:22:33:44:55:01", bluetooth_mac_address="11:22:33:44:55:01"),
+                rtt_ms=10.0,
+                last_error="",
+            ),
+            "10.0.5.2:6053": SimpleNamespace(
+                connected=True,
+                name="hall_proxy",
+                connections_free=3,
+                connections_limit=3,
+                supports_adv_tx=True,
+                adv_count=5,
+                device_info=SimpleNamespace(esphome_version="2026.2.0", mac_address="11:22:33:44:55:02", bluetooth_mac_address="11:22:33:44:55:02"),
+                rtt_ms=12.0,
+                last_error="",
+            ),
+        }
+        coord._record_ha_source_rssi("AA:BB:CC:00:11:22", "11:22:33:44:55:01", -45)
+        coord._record_ha_source_rssi("AA:BB:CC:00:11:22", "11:22:33:44:55:02", -72)
+
+        async def _must_not_stall(*_a: Any, **_kw: Any) -> bool:
+            raise AssertionError("async_ensure_gatt_connected must be skipped by zero-stall 0x2A fast path")
+
+        coord.async_ensure_gatt_connected = _must_not_stall  # type: ignore[method-assign]
+        pdus = coord.mesh.build_set_property_pdus("did_bath", 2, 1, True, ack=True, dual_fallback=True)
+        self.assertEqual(len(pdus), 2)
+
+        ok, detail = await coord._send_any_mesh_pdus_targeted(
+            pdus, prefer_mac="AA:BB:CC:00:11:22", target_did="did_bath", allow_on_demand=True
+        )
+        self.assertTrue(ok)
+        self.assertIn("bedroom_proxy_send_mesh_pdu", detail)
+        # Batched into 1 RPC call targeting only the dominant owner proxy
+        self.assertEqual(len(hass.services.calls), 1)
+        dom0, svc0, data0, _blk0 = hass.services.calls[0]
+        self.assertEqual((dom0, svc0), ("esphome", "bedroom_proxy_send_mesh_pdu"))
+        self.assertEqual(data0["pdu_hex"], " ".join(p.hex() for p in pdus))
+
+        # Retry rotates away from the first proxy to hall_proxy_send_mesh_pdu
+        hass.services.calls.clear()
+        ok_r, _detail_r = await coord._send_any_mesh_pdus_targeted(
+            pdus,
+            prefer_mac="AA:BB:CC:00:11:22",
+            target_did="did_bath",
+            allow_on_demand=True,
+            retry_attempt=1,
+        )
+        self.assertTrue(ok_r)
+        self.assertEqual(hass.services.calls[0][1], "hall_proxy_send_mesh_pdu")
+
+        # ACK observation records latency onto avg_ack_ms
+        coord._record_ack_latency("did_bath", 44.0, bearer="ha_esphome_adv_0x2a", proxy_key="bedroom_proxy_send_mesh_pdu")
+        self.assertEqual(sensor.extra_state_attributes["avg_ack_ms"], 44.0)
+        self.assertGreaterEqual(sensor.extra_state_attributes["proxy_assignments_count"], 1)
 
 
 if __name__ == "__main__":

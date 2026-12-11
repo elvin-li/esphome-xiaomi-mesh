@@ -24,6 +24,8 @@ import collections
 import contextlib
 import hashlib
 import logging
+import math
+import re
 import time
 import zlib
 from collections.abc import Callable, Mapping, Sequence
@@ -317,6 +319,9 @@ class XiaomiMeshCoordinator:
         )  # src -> (ttl, mac, last_seen)
         self.active_proxy_mac: str = ""
         self.active_proxy_source: str = ""
+        self._ha_gatt_connected_at: float = 0.0
+        self._ha_gatt_rssi: int = -75
+        self._ha_gatt_last_tx_at: float = 0.0
 
         # Discovery / suppression controls
         self.auto_discover: bool = True
@@ -326,12 +331,16 @@ class XiaomiMeshCoordinator:
         self.suppressed_mibeacon_macs: set[str] = set()
         self._auto_mibeacon_macs: set[str] = set()
         self._ha_source_rssi: collections.OrderedDict[str, dict[str, float]] = collections.OrderedDict()
+        self._ha_adv_health: dict[str, dict[str, float]] = {}
+        self._ha_adv_affinity: collections.OrderedDict[str, tuple[str, float, float]] = collections.OrderedDict()
+        self._last_tx_meta: collections.OrderedDict[str, tuple[float, str, str]] = collections.OrderedDict()
+        self.avg_ack_ms: float | None = None
         self._proxy_configs: list[ProxyConfig] = []
 
         # Post-command ACK verification, retry & fallback GET state sync
         self.command_verify: bool = True
         self.command_retries: int = 2
-        self._cmd_verify_wait_s: float = 1.2
+        self._cmd_verify_wait_s: float = 0.85
         self._cmd_verify_get_wait_s: float = 1.2
         self._cmd_verifier = AsyncCommandVerifier()
         self._pending_cmd_verify = self._cmd_verifier.pending
@@ -595,6 +604,8 @@ class XiaomiMeshCoordinator:
             "unicast_address": f"0x{mesh.unicast_address:04X}",
             "active_proxy_mac": self.active_proxy_mac,
             "active_proxy_source": self.active_proxy_source or "none",
+            "has_adv_tx": self.has_adv_tx_ready,
+            "avg_ack_ms": round(self.avg_ack_ms, 1) if self.avg_ack_ms is not None else None,
             "last_gatt_error": self.last_gatt_error or self.pool.last_gatt_error,
             "auto_discover": self.auto_discover,
             "auto_discover_ble": self.auto_discover_ble,
@@ -1562,6 +1573,23 @@ class XiaomiMeshCoordinator:
     def _has_ha_bleak_gatt(self) -> bool:
         return bool(self._client is not None and getattr(self._client, "is_connected", False))
 
+    def _ha_esphome_adv_services(self) -> list[str]:
+        svcs = getattr(self.hass, "services", None)
+        if svcs is None or not hasattr(svcs, "async_services_for_domain"):
+            return []
+        with contextlib.suppress(Exception):
+            esphome_svcs = svcs.async_services_for_domain("esphome")
+            if isinstance(esphome_svcs, Mapping):
+                return [str(name) for name in esphome_svcs if str(name).endswith("_send_mesh_pdu")]
+        return []
+
+    @property
+    def has_adv_tx_ready(self) -> bool:
+        """Return True when either direct `:6053` pool or HA `esphome.*_send_mesh_pdu` is available."""
+        if self.pool.running and self.pool.has_adv_tx:
+            return True
+        return bool(self._ha_esphome_adv_services())
+
     def _has_any_gatt(self) -> bool:
         return self._has_ha_bleak_gatt() or self.pool.has_active_gatt
 
@@ -2294,7 +2322,23 @@ class XiaomiMeshCoordinator:
 
         if dev.did in self.suppressed_dids:
             return False, None, False
-        self._cmd_verifier.observe_properties(dev.did, props)
+        tx_meta = self._last_tx_meta.get(dev.did)
+        if tx_meta is not None and props:
+            prev_matched = {
+                k for k, p in self._cmd_verifier.pending.items() if k[0] == dev.did and p.matched
+            }
+            self._cmd_verifier.observe_properties(dev.did, props)
+            now_matched = any(
+                k not in prev_matched and p.matched
+                for k, p in self._cmd_verifier.pending.items()
+                if k[0] == dev.did
+            )
+            if now_matched:
+                self._last_tx_meta.pop(dev.did, None)
+                tx_ts, tx_bearer, tx_proxy = tx_meta
+                self._record_ack_latency(dev.did, (now - tx_ts) * 1000.0, bearer=tx_bearer, proxy_key=tx_proxy)
+        else:
+            self._cmd_verifier.observe_properties(dev.did, props)
         if (
             props
             and dev.saved
@@ -2873,6 +2917,9 @@ class XiaomiMeshCoordinator:
                 self._client = client
                 self.active_proxy_mac = mac
                 self.active_proxy_source = "ha_bluetooth"
+                self._ha_gatt_connected_at = time.monotonic()
+                self._ha_gatt_rssi = int(rssi)
+                self._ha_gatt_last_tx_at = 0.0
                 self.last_gatt_error = ""
                 self._cand_backoff.pop(mac, None)
                 self._schedule_runtime_save()
@@ -2929,6 +2976,31 @@ class XiaomiMeshCoordinator:
 
             # While GATT is connected, skip HA Bluetooth full discovery scans and ECB loops
             if self._has_ha_bleak_gatt():
+                if (now - self._ha_gatt_connected_at) >= 45.0 and (
+                    self._ha_gatt_last_tx_at <= 0.0 or (now - self._ha_gatt_last_tx_at) >= 10.0
+                ):
+                    self._refresh_bt_discovered(include_raw=False)
+                    self._recheck_node_identity_matches()
+                    roam_cands = self._select_ha_candidates(ignore_backoff=False)
+                    if (
+                        roam_cands
+                        and roam_cands[0][0] != self.active_proxy_mac
+                        and roam_cands[0][2] >= (self._ha_gatt_rssi + 8)
+                    ):
+                        old_client = self._client
+                        self._client = None
+                        self.active_proxy_mac = ""
+                        self.active_proxy_source = ""
+                        if old_client is not None:
+                            await self._safe_disconnect_client(old_client)
+                        try:
+                            await asyncio.wait_for(
+                                self._connect_ha_bleak_candidate(*roam_cands[0]), timeout=15.0
+                            )
+                        except asyncio.CancelledError:
+                            return
+                        except TimeoutError:
+                            self._record_cand_failure(roam_cands[0][0])
                 no_cands = False
                 continue
             if self.pool.has_active_gatt and self.pool.active_session is not None:
@@ -2961,7 +3033,13 @@ class XiaomiMeshCoordinator:
             if not ok:
                 await asyncio.sleep(1.5)
 
-    async def async_ensure_gatt_connected(self, timeout: float = 8.0, *, prefer_mac: str = "") -> bool:
+    async def async_ensure_gatt_connected(
+        self,
+        timeout: float = 8.0,
+        *,
+        prefer_mac: str = "",
+        fail_fast_if_empty: bool = False,
+    ) -> bool:
         """Establish an active `0x1828` GATT Proxy connection strictly bounded by `timeout`."""
         if not self.mesh.keys_ready:
             return False
@@ -2988,7 +3066,9 @@ class XiaomiMeshCoordinator:
 
         rem = deadline - time.monotonic()
         if self.pool.running and rem > 0.25:
-            return await self.pool.wait_for_gatt_ready(timeout=rem, prefer_mac=prefer_mac)
+            return await self.pool.wait_for_gatt_ready(
+                timeout=rem, prefer_mac=prefer_mac, fail_fast_if_empty=fail_fast_if_empty
+            )
         return self._has_any_gatt()
 
     async def _async_initial_sync(self) -> None:
@@ -3120,6 +3200,7 @@ class XiaomiMeshCoordinator:
                         client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False),
                         timeout=_GATT_WRITE_TIMEOUT_S,
                     )
+                self._ha_gatt_last_tx_at = time.monotonic()
                 self._schedule_runtime_save()
                 return True
             except Exception as exc:
@@ -3138,36 +3219,265 @@ class XiaomiMeshCoordinator:
                 await self._safe_disconnect_client(client)
                 return False
 
-    async def _send_via_ha_esphome_adv_service(self, pdus: list[bytes]) -> bool:
-        esphome_svcs = self.hass.services.async_services_for_domain("esphome")
-        adv_svcs = [name for name in esphome_svcs if str(name).endswith("_send_mesh_pdu")]
+    def _record_ack_latency(
+        self,
+        did: str,
+        latency_ms: float,
+        *,
+        bearer: str = "",
+        proxy_key: str = "",
+    ) -> None:
+        if not math.isfinite(latency_ms):
+            return
+        val = max(1.0, min(15000.0, float(latency_ms)))
+        self.avg_ack_ms = val if self.avg_ack_ms is None else round(0.25 * val + 0.75 * self.avg_ack_ms, 1)
+        if bearer == "ha_esphome_adv_0x2a" and proxy_key:
+            st = self._ha_adv_health.setdefault(proxy_key, {"ok": 0.0, "err": 0.0})
+            prev_ema = st.get("ema_ack_ms")
+            st["ema_ack_ms"] = val if prev_ema is None else (0.25 * val + 0.75 * prev_ema)
+        elif self.pool is not None:
+            self.pool.record_device_ack(did, val, proxy_key=proxy_key, bearer=bearer)
+
+    @staticmethod
+    def _norm_slug_token(token: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "_", str(token or "").strip().lower()).strip("_")
+
+    def _ha_source_slugs(self, ha_src: str) -> set[str]:
+        slugs: set[str] = set()
+        raw_slug = self._norm_slug_token(ha_src)
+        if raw_slug:
+            slugs.add(raw_slug)
+        nmac = normalize_mac(ha_src)
+        if not nmac:
+            return slugs
+        dev_reg = None
+        with contextlib.suppress(Exception):
+            dev_reg = dr.async_get(self.hass)
+        if dev_reg is not None:
+            matched_entries: list[Any] = []
+            with contextlib.suppress(Exception, TypeError):
+                dentry = dev_reg.async_get_device(
+                    connections={
+                        ("mac", nmac.lower()),
+                        ("bluetooth", nmac.lower()),
+                        ("mac", nmac),
+                        ("bluetooth", nmac),
+                    }
+                )
+                if dentry is not None:
+                    matched_entries.append(dentry)
+            if not matched_entries:
+                for dentry in self._iter_dev_registry_entries(self.hass, dev_reg):
+                    for c_pair in getattr(dentry, "connections", ()) or ():
+                        if isinstance(c_pair, (tuple, list)) and len(c_pair) >= 2:
+                            if normalize_mac(str(c_pair[1] or "")) == nmac:
+                                matched_entries.append(dentry)
+                                break
+            for dentry in matched_entries:
+                for cand_name in (
+                    getattr(dentry, "name_by_user", None),
+                    getattr(dentry, "name", None),
+                ):
+                    ns = self._norm_slug_token(str(cand_name or ""))
+                    if ns:
+                        slugs.add(ns)
+                for ident in getattr(dentry, "identifiers", ()) or ():
+                    if isinstance(ident, (tuple, list)) and len(ident) >= 2:
+                        ns = self._norm_slug_token(str(ident[1] or ""))
+                        if ns:
+                            slugs.add(ns)
+        for ps in self.pool.proxy_status():
+            bt_mac = normalize_mac(str(ps.get("bluetooth_mac_address") or ""))
+            wifi_mac = normalize_mac(str(ps.get("mac_address") or ""))
+            if nmac in (bt_mac, wifi_mac):
+                ns = self._norm_slug_token(str(ps.get("name") or ""))
+                if ns:
+                    slugs.add(ns)
+        for cl in self.pool._clients.values():
+            dinfo = getattr(cl, "device_info", None)
+            if dinfo is None:
+                continue
+            bt_mac = normalize_mac(str(getattr(dinfo, "bluetooth_mac_address", "") or ""))
+            wifi_mac = normalize_mac(str(getattr(dinfo, "mac_address", "") or ""))
+            if nmac in (bt_mac, wifi_mac):
+                ns = self._norm_slug_token(str(getattr(cl, "name", "") or ""))
+                if ns:
+                    slugs.add(ns)
+        return slugs
+
+    def _ha_adv_rssi_for_services(self, adv_svcs: list[str], target_mac: str) -> dict[str, float]:
+        nmac = normalize_mac(target_mac) or target_mac.strip().upper()
+        src_map = self._ha_source_rssi.get(nmac) if nmac else None
+        if not src_map:
+            return {}
+        svc_bases = {svc: self._norm_slug_token(svc.removesuffix("_send_mesh_pdu")) for svc in adv_svcs}
+        out: dict[str, float] = {}
+        for ha_src, rssi in src_map.items():
+            src_slugs = self._ha_source_slugs(ha_src)
+            for svc, base in svc_bases.items():
+                if not base:
+                    continue
+                if any(
+                    s == base
+                    or base.endswith(f"_{s}")
+                    or s.endswith(f"_{base}")
+                    for s in src_slugs
+                ):
+                    prev = out.get(svc)
+                    if prev is None or float(rssi) > prev:
+                        out[svc] = float(rssi)
+        return out
+
+    def _select_ha_adv_services(
+        self,
+        adv_svcs: list[str],
+        *,
+        target_did: str = "",
+        target_mac: str = "",
+        exclude_svc: str = "",
+    ) -> list[str]:
+        if len(adv_svcs) <= 1:
+            return list(adv_svcs)
+        now = time.monotonic()
+        rssi_by_svc = self._ha_adv_rssi_for_services(adv_svcs, target_mac)
+
+        def _score(svc: str) -> tuple[float, float]:
+            rssi = rssi_by_svc.get(svc, -85.0)
+            st = self._ha_adv_health.get(svc, {})
+            err = float(st.get("err", 0.0))
+            ok = float(st.get("ok", 0.0))
+            err_penalty = 20.0 * (err / max(1.0, ok + err)) if err > 0.0 else 0.0
+            ack_ms = float(st.get("ema_ack_ms", 250.0))
+            ack_penalty = min(8.0, max(0.0, (ack_ms - 250.0) / 150.0))
+            return (rssi - err_penalty - ack_penalty, rssi)
+
+        ranked = sorted(adv_svcs, key=_score, reverse=True)
+        akey = target_did.strip() or normalize_mac(target_mac) or target_mac.strip().upper()
+        selected: list[str]
+        if akey and rssi_by_svc:
+            prev = self._ha_adv_affinity.get(akey)
+            best = ranked[0]
+            best_rssi = rssi_by_svc.get(best, -90.0)
+            second_rssi = rssi_by_svc.get(ranked[1], -90.0)
+            if prev is not None:
+                prev_svc, prev_rssi, assigned_at = prev
+                if prev_svc in adv_svcs and (now - assigned_at) <= 180.0:
+                    cur_prev_rssi = rssi_by_svc.get(prev_svc, prev_rssi)
+                    if prev_svc == best or (now - assigned_at) < 30.0 or best_rssi < (cur_prev_rssi + 6.0):
+                        selected = [prev_svc]
+                        self._ha_adv_affinity[akey] = (prev_svc, cur_prev_rssi, assigned_at)
+                        self._ha_adv_affinity.move_to_end(akey)
+                    elif (best_rssi - second_rssi) >= 6.0:
+                        selected = [best]
+                        put_lru(self._ha_adv_affinity, akey, (best, best_rssi, now), 256)
+                    else:
+                        selected = ranked[:2]
+                        put_lru(self._ha_adv_affinity, akey, (best, best_rssi, now), 256)
+                elif (best_rssi - second_rssi) >= 6.0:
+                    selected = [best]
+                    put_lru(self._ha_adv_affinity, akey, (best, best_rssi, now), 256)
+                else:
+                    selected = ranked[:2]
+                    put_lru(self._ha_adv_affinity, akey, (best, best_rssi, now), 256)
+            elif (best_rssi - second_rssi) >= 6.0:
+                selected = [best]
+                put_lru(self._ha_adv_affinity, akey, (best, best_rssi, now), 256)
+            else:
+                selected = ranked[:2]
+                put_lru(self._ha_adv_affinity, akey, (best, best_rssi, now), 256)
+        else:
+            selected = ranked[:2]
+
+        if exclude_svc and exclude_svc in adv_svcs:
+            alts = [s for s in ranked if s != exclude_svc]
+            if alts:
+                ordered = [alts[0]] + [s for s in selected if s != alts[0] and s != exclude_svc] + [exclude_svc]
+                return ordered[:2]
+        return selected
+
+    async def _send_via_ha_esphome_adv_service_detailed(
+        self,
+        pdus: list[bytes],
+        *,
+        target_did: str = "",
+        target_mac: str = "",
+        exclude_svc: str = "",
+    ) -> tuple[bool, str]:
+        if not pdus:
+            return False, ""
+        adv_svcs = self._ha_esphome_adv_services()
         if not adv_svcs:
-            return False
+            return False, ""
+        selected = self._select_ha_adv_services(
+            adv_svcs, target_did=target_did, target_mac=target_mac, exclude_svc=exclude_svc
+        )
+        payload_hex = " ".join(net_pdu.hex() for net_pdu in pdus)
 
-        async def _call_one(svc_name: str) -> bool:
+        async def _call_one(svc_name: str) -> str:
+            st = self._ha_adv_health.setdefault(svc_name, {"ok": 0.0, "err": 0.0})
             try:
-                ok_one = False
-                for net_pdu in pdus:
-                    await asyncio.wait_for(
-                        self.hass.services.async_call(
-                            "esphome",
-                            svc_name,
-                            {"pdu_hex": net_pdu.hex()},
-                            blocking=True,
-                        ),
-                        timeout=5.0,
-                    )
-                    ok_one = True
-                return ok_one
+                await asyncio.wait_for(
+                    self.hass.services.async_call(
+                        "esphome",
+                        svc_name,
+                        {"pdu_hex": payload_hex},
+                        blocking=True,
+                    ),
+                    timeout=5.0,
+                )
+                st["ok"] = st.get("ok", 0.0) + 1.0
+                return svc_name
             except Exception as exc:
+                st["err"] = st.get("err", 0.0) + 1.0
                 _LOGGER.debug("HA esphome.%s call failed: %s", svc_name, exc)
-                return False
+                return ""
 
-        results = await asyncio.gather(*(_call_one(name) for name in adv_svcs), return_exceptions=True)
-        sent_any = any(res is True for res in results)
-        if sent_any:
+        winner = ""
+        if len(selected) == 1:
+            winner = await _call_one(selected[0])
+        else:
+            pending: set[asyncio.Task[str]] = {asyncio.create_task(_call_one(name)) for name in selected}
+            winners: list[str] = []
+            while pending:
+                tmo = 0.15 if winners else None
+                done, pending = await asyncio.wait(pending, timeout=tmo, return_when=asyncio.FIRST_COMPLETED)
+                if not done:
+                    break
+                for t in done:
+                    with contextlib.suppress(BaseException):
+                        res = t.result()
+                        if res:
+                            winners.append(res)
+            if pending:
+                async def _drain(rem: set[asyncio.Task[str]]) -> None:
+                    await asyncio.gather(*rem, return_exceptions=True)
+
+                self._spawn_bg_task(_drain(pending), name="esphome_xiaomi_mesh_ha_adv_straggler")
+            if winners:
+                winner = winners[0]
+
+        if winner:
+            akey = target_did.strip() or normalize_mac(target_mac) or target_mac.strip().upper()
+            if akey:
+                rssi_map = self._ha_adv_rssi_for_services([winner], target_mac)
+                cur_prev = self._ha_adv_affinity.get(akey)
+                win_rssi = rssi_map.get(winner, cur_prev[1] if cur_prev else -75.0)
+                put_lru(self._ha_adv_affinity, akey, (winner, win_rssi, time.monotonic()), 256)
             self._schedule_runtime_save()
-        return sent_any
+            return True, winner
+        return False, ""
+
+    async def _send_via_ha_esphome_adv_service(
+        self,
+        pdus: list[bytes],
+        *,
+        target_did: str = "",
+        target_mac: str = "",
+    ) -> bool:
+        ok, _winner = await self._send_via_ha_esphome_adv_service_detailed(
+            pdus, target_did=target_did, target_mac=target_mac
+        )
+        return ok
 
     async def _send_any_mesh_pdus(
         self,
@@ -3175,6 +3485,8 @@ class XiaomiMeshCoordinator:
         *,
         prefer_mac: str = "",
         allow_on_demand: bool = True,
+        prefer_bearer: str = "",
+        retry_attempt: int = 0,
     ) -> tuple[bool, str]:
         target_did = ""
         if prefer_mac:
@@ -3186,6 +3498,8 @@ class XiaomiMeshCoordinator:
             prefer_mac=prefer_mac,
             target_did=target_did,
             allow_on_demand=allow_on_demand,
+            prefer_bearer=prefer_bearer,
+            retry_attempt=retry_attempt,
         )
 
     async def _send_any_mesh_pdus_targeted(
@@ -3195,18 +3509,31 @@ class XiaomiMeshCoordinator:
         prefer_mac: str = "",
         target_did: str = "",
         allow_on_demand: bool = True,
+        prefer_bearer: str = "",
+        retry_attempt: int = 0,
     ) -> tuple[bool, str]:
         if "_send_any_mesh_pdus" in self.__dict__:
-            return await self._send_any_mesh_pdus(
-                pdus,
-                prefer_mac=prefer_mac,
-                allow_on_demand=allow_on_demand,
-            )
+            try:
+                return await self._send_any_mesh_pdus(
+                    pdus,
+                    prefer_mac=prefer_mac,
+                    allow_on_demand=allow_on_demand,
+                    prefer_bearer=prefer_bearer,
+                    retry_attempt=retry_attempt,
+                )
+            except TypeError:
+                return await self._send_any_mesh_pdus(
+                    pdus,
+                    prefer_mac=prefer_mac,
+                    allow_on_demand=allow_on_demand,
+                )
         return await self._send_any_mesh_pdus_impl(
             pdus,
             prefer_mac=prefer_mac,
             target_did=target_did,
             allow_on_demand=allow_on_demand,
+            prefer_bearer=prefer_bearer,
+            retry_attempt=retry_attempt,
         )
 
     async def _send_any_mesh_pdus_impl(
@@ -3216,29 +3543,79 @@ class XiaomiMeshCoordinator:
         prefer_mac: str = "",
         target_did: str = "",
         allow_on_demand: bool = True,
+        prefer_bearer: str = "",
+        retry_attempt: int = 0,
     ) -> tuple[bool, str]:
         if not pdus:
             return False, "无法构造加密 Mesh 指令包（请检查 NetKey/AppKey 与设备地址）"
 
-        # 1. Existing HA Bleak GATT Proxy session
-        if await self._send_raw_mesh_pdus(pdus):
-            return True, "ha_gatt_proxy"
+        def _record_tx_meta(bearer: str, proxy_key: str = "") -> None:
+            if target_did:
+                put_lru(self._last_tx_meta, target_did, (time.monotonic(), bearer, proxy_key), 256)
 
-        # 2. Existing direct ESPHome :6053 GATT Proxy session
-        if self.pool.running and self.pool.active_session is not None:
-            ok, _bearer, detail = await self.pool.send_mesh_pdus_detailed(
+        exclude_ha_svc = ""
+        if retry_attempt > 0 and target_did:
+            prev_meta = self._last_tx_meta.get(target_did)
+            if prev_meta is not None and prev_meta[1] == "ha_esphome_adv_0x2a":
+                exclude_ha_svc = prev_meta[2]
+
+        async def _try_adv_fast() -> tuple[bool, str] | None:
+            if self.pool.running and self.pool.has_adv_tx:
+                ok, _bearer, detail = await self.pool.send_mesh_pdus_detailed(
+                    pdus,
+                    prefer_adv_fallback=True,
+                    target_did=target_did,
+                    target_mac=prefer_mac,
+                    prefer_bearer="adv_0x2a",
+                    retry_attempt=retry_attempt,
+                )
+                if ok:
+                    self._schedule_runtime_save()
+                    _record_tx_meta("adv_0x2a", "")
+                    return True, detail
+            ok_ha, winner_svc = await self._send_via_ha_esphome_adv_service_detailed(
                 pdus,
-                prefer_adv_fallback=False,
                 target_did=target_did,
                 target_mac=prefer_mac,
+                exclude_svc=exclude_ha_svc,
             )
-            if ok:
-                self._schedule_runtime_save()
-                return True, detail
+            if ok_ha:
+                _record_tx_meta("ha_esphome_adv_0x2a", winner_svc)
+                return True, f"ha_esphome_adv_0x2a({winner_svc})"
+            return None
 
-        # 3. On-demand GATT Proxy connection (handles initial startup / idle proxy disconnect)
-        if allow_on_demand and await self.async_ensure_gatt_connected(timeout=8.0, prefer_mac=prefer_mac):
+        # 1. Existing GATT Proxy sessions (unless retrying explicitly via 0x2A ADV-TX)
+        if prefer_bearer != "adv_0x2a":
             if await self._send_raw_mesh_pdus(pdus):
+                _record_tx_meta("ha_gatt_proxy", self.active_proxy_mac)
+                return True, "ha_gatt_proxy"
+            if self.pool.running and self.pool.has_active_gatt:
+                ok, _bearer, detail = await self.pool.send_mesh_pdus_detailed(
+                    pdus,
+                    prefer_adv_fallback=False,
+                    target_did=target_did,
+                    target_mac=prefer_mac,
+                    retry_attempt=retry_attempt,
+                )
+                if ok:
+                    self._schedule_runtime_save()
+                    _record_tx_meta("gatt_proxy", "")
+                    return True, detail
+
+        # 2. Zero-stall 0x2A fast path when no active GATT link exists (or explicit 0x2A retry)
+        tried_adv = False
+        if prefer_bearer == "adv_0x2a" or (not self._has_any_gatt() and self.has_adv_tx_ready):
+            tried_adv = True
+            adv_res = await _try_adv_fast()
+            if adv_res is not None:
+                return adv_res
+
+        # 3. On-demand GATT Proxy connection (fail fast when neither HA nor pool has 0x1828 candidates)
+        if allow_on_demand and await self.async_ensure_gatt_connected(
+            timeout=8.0, prefer_mac=prefer_mac, fail_fast_if_empty=True
+        ):
+            if await self._send_raw_mesh_pdus(pdus):
+                _record_tx_meta("ha_gatt_proxy", self.active_proxy_mac)
                 return True, "ha_gatt_proxy"
             if self.pool.running:
                 ok, _bearer, detail = await self.pool.send_mesh_pdus_detailed(
@@ -3246,25 +3623,18 @@ class XiaomiMeshCoordinator:
                     prefer_adv_fallback=False,
                     target_did=target_did,
                     target_mac=prefer_mac,
+                    retry_attempt=retry_attempt,
                 )
                 if ok:
                     self._schedule_runtime_save()
+                    _record_tx_meta("gatt_proxy", "")
                     return True, detail
 
-        # 4. 0x2A ADV-Bearer TX fallback (direct :6053 ExecuteService + HA native esphome service)
-        if self.pool.running:
-            ok, _bearer, detail = await self.pool.send_mesh_pdus_detailed(
-                pdus,
-                prefer_adv_fallback=True,
-                target_did=target_did,
-                target_mac=prefer_mac,
-            )
-            if ok:
-                self._schedule_runtime_save()
-                return True, detail
-
-        if await self._send_via_ha_esphome_adv_service(pdus):
-            return True, "ha_esphome_adv_0x2a"
+        # 4. Final 0x2A ADV-Bearer TX fallback (when active GATT dropped and wasn't retried yet)
+        if not tried_adv:
+            adv_res = await _try_adv_fast()
+            if adv_res is not None:
+                return adv_res
 
         # 5. Build clear diagnostic reason for UI notification
         reasons: list[str] = ["no active Mesh GATT Proxy connection"]
@@ -3397,8 +3767,21 @@ class XiaomiMeshCoordinator:
                     )
                     if not r_pdus:
                         return None
+                    retry_bearer = ""
+                    if attempt % 2 == 1:
+                        prev_meta = self._last_tx_meta.get(entry.did)
+                        prev_b = prev_meta[1] if prev_meta is not None else ""
+                        if prev_b in ("ha_gatt_proxy", "gatt_proxy") and self.has_adv_tx_ready:
+                            retry_bearer = "adv_0x2a"
+                        elif prev_b in ("adv_0x2a", "ha_esphome_adv_0x2a") and self._has_any_gatt():
+                            retry_bearer = "gatt"
                     r_ok, r_detail = await self._send_any_mesh_pdus_targeted(
-                        r_pdus, prefer_mac=d.mac, target_did=d.did, allow_on_demand=True
+                        r_pdus,
+                        prefer_mac=d.mac,
+                        target_did=d.did,
+                        allow_on_demand=True,
+                        prefer_bearer=retry_bearer,
+                        retry_attempt=attempt,
                     )
                     if r_ok:
                         _LOGGER.debug(

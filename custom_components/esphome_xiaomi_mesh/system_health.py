@@ -33,8 +33,10 @@ async def system_health_info(hass: HomeAssistant) -> dict[str, Any]:
     mibeacon_devices = sum(len(c.mibeacon_keys) for c in coordinators)
     active_links = [
         f"{c.active_proxy_source or 'gatt'}"
-        for c in coordinators
         if c.active_proxy_mac
+        else "adv_0x2a_ready"
+        for c in coordinators
+        if c.active_proxy_mac or getattr(c, "has_adv_tx_ready", False)
     ]
     catalog_status = "unloaded"
     for coord in coordinators:

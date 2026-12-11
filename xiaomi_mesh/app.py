@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 from . import __version__
 from .ble_bleak import LocalBleakBackend, has_bleak
-from .esphome_pool import ActiveGattSession, EspHomeProxyPool, ProxyConfig, discover_esphome_mdns
+from .esphome_pool import ActiveGattSession, EspHomeProxyPool, ProxyConfig, discover_esphome_mdns, put_lru
 from .ha_mqtt import (
     HaMqttBridge,
     climate_specs_for_dev,
@@ -167,10 +167,11 @@ class BridgeApp:
         self._status_cache: tuple[tuple, str, bytes] | None = None
         self._cmd_verify_enabled: bool = True
         self._cmd_verify_retries: int = 2
-        self._cmd_verify_wait_s: float = 1.2
+        self._cmd_verify_wait_s: float = 0.85
         self._cmd_verify_get_wait_s: float = 1.2
         self._cmd_verifier = AsyncCommandVerifier()
         self._cmd_verify_stats = self._cmd_verifier.stats
+        self._last_tx_meta: collections.OrderedDict[str, tuple[float, str, str]] = collections.OrderedDict()
 
         # Crash-safe startup SEQ stride bump so an abrupt reboot never triggers SIG Mesh replay drops
         if self.store.config["mesh"].get("net_key") and self.store.config["mesh"].get("app_key"):
@@ -766,7 +767,28 @@ class BridgeApp:
                     except Exception as exc:
                         _LOGGER.debug("learn target bind failed: %s", exc)
 
-        self._cmd_verifier.observe_properties(dev.did, props)
+        tx_meta = self._last_tx_meta.get(dev.did)
+        if tx_meta is not None and props:
+            prev_matched = {
+                k for k, p in self._cmd_verifier.pending.items() if k[0] == dev.did and p.matched
+            }
+            self._cmd_verifier.observe_properties(dev.did, props)
+            now_matched = any(
+                k not in prev_matched and p.matched
+                for k, p in self._cmd_verifier.pending.items()
+                if k[0] == dev.did
+            )
+            if now_matched:
+                self._last_tx_meta.pop(dev.did, None)
+                tx_ts, tx_bearer, tx_proxy = tx_meta
+                self.pool.record_device_ack(
+                    dev.did,
+                    (time.monotonic() - tx_ts) * 1000.0,
+                    proxy_key=tx_proxy,
+                    bearer=tx_bearer,
+                )
+        else:
+            self._cmd_verifier.observe_properties(dev.did, props)
         prop_parts: list[str] = []
         for prop in props:
             p_siid = int(prop["siid"])
@@ -1483,9 +1505,15 @@ class BridgeApp:
         *,
         target_did: str = "",
         target_mac: str = "",
+        prefer_bearer: str = "",
+        retry_attempt: int = 0,
     ) -> tuple[bool, str, str]:
         sent, bearer, detail = await self.pool.send_mesh_pdus_detailed(
-            pdus, target_did=target_did, target_mac=target_mac
+            pdus,
+            target_did=target_did,
+            target_mac=target_mac,
+            prefer_bearer=prefer_bearer,
+            retry_attempt=retry_attempt,
         )
         if not sent and self.local_ble is not None and await self.local_ble.send_mesh_pdus(pdus):
             sent, bearer, detail = True, "local_ble", "Local Bleak GATT Proxy"
@@ -1497,13 +1525,30 @@ class BridgeApp:
         *,
         target_did: str = "",
         target_mac: str = "",
+        prefer_bearer: str = "",
+        retry_attempt: int = 0,
     ) -> tuple[bool, str, str]:
         if "_send_pdus_any_bearer" in self.__dict__:
             try:
-                return await self._send_pdus_any_bearer(pdus, target_did=target_did, target_mac=target_mac)
+                return await self._send_pdus_any_bearer(
+                    pdus,
+                    target_did=target_did,
+                    target_mac=target_mac,
+                    prefer_bearer=prefer_bearer,
+                    retry_attempt=retry_attempt,
+                )
             except TypeError:
-                return await self._send_pdus_any_bearer(pdus)
-        return await self._send_pdus_any_bearer(pdus, target_did=target_did, target_mac=target_mac)
+                try:
+                    return await self._send_pdus_any_bearer(pdus, target_did=target_did, target_mac=target_mac)
+                except TypeError:
+                    return await self._send_pdus_any_bearer(pdus)
+        return await self._send_pdus_any_bearer(
+            pdus,
+            target_did=target_did,
+            target_mac=target_mac,
+            prefer_bearer=prefer_bearer,
+            retry_attempt=retry_attempt,
+        )
 
     async def send_mesh_property_detailed(self, did: str, siid: int, piid: int, value: object) -> dict:
         """Send a Mesh SET command (auto-learning SIG/MIoT + dual-protocol fallback or group multicast)."""
@@ -1615,6 +1660,8 @@ class BridgeApp:
 
         last_seq = max(1, (self.mesh.seq - 1) & 0xFFFFFF)
         if sent:
+            if not dev.is_group:
+                put_lru(self._last_tx_meta, dev.did, (time.monotonic(), bearer, ""), 256)
             self._maybe_persist_mesh_state()
             already_matched = bool(pending is not None and pending.matched)
             if not already_matched:
@@ -1642,10 +1689,23 @@ class BridgeApp:
                     )
                     if not r_pdus:
                         return None
+                    retry_bearer = ""
+                    if attempt % 2 == 1:
+                        prev_meta = self._last_tx_meta.get(entry.did)
+                        prev_b = prev_meta[1] if prev_meta is not None else ""
+                        if prev_b in ("gatt_proxy", "local_ble") and self.pool.has_adv_tx:
+                            retry_bearer = "adv_0x2a"
+                        elif prev_b == "adv_0x2a" and self.pool.has_active_gatt:
+                            retry_bearer = "gatt"
                     ok, r_bearer, _ = await self._dispatch_mesh_pdus(
-                        r_pdus, target_did=d.did, target_mac=d.mac
+                        r_pdus,
+                        target_did=d.did,
+                        target_mac=d.mac,
+                        prefer_bearer=retry_bearer,
+                        retry_attempt=attempt,
                     )
                     if ok:
+                        put_lru(self._last_tx_meta, d.did, (time.monotonic(), r_bearer, ""), 256)
                         self._maybe_persist_mesh_state()
                         self._log_event(
                             "tx_retry",
