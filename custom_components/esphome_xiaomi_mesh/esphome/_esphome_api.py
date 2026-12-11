@@ -1067,9 +1067,10 @@ class EspHomeProxyClient:
         if self._enc_cs is not None:
             data_hdr = _ST_NOISE_DATA_HDR.pack(msg_type & 0xFFFF, len(payload) & 0xFFFF)
             ct = self._enc_cs.encrypt_with_ad(b"", data_hdr if not payload else data_hdr + payload)
-            self._writer.writelines((_ST_NOISE_FRAME_HDR.pack(0x01, len(ct)), ct))
+            self._writer.write(_ST_NOISE_FRAME_HDR.pack(0x01, len(ct)) + ct)
         else:
-            self._writer.writelines((b"\x00", pb_encode_varint(len(payload)), pb_encode_varint(msg_type), payload))
+            hdr = b"\x00" + pb_encode_varint(len(payload)) + pb_encode_varint(msg_type)
+            self._writer.write(hdr if not payload else hdr + payload)
 
     async def _write_and_drain(
         self,

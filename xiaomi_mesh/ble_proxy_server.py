@@ -1186,9 +1186,10 @@ class _ProxyClientSession:
                 if self.enc_cs is not None:
                     hdr4 = struct.pack(">HH", msg_type & 0xFFFF, len(payload) & 0xFFFF)
                     ct = self.enc_cs.encrypt_with_ad(b"", hdr4 + payload)
-                    self.writer.writelines((bytes((0x01, (len(ct) >> 8) & 0xFF, len(ct) & 0xFF)), ct))
+                    self.writer.write(bytes((0x01, (len(ct) >> 8) & 0xFF, len(ct) & 0xFF)) + ct)
                 else:
-                    self.writer.writelines((b"\x00", pb_encode_varint(len(payload)), pb_encode_varint(msg_type), payload))
+                    hdr = b"\x00" + pb_encode_varint(len(payload)) + pb_encode_varint(msg_type)
+                    self.writer.write(hdr if not payload else hdr + payload)
                 await asyncio.wait_for(self.writer.drain(), timeout=5.0)
             except Exception:
                 self.closing = True
