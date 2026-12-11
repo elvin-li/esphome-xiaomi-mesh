@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import threading
+import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
@@ -55,8 +56,17 @@ def _accepts_gzip(accept_encoding: str) -> bool:
 
 
 def _run_coro_sync(loop: asyncio.AbstractEventLoop, coro: Any, timeout: float = 10.0) -> Any:
-    fut = asyncio.run_coroutine_threadsafe(coro, loop)
-    return fut.result(timeout=timeout)
+    try:
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+    except BaseException:
+        if asyncio.iscoroutine(coro):
+            coro.close()
+        raise
+    try:
+        return fut.result(timeout=timeout)
+    except BaseException:
+        fut.cancel()
+        raise
 
 
 def _call_in_loop(loop: asyncio.AbstractEventLoop, fn: Callable[[], Any], timeout: float = 10.0) -> Any:
@@ -74,7 +84,11 @@ def _call_in_loop(loop: asyncio.AbstractEventLoop, fn: Callable[[], Any], timeou
             fut.set_exception(exc)
 
     loop.call_soon_threadsafe(_runner)
-    return fut.result(timeout=timeout)
+    try:
+        return fut.result(timeout=timeout)
+    except BaseException:
+        fut.cancel()
+        raise
 
 
 def _invoke_app_method(
@@ -252,7 +266,10 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
 
         def _read_chunked_body(self) -> bytes:
             out = bytearray()
+            deadline = time.monotonic() + 30.0
             while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("chunked body read timeout")
                 line = self.rfile.readline(128)
                 if not line:
                     raise ValueError("unexpected EOF in chunked body")
@@ -264,11 +281,13 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                 if chunk_len < 0 or len(out) + chunk_len > _MAX_BODY_BYTES:
                     raise ValueError("request body too large")
                 if chunk_len == 0:
-                    # Consume trailing CRLF / trailer headers up to empty line
-                    while True:
+                    # Consume trailing CRLF / trailer headers up to empty line (capped at 16 lines)
+                    for _ in range(16):
                         trailer = self.rfile.readline(1024)
                         if not trailer or trailer in (b"\r\n", b"\n"):
                             break
+                    else:
+                        raise ValueError("too many chunked trailers")
                     break
                 chunk = self.rfile.read(chunk_len)
                 if len(chunk) != chunk_len:
@@ -376,6 +395,8 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     )
                     return
                 self._send_json(404, {"error": "not found"})
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
             except Exception as exc:
                 _LOGGER.debug("GET %s error: %s", path, exc)
                 self._send_json(500, {"error": str(exc)})
@@ -799,6 +820,8 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     self._send_json(200, {"ok": True})
                     return
                 self._send_json(404, {"error": "not found"})
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
             except Exception as exc:
                 self._send_json(400, {"error": str(exc)})
 
@@ -821,6 +844,9 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
 
                     def _del_mesh() -> None:
                         app.mqtt.unregister_mesh_device(did)
+                        app.self_healer.pop_frozen_prefs(did)
+                        app._cmd_verifier.cancel(did)
+                        app._last_tx_meta.pop(did, None)
                         app.store.remove_mesh_device(did)
                         app.mesh.remove_device(did)
                         app.reload_mesh_config()
@@ -852,11 +878,14 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     self._send_json(200, {"ok": True, "removed": bool(removed)})
                     return
                 self._send_json(404, {"error": "not found"})
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
             except Exception as exc:
                 self._send_json(400, {"error": str(exc)})
 
     server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True
+    server._sse_shutdown_evt = threading.Event()  # type: ignore[attr-defined]
     return server
 
 

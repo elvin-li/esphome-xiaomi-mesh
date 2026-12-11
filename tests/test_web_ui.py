@@ -903,6 +903,12 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(code, 200)
                 app._on_mibeacon_adv("198.51.100.88:6053", adv)
                 self.assertNotIn("AA:BB:CC:99:88:77", app.store.mibeacon_keys_by_mac())
+
+                # 5. _mb_meta bounded at 512 even when overwhelmed by undecodable encrypted BLE ads
+                for idx in range(620):
+                    mac = f"EE:EE:{(idx >> 8) & 0xFF:02X}:{idx & 0xFF:02X}:00:01"
+                    app._update_mb_meta(mac, brand="Xiaomi", protocol="mibeacon", encrypted=True, rssi=-70, now=1.0)
+                self.assertLessEqual(len(app._mb_meta), 512)
             finally:
                 server.shutdown()
                 server.server_close()

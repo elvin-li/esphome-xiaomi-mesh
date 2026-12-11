@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import re
+import stat
 import sys
 import tempfile
 import threading
@@ -512,7 +513,7 @@ def _user_agent() -> str:
                     return f"esphome-xiaomi-mesh/{ver}"
             except (OSError, ValueError):
                 pass
-    return "esphome-xiaomi-mesh/0.12.5"
+    return "esphome-xiaomi-mesh/0.12.6"
 
 
 def clean_float(
@@ -2498,6 +2499,7 @@ class MiotSpecRegistry:
         "_lock",
         "_missing_models",
         "_models_to_urn",
+        "_remote_fetch_lock",
         "_remote_instances_loaded",
         "_template_lru",
     )
@@ -2505,13 +2507,14 @@ class MiotSpecRegistry:
     def __init__(self, *, base_url: str = _DEFAULT_BASE_URL) -> None:
         self._base_url = base_url.rstrip("/")
         self._lock = threading.RLock()
+        self._remote_fetch_lock = threading.Lock()
         self._catalog_loaded = False
         self._catalog: _CatalogData | None = None
         self._extra_models: dict[str, str] = {}
         self._models_to_urn = _CatalogModelMapping(extra=self._extra_models)
         self._template_lru: collections.OrderedDict[int, dict[str, Any]] = collections.OrderedDict()
         self._bundled_urn_tpl: Mapping[str, int] = _EMPTY_INT_MAP
-        self._cached_compact: dict[str, dict[str, Any]] = {}  # urn -> compact dict
+        self._cached_compact: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()  # urn -> compact dict
         self._compiled: collections.OrderedDict[tuple[str, str], MiotDeviceSpec] = collections.OrderedDict()
         self._missing_models: set[str] = set()
         self._remote_instances_loaded = False
@@ -2622,11 +2625,16 @@ class MiotSpecRegistry:
             if isinstance(specs, dict):
                 for urn, comp in specs.items():
                     if urn and isinstance(comp, dict) and "s" in comp:
-                        self._cached_compact[str(urn)] = comp
+                        u_key = str(urn)
+                        self._cached_compact[u_key] = comp
+                        self._cached_compact.move_to_end(u_key)
+                        while len(self._cached_compact) > 256:
+                            self._cached_compact.popitem(last=False)
 
-    def export_cache_dict(self) -> dict[str, Any]:
+    def export_cache_dict(self, *, clear_dirty: bool = True) -> dict[str, Any]:
         with self._lock:
-            self._dirty = False
+            if clear_dirty:
+                self._dirty = False
             # Only persist dynamically fetched specs (not bundled ones) to keep cache tiny
             extra_models = {
                 m: u for m, u in self._extra_models.items()
@@ -2638,32 +2646,70 @@ class MiotSpecRegistry:
             }
 
     def load_cache_file(self, path: Path) -> None:
-        if not path.is_file() or path.is_symlink():
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        max_bytes = 2 * 1024 * 1024
+        try:
+            fd = os.open(path, flags)
+        except OSError:
             return
         try:
-            raw = path.read_bytes()
-            if len(raw) <= 2 * 1024 * 1024:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+                return
+            chunks: list[bytes] = []
+            total = 0
+            while total < max_bytes + 1:
+                part = os.read(fd, (max_bytes + 1) - total)
+                if not part:
+                    break
+                chunks.append(part)
+                total += len(part)
+            raw = b"".join(chunks)
+            if 0 < len(raw) <= max_bytes:
                 self.load_cache_dict(json.loads(raw.decode("utf-8")))
         except Exception as exc:
             _LOGGER.debug("Failed loading MIoT cache %s: %s", path, exc)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
     def save_cache_file(self, path: Path) -> None:
-        payload = self.export_cache_dict()
+        payload = self.export_cache_dict(clear_dirty=False)
         if not payload["specs"]:
             return
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             data = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
+            fd_open = True
             try:
-                try:
+                with contextlib.suppress(OSError, AttributeError):
                     os.fchmod(fd, 0o600)
-                    os.write(fd, data)
-                    os.fsync(fd)
+                mv = memoryview(data)
+                try:
+                    written = 0
+                    total = len(data)
+                    while written < total:
+                        n = os.write(fd, mv[written:])
+                        if n <= 0:
+                            raise OSError(f"short write on {tmp}")
+                        written += n
                 finally:
-                    os.close(fd)
+                    mv.release()
+                os.fsync(fd)
+                fd_open = False
+                os.close(fd)
                 os.replace(tmp, path)
+                with self._lock:
+                    self._dirty = False
             except BaseException:
+                if fd_open:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
                 with contextlib.suppress(OSError):
                     os.unlink(tmp)
                 raise
@@ -2725,34 +2771,35 @@ class MiotSpecRegistry:
         return obj
 
     def _ensure_remote_instances(self, *, timeout: float = 12.0) -> None:
-        with self._lock:
-            if self._remote_instances_loaded:
+        with self._remote_fetch_lock:
+            with self._lock:
+                if self._remote_instances_loaded:
+                    return
+            data = self._http_get_json(
+                f"{self._base_url}/instances?status=released",
+                timeout=timeout,
+                max_bytes=_MAX_INSTANCES_BYTES,
+            )
+            insts = data.get("instances")
+            if not isinstance(insts, list):
                 return
-        data = self._http_get_json(
-            f"{self._base_url}/instances?status=released",
-            timeout=timeout,
-            max_bytes=_MAX_INSTANCES_BYTES,
-        )
-        insts = data.get("instances")
-        if not isinstance(insts, list):
-            return
-        best: dict[str, tuple[int, str]] = {}
-        for item in insts:
-            if not isinstance(item, dict):
-                continue
-            m = str(item.get("model") or "").strip().lower()
-            u = str(item.get("type") or "").strip()
-            if not m or not u:
-                continue
-            parts = u.split(":")
-            ver = int(parts[5]) if len(parts) > 5 and parts[5].isdigit() else 0
-            if m not in best or ver >= best[m][0]:
-                best[m] = (ver, u)
-        with self._lock:
-            for m, (_, u) in best.items():
-                self._models_to_urn.setdefault(m, u)
-                self._missing_models.discard(m)
-            self._remote_instances_loaded = True
+            best: dict[str, tuple[int, str]] = {}
+            for item in insts:
+                if not isinstance(item, dict):
+                    continue
+                m = str(item.get("model") or "").strip().lower()
+                u = str(item.get("type") or "").strip()
+                if not m or not u:
+                    continue
+                parts = u.split(":")
+                ver = int(parts[5]) if len(parts) > 5 and parts[5].isdigit() else 0
+                if m not in best or ver >= best[m][0]:
+                    best[m] = (ver, u)
+            with self._lock:
+                for m, (_, u) in best.items():
+                    self._models_to_urn.setdefault(m, u)
+                    self._missing_models.discard(m)
+                self._remote_instances_loaded = True
 
     def fetch_spec(
         self,
@@ -2810,6 +2857,9 @@ class MiotSpecRegistry:
         spec = build_device_spec(comp, urn=eff_urn, model=model or m_low)
         with self._lock:
             self._cached_compact[eff_urn] = comp
+            self._cached_compact.move_to_end(eff_urn)
+            while len(self._cached_compact) > 256:
+                self._cached_compact.popitem(last=False)
             if m_low:
                 self._extra_models[m_low] = eff_urn
                 self._missing_models.discard(m_low)

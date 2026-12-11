@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import queue
+import socket
 import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler
@@ -94,6 +95,10 @@ def handle_sse_stream(
         if inspect.isawaitable(sub):
             sub = run_coro_sync(loop, sub, timeout=5.0)
 
+    if sub is None:
+        send_json_error(503, {"error": "too many SSE subscribers or server stopping"})
+        return
+
     if isinstance(sub, tuple) and len(sub) == 2:
         sub_token, q = sub[0], sub[1]
     else:
@@ -111,13 +116,19 @@ def handle_sse_stream(
         handler.close_connection = True
 
         with contextlib.suppress(OSError):
-            handler.connection.settimeout(None)
+            handler.connection.settimeout(10.0)
+        with contextlib.suppress(OSError, AttributeError):
+            handler.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
 
         handler.wfile.write(b"retry: 2000\n\n")
         handler.wfile.flush()
         last_emit = time.monotonic()
 
-        while not getattr(handler.server, "_BaseServer__shutdown_request", False):
+        shutdown_evt = getattr(handler.server, "_sse_shutdown_evt", None)
+        while not (
+            (shutdown_evt is not None and shutdown_evt.is_set())
+            or getattr(handler.server, "_BaseServer__shutdown_request", False)
+        ):
             got, item = _pop_queue_item(q, loop, run_coro_sync)
             if got:
                 if item is None:

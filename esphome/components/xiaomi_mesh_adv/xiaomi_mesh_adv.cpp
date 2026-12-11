@@ -155,6 +155,10 @@ bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const std::string &pdu_hex, uint1
 void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
   switch (event) {
     case ESP_GAP_BLE_ADV_DATA_RAW_SET_COMPLETE_EVT: {
+      if (this->stale_config_drops_ > 0) {
+        this->stale_config_drops_--;
+        return;
+      }
       if (this->state_ != AdvTxState::CONFIGURING_DATA)
         return;
       if (param != nullptr && param->adv_data_raw_cmpl.status != ESP_BT_STATUS_SUCCESS) {
@@ -174,8 +178,12 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
       break;
     }
     case ESP_GAP_BLE_ADV_START_COMPLETE_EVT: {
-      if (this->state_ != AdvTxState::STARTING)
+      if (this->state_ != AdvTxState::STARTING) {
+        if (param != nullptr && param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS) {
+          esp_ble_gap_stop_advertising();
+        }
         return;
+      }
       if (param != nullptr && param->adv_start_cmpl.status != ESP_BT_STATUS_SUCCESS) {
         ESP_LOGW(TAG, "GAP adv start failed: status=%d", static_cast<int>(param->adv_start_cmpl.status));
         this->state_ = AdvTxState::IDLE;
@@ -216,9 +224,17 @@ void XiaomiMeshAdvComponent::loop() {
       }
       return;
     case AdvTxState::CONFIGURING_DATA:
+      if (static_cast<int32_t>(now - this->state_deadline_ms_) >= 0) {
+        ESP_LOGW(TAG, "GAP TX state CONFIGURING_DATA watchdog timeout, resetting to IDLE");
+        if (this->stale_config_drops_ < 255) {
+          this->stale_config_drops_++;
+        }
+        this->state_ = AdvTxState::IDLE;
+      }
+      return;
     case AdvTxState::STOPPING:
       if (static_cast<int32_t>(now - this->state_deadline_ms_) >= 0) {
-        ESP_LOGW(TAG, "GAP TX state %u watchdog timeout, resetting to IDLE", static_cast<unsigned>(this->state_));
+        ESP_LOGW(TAG, "GAP TX state STOPPING watchdog timeout, resetting to IDLE");
         this->state_ = AdvTxState::IDLE;
       }
       return;

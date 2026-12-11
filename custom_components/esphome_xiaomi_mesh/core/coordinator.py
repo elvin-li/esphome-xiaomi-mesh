@@ -146,6 +146,7 @@ _LOGGER = logging.getLogger(__name__)
 _SEQ_STARTUP_STRIDE = 64
 _SEQ_PERSIST_STEP = 32
 _MAX_ADV_MAC_WATCHES = 128
+_MAX_AUTO_MIBEACON = 64
 _MAX_PROXY_CANDIDATES = 256
 _MAX_BACKOFF_ENTRIES = 256
 _PROXY_CAND_TTL_S = 60.0
@@ -338,6 +339,8 @@ class XiaomiMeshCoordinator:
         self._ha_adv_secondary: str = ""
         self._ha_adv_epoch: int = 0
         self._ha_adv_elected_at: float = 0.0
+        self._ha_adv_summary_svcs: tuple[str, ...] = ()
+        self._ha_adv_summary_ts: float = 0.0
         self._last_tx_meta: collections.OrderedDict[str, tuple[float, str, str]] = collections.OrderedDict()
         self.avg_ack_ms: float | None = None
         self._last_saved_proxy_seeds: dict[str, dict[str, float]] | None = None
@@ -876,6 +879,20 @@ class XiaomiMeshCoordinator:
             self._last_saved_runtime_digest = self._runtime_state_digest(payload)
         return payload
 
+    def _cancel_pending_store_save(self) -> None:
+        cleanup_delay = getattr(self._store, "_async_cleanup_delay_listener", None)
+        if callable(cleanup_delay):
+            with contextlib.suppress(Exception):
+                cleanup_delay()
+        if not getattr(self.hass, "is_stopping", False):
+            cleanup_final = getattr(self._store, "_async_cleanup_final_write_listener", None)
+            if callable(cleanup_final):
+                with contextlib.suppress(Exception):
+                    cleanup_final()
+            if hasattr(self._store, "_data"):
+                with contextlib.suppress(Exception):
+                    self._store._data = None
+
     async def async_save_runtime_state(self) -> None:
         """Persist current runtime state (Mesh seq/devices and seen MiBeacon keys) to HA Store."""
         self._persisted_seq = self.mesh.seq
@@ -885,6 +902,7 @@ class XiaomiMeshCoordinator:
         payload = self._serialize_runtime_state(update_digest=False)
         digest = self._runtime_state_digest(payload)
         if self._last_saved_runtime_digest is not None and digest == self._last_saved_runtime_digest:
+            self._cancel_pending_store_save()
             return
         await self._store.async_save(payload)
         self._last_saved_runtime_digest = digest
@@ -957,6 +975,8 @@ class XiaomiMeshCoordinator:
                 raw_auto_mb = stored.get("auto_mibeacon")
                 if isinstance(raw_auto_mb, list):
                     for item in raw_auto_mb:
+                        if len(self._auto_mibeacon_macs) >= _MAX_AUTO_MIBEACON:
+                            break
                         if not isinstance(item, dict) or not item.get("mac"):
                             continue
                         norm = normalize_mac(str(item["mac"]))
@@ -1082,6 +1102,8 @@ class XiaomiMeshCoordinator:
 
     @callback
     def _schedule_runtime_save(self, *, force: bool = False) -> None:
+        if not self._running:
+            return
         if not self.mesh.keys_ready and not self._runtime_dirty and not force:
             return
         delta = (self.mesh.seq - self._persisted_seq) & 0xFFFFFF
@@ -1333,6 +1355,11 @@ class XiaomiMeshCoordinator:
             except Exception:
                 continue
             for info in infos or ():
+                if info is None:
+                    continue
+                mac = normalize_mac(getattr(info, "address", "")) or str(getattr(info, "address", "") or "").upper()
+                if not mac or not self._is_relevant_ha_service_info(info, mac):
+                    continue
                 t_seen = getattr(info, "time", None)
                 if isinstance(t_seen, (int, float)) and 0 < t_seen <= now and (now - float(t_seen)) > 120.0:
                     continue
@@ -1418,62 +1445,67 @@ class XiaomiMeshCoordinator:
             return
         self._running = True
         self._gatt_wake = asyncio.Event()
-        # Offload gzipped MIoT catalog decompression to the executor thread pool
-        await self.hass.async_add_executor_job(self.spec_registry.preload_catalog)
-        await self._async_load_runtime_state()
-        for dev in list(self.mesh.devices_by_did.values()):
-            self._attach_cached_spec(dev)
+        try:
+            # Offload gzipped MIoT catalog decompression to the executor thread pool
+            await self.hass.async_add_executor_job(self.spec_registry.preload_catalog)
+            await self._async_load_runtime_state()
+            for dev in list(self.mesh.devices_by_did.values()):
+                self._attach_cached_spec(dev)
 
-        # Subscribe HA Bluetooth global passive callback
-        if bluetooth is not None:
-            try:
-                self._unsub_bt = bluetooth.async_register_callback(
-                    self.hass,
-                    self._handle_bt_adv,
-                    bluetooth.BluetoothCallbackMatcher(connectable=False),
-                    bluetooth.BluetoothScanningMode.PASSIVE,
+            # Subscribe HA Bluetooth global passive callback
+            if bluetooth is not None:
+                try:
+                    self._unsub_bt = bluetooth.async_register_callback(
+                        self.hass,
+                        self._handle_bt_adv,
+                        bluetooth.BluetoothCallbackMatcher(connectable=False),
+                        bluetooth.BluetoothScanningMode.PASSIVE,
+                    )
+                except Exception as exc:
+                    _LOGGER.debug("HA Bluetooth callback unavailable (%s); direct ESPHome pool remains active", exc)
+                    self._unsub_bt = None
+
+            # Watch known Mesh & MiBeacon MACs for raw 0x2A packet delivery (bypasses dedup)
+            for dev in list(self.mesh.devices_by_did.values()):
+                if dev.mac:
+                    self._watch_raw_adv_mac(dev.mac)
+            for mac in list(self._mibeacon_keys.keys()):
+                self._watch_raw_adv_mac(mac)
+
+            # Pull currently cached HA Bluetooth devices once on startup
+            self._refresh_bt_discovered(include_raw=True)
+
+            # Start direct ESPHome :6053 pool if configured; otherwise probe mDNS when HA BT has 0 scanners
+            if self._proxy_configs:
+                self.pool.set_proxies(self._proxy_configs)
+                await self.pool.start()
+            elif self._bt_scanner_count() == 0:
+                self._mdns_task = self.hass.async_create_background_task(
+                    self._async_mdns_auto_connect(),
+                    name=f"esphome_xiaomi_mesh_mdns_{self.entry.entry_id}",
                 )
-            except Exception as exc:
-                _LOGGER.debug("HA Bluetooth callback unavailable (%s); direct ESPHome pool remains active", exc)
-                self._unsub_bt = None
 
-        # Watch known Mesh & MiBeacon MACs for raw 0x2A packet delivery (bypasses dedup)
-        for dev in list(self.mesh.devices_by_did.values()):
-            if dev.mac:
-                self._watch_raw_adv_mac(dev.mac)
-        for mac in list(self._mibeacon_keys.keys()):
-            self._watch_raw_adv_mac(mac)
+            if any(dev.spec is None and (dev.model or dev.urn) for dev in self.mesh.devices_by_did.values()):
+                self._spec_task = self.hass.async_create_background_task(
+                    self._async_fetch_missing_specs(),
+                    name=f"esphome_xiaomi_mesh_spec_{self.entry.entry_id}",
+                )
 
-        # Pull currently cached HA Bluetooth devices once on startup
-        self._refresh_bt_discovered(include_raw=True)
-
-        # Start direct ESPHome :6053 pool if configured; otherwise probe mDNS when HA BT has 0 scanners
-        if self._proxy_configs:
-            self.pool.set_proxies(self._proxy_configs)
-            await self.pool.start()
-        elif self._bt_scanner_count() == 0:
-            self._mdns_task = self.hass.async_create_background_task(
-                self._async_mdns_auto_connect(),
-                name=f"esphome_xiaomi_mesh_mdns_{self.entry.entry_id}",
+            self._gatt_task = self.hass.async_create_background_task(
+                self._gatt_loop(),
+                name=f"esphome_xiaomi_mesh_gatt_{self.entry.entry_id}",
             )
-
-        if any(dev.spec is None and (dev.model or dev.urn) for dev in self.mesh.devices_by_did.values()):
-            self._spec_task = self.hass.async_create_background_task(
-                self._async_fetch_missing_specs(),
-                name=f"esphome_xiaomi_mesh_spec_{self.entry.entry_id}",
+            self._trim_task = self.hass.async_create_background_task(
+                self._async_trim_idle_caches(),
+                name=f"esphome_xiaomi_mesh_trim_{self.entry.entry_id}",
             )
-
-        self._gatt_task = self.hass.async_create_background_task(
-            self._gatt_loop(),
-            name=f"esphome_xiaomi_mesh_gatt_{self.entry.entry_id}",
-        )
-        self._trim_task = self.hass.async_create_background_task(
-            self._async_trim_idle_caches(),
-            name=f"esphome_xiaomi_mesh_trim_{self.entry.entry_id}",
-        )
-        self._schedule_room_assignment(delay_s=1.0)
-        self._ensure_self_heal_watchdog()
-        self._sync_repair_issues()
+            self._schedule_room_assignment(delay_s=1.0)
+            self._ensure_self_heal_watchdog()
+            self._sync_repair_issues()
+        except BaseException:
+            with contextlib.suppress(BaseException):
+                await self.async_stop()
+            raise
 
     async def _async_trim_idle_caches(self) -> None:
         try:
@@ -1572,6 +1604,22 @@ class XiaomiMeshCoordinator:
             await asyncio.gather(*to_cancel, return_exceptions=True)
 
         await self.pool.stop()
+        extra_cancel: list[asyncio.Task] = []
+        for task_attr in ("_sync_task", "_room_assign_task"):
+            task = getattr(self, task_attr, None)
+            if task is not None:
+                setattr(self, task_attr, None)
+                if not task.done():
+                    task.cancel()
+                extra_cancel.append(task)
+        for bg in list(self._bg_tasks):
+            if not bg.done():
+                bg.cancel()
+            extra_cancel.append(bg)
+        self._bg_tasks.clear()
+        if extra_cancel:
+            await asyncio.gather(*extra_cancel, return_exceptions=True)
+
         for issue_id in list(self._active_repair_issues):
             if ir is not None:
                 with contextlib.suppress(Exception):
@@ -1600,6 +1648,7 @@ class XiaomiMeshCoordinator:
         ):
             with contextlib.suppress(Exception):
                 await self.async_save_runtime_state()
+        self._cancel_pending_store_save()
 
     def _record_cand_failure(self, mac: str) -> None:
         now = time.monotonic()
@@ -1711,6 +1760,7 @@ class XiaomiMeshCoordinator:
                 if eid not in seen_ids:
                     seen_ids.add(eid)
                     entries.append(entry)
+            return entries
         ce_mgr = getattr(hass, "config_entries", None)
         async_entries_fn = getattr(ce_mgr, "async_entries", None) if ce_mgr is not None else None
         entries_for_ce = getattr(dr, "async_entries_for_config_entry", None)
@@ -2083,6 +2133,7 @@ class XiaomiMeshCoordinator:
             or rssi < -75
             or norm in self._mibeacon_keys
             or norm in self.suppressed_mibeacon_macs
+            or len(self._auto_mibeacon_macs) >= _MAX_AUTO_MIBEACON
         ):
             return False
         pred_room = ""
@@ -2758,6 +2809,8 @@ class XiaomiMeshCoordinator:
 
     @callback
     def _handle_pool_mesh_event(self, evt: dict) -> None:
+        if not self._running:
+            return
         self._dispatch_waiters(evt)
         self._schedule_pending_segment_acks()
         self._sync_repair_issues()
@@ -2792,6 +2845,8 @@ class XiaomiMeshCoordinator:
 
     @callback
     def _handle_pool_mibeacon(self, _proxy_key: str, adv: Any) -> None:
+        if not self._running:
+            return
         self._sync_repair_issues()
         now = time.monotonic()
         if getattr(adv, "mibeacon_raw", None):
@@ -2816,6 +2871,8 @@ class XiaomiMeshCoordinator:
 
     @callback
     def _handle_pool_gatt_connected(self, sess: ActiveGattSession) -> None:
+        if not self._running:
+            return
         self._sync_repair_issues()
         if not self._has_ha_bleak_gatt():
             self.active_proxy_mac = sess.ble_mac
@@ -2831,6 +2888,8 @@ class XiaomiMeshCoordinator:
 
     @callback
     def _handle_pool_gatt_disconnected(self) -> None:
+        if not self._running:
+            return
         self._sync_repair_issues()
         if self.active_proxy_source == "esphome_pool" and not self._has_ha_bleak_gatt():
             self.active_proxy_mac = ""
@@ -3015,8 +3074,10 @@ class XiaomiMeshCoordinator:
 
             # While GATT is connected, skip HA Bluetooth full discovery scans and ECB loops
             if self._has_ha_bleak_gatt():
-                if (now - self._ha_gatt_connected_at) >= 45.0 and (
-                    self._ha_gatt_last_tx_at <= 0.0 or (now - self._ha_gatt_last_tx_at) >= 10.0
+                if (
+                    not self._tx_lock.locked()
+                    and (now - self._ha_gatt_connected_at) >= 45.0
+                    and (self._ha_gatt_last_tx_at <= 0.0 or (now - self._ha_gatt_last_tx_at) >= 10.0)
                 ):
                     self._refresh_bt_discovered(include_raw=False)
                     self._recheck_node_identity_matches()
@@ -3184,6 +3245,8 @@ class XiaomiMeshCoordinator:
 
     @callback
     def _process_gatt_chunk(self, sar: ProxySarAssembler, data: bytes) -> None:
+        if not self._running:
+            return
         assembled = sar.feed(data)
         if assembled is None:
             return
@@ -3226,6 +3289,7 @@ class XiaomiMeshCoordinator:
             if client is None or not getattr(client, "is_connected", False):
                 return False
             try:
+                self._ha_gatt_last_tx_at = time.monotonic()
                 mtu = int(getattr(client, "mtu_size", 23) or 23)
                 chunks = [
                     chunk
@@ -3390,9 +3454,13 @@ class XiaomiMeshCoordinator:
         svc_bases = {svc: self._norm_slug_token(svc.removesuffix("_send_mesh_pdu")) for svc in adv_svcs}
         cov_counts: dict[str, int] = {}
         dev_rssi_by_svc: dict[str, dict[str, float]] = {}
+        slugs_by_src: dict[str, set[str]] = {}
         for mac_key, src_map in self._ha_source_rssi.items():
             for ha_src, rssi in src_map.items():
-                src_slugs = self._ha_source_slugs(ha_src)
+                src_slugs = slugs_by_src.get(ha_src)
+                if src_slugs is None:
+                    src_slugs = self._ha_source_slugs(ha_src)
+                    slugs_by_src[ha_src] = src_slugs
                 for svc, base in svc_bases.items():
                     if not base:
                         continue
@@ -3448,6 +3516,8 @@ class XiaomiMeshCoordinator:
 
         self._ha_adv_primary = new_pri
         self._ha_adv_secondary = new_sec
+        self._ha_adv_summary_svcs = tuple(adv_svcs)
+        self._ha_adv_summary_ts = t
         return (new_pri, new_sec)
 
     @property
@@ -3459,7 +3529,16 @@ class XiaomiMeshCoordinator:
             return snap
         adv_svcs = self._ha_esphome_adv_services()
         if adv_svcs:
-            pri, sec = self._elect_ha_adv_roles(adv_svcs)
+            svcs_key = tuple(adv_svcs)
+            now = time.monotonic()
+            if (
+                self._ha_adv_primary
+                and svcs_key == self._ha_adv_summary_svcs
+                and (now - self._ha_adv_summary_ts) < 10.0
+            ):
+                pri, sec = self._ha_adv_primary, self._ha_adv_secondary
+            else:
+                pri, sec = self._elect_ha_adv_roles(adv_svcs, now=now)
             return {
                 "source": "ha_esphome_adv",
                 "primary": pri,
@@ -3606,16 +3685,24 @@ class XiaomiMeshCoordinator:
                 asyncio.create_task(_call_one(name, idx * 0.025)) for idx, name in enumerate(selected)
             }
             winners: list[str] = []
-            while pending:
-                tmo = 0.15 if winners else None
-                done, pending = await asyncio.wait(pending, timeout=tmo, return_when=asyncio.FIRST_COMPLETED)
-                if not done:
-                    break
-                for t in done:
+            try:
+                while pending:
+                    tmo = 0.15 if winners else None
+                    done, pending = await asyncio.wait(pending, timeout=tmo, return_when=asyncio.FIRST_COMPLETED)
+                    if not done:
+                        break
+                    for t in done:
+                        with contextlib.suppress(BaseException):
+                            res = t.result()
+                            if res:
+                                winners.append(res)
+            except asyncio.CancelledError:
+                for t in pending:
+                    t.cancel()
+                if pending:
                     with contextlib.suppress(BaseException):
-                        res = t.result()
-                        if res:
-                            winners.append(res)
+                        await asyncio.gather(*pending, return_exceptions=True)
+                raise
             if pending:
                 async def _drain(rem: set[asyncio.Task[str]]) -> None:
                     await asyncio.gather(*rem, return_exceptions=True)

@@ -1168,12 +1168,12 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "0.12.5")
+        self.assertEqual(manifest["version"], "0.12.6")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "0.12.5"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "0.12.5"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "0.12.5"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.12.6"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "0.12.6"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn('version: "0.12.6"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
         deploy_mod = importlib.import_module("xiaomi_mesh.deploy_gen")
         adv_dir = root / "esphome" / "components" / "xiaomi_mesh_adv"
         for fname, embedded in deploy_mod._EMBEDDED_COMPONENT_FILES.items():
@@ -4036,6 +4036,102 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ps_ent.extra_state_attributes["cluster_primary"], "beta_proxy_send_mesh_pdu")
         self.assertEqual(ps_ent.extra_state_attributes["cluster_epoch"], 2)
         self.assertEqual(len(ps_writes), 3)
+
+    async def test_v0126_ha_leak_perf_and_trigger_fixes(self) -> None:
+        import inspect
+        cf_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.config_flow")
+        const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+        coord_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.core.coordinator")
+        dt_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.device_trigger")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+        ha_er = sys.modules["homeassistant.helpers.entity_registry"]
+        ha_hev = sys.modules["homeassistant.helpers.event"]
+
+        # 1. ConfigFlow & OptionsFlow async_remove must be synchronous @callback (never return coroutine)
+        self.assertFalse(inspect.iscoroutinefunction(cf_mod.EspHomeXiaomiMeshConfigFlow.async_remove))
+        self.assertFalse(inspect.iscoroutinefunction(cf_mod.EspHomeXiaomiMeshOptionsFlow.async_remove))
+        cf_inst = cf_mod.EspHomeXiaomiMeshConfigFlow()
+        self.assertIsNone(cf_inst.async_remove())
+        of_inst = cf_mod.EspHomeXiaomiMeshOptionsFlow()
+        self.assertIsNone(of_inst.async_remove())
+
+        # 2. Store delay-save listeners cleaned when digest short-circuits & on unload; _elect_ha_adv_roles memoizes slugs
+        hass = _FakeHass(asyncio.get_running_loop())
+        entry = ha_ce.ConfigEntry("entry_v0126", {const.CONF_NET_KEY: "00" * 16, const.CONF_APP_KEY: "11" * 16})
+        coord = coord_mod.XiaomiMeshCoordinator(hass, entry)
+        cleanup_delay_calls = 0
+        cleanup_final_calls = 0
+
+        def _cd() -> None:
+            nonlocal cleanup_delay_calls
+            cleanup_delay_calls += 1
+
+        def _cf() -> None:
+            nonlocal cleanup_final_calls
+            cleanup_final_calls += 1
+
+        coord._store._async_cleanup_delay_listener = _cd  # type: ignore[attr-defined]
+        coord._store._async_cleanup_final_write_listener = _cf  # type: ignore[attr-defined]
+        coord._store._data = {"stale": 1}  # type: ignore[attr-defined]
+        await coord.async_save_runtime_state()
+        await coord.async_save_runtime_state()  # digest matches -> early return + cleanup
+        self.assertEqual(cleanup_delay_calls, 1)
+        self.assertEqual(cleanup_final_calls, 1)
+        self.assertIsNone(coord._store._data)  # type: ignore[attr-defined]
+
+        # Memoization inside _elect_ha_adv_roles calls _ha_source_slugs once per unique ha_src
+        hass.services.registered["esphome"] = {
+            "p1_send_mesh_pdu": object(),
+            "p2_send_mesh_pdu": object(),
+        }
+        for i in range(10):
+            coord._record_ha_source_rssi(f"AA:BB:CC:00:00:{i:02X}", "src_a", -60)
+            coord._record_ha_source_rssi(f"AA:BB:CC:00:00:{i:02X}", "src_b", -70)
+        slug_calls: list[str] = []
+        orig_slugs = coord._ha_source_slugs
+
+        def _spy_slugs(ha_src: str) -> set[str]:
+            slug_calls.append(ha_src)
+            return orig_slugs(ha_src)
+
+        coord._ha_source_slugs = _spy_slugs  # type: ignore[method-assign]
+        coord._elect_ha_adv_roles(["p1_send_mesh_pdu", "p2_send_mesh_pdu"], now=100.0)
+        self.assertEqual(sorted(slug_calls), ["src_a", "src_b"])
+
+        # 3. auto_discover_ble cap (_MAX_AUTO_MIBEACON)
+        coord.auto_discover_ble = True
+        for i in range(coord_mod._MAX_AUTO_MIBEACON + 5):
+            coord._auto_register_passive_ble(f"DE:AD:00:00:{i >> 8:02X}:{i & 0xFF:02X}", name=f"S{i}", model="ATC", rssi=-55)
+        self.assertEqual(len(coord._auto_mibeacon_macs), coord_mod._MAX_AUTO_MIBEACON)
+
+        # 4. device_trigger ignores None/unavailable -> state (reload/startup) while firing unknown/normal -> click
+        ev_reg = ha_er.async_get(hass)
+        ev_reg.entries.append(
+            SimpleNamespace(
+                id="ent_v0126_btn",
+                entity_id="event.v0126_btn",
+                device_id="ha_dev_v0126",
+                domain="event",
+                platform=const.DOMAIN,
+                device_class="button",
+                original_device_class="button",
+                capabilities={"event_types": ["click"]},
+            )
+        )
+        fired: list[dict[str, Any]] = []
+        unsub = await dt_mod.async_attach_trigger(
+            hass,
+            {"platform": "device", "domain": const.DOMAIN, "device_id": "ha_dev_v0126", "entity_id": "ent_v0126_btn", "type": "click"},
+            lambda data, _ctx=None: fired.append(data),
+            {"trigger_data": {"id": "t_reload"}},
+        )
+        cb = ha_hev._listeners["event.v0126_btn"][0]
+        cb(SimpleNamespace(data={"entity_id": "event.v0126_btn", "old_state": None, "new_state": SimpleNamespace(state="2026-01-01", attributes={"event_type": "click"})}, context=None))
+        cb(SimpleNamespace(data={"entity_id": "event.v0126_btn", "old_state": SimpleNamespace(state="unavailable", attributes={}), "new_state": SimpleNamespace(state="2026-01-01", attributes={"event_type": "click"})}, context=None))
+        self.assertEqual(len(fired), 0)
+        cb(SimpleNamespace(data={"entity_id": "event.v0126_btn", "old_state": SimpleNamespace(state="unknown", attributes={}), "new_state": SimpleNamespace(state="2026-01-02", attributes={"event_type": "click"})}, context=None))
+        self.assertEqual(len(fired), 1)
+        unsub()
 
 
 if __name__ == "__main__":

@@ -1068,6 +1068,7 @@ const state = {
   lastHtml: {},
   lastText: {},
   lastEvtId: 0,
+  clearedEvtId: 0,
   evtInit: false,
   evtEmpty: true,
   logPaused: false,
@@ -1115,7 +1116,14 @@ async function api(url, opts={}){
   const headers = { ...(opts.headers || {}) };
   if(method !== 'GET' && method !== 'HEAD' && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
   if(isStatus && state.statusEtag) headers['If-None-Match'] = state.statusEtag;
-  const r = await fetch(apiUrl(url), { ...opts, headers });
+  const ctrl = (!opts.signal && typeof AbortController !== 'undefined') ? new AbortController() : null;
+  const tmoId = ctrl ? setTimeout(() => ctrl.abort(), 15000) : null;
+  let r;
+  try{
+    r = await fetch(apiUrl(url), { ...opts, headers, ...(ctrl ? { signal: ctrl.signal } : {}) });
+  }finally{
+    if(tmoId !== null) clearTimeout(tmoId);
+  }
   if(isStatus && r.status === 304) return null;
   if(isStatus){
     const etag = r.headers.get('ETag');
@@ -2082,19 +2090,20 @@ function patchEvtLog(events){
   if(state.logPaused) return;
   const el = $('evtLog');
   if(!el) return;
-  if(!events.length){
+  const visible = state.clearedEvtId > 0 ? events.filter(e => Number(e.id || 0) > state.clearedEvtId) : events;
+  if(!visible.length){
     if(!state.evtInit || !state.evtEmpty){
-      el.textContent = '等待 BLE 广播或 Mesh 事件...';
+      el.textContent = state.clearedEvtId > 0 ? '已清空显示（等待新事件...）' : '等待 BLE 广播或 Mesh 事件...';
       state.evtInit = true;
       state.evtEmpty = true;
-      state.lastEvtId = 0;
+      if(events.length) state.lastEvtId = Number(events[events.length - 1].id || state.lastEvtId);
     }
     return;
   }
-  const latestId = Number(events[events.length - 1].id || 0);
-  const firstId = Number(events[0].id || 0);
+  const latestId = Number(visible[visible.length - 1].id || 0);
+  const firstId = Number(visible[0].id || 0);
   if(!latestId){
-    const html = events.slice().reverse().map(e =>
+    const html = visible.slice().reverse().map(e =>
       `<div><span class="muted">${esc(e.ts)}</span> [${esc(e.kind)}] ${esc(e.summary)}</div>`
     ).join('');
     setHtmlIfChanged('evtLog', html);
@@ -2102,10 +2111,10 @@ function patchEvtLog(events){
     state.evtEmpty = false;
     return;
   }
-  if(state.evtInit && !state.evtEmpty && latestId === state.lastEvtId) return;
+  if(state.evtInit && !state.evtEmpty && latestId <= state.lastEvtId) return;
   if(!state.evtInit || state.evtEmpty || firstId > state.lastEvtId){
     const frag = document.createDocumentFragment();
-    for(let i = events.length - 1; i >= 0; i--) frag.appendChild(makeEvtRow(events[i]));
+    for(let i = visible.length - 1; i >= 0; i--) frag.appendChild(makeEvtRow(visible[i]));
     el.textContent = '';
     el.appendChild(frag);
     state.lastEvtId = latestId;
@@ -2113,7 +2122,7 @@ function patchEvtLog(events){
     state.evtEmpty = false;
     return;
   }
-  const added = events.filter(e => Number(e.id || 0) > state.lastEvtId);
+  const added = visible.filter(e => Number(e.id || 0) > state.lastEvtId);
   if(!added.length) return;
   const prevTop = el.scrollTop;
   const prevHeight = el.scrollHeight;
@@ -2350,9 +2359,9 @@ function applyStatus(s){
   if(gwListEl){
     const gws = (s.self_heal && s.self_heal.gateways) || (s.config && s.config.mesh_gateways) || [];
     if(!gws.length){
-      setHtmlIfChanged(gwListEl, '<span class="muted">未配置局域网小米网关（仅标准 0x1827 设备自动 PB-GATT 自愈）</span>');
+      setHtmlIfChanged('gwList', '<span class="muted">未配置局域网小米网关（仅标准 0x1827 设备自动 PB-GATT 自愈）</span>');
     }else{
-      setHtmlIfChanged(gwListEl, gws.map(g => (
+      setHtmlIfChanged('gwList', gws.map(g => (
         `<span class="pill ok">${esc(g.name || g.ip)} · ${esc(g.ip)}${g.model ? ' · ' + esc(g.model) : ''}`
         + ` <button type="button" class="sm" data-act="del-gw" data-ip="${esc(g.ip)}" aria-label="删除网关">×</button></span>`
       )).join(' '));
@@ -2545,9 +2554,10 @@ function connectSse(){
       scheduleNextPoll();
     };
     es.onerror = () => {
+      const wasHealthy = state.sseHealthy;
       state.sseHealthy = false;
       updateConnBadge();
-      scheduleNextPoll();
+      if(wasHealthy || !state.pollTimer) scheduleNextPoll();
     };
     const onSseMsg = evt => {
       state.sseHealthy = true;
@@ -2560,11 +2570,15 @@ function connectSse(){
             return;
           }
           if(payload && payload.ts && payload.summary && !state.logPaused){
+            const evId = Number(payload.id || 0);
+            if(evId > 0 && (evId <= state.lastEvtId || evId <= state.clearedEvtId)) return;
             const el = $('evtLog');
             if(el){
               if(state.evtEmpty){ el.textContent = ''; state.evtEmpty = false; }
               el.prepend(makeEvtRow(payload));
               while(el.childElementCount > 80) el.lastElementChild.remove();
+              if(evId > 0) state.lastEvtId = Math.max(state.lastEvtId, evId);
+              state.evtInit = true;
             }
           }
         }catch(_e){}
@@ -2572,7 +2586,7 @@ function connectSse(){
       scheduleDebouncedSseRefresh();
     };
     es.onmessage = onSseMsg;
-    for(const evName of ['status', 'update', 'event', 'mesh', 'mibeacon']){
+    for(const evName of ['status', 'status_dirty', 'update', 'event', 'mesh', 'mibeacon']){
       es.addEventListener(evName, onSseMsg);
     }
   }catch(_e){
@@ -2708,6 +2722,7 @@ $('btnToggleLogPause').addEventListener('click', () => {
 $('btnClearEvtLog').addEventListener('click', () => {
   $('evtLog').textContent = '已清空显示（等待新事件...）';
   state.evtEmpty = true;
+  state.clearedEvtId = Math.max(state.clearedEvtId, state.lastEvtId);
 });
 
 /* --- Tab 3: Deploy Generators & TX Self-Test --- */
@@ -3095,6 +3110,7 @@ const cloudQrDialog = $('cloudQrDialog');
 let qrFlowId = '';
 let qrPollTimer = null;
 let qrPolling = false;
+let qrStartSeq = 0;
 
 function stopQrPoll(){
   if(qrPollTimer){ clearInterval(qrPollTimer); qrPollTimer = null; }
@@ -3131,6 +3147,7 @@ function renderCloudExtractionSummary(s){
 }
 
 async function startCloudQrFlow(){
+  const mySeq = ++qrStartSeq;
   stopQrPoll();
   const banner = $('qrStatusBanner');
   const img = $('qrImg');
@@ -3150,6 +3167,7 @@ async function startCloudQrFlow(){
     const payload = { region };
     if(homeId) payload.home_id = homeId;
     const r = await api('api/cloud/qr/start', { method: 'POST', body: JSON.stringify(payload) });
+    if(mySeq !== qrStartSeq || !cloudQrDialog.open) return;
     qrFlowId = r.flow_id || '';
     const src = r.qr_data_uri || r.qr_image_url || '';
     if(src){
@@ -3165,8 +3183,10 @@ async function startCloudQrFlow(){
     }
     banner.className = 'banner warn';
     banner.textContent = `请用小米手机「设置→小米账号→扫一扫」/ 手机相机扫码，或直接点下方链接在浏览器登录确认（${region} 区）...`;
+    stopQrPoll();
     qrPollTimer = setInterval(pollCloudQrOnce, 1500);
   }catch(err){
+    if(mySeq !== qrStartSeq || !cloudQrDialog.open) return;
     banner.className = 'banner err';
     banner.textContent = '获取二维码失败: ' + err.message;
     ph.textContent = '加载失败';
@@ -3215,6 +3235,7 @@ $('qrRegion').addEventListener('change', () => {
 });
 $('btnCloseCloudQr').addEventListener('click', () => cloudQrDialog.close());
 cloudQrDialog.addEventListener('close', () => {
+  qrStartSeq++;
   stopQrPoll();
   qrFlowId = '';
 });

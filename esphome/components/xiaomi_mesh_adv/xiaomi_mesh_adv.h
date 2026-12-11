@@ -72,6 +72,7 @@ class XiaomiMeshAdvComponent : public Component
     this->queue_head_ = 0;
     this->queue_count_ = 0;
     this->config_retry_count_ = 0;
+    this->stale_config_drops_ = 0;
   }
   bool start_next_tx_();
   void stop_current_tx_();
@@ -83,6 +84,7 @@ class XiaomiMeshAdvComponent : public Component
   uint8_t queue_head_{0};
   uint8_t queue_count_{0};
   uint8_t config_retry_count_{0};
+  uint8_t stale_config_drops_{0};
   uint32_t state_deadline_ms_{0};
   std::array<PduEntry, MAX_QUEUE_LEN> queue_{};
 };

@@ -464,6 +464,15 @@ class LinuxRawHciMeshTransport:
             return False
         try:
             sock = socket.socket(_AF_BLUETOOTH, socket.SOCK_RAW, _BTPROTO_HCI)
+        except Exception as exc:
+            _LOGGER.info(
+                "Raw HCI Mesh socket on hci%d unavailable (%s); continuing with standard Bleak proxy (GATT/MiBeacon). "
+                "Add CAP_NET_RAW/CAP_NET_ADMIN for direct 0x2A RX/TX.",
+                self.hci_index,
+                exc,
+            )
+            return False
+        try:
             sock.bind((self.hci_index,))
             # struct hci_filter { uint32_t type_mask; uint32_t event_mask[2]; uint16_t opcode; } (14 bytes on LE Linux)
             type_mask = 1 << _HCI_PKT_EVENT
@@ -473,6 +482,8 @@ class LinuxRawHciMeshTransport:
             sock.setsockopt(_SOL_HCI, _HCI_FILTER_OPT, flt)
             sock.setblocking(False)
         except Exception as exc:
+            with contextlib.suppress(OSError):
+                sock.close()
             _LOGGER.info(
                 "Raw HCI Mesh socket on hci%d unavailable (%s); continuing with standard Bleak proxy (GATT/MiBeacon). "
                 "Add CAP_NET_RAW/CAP_NET_ADMIN for direct 0x2A RX/TX.",
@@ -499,10 +510,14 @@ class LinuxRawHciMeshTransport:
                 pkt = sock.recv(512)
             except BlockingIOError:
                 break
-            except OSError:
-                break
+            except OSError as exc:
+                _LOGGER.warning("Raw HCI socket on hci%d closed/errored (%s); stopping reader", self.hci_index, exc)
+                self.stop()
+                return
             if not pkt:
-                break
+                _LOGGER.warning("Raw HCI socket on hci%d returned EOF; stopping reader", self.hci_index)
+                self.stop()
+                return
             mv = memoryview(pkt)
             if len(mv) < 5 or mv[0] != _HCI_PKT_EVENT or mv[1] != _EVT_LE_META_EVENT:
                 continue
@@ -619,6 +634,8 @@ class BleakProxyBackend:
         self._scanner = None
         self._ble_devices: collections.OrderedDict[int, object] = collections.OrderedDict()
         self._clients: dict[int, object] = {}
+        self._connecting_addrs: set[int] = set()
+        self._connect_locks: dict[int, asyncio.Lock] = {}
         self._notify_callbacks: dict[tuple[int, int], Callable[[int, bytearray], None]] = {}
         self._services_cache: dict[int, list[ProxyGattService]] = {}
         self._char_uuids: dict[tuple[int, int], str] = {}
@@ -757,40 +774,53 @@ class BleakProxyBackend:
         del use_cache
         from bleak import BleakClient
 
-        if address in self._clients:
-            cl = self._clients[address]
-            if getattr(cl, "is_connected", False):
-                return int(getattr(cl, "mtu_size", 23) or 23)
-            await self.disconnect(address)
+        lock = self._connect_locks.get(address)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._connect_locks[address] = lock
+        async with lock:
+            if address in self._clients:
+                cl = self._clients[address]
+                if getattr(cl, "is_connected", False):
+                    return int(getattr(cl, "mtu_size", 23) or 23)
+                await self.disconnect(address)
 
-        if len(self._clients) >= self._max_connections:
-            raise BleProxyError("No free BLE connection slots", error_code=13)
+            if len(self._clients) + len(self._connecting_addrs) >= self._max_connections:
+                raise BleProxyError("No free BLE connection slots", error_code=13)
+            self._connecting_addrs.add(address)
 
-        target = self._ble_devices.get(address) or mac_int_to_str(address)
-        kwargs: dict[str, object] = {"adapter": self.adapter} if self.adapter else {}
-        if address_type == 1 and sys.platform.startswith("linux"):
-            kwargs["address_type"] = "random"
+            target = self._ble_devices.get(address) or mac_int_to_str(address)
+            kwargs: dict[str, object] = {"adapter": self.adapter} if self.adapter else {}
+            if address_type == 1 and sys.platform.startswith("linux"):
+                kwargs["address_type"] = "random"
 
-        client = None
+            client = None
 
-        def _on_disc(cl) -> None:
-            if self._clients.get(address) is cl:
-                self._clients.pop(address, None)
-                self._clear_addr_state(address)
-                if self._on_peripheral_disconnect is not None:
-                    self._on_peripheral_disconnect(address, 0)
+            def _on_disc(cl) -> None:
+                if self._clients.get(address) is cl:
+                    self._clients.pop(address, None)
+                    self._clear_addr_state(address)
+                    if self._on_peripheral_disconnect is not None:
+                        self._on_peripheral_disconnect(address, 0)
 
-        try:
-            client = BleakClient(target, disconnected_callback=_on_disc, **kwargs)
-            await client.connect(timeout=10.0)
-        except Exception as exc:
-            if client is not None:
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(client.disconnect(), timeout=3.0)
-            raise BleProxyError(str(exc), error_code=0x3E) from exc
+            try:
+                client = BleakClient(target, disconnected_callback=_on_disc, **kwargs)
+                await client.connect(timeout=10.0)
+            except asyncio.CancelledError:
+                if client is not None:
+                    with contextlib.suppress(BaseException):
+                        await finish_cleanup(client.disconnect(), grace=3.0)
+                raise
+            except Exception as exc:
+                if client is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(client.disconnect(), timeout=3.0)
+                raise BleProxyError(str(exc), error_code=0x3E) from exc
+            finally:
+                self._connecting_addrs.discard(address)
 
-        self._clients[address] = client
-        return int(getattr(client, "mtu_size", 23) or 23)
+            self._clients[address] = client
+            return int(getattr(client, "mtu_size", 23) or 23)
 
     async def disconnect(self, address: int) -> None:
         client = self._clients.pop(address, None)
@@ -1021,6 +1051,10 @@ class EspHomeMdnsAdvertiser:
     def start(self, loop: asyncio.AbstractEventLoop) -> bool:
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        except OSError as exc:
+            _LOGGER.debug("mDNS advertiser unavailable (%s); continuing without mDNS", exc)
+            return False
+        try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             with contextlib.suppress(AttributeError, OSError):
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
@@ -1029,6 +1063,8 @@ class EspHomeMdnsAdvertiser:
             sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
             sock.setblocking(False)
         except OSError as exc:
+            with contextlib.suppress(OSError):
+                sock.close()
             _LOGGER.debug("mDNS advertiser unavailable (%s); continuing without mDNS", exc)
             return False
 
@@ -1061,7 +1097,12 @@ class EspHomeMdnsAdvertiser:
                 break
             _qtype, qclass = struct.unpack_from(">HH", pkt, pos)
             pos += 4
-            if qname.lower() in (self._SVC_TYPE, self.instance_name.lower(), self.host_fqdn.lower()):
+            qname_norm = qname.lower().rstrip(".")
+            if qname_norm in (
+                self._SVC_TYPE.rstrip("."),
+                self.instance_name.lower().rstrip("."),
+                self.host_fqdn.lower().rstrip("."),
+            ):
                 matched = True
                 if qclass & 0x8000:
                     unicast = True
@@ -1110,8 +1151,20 @@ class _ProxyClientSession:
         self._flush_task: asyncio.Task | None = None
         self._flushing: bool = False
         self._tasks: set[asyncio.Task] = set()
+        self._gatt_locks: dict[int, asyncio.Lock] = {}
+
+    def _gatt_lock_for(self, addr: int) -> asyncio.Lock:
+        lk = self._gatt_locks.get(addr)
+        if lk is None:
+            lk = asyncio.Lock()
+            self._gatt_locks[addr] = lk
+        return lk
 
     def _spawn(self, coro: Awaitable[object]) -> None:
+        if self.closing or self._closed:
+            if asyncio.iscoroutine(coro):
+                coro.close()
+            return
         task = asyncio.create_task(coro)
         self._tasks.add(task)
 
@@ -1144,7 +1197,6 @@ class _ProxyClientSession:
     async def _delayed_flush(self) -> None:
         try:
             await asyncio.sleep(_ADV_FLUSH_INTERVAL_S)
-            self._flush_task = None
             if not self._flushing:
                 self._flushing = True
                 await self._drain_advs()
@@ -1152,6 +1204,9 @@ class _ProxyClientSession:
             return
         except Exception:
             self._flushing = False
+        finally:
+            if self._flush_task is asyncio.current_task():
+                self._flush_task = None
 
     async def _drain_advs(self) -> None:
         try:
@@ -1193,6 +1248,8 @@ class _ProxyClientSession:
                 await asyncio.wait_for(self.writer.drain(), timeout=5.0)
             except Exception:
                 self.closing = True
+                with contextlib.suppress(Exception):
+                    self.writer.close()
 
     async def _handshake_if_needed(self) -> bool:
         psk = self.server._noise_psk_bytes
@@ -1339,7 +1396,7 @@ class _ProxyClientSession:
             return
 
         if msg_type == MSG_EXECUTE_SERVICE_REQ:
-            await self._handle_execute_service(payload)
+            self._spawn(self._handle_execute_service(payload))
             return
 
         if msg_type == MSG_BLE_SUB_ADV_REQ:
@@ -1453,21 +1510,31 @@ class _ProxyClientSession:
             return
         if rtype in (BLE_REQ_CONNECT, BLE_REQ_CONNECT_V3_WITH_CACHE, BLE_REQ_CONNECT_V3_WITHOUT_CACHE):
             use_cache = rtype == BLE_REQ_CONNECT_V3_WITH_CACHE
+            reserved = False
             try:
                 if not self.server.can_acquire_addr(self, addr):
                     raise BleProxyError("Address owned by another active session", error_code=11)
-                mtu = await self.server.backend.connect(addr, address_type=addr_type, use_cache=use_cache)
                 self.server.acquire_addr(self, addr)
+                reserved = True
+                mtu = await self.server.backend.connect(addr, address_type=addr_type, use_cache=use_cache)
                 await self.send_packet(
                     MSG_BLE_DEVICE_CONN_RESP,
                     pb_field_varint(1, addr) + pb_field_varint(2, 1) + pb_field_varint(3, mtu),
                 )
+            except asyncio.CancelledError:
+                if reserved:
+                    self.server.release_addr(self, addr)
+                raise
             except BleProxyError as exc:
+                if reserved:
+                    self.server.release_addr(self, addr)
                 await self.send_packet(
                     MSG_BLE_DEVICE_CONN_RESP,
                     pb_field_varint(1, addr) + pb_field_varint(2, 0) + pb_field_varint(3, 23) + pb_field_varint(4, exc.error_code),
                 )
             except Exception:
+                if reserved:
+                    self.server.release_addr(self, addr)
                 await self.send_packet(
                     MSG_BLE_DEVICE_CONN_RESP,
                     pb_field_varint(1, addr) + pb_field_varint(2, 0) + pb_field_varint(3, 23) + pb_field_varint(4, 0x3E),
@@ -1512,11 +1579,12 @@ class _ProxyClientSession:
     async def _handle_gatt_write(self, payload: bytes) -> None:
         addr, handle, resp_req, data = _parse_gatt_write_req(payload)
         try:
-            if addr not in self.owned_addrs:
-                raise BleProxyError("Not connected", error_code=22)
-            await self.server.backend.write_gatt(addr, handle, data, response=resp_req)
-            if resp_req:
-                await self.send_packet(MSG_BLE_GATT_WRITE_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle))
+            async with self._gatt_lock_for(addr):
+                if addr not in self.owned_addrs:
+                    raise BleProxyError("Not connected", error_code=22)
+                await self.server.backend.write_gatt(addr, handle, data, response=resp_req)
+                if resp_req:
+                    await self.send_packet(MSG_BLE_GATT_WRITE_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle))
         except Exception as exc:
             if resp_req:
                 await self._send_gatt_error(addr, handle, exc)
@@ -1524,20 +1592,22 @@ class _ProxyClientSession:
     async def _handle_desc_write(self, payload: bytes) -> None:
         addr, handle, data = _parse_desc_write_req(payload)
         try:
-            if addr not in self.owned_addrs:
-                raise BleProxyError("Not connected", error_code=22)
-            await self.server.backend.write_descriptor(addr, handle, data)
-            await self.send_packet(MSG_BLE_GATT_WRITE_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle))
+            async with self._gatt_lock_for(addr):
+                if addr not in self.owned_addrs:
+                    raise BleProxyError("Not connected", error_code=22)
+                await self.server.backend.write_descriptor(addr, handle, data)
+                await self.send_packet(MSG_BLE_GATT_WRITE_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle))
         except Exception as exc:
             await self._send_gatt_error(addr, handle, exc)
 
     async def _handle_gatt_notify(self, payload: bytes) -> None:
         addr, handle, enable = _parse_gatt_notify_req(payload)
         try:
-            if addr not in self.owned_addrs:
-                raise BleProxyError("Not connected", error_code=22)
-            await self.server.backend.set_notify(addr, handle, enable=enable)
-            await self.send_packet(MSG_BLE_GATT_NOTIFY_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle))
+            async with self._gatt_lock_for(addr):
+                if addr not in self.owned_addrs:
+                    raise BleProxyError("Not connected", error_code=22)
+                await self.server.backend.set_notify(addr, handle, enable=enable)
+                await self.send_packet(MSG_BLE_GATT_NOTIFY_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle))
         except Exception as exc:
             await self._send_gatt_error(addr, handle, exc)
 
@@ -1550,21 +1620,30 @@ class _ProxyClientSession:
         self.sub_conn_free = False
         self._cancel_flush_timer()
         self.adv_queue.clear()
-        for task in list(self._tasks):
+        to_await = list(self._tasks)
+        self._tasks.clear()
+        for task in to_await:
             if not task.done():
                 task.cancel()
-        self._tasks.clear()
-        released_any = False
-        for addr in list(self.owned_addrs):
-            released_any = True
-            if self.server.release_addr(self, addr):
-                with contextlib.suppress(Exception):
-                    await self.server.backend.disconnect(addr)
-        if released_any:
-            await self.server.broadcast_connections_free()
-        with contextlib.suppress(Exception):
-            self.writer.close()
-            await asyncio.wait_for(self.writer.wait_closed(), timeout=1.5)
+        if to_await:
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(asyncio.gather(*to_await, return_exceptions=True), timeout=2.0)
+        try:
+            released_any = False
+            for addr in list(self.owned_addrs):
+                self._gatt_locks.pop(addr, None)
+                released_any = True
+                if self.server.release_addr(self, addr):
+                    with contextlib.suppress(BaseException):
+                        await finish_cleanup(self.server.backend.disconnect(addr), grace=3.0)
+            if released_any:
+                with contextlib.suppress(BaseException):
+                    await self.server.broadcast_connections_free()
+        finally:
+            self._gatt_locks.clear()
+            with contextlib.suppress(Exception):
+                self.writer.close()
+                await asyncio.wait_for(self.writer.wait_closed(), timeout=1.5)
 
 
 def _encode_scanner_state(state: int, mode: int, cfg_mode: int) -> bytes:

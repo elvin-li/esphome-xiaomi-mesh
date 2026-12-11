@@ -1,6 +1,7 @@
 """Native Home Assistant integration for Xiaomi BLE Mesh 1.0/2.0 & MiBeacon via ESPHome proxies."""
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, STATE_UNAVAILABLE, STATE_UNKNOWN
@@ -273,18 +274,19 @@ def _async_register_services(hass: HomeAssistant) -> None:
 async def async_setup_entry(hass: HomeAssistant, entry: XiaomiMeshConfigEntry) -> bool:
     """Set up ESPHome Xiaomi BLE Mesh from a config entry."""
     coordinator = XiaomiMeshCoordinator(hass, entry)
-    await coordinator.async_start()
-    await _async_migrate_legacy_mibeacon_entities(hass, entry, coordinator)
-    entry.runtime_data = coordinator
-
-    async def _on_ha_stop(_event: Event) -> None:
-        await coordinator.async_stop()
-
-    entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _on_ha_stop))
     try:
+        await coordinator.async_start()
+        await _async_migrate_legacy_mibeacon_entities(hass, entry, coordinator)
+        entry.runtime_data = coordinator
+
+        async def _on_ha_stop(_event: Event) -> None:
+            await coordinator.async_stop()
+
+        entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _on_ha_stop))
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    except Exception:
-        await coordinator.async_stop()
+    except BaseException:
+        with contextlib.suppress(BaseException):
+            await coordinator.async_stop()
         raise
     _async_register_services(hass)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))

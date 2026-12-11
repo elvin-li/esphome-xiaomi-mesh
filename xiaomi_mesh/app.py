@@ -152,7 +152,7 @@ class BridgeApp:
         self._recent_events: collections.deque[dict] = collections.deque(maxlen=80)
         self._mb_counter = MiBeaconCounterTracker(max_entries=512)
         self._mb_readings: collections.OrderedDict[str, dict[str, object]] = collections.OrderedDict()
-        self._mb_meta: dict[str, dict[str, Any]] = {}
+        self._mb_meta: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
         self._last_net_id: bytes = b""
         self._persisted_seq: int = int(self.store.config["mesh"].get("seq", 1))
         self._persisted_iv: int = int(self.store.config["mesh"].get("iv_index", 0))
@@ -166,6 +166,7 @@ class BridgeApp:
         self.self_healer = MeshSelfHealCoordinator()
         self._sse_lock = threading.Lock()
         self._sse_subs: set[queue.Queue[tuple[str, dict[str, Any]] | None]] = set()
+        self._stopping: bool = False
         self._learn_until: float = 0.0
         self._learn_target_did: str = ""
         self._learn_hits: collections.deque[dict] = collections.deque(maxlen=200)
@@ -195,10 +196,12 @@ class BridgeApp:
             self._cloud_qr = MiCloudQrManager()
         return self._cloud_qr
 
-    def subscribe_sse(self) -> queue.Queue[tuple[str, dict[str, Any]]]:
-        """Register and return a bounded queue for real-time SSE updates."""
+    def subscribe_sse(self) -> queue.Queue[tuple[str, dict[str, Any]]] | None:
+        """Register and return a bounded queue for real-time SSE updates, or None if full/stopping."""
         q: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(maxsize=64)
         with self._sse_lock:
+            if self._stopping or len(self._sse_subs) >= 64:
+                return None
             self._sse_subs.add(q)
         return q  # type: ignore[return-value]
 
@@ -887,7 +890,22 @@ class BridgeApp:
         proxy: str = "",
         now: float = 0.0,
     ) -> dict[str, Any]:
-        meta_rec = self._mb_meta.setdefault(mac, {})
+        meta_rec = self._mb_meta.get(mac)
+        if meta_rec is None:
+            meta_rec = {}
+            self._mb_meta[mac] = meta_rec
+        self._mb_meta.move_to_end(mac)
+        if len(self._mb_meta) > 512:
+            # Prefer evicting unsaved passive MACs before saved ones
+            for cand_mac in list(self._mb_meta.keys()):
+                if len(self._mb_meta) <= 512:
+                    break
+                if cand_mac != mac and self.store.mibeacon_entry_for_mac(cand_mac) is None:
+                    self._mb_meta.pop(cand_mac, None)
+                    self._mb_readings.pop(cand_mac, None)
+            while len(self._mb_meta) > 512:
+                ev_mac, _ = self._mb_meta.popitem(last=False)
+                self._mb_readings.pop(ev_mac, None)
         if did:
             meta_rec["did"] = did
         if name:
@@ -1352,13 +1370,21 @@ class BridgeApp:
                     items=res.items,
                 )
 
-    async def start_cloud_qr(self, region: str = "cn", *, account_base: str | None = None, api_base: str | None = None) -> dict:
+    async def start_cloud_qr(
+        self,
+        region: str = "cn",
+        *,
+        account_base: str | None = None,
+        api_base: str | None = None,
+        home_id: str | None = None,
+    ) -> dict:
         """Start a one-time Mi Home QR login flow (tokens stay in RAM only)."""
         sess = await asyncio.to_thread(
             self.cloud_qr.start_session,
             region,
             account_base=account_base,
             api_base=api_base,
+            home_id=home_id,
         )
         return {
             "flow_id": sess.flow_id,
@@ -1399,7 +1425,7 @@ class BridgeApp:
         return {"state": "done", "summary": summary}
 
     def _on_mqtt_command(self, did: str, siid: int, piid: int, value: object) -> None:
-        if self._loop is None:
+        if self._loop is None or not self._loop.is_running():
             return
         asyncio.run_coroutine_threadsafe(self.send_mesh_property(did, siid, piid, value), self._loop)
 
@@ -1672,7 +1698,11 @@ class BridgeApp:
             self._cmd_verifier.discard(pending)
             return {"sent": False, "bearer": "none", "detail": f"无法编码控制指令 ({siid}:{piid}={value})"}
 
-        sent, bearer, detail = await self._dispatch_mesh_pdus(pdus, target_did=dev.did, target_mac=dev.mac)
+        try:
+            sent, bearer, detail = await self._dispatch_mesh_pdus(pdus, target_did=dev.did, target_mac=dev.mac)
+        except BaseException:
+            self._cmd_verifier.discard(pending)
+            raise
 
         last_seq = max(1, (self.mesh.seq - 1) & 0xFFFFFF)
         if sent:
@@ -2370,6 +2400,10 @@ class BridgeApp:
             len(self.mesh.recent_unknown_sources),
             proxies_sig,
             id(pool._session),
+            pool._cluster_epoch,
+            pool._cluster_primary,
+            pool._cluster_secondary,
+            tuple(sorted(pool._cluster_roles.items())),
             len(pool._candidates),
             pool.last_gatt_error,
             pool._provisioning,
@@ -3429,21 +3463,23 @@ class BridgeApp:
             self.spec_registry.trim_idle_caches()
 
     async def stop(self) -> None:
+        self._stopping = True
         try:
             if self._trim_handle is not None:
                 self._trim_handle.cancel()
                 self._trim_handle = None
+            if self._web_server is not None:
+                evt = getattr(self._web_server, "_sse_shutdown_evt", None)
+                if evt is not None:
+                    evt.set()
             with self._sse_lock:
                 sse_subs = list(self._sse_subs)
                 self._sse_subs.clear()
             for q in sse_subs:
-                try:
+                with contextlib.suppress(Exception):
+                    with q.mutex:
+                        q.queue.clear()
                     q.put_nowait(None)
-                except queue.Full:
-                    with contextlib.suppress(queue.Empty):
-                        q.get_nowait()
-                    with contextlib.suppress(queue.Full):
-                        q.put_nowait(None)
             verify_tasks = list(self._cmd_verifier.tasks)
             self._cmd_verifier.clear()
             if verify_tasks:
@@ -3470,7 +3506,7 @@ class BridgeApp:
                 with contextlib.suppress(Exception):
                     srv.server_close()
             with contextlib.suppress(Exception):
-                self.mqtt.stop()
+                await asyncio.to_thread(self.mqtt.stop)
             if self.local_ble is not None:
                 ble = self.local_ble
                 self.local_ble = None

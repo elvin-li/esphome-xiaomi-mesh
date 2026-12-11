@@ -221,8 +221,9 @@ def _miio_roundtrip_once(
     key, iv = _derive_miio_key_iv(token_bytes)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.settimeout(max(0.2, float(timeout)))
-        sock.sendto(_HELLO_PACKET, (ip, port))
-        hello, _ = sock.recvfrom(4096)
+        sock.connect((ip, port))
+        sock.send(_HELLO_PACKET)
+        hello = sock.recv(4096)
         if len(hello) < 32 or struct.unpack_from(">H", hello, 0)[0] != _MIIO_MAGIC:
             raise MiioRpcError(f"invalid miIO HELLO reply from {ip}:{port}")
         device_id = hello[8:12]
@@ -239,9 +240,9 @@ def _miio_roundtrip_once(
         pkt_len = 32 + len(ciphertext)
         header = struct.pack(">HH4s4sI", _MIIO_MAGIC, pkt_len, b"\x00\x00\x00\x00", device_id, stamp)
         checksum = hashlib.md5(header + token_bytes + ciphertext).digest()
-        sock.sendto(header + checksum + ciphertext, (ip, port))
+        sock.send(header + checksum + ciphertext)
 
-        resp, _ = sock.recvfrom(65535)
+        resp = sock.recv(65535)
         if len(resp) < 32:
             raise MiioRpcError(f"short miIO reply ({len(resp)} bytes) from {ip}:{port}")
         magic, resp_len = struct.unpack_from(">HH", resp, 0)
@@ -254,6 +255,8 @@ def _miio_roundtrip_once(
         enc_body = resp[32:resp_len]
         if not enc_body:
             return {"id": msg_id, "result": {}}
+        if len(enc_body) % 16 != 0:
+            raise MiioRpcError(f"invalid miIO encrypted payload length ({len(enc_body)}) from {ip}:{port}")
         decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
         plain = _pkcs7_unpad(decryptor.update(enc_body) + decryptor.finalize())
         text = plain.rstrip(b"\x00").decode("utf-8", errors="replace").strip()
@@ -535,7 +538,7 @@ class MeshSelfHealCoordinator:
         self._max_rescans = max(0, int(max_rescans))
         self._bad_gateways: dict[str, float] = {}
         self._cooldown_by_mac: dict[str, float] = {}
-        self._frozen_prefs: dict[str, dict[str, Any]] = {}
+        self._frozen_prefs: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
         self._lock = asyncio.Lock()
         self.history: collections.deque[dict[str, Any]] = collections.deque(maxlen=20)
 
@@ -545,9 +548,13 @@ class MeshSelfHealCoordinator:
             return {}
         existing = self._frozen_prefs.get(did)
         if existing is not None:
+            self._frozen_prefs.move_to_end(did)
             return dict(existing)
         snap = dict(prefs) if isinstance(prefs, Mapping) else {}
         self._frozen_prefs[did] = snap
+        self._frozen_prefs.move_to_end(did)
+        while len(self._frozen_prefs) > 128:
+            self._frozen_prefs.popitem(last=False)
         return dict(snap)
 
     def has_pending_restore(self, did: str) -> bool:
@@ -619,7 +626,7 @@ class MeshSelfHealCoordinator:
             if reply is None:
                 continue
             if is_unsupported_miio_error(reply):
-                self._bad_gateways[gw["ip"]] = now
+                self._bad_gateways[gw["ip"]] = time.monotonic()
                 continue
             rows = reply.get("result")
             if isinstance(rows, dict):
@@ -669,6 +676,11 @@ class MeshSelfHealCoordinator:
             now = time.monotonic()
             if force:
                 self._bad_gateways.clear()
+            else:
+                for bg_ip in [k for k, ts in self._bad_gateways.items() if (now - ts) >= GATEWAY_BAD_TTL_S]:
+                    self._bad_gateways.pop(bg_ip, None)
+            for cd_mac in [k for k, ts in self._cooldown_by_mac.items() if (now - ts) >= HEAL_MAC_COOLDOWN_S]:
+                self._cooldown_by_mac.pop(cd_mac, None)
             eligible_gws = [
                 gw
                 for gw in normalize_gateway_list(gateways)
@@ -725,7 +737,7 @@ class MeshSelfHealCoordinator:
                         break
                 if chosen is None:
                     continue
-                self._cooldown_by_mac[mac] = now
+                self._cooldown_by_mac[mac] = time.monotonic()
                 dev_obj = norm_known.get(mac)
                 dev_did = str(getattr(dev_obj, "did", "") or (dev_obj.get("did") if isinstance(dev_obj, Mapping) else "") or "")
                 bound.append(

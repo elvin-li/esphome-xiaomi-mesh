@@ -1084,6 +1084,55 @@ class TestEspHomeProxyPool(unittest.IsolatedAsyncioTestCase):
         ct = c_enc.encrypt_with_ad(b"", b"hello-mesh")
         self.assertEqual(c_dec.decrypt_with_ad(b"", memoryview(ct)), b"hello-mesh")
 
+    async def test_v0126_pool_recheck_match_cache_and_self_close(self) -> None:
+        from unittest.mock import AsyncMock
+        from xiaomi_mesh.esphome_api import EspHomeProxyClient
+        from xiaomi_mesh.esphome_pool import ActiveGattSession
+        from xiaomi_mesh.mibeacon import ParsedBleAdv
+
+        # 1. Self-closing from a _bg_task must NOT hit 5s finish_cleanup grace timeout
+        client = EspHomeProxyClient("127.0.0.1", 6053, name="px-self")
+
+        async def _trigger_close() -> None:
+            await client.close()
+
+        t0 = asyncio.get_running_loop().time()
+        bg = asyncio.create_task(_trigger_close())
+        client._bg_tasks.add(bg)
+        await asyncio.wait_for(bg, timeout=1.5)
+        self.assertLess(asyncio.get_running_loop().time() - t0, 1.0)
+
+        # 2. recheck_nearby_network_matches disconnects BOTH primary and secondary GATT sessions
+        gw = MeshEngine()
+        gw.configure(
+            net_key_hex="0102030405060708090a0b0c0d0e0f10",
+            app_key_hex="100f0e0d0c0b0a090807060504030201",
+            iv_index=1,
+            unicast_address=0x0001,
+        )
+        pool = EspHomeProxyPool(gw)
+        c1 = type("FakeCl", (), {"connected": True, "ble_disconnect": AsyncMock()})()
+        c2 = type("FakeCl", (), {"connected": True, "ble_disconnect": AsyncMock()})()
+        pool._clients["10.0.0.1:6053"] = c1  # type: ignore[assignment]
+        pool._clients["10.0.0.2:6053"] = c2  # type: ignore[assignment]
+        pool._sessions["10.0.0.1:6053"] = ActiveGattSession("10.0.0.1:6053", "AA:00:00:00:00:01", 1, 23, 1, 2, 1.0)
+        pool._sessions["10.0.0.2:6053"] = ActiveGattSession("10.0.0.2:6053", "AA:00:00:00:00:02", 2, 23, 1, 2, 1.0)
+        pool._session = pool._sessions["10.0.0.1:6053"]
+        pool.recheck_nearby_network_matches()
+        await asyncio.sleep(0)
+        c1.ble_disconnect.assert_awaited_once_with(1)
+        c2.ble_disconnect.assert_awaited_once_with(2)
+
+        # 3. _match_cache invalidates when mark_device_factory_reset_pending bumps topology_version
+        dev = MeshDevice(did="d_rst", name="ResetSw", mac="AA:11:22:33:44:55", pri_address=0x0020, saved=True)
+        gw.register_device(dev)
+        raw_id = b"\x01" + bytes(16)
+        adv = ParsedBleAdv(mac="AA:11:22:33:44:55", rssi=-60, service_data_16={0x1828: raw_id})
+        pool._handle_raw_adv("10.0.0.1:6053", adv)
+        c_before = pool._nearby_proxies["AA:11:22:33:44:55"]["_match_cache"]
+        gw.mark_device_factory_reset("AA:11:22:33:44:55")
+        self.assertGreater(gw.topology_version, c_before[2])
+
 
 if __name__ == "__main__":
     unittest.main()

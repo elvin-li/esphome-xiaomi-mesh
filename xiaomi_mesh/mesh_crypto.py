@@ -460,6 +460,9 @@ class ProxySarAssembler:
             self.reset()
         body = memoryview(chunk)[1:]
         if sar == 0b01:
+            if len(body) > _MAX_SAR_BYTES:
+                self.reset()
+                return None
             self._msg_type = mtype
             self._buf = bytearray(body)
             self._started_at = now
@@ -1594,6 +1597,7 @@ class MeshEngine:
         "_last_beacon22",
         "_last_iv_probe_ts",
         "_net_dedup",
+        "_node_id_probe_ts",
         "_pending_rebinds",
         "_pending_seg_acks",
         "_priv_enc",
@@ -1627,6 +1631,7 @@ class MeshEngine:
         "recent_unknown_sources",
         "rules_by_notify",
         "rules_by_pdid",
+        "topology_version",
         "rx_adv_app_failed",
         "rx_adv_decrypted",
         "rx_adv_foreign_nid",
@@ -1688,9 +1693,11 @@ class MeshEngine:
         self._pending_rebinds: collections.deque[dict[str, Any]] = collections.deque(maxlen=32)
         self._pending_seg_acks: collections.deque[bytes] = collections.deque(maxlen=64)
         self._net_dedup: collections.OrderedDict[tuple[int, int, int, bytes], None] = collections.OrderedDict()
+        self._node_id_probe_ts: collections.OrderedDict[str, float] = collections.OrderedDict()
         self._raw_adv_dedup: collections.OrderedDict[bytes, None] = collections.OrderedDict()
         self._replay: collections.OrderedDict[int, tuple[int, int]] = collections.OrderedDict()  # src -> (iv_index, max_seq_auth)
         self._registered_spans: dict[str, tuple[int, int, str]] = {}  # did -> (pri_address, ele_num, mac)
+        self.topology_version: int = 0
         self.recent_unknown_sources: collections.OrderedDict[int, dict[str, Any]] = collections.OrderedDict()
         self.devices_by_did: dict[str, MeshDevice] = {}
         self.devices_by_mac: dict[str, MeshDevice] = {}
@@ -1793,15 +1800,14 @@ class MeshEngine:
         return True
 
     def next_seq(self, count: int = 1) -> int:
-        """Reserve `count` contiguous 24-bit SEQ numbers without wrapping across 0xFFFFFF on the same IV."""
+        """Reserve `count` contiguous 24-bit SEQ numbers without reusing spent SEQ on the same IV."""
         n = max(1, int(count))
         val = self.seq & 0xFFFFFF
         if val == 0:
             val = 1
         if val + n > 0xFFFFFF:
-            # SIG Mesh forbids reusing SEQ on the same IV Index; cap at 0xFFFFFF - n until IV Update
-            val = max(1, 0xFFFFFF - n)
-        self.seq = min(0xFFFFFF, val + n)
+            raise RuntimeError("SIG Mesh SEQ exhausted on current IV Index; trigger IV Update")
+        self.seq = val + n
         return val
 
     def next_tid(self) -> int:
@@ -1851,6 +1857,8 @@ class MeshEngine:
         newly_marked = not dev.factory_reset_pending
         dev.factory_reset_pending = True
         dev.factory_reset_at = time.monotonic() if now is None else float(now)
+        if newly_marked:
+            self.topology_version += 1
         if 1 <= dev.pri_address <= 0x7FFF:
             self.purge_replay_cache_for_addrs(range(dev.pri_address, dev.pri_address + max(1, dev.ele_num)))
         return dev, newly_marked
@@ -1859,6 +1867,8 @@ class MeshEngine:
         """Clear *dev*'s factory-reset flag and purge its replay window."""
         was_pending = bool(dev.factory_reset_pending)
         dev.factory_reset_pending = False
+        if was_pending:
+            self.topology_version += 1
         if 1 <= dev.pri_address <= 0x7FFF:
             self.purge_replay_cache_for_addrs(range(dev.pri_address, dev.pri_address + max(1, dev.ele_num)))
         return was_pending
@@ -1946,6 +1956,9 @@ class MeshEngine:
                 self.dev_keys_by_addr.pop(old_pri, None)
         if old_mac and self.devices_by_mac.get(old_mac) is dev:
             self.devices_by_mac.pop(old_mac, None)
+        cur_mac = normalize_mac(dev.mac) or dev.mac.strip().upper()
+        if cur_mac and cur_mac != old_mac and self.devices_by_mac.get(cur_mac) is dev:
+            self.devices_by_mac.pop(cur_mac, None)
 
     def register_device(self, dev: MeshDevice) -> MeshDevice:
         """Register or update a Mesh device in all lookup tables (safe across in-place address shifts)."""
@@ -1987,6 +2000,7 @@ class MeshEngine:
             elif preserved_dev_key:
                 self.dev_keys_by_addr[dev.pri_address] = preserved_dev_key
         self._registered_spans[dev.did] = (dev.pri_address, eff_ele, dev.mac)
+        self.topology_version += 1
         if dev.saved and 1 <= dev.pri_address <= 0x7FFF:
             for off in range(eff_ele):
                 self.recent_unknown_sources.pop(dev.pri_address + off, None)
@@ -1999,6 +2013,7 @@ class MeshEngine:
         if old is None:
             return False
         self._unlink_device_indexes(old, span)
+        self.topology_version += 1
         return True
 
     def add_rule(self, pdid: int, rule: MeshSpecRule) -> None:
@@ -2043,8 +2058,15 @@ class MeshEngine:
             return False
         entry = self.addr_to_dev.get(matched_addr)
         if entry is not None and not entry[0].mac:
-            entry[0].mac = norm
-            self.devices_by_mac[norm] = entry[0]
+            dev = entry[0]
+            dev.mac = norm
+            self.devices_by_mac[norm] = dev
+            self._registered_spans[dev.did] = (
+                dev.pri_address,
+                max(1, min(16, dev.ele_num)),
+                norm,
+            )
+            self.topology_version += 1
             return True
         return False
 
@@ -2082,12 +2104,27 @@ class MeshEngine:
                 and (mac_dev.factory_reset_pending or mac_dev.pri_address == 0)
                 and len(service_data) >= 17
             ):
-                max_probe = max(0x0200, max(self.addr_to_dev.keys(), default=0x0020) + 128)
+                now = time.monotonic()
+                last_probe = self._node_id_probe_ts.get(norm_adv)
+                if last_probe is not None and (now - last_probe) < 3.0:
+                    return False, None
+                self._node_id_probe_ts[norm_adv] = now
+                self._node_id_probe_ts.move_to_end(norm_adv)
+                while len(self._node_id_probe_ts) > 128:
+                    self._node_id_probe_ts.popitem(last=False)
+                # Probe bounded typical range [2..0x0202) plus known-address neighborhood (<=1024 ops).
+                known_max = max(self.addr_to_dev.keys(), default=0x0020)
+                probe_addrs: list[int] = list(range(2, 0x0202))
+                if known_max >= 0x0180:
+                    lo = max(0x0202, known_max - 128)
+                    hi = min(0x7F00, known_max + 256)
+                    if lo < hi:
+                        probe_addrs.extend(range(lo, hi))
                 matched, found_addr = match_proxy_service_data(
                     service_data,
                     self.network_id,
                     identity_key=self.identity_key,
-                    known_addresses=range(2, min(0x7F00, max_probe)),
+                    known_addresses=probe_addrs,
                     id_enc=self._id_enc,
                     scratch_in=self._id_in,
                     scratch_out=self._id_out,
@@ -2910,8 +2947,6 @@ class MeshEngine:
             # Transition IV Update in Progress -> Normal Operation resets SEQ on new IV Index
             self.iv_update_in_progress = False
             self.seq = 1
-        elif iv_upd:
-            self.iv_update_in_progress = True
         return info
 
     def ingest_proxy_pdu(self, mtype: int, payload: bytes) -> list[dict]:
@@ -3116,10 +3151,17 @@ class MeshEngine:
             dev.last_seen = now
             if dev.factory_reset_pending:
                 dev.factory_reset_pending = False
+                self.topology_version += 1
                 meta_changed = True
             if adv_mac and not dev.mac and adv_mac not in self.devices_by_mac:
                 dev.mac = adv_mac
                 self.devices_by_mac[adv_mac] = dev
+                self._registered_spans[dev.did] = (
+                    dev.pri_address,
+                    max(1, min(16, dev.ele_num)),
+                    adv_mac,
+                )
+                self.topology_version += 1
                 meta_changed = True
 
         dev.seen_addrs.add(src)
@@ -3698,7 +3740,10 @@ class AsyncCommandVerifier:
                     return
                 retried_any = False
                 for attempt in range(1, entry.max_retries + 1):
-                    if not _still_active() or entry.matched:
+                    if entry.matched:
+                        self.stats["confirmed"] += 1
+                        return
+                    if not _still_active():
                         break
                     if is_device_active is not None and not is_device_active():
                         return

@@ -671,7 +671,6 @@ class LocalBleakBackend:
                 wait_s = max(1.0, min(30.0, min(next_bo))) if next_bo else 30.0
                 continue
             client = None
-            connected = False
             connect_gen = self._network_gen
             try:
                 kwargs = {"adapter": self.adapter} if self.adapter else {}
@@ -686,7 +685,6 @@ class LocalBleakBackend:
 
                 client = BleakClient(target, disconnected_callback=_on_disc, **kwargs)
                 await client.connect(timeout=6.0)
-                connected = True
 
                 def _on_notify(_sender, data: bytearray, assembler: ProxySarAssembler = sar) -> None:
                     self._ingest_notify(assembler, bytes(data))
@@ -705,7 +703,12 @@ class LocalBleakBackend:
                             client.write_gatt_char(GATT_PROXY_DATA_IN_UUID, chunk, response=False),
                             timeout=_GATT_WRITE_TIMEOUT_S,
                         )
-                if not self._running or not self.mesh.keys_ready or connect_gen != self._network_gen:
+                if (
+                    not self._running
+                    or not self.mesh.keys_ready
+                    or connect_gen != self._network_gen
+                    or not getattr(client, "is_connected", True)
+                ):
                     await self._safe_disconnect(client)
                     wait_s = 0.2
                     continue
@@ -719,7 +722,7 @@ class LocalBleakBackend:
                     with contextlib.suppress(Exception):
                         self._on_gatt_connected(target, mtu)
             except asyncio.CancelledError:
-                if connected and client is not None:
+                if client is not None:
                     with contextlib.suppress(BaseException):
                         await finish_cleanup(self._safe_disconnect(client), grace=3.0)
                 return
@@ -728,7 +731,7 @@ class LocalBleakBackend:
                 _LOGGER.debug("Local BLE GATT connect to %s failed: %s", target, exc)
                 self._record_failure(target)
                 wait_s = 5.0
-                if connected and client is not None:
+                if client is not None:
                     await self._safe_disconnect(client)
 
     def _ingest_notify(self, assembler: ProxySarAssembler, data: bytes) -> None:
@@ -773,6 +776,7 @@ class LocalBleakBackend:
                     self._connected_mac = ""
                     if mac:
                         self._record_failure(mac)
+                self._wake_loop()
                 await self._safe_disconnect(client)
                 return False
 
@@ -784,6 +788,11 @@ class LocalBleakBackend:
             self._task.cancel()
             tasks.append(self._task)
             self._task = None
+        if self._pending_disc_tasks:
+            disc_list = [t for t in self._pending_disc_tasks if not t.done()]
+            if disc_list:
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(asyncio.gather(*disc_list, return_exceptions=True), timeout=2.0)
         for bg in list(self._bg_tasks) + list(self._pending_disc_tasks):
             if not bg.done():
                 bg.cancel()

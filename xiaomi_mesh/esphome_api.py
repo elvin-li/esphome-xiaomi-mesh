@@ -809,9 +809,11 @@ class EspHomeProxyClient:
         self.rtt_ms: float | None = None
         self.adv_count: int = 0
         self.last_error: str = ""
+        self._ble_connected_addrs: set[int] = set()
+        self._peer_disconnecting: bool = False
         self._reset_session_state()
 
-        # Pending request futures
+        # Pending request futures & active peripheral BLE connections
         self._pending_one: dict[int, list[asyncio.Future[bytes]]] = {}
         self._pending_conn: dict[int, asyncio.Future] = {}
         self._pending_services: dict[int, tuple[list[GattService], asyncio.Future]] = {}
@@ -824,7 +826,10 @@ class EspHomeProxyClient:
     def _reset_session_state(self) -> None:
         self._connected = False
         self._closing = False
+        self._peer_disconnecting = False
         self._disconnect_fired = False
+        self._ble_connected_addrs.clear()
+        self._reader_buf = None
         self.connections_free = 0
         self.connections_limit = 0
         self.connections_reported = False
@@ -839,6 +844,10 @@ class EspHomeProxyClient:
     @property
     def connected(self) -> bool:
         return self._connected
+
+    @property
+    def ble_connected_addrs(self) -> frozenset[int]:
+        return frozenset(self._ble_connected_addrs)
 
     @property
     def supports_active_ble(self) -> bool:
@@ -1473,7 +1482,7 @@ class EspHomeProxyClient:
             if ping is not None and not ping.done():
                 ping.cancel()
             writer = self._writer
-            if writer is not None and not self._closing:
+            if writer is not None and not self._closing and not self._peer_disconnecting:
                 self._writer = None
                 with contextlib.suppress(BaseException):
                     writer.close()
@@ -1508,7 +1517,8 @@ class EspHomeProxyClient:
                         if has_addr:
                             self.adv_count += 1
                             if adv is not None and cb is not None:
-                                cb(self.name, adv)
+                                with contextlib.suppress(Exception):
+                                    cb(self.name, adv)
                     pos += length
                 elif wtype == 0:
                     while pos < n and (mv[pos] & 0x80):
@@ -1529,7 +1539,8 @@ class EspHomeProxyClient:
             if has_addr:
                 self.adv_count += 1
                 if adv is not None and cb is not None:
-                    cb(self.name, adv)
+                    with contextlib.suppress(Exception):
+                        cb(self.name, adv)
             return
 
         if msg_type == MSG_BLE_GATT_NOTIFY_DATA_RESP:
@@ -1542,7 +1553,8 @@ class EspHomeProxyClient:
                 elif fnum == 3 and wtype == 2:
                     data_mv = val  # type: ignore[assignment]
             if self._on_gatt_notify is not None and addr and handle and data_mv is not None:
-                self._on_gatt_notify(self.name, addr, handle, bytes(data_mv))
+                with contextlib.suppress(Exception):
+                    self._on_gatt_notify(self.name, addr, handle, bytes(data_mv))
             return
 
         if msg_type == MSG_PING_REQ:
@@ -1551,6 +1563,7 @@ class EspHomeProxyClient:
 
         if msg_type == MSG_DISCONNECT_REQ:
             self._connected = False
+            self._peer_disconnecting = True
             self._spawn_bg(
                 self._send_control_reply(MSG_DISCONNECT_RESP, b"", close_after=True),
                 name=f"esphome-disc-resp-{self.name}",
@@ -1656,6 +1669,10 @@ class EspHomeProxyClient:
                 elif fnum == 4 and wtype == 0:
                     err = pb_decode_int32(int(val))  # type: ignore[arg-type]
             self.last_ble_error = err
+            if conn:
+                self._ble_connected_addrs.add(addr)
+            else:
+                self._ble_connected_addrs.discard(addr)
             fut = self._pending_conn.pop(addr, None)
             if not conn:
                 self._fail_pending_addr(
@@ -1666,7 +1683,8 @@ class EspHomeProxyClient:
                 fut.set_result((conn, mtu, err))
             elif not conn and self._on_gatt_notify is not None:
                 # Signal peripheral disconnect with empty handle=0 data=b""
-                self._on_gatt_notify(self.name, addr, 0, b"")
+                with contextlib.suppress(Exception):
+                    self._on_gatt_notify(self.name, addr, 0, b"")
             return
 
         if msg_type == MSG_BLE_GATT_SERVICES_RESP:
@@ -1756,14 +1774,15 @@ class EspHomeProxyClient:
         if self._pending_list_services is not None and not self._pending_list_services.done():
             self._pending_list_services.set_exception(exc)
 
-    async def _close_impl(self) -> None:
+    async def _close_impl(self, *, caller: asyncio.Task | None = None) -> None:
         self._closing = True
         self._connected = False
+        self._ble_connected_addrs.clear()
         self._fail_pending(EspHomeApiError("connection closed"))
         me = asyncio.current_task()
         to_await: list[asyncio.Task] = []
         for task in (self._ping_task, self._rx_task, self._sub_watchdog_task, *list(self._bg_tasks)):
-            if task is not None and task is not me:
+            if task is not None and task is not me and task is not caller:
                 if not task.done():
                     task.cancel()
                 to_await.append(task)
@@ -1778,8 +1797,10 @@ class EspHomeProxyClient:
                 writer.close()
                 await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
         self._reader = None
+        self._reader_buf = None
         if to_await:
             await asyncio.gather(*to_await, return_exceptions=True)
 
     async def close(self) -> None:
-        await finish_cleanup(self._close_impl(), grace=5.0)
+        caller = asyncio.current_task()
+        await finish_cleanup(self._close_impl(caller=caller), grace=5.0)

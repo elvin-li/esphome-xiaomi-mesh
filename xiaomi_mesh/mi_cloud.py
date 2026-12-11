@@ -465,6 +465,7 @@ class MiCloudQrSession:
     status: str = "pending"
     done_result: dict[str, Any] | None = field(default=None, repr=False)
     last_error: str = ""
+    expire_timer: threading.Timer | None = field(default=None, repr=False)
 
 
 def _extract_set_cookie_token(headers: Any) -> str:
@@ -696,11 +697,27 @@ class MiCloudQrManager:
 
     @staticmethod
     def _wipe_session(sess: MiCloudQrSession) -> None:
+        timer = sess.expire_timer
+        sess.expire_timer = None
+        if timer is not None:
+            with contextlib.suppress(Exception):
+                timer.cancel()
         sess.stop_event.set()
         sess.qr_data_uri = ""
         sess.cookie_jar.clear()
         sess.done_result = None
         sess.ready_event.set()
+
+    def _expire_if_unclaimed(self, flow_id: str, sess: MiCloudQrSession) -> None:
+        wipe = False
+        with self._lock:
+            if self._flows.get(flow_id) is sess:
+                self._flows.pop(flow_id, None)
+                wipe = True
+            elif sess.done_result is not None:
+                wipe = True
+        if wipe:
+            self._wipe_session(sess)
 
     def _gc_locked(self, now: float) -> None:
         for fid in [k for k, v in self._flows.items() if now >= v.deadline]:
@@ -812,6 +829,10 @@ class MiCloudQrManager:
                 qr_data_uri = ""
 
         clean_home_id = str(home_id).strip() or None if home_id is not None else None
+        raw_lp = str(body["lp"])
+        raw_login = str(body["loginUrl"])
+        if urllib.parse.urlsplit(raw_lp).scheme.lower() not in ("http", "https"):
+            raise MiCloudError("小米扫码轮询地址协议无效")
         sess = MiCloudQrSession(
             flow_id=secrets.token_urlsafe(12),
             region=endpoints.region,
@@ -819,16 +840,16 @@ class MiCloudQrManager:
             user_agent=ua,
             qr_image_url=qr_url,
             qr_data_uri=qr_data_uri,
-            login_url=str(body["loginUrl"]),
-            lp=str(body["lp"]),
+            login_url=raw_login,
+            lp=raw_lp,
             deadline=time.monotonic() + self._ttl_s,
             home_id=clean_home_id,
             cookie_jar=cj,
             bg_active=bool(auto_poll),
         )
         with self._lock:
-            self._gc_locked(time.monotonic())
             self._flows[sess.flow_id] = sess
+            self._gc_locked(time.monotonic())
         if auto_poll:
             threading.Thread(
                 target=self._bg_poll_loop,
@@ -857,6 +878,8 @@ class MiCloudQrManager:
         for _ in range(_MAX_STS_HOPS + 1):
             if not current_url or current_url in visited:
                 break
+            if urllib.parse.urlsplit(current_url).scheme.lower() not in ("http", "https"):
+                break
             visited.add(current_url)
             req = urllib.request.Request(
                 current_url,
@@ -876,13 +899,17 @@ class MiCloudQrManager:
                         captured.append(tok)
                     resp.read(4096)
             except urllib.error.HTTPError as exc:
-                tok = _extract_set_cookie_token(exc.headers)
-                if tok:
-                    captured.append(tok)
-                _ = exc.read(1024)
+                with contextlib.closing(exc):
+                    tok = _extract_set_cookie_token(exc.headers)
+                    if tok:
+                        captured.append(tok)
+                    _ = exc.read(1024)
                 break
 
-            for cookie in cj:
+            cj_lock = getattr(cj, "_cookies_lock", None)
+            with (cj_lock if cj_lock is not None else contextlib.nullcontext()):
+                snap_cookies = list(cj)
+            for cookie in snap_cookies:
                 if cookie.name in ("serviceToken", "yetAnotherServiceToken") and cookie.value:
                     return str(cookie.value)
             if captured:
@@ -903,7 +930,10 @@ class MiCloudQrManager:
                 break
             current_url = next_skip
 
-        for cookie in cj:
+        cj_lock = getattr(cj, "_cookies_lock", None)
+        with (cj_lock if cj_lock is not None else contextlib.nullcontext()):
+            snap_cookies_end = list(cj)
+        for cookie in snap_cookies_end:
             if cookie.name in ("serviceToken", "yetAnotherServiceToken") and cookie.value:
                 return str(cookie.value)
         if captured:
@@ -1144,6 +1174,11 @@ class MiCloudQrManager:
                                         did_room_name.setdefault(rdid_s, rname)
                                         if (ms := _SPLIT_DID_RE.match(rdid_s)) is not None:
                                             did_room_name.setdefault(ms.group(1), rname)
+                            try:
+                                owner_int = int(owner)
+                                hid_int = int(hid)
+                            except (TypeError, ValueError):
+                                continue
                             home_futs.append(
                                 (
                                     hid_s,
@@ -1153,8 +1188,8 @@ class MiCloudQrManager:
                                         _call,
                                         "/v2/home/home_device_list",
                                         {
-                                            "home_owner": int(owner),
-                                            "home_id": int(hid),
+                                            "home_owner": owner_int,
+                                            "home_id": hid_int,
                                             "limit": 200,
                                             "get_split_device": True,
                                             "support_smart_home": True,
@@ -1805,8 +1840,17 @@ class MiCloudQrManager:
             sess.last_error = str(result["error"])
         sess.qr_data_uri = ""
         sess.cookie_jar.clear()
-        sess.deadline = min(sess.deadline, time.monotonic() + _DONE_RESULT_TTL_S)
+        state_val = sess.status
+        if state_val in ("done", "error"):
+            sess.deadline = time.monotonic() + _DONE_RESULT_TTL_S
+        else:
+            sess.deadline = min(sess.deadline, time.monotonic() + _DONE_RESULT_TTL_S)
         sess.done_result = result
+        if sess.expire_timer is None and state_val != "expired":
+            t = threading.Timer(_DONE_RESULT_TTL_S, self._expire_if_unclaimed, args=(sess.flow_id, sess))
+            t.daemon = True
+            sess.expire_timer = t
+            t.start()
         sess.ready_event.set()
 
     def _bg_poll_loop(self, sess: MiCloudQrSession) -> None:
@@ -1828,24 +1872,26 @@ class MiCloudQrManager:
                     body = _strip_start_prefix(raw.decode("utf-8"))
                     consecutive_errs = 0
                 except urllib.error.HTTPError as exc:
-                    if exc.code in (404, 410):
+                    with contextlib.closing(exc):
+                        exc_code = exc.code
+                    if exc_code in (404, 410):
                         self._finish_session(
                             sess,
-                            {"state": "expired", "error": f"登录二维码票据已失效 (HTTP {exc.code})，请刷新二维码重试"},
+                            {"state": "expired", "error": f"登录二维码票据已失效 (HTTP {exc_code})，请刷新二维码重试"},
                         )
                         return
-                    if exc.code in (400, 401, 403):
+                    if exc_code in (400, 401, 403):
                         self._finish_session(
                             sess,
-                            {"state": "error", "error": f"小米扫码轮询被拒绝 (HTTP {exc.code})，请检查网络或代理设置后重试"},
+                            {"state": "error", "error": f"小米扫码轮询被拒绝 (HTTP {exc_code})，请检查网络或代理设置后重试"},
                         )
                         return
                     consecutive_errs += 1
-                    sess.last_error = f"HTTP {exc.code}"
+                    sess.last_error = f"HTTP {exc_code}"
                     if consecutive_errs >= 5:
                         self._finish_session(
                             sess,
-                            {"state": "error", "error": f"小米扫码轮询持续异常 (HTTP {exc.code})，请稍后重试"},
+                            {"state": "error", "error": f"小米扫码轮询持续异常 (HTTP {exc_code})，请稍后重试"},
                         )
                         return
                     if sess.stop_event.wait(1.0):
@@ -1897,6 +1943,11 @@ class MiCloudQrManager:
             if res is None:
                 return None
             sess.done_result = None
+            timer = sess.expire_timer
+            sess.expire_timer = None
+            if timer is not None:
+                with contextlib.suppress(Exception):
+                    timer.cancel()
             if self._flows.get(flow_id) is sess:
                 self._flows.pop(flow_id, None)
             return res
@@ -1942,17 +1993,19 @@ class MiCloudQrManager:
             )
             body = _strip_start_prefix(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            if exc.code in (404, 410):
-                res = {"state": "expired", "error": f"登录二维码票据已失效 (HTTP {exc.code})，请刷新二维码重试"}
+            with contextlib.closing(exc):
+                exc_code = exc.code
+            if exc_code in (404, 410):
+                res = {"state": "expired", "error": f"登录二维码票据已失效 (HTTP {exc_code})，请刷新二维码重试"}
                 with self._lock:
                     self._flows.pop(flow_id, None)
                 return res
-            if exc.code in (400, 401, 403):
-                res = {"state": "error", "error": f"小米扫码轮询被拒绝 (HTTP {exc.code})，请检查网络后重试"}
+            if exc_code in (400, 401, 403):
+                res = {"state": "error", "error": f"小米扫码轮询被拒绝 (HTTP {exc_code})，请检查网络后重试"}
                 with self._lock:
                     self._flows.pop(flow_id, None)
                 return res
-            return {"state": "pending", "warning": f"HTTP {exc.code}"}
+            return {"state": "pending", "warning": f"HTTP {exc_code}"}
         except Exception as exc:
             if _is_timeout_exc(exc):
                 return {"state": "pending"}

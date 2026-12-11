@@ -676,8 +676,10 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             description_placeholders=placeholders,
         )
 
-    async def async_remove(self) -> None:
+    @callback
+    def async_remove(self) -> None:
         _prune_and_drop_qr_session(self._qr_flow_id)
+        self._qr_flow_id = ""
 
     @staticmethod
     @callback
@@ -1799,5 +1801,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
         )
         return self.async_show_form(step_id="update_keys", data_schema=schema, errors=errors)
 
-    async def async_remove(self) -> None:
+    @callback
+    def async_remove(self) -> None:
         _prune_and_drop_qr_session(self._qr_flow_id)
+        self._qr_flow_id = ""

@@ -1,6 +1,7 @@
 """Proximity-based room normalization and nearest-room inference for BLE & BLE Mesh devices."""
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -67,6 +68,8 @@ def _best_proxy_hit(scores: Mapping[str, float]) -> tuple[str, float] | None:
             v = float(raw_v)
         except (TypeError, ValueError):
             continue
+        if not math.isfinite(v):
+            continue
         if not found or v > best_v:
             best_k = ks
             best_v = v
@@ -115,6 +118,8 @@ def infer_nearest_room(
         try:
             v = float(raw_v)
         except (TypeError, ValueError):
+            continue
+        if not math.isfinite(v):
             continue
         if k in ("local", "ha_bluetooth"):
             local[k] = v

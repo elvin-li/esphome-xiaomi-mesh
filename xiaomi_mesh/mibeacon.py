@@ -712,30 +712,32 @@ class _CounterEntry:
 
 
 class MiBeaconCounterTracker:
-    """Bounded LRU replay/dedup tracker with wrap-safe 64-bit sliding window & passive dedup."""
+    """Bounded LRU replay/dedup tracker isolating authenticated encrypted windows from passive BLE."""
 
-    __slots__ = ("_entries", "_max_entries", "_silence_s")
+    __slots__ = ("_auth_entries", "_max_entries", "_passive_entries", "_silence_s")
 
     def __init__(self, *, max_entries: int = 512, silence_s: float = _REBOOT_SILENCE_S) -> None:
-        self._entries: collections.OrderedDict[str, _CounterEntry] = collections.OrderedDict()
+        self._auth_entries: collections.OrderedDict[str, _CounterEntry] = collections.OrderedDict()
+        self._passive_entries: collections.OrderedDict[str, _CounterEntry] = collections.OrderedDict()
         self._max_entries = max(16, int(max_entries))
         self._silence_s = float(silence_s)
 
-    def _get_or_create(self, mac: str) -> tuple[_CounterEntry, bool]:
-        st = self._entries.get(mac)
+    def _get_or_create(self, mac: str, *, auth: bool = False) -> tuple[_CounterEntry, bool]:
+        store = self._auth_entries if auth else self._passive_entries
+        st = store.get(mac)
         if st is not None:
-            self._entries.move_to_end(mac)
+            store.move_to_end(mac)
             return st, False
         st = _CounterEntry()
-        self._entries[mac] = st
-        if len(self._entries) > self._max_entries:
-            self._entries.popitem(last=False)
+        store[mac] = st
+        if len(store) > self._max_entries:
+            store.popitem(last=False)
         return st, True
 
     def accept_passive(self, mac: str, sig: int, now: float, *, ttl_s: float = 25.0) -> bool:
         """Deduplicate multi-proxy passive BLE payloads without colliding with `0xFE95` counters."""
         norm_sig = sig & 0x7FFFFFFFFFFFFFFF
-        st, created = self._get_or_create(mac)
+        st, created = self._get_or_create(mac, auth=False)
         if not created and st.passive_sig == norm_sig and 0.0 <= (now - st.passive_seen) < ttl_s:
             return False
         st.passive_sig = norm_sig
@@ -752,7 +754,8 @@ class MiBeaconCounterTracker:
         payload: bytes | None = None,
     ) -> bool:
         """Fast pre-decrypt check to skip AES-CCM/CTR on duplicate or replayed counters."""
-        st = self._entries.get(mac)
+        store = self._auth_entries if strict_v4 else self._passive_entries
+        st = store.get(mac)
         if st is None:
             return True
 
@@ -796,7 +799,7 @@ class MiBeaconCounterTracker:
         payload: bytes | None = None,
     ) -> bool:
         """Verify and commit counter after decryption succeeds; returns False on duplicate/replay."""
-        st, _created = self._get_or_create(mac)
+        st, _created = self._get_or_create(mac, auth=bool(strict_v4))
 
         if not strict_v4:
             if st.last_cnt >= 0:
@@ -881,7 +884,12 @@ class MiBeaconCounterTracker:
         return True
 
     def discard(self, mac: str) -> None:
-        self._entries.pop(mac, None)
+        self._auth_entries.pop(mac, None)
+        self._passive_entries.pop(mac, None)
+
+    def clear(self) -> None:
+        self._auth_entries.clear()
+        self._passive_entries.clear()
 
 
 def is_placeholder_beaconkey(raw: str | bytes | bytearray | memoryview | None) -> bool:

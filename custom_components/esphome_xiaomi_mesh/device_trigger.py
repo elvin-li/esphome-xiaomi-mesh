@@ -140,7 +140,9 @@ async def async_attach_trigger(
         new_state = event.data["new_state"]
         if new_state is None or new_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
             return
-        if old_state is not None and new_state.state == old_state.state:
+        if old_state is None or old_state.state == STATE_UNAVAILABLE:
+            return
+        if new_state.state == old_state.state:
             return
         ev_type = str(new_state.attributes.get(ATTR_EVENT_TYPE) or "").strip().lower()
         if not _matches_trigger_type(trigger_type, ev_type):

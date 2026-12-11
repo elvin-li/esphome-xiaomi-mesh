@@ -77,8 +77,9 @@ class HaMqttBridge:
         #   _pending_discovery: cfg_topic -> payload_bytes (empty bytes clears retained config in HA)
         self._discovered: dict[tuple[str, str], str] = {}
         self._discovery_docs: dict[str, bytes] = {}
-        self._pending_discovery: dict[str, bytes] = {}
-        self._last_retained_state: dict[str, bytes] = {}
+        self._pending_discovery: collections.OrderedDict[str, bytes] = collections.OrderedDict()
+        self._last_retained_state: collections.OrderedDict[str, bytes] = collections.OrderedDict()
+        self._ble_nodes_lru: collections.OrderedDict[str, None] = collections.OrderedDict()
         self._node_to_did: dict[str, str] = {}
         self._node_spec_props: dict[tuple[str, int, int], object] = {}
         self._node_curtain_specs: dict[str, list[dict[str, Any]]] = {}
@@ -104,6 +105,10 @@ class HaMqttBridge:
             self._discovery_docs.clear()
             self._pending_discovery.clear()
             self._last_retained_state.clear()
+            self._ble_nodes_lru.clear()
+            self._node_to_did.clear()
+            self._node_spec_props.clear()
+            self._queue.clear()
             self._node_curtain_specs.clear()
             self._node_light_specs.clear()
             self._node_climate_specs.clear()
@@ -123,8 +128,9 @@ class HaMqttBridge:
                 return
             if self._thread is not None and self._thread.is_alive():
                 return
-            self._stop.clear()
-            self._thread = threading.Thread(target=self._run_loop, name="ha-mqtt", daemon=True)
+            stop_evt = threading.Event()
+            self._stop = stop_evt
+            self._thread = threading.Thread(target=self._run_loop, args=(stop_evt,), name="ha-mqtt", daemon=True)
             self._thread.start()
 
     def _wake_loop(self) -> None:
@@ -151,8 +157,12 @@ class HaMqttBridge:
     def _enqueue_state_locked(self, topic: str, payload: bytes, *, retain: bool) -> bool:
         if retain:
             if self._last_retained_state.get(topic) == payload:
+                self._last_retained_state.move_to_end(topic)
                 return False
             self._last_retained_state[topic] = payload
+            self._last_retained_state.move_to_end(topic)
+            while len(self._last_retained_state) > 2048:
+                self._last_retained_state.popitem(last=False)
         self._queue.append((topic, payload, retain))
         return True
 
@@ -161,17 +171,21 @@ class HaMqttBridge:
         self._discovered[disc_key] = cfg_topic
         self._discovery_docs[cfg_topic] = raw_doc
         self._pending_discovery[cfg_topic] = raw_doc
+        self._pending_discovery.move_to_end(cfg_topic)
+        while len(self._pending_discovery) > 1024:
+            self._pending_discovery.popitem(last=False)
         self._wake_loop()
 
     def _unregister_node_locked(self, node: str, *, clear_mapping: bool) -> None:
         self._node_disc_sig.pop(node, None)
+        self._ble_nodes_lru.pop(node, None)
+        self._node_ble_event_types.pop(node, None)
+        self._node_ble_room.pop(node, None)
         if clear_mapping:
             self._node_to_did.pop(node, None)
             self._node_curtain_specs.pop(node, None)
             self._node_light_specs.pop(node, None)
             self._node_climate_specs.pop(node, None)
-            self._node_ble_event_types.pop(node, None)
-            self._node_ble_room.pop(node, None)
             for k in [key for key in self._node_climate_on if key[0] == node]:
                 self._node_climate_on.pop(k, None)
             for k in [key for key in self._node_spec_props if key[0] == node]:
@@ -184,7 +198,10 @@ class HaMqttBridge:
             cfg_topic = self._discovered.pop(key)
             self._discovery_docs.pop(cfg_topic, None)
             self._pending_discovery[cfg_topic] = b""
+            self._pending_discovery.move_to_end(cfg_topic)
             removed_any = True
+        while len(self._pending_discovery) > 1024:
+            self._pending_discovery.popitem(last=False)
         if removed_any:
             self._wake_loop()
 
@@ -220,6 +237,12 @@ class HaMqttBridge:
                 eff_val = "ON" if eff_val else "OFF"
 
             node = node_id_for_did(did)
+            self._ble_nodes_lru[node] = None
+            self._ble_nodes_lru.move_to_end(node)
+            while len(self._ble_nodes_lru) > 512:
+                ev_node, _ = self._ble_nodes_lru.popitem(last=False)
+                if ev_node != node:
+                    self._unregister_node_locked(ev_node, clear_mapping=False)
             disc_prefix, topic_prefix, avail_topic = self._topic_prefixes_locked()
             state_topic = f"{topic_prefix}/ble/{node}/{eff_key}"
             is_event = eff_key == "action"
@@ -287,7 +310,7 @@ class HaMqttBridge:
                 ev_cfg_topic = f"{disc_prefix}/event/{node}/button/config"
                 ev_state_topic = f"{topic_prefix}/ble/{node}/button_event"
                 types_changed = False
-                if act_str not in ev_types:
+                if act_str not in ev_types and len(ev_types) < 32:
                     ev_types.append(act_str)
                     types_changed = True
                 if ev_disc_key not in self._discovered or types_changed:
@@ -309,7 +332,7 @@ class HaMqttBridge:
                 enqueued = True
                 safe_act = re.sub(r"[^a-zA-Z0-9_]", "_", act_str).strip("_") or "act"
                 trig_key = (node, f"ble_trig_{safe_act}")
-                if trig_key not in self._discovered:
+                if trig_key not in self._discovered and act_str in ev_types:
                     trig_type, trig_subtype = ble_action_trigger_meta(act_str)
                     trig_topic = f"{disc_prefix}/device_automation/{node}/action_{safe_act}/config"
                     trig_doc: dict[str, object] = {
@@ -1257,8 +1280,9 @@ class HaMqttBridge:
         except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
             return None
 
-    def _run_loop(self) -> None:
-        while not self._stop.is_set():
+    def _run_loop(self, stop_evt: threading.Event | None = None) -> None:
+        stop = stop_evt if stop_evt is not None else self._stop
+        while not stop.is_set():
             with self._lock:
                 cfg = dict(self._cfg)
             host = str(cfg.get("host") or "").strip()
@@ -1303,7 +1327,7 @@ class HaMqttBridge:
                 rx_buf = bytearray()
                 connack_ok = False
                 deadline = time.monotonic() + 5.0
-                while not connack_ok and not self._stop.is_set():
+                while not connack_ok and not stop.is_set():
                     rem_conn = deadline - time.monotonic()
                     if rem_conn <= 0:
                         break
@@ -1348,7 +1372,7 @@ class HaMqttBridge:
                 now = time.monotonic()
                 last_ping = now
                 last_rx = now
-                while not self._stop.is_set():
+                while not stop.is_set():
                     # 1. Flush retained discovery configs in batches
                     flushed_disc = 0
                     while True:
@@ -1370,7 +1394,7 @@ class HaMqttBridge:
                         with self._lock:
                             has_non_retained = any(not item[2] for item in self._queue)
                         if has_non_retained:
-                            self._stop.wait(0.12)
+                            stop.wait(0.12)
 
                     # 2. Flush state/event queue in batches (pop atomically under _lock)
                     while True:
@@ -1442,7 +1466,7 @@ class HaMqttBridge:
                         with contextlib.suppress(OSError):
                             s_close.close()
                 self.connected = False
-            self._stop.wait(RECONNECT_S)
+            stop.wait(RECONNECT_S)
 
     @staticmethod
     def _send_all_blocking(sock: socket.socket, data: bytes) -> None:

@@ -536,6 +536,53 @@ class TestWebUiSecurityAndIngress(unittest.IsolatedAsyncioTestCase):
                 server.server_close()
                 await app.stop()
 
+    async def test_v0126_replay_mac_unlink_keystore_fsync_and_counter_isolation(self) -> None:
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from xiaomi_mesh.key_store import KeyStore
+        from xiaomi_mesh.mesh_crypto import MeshDevice, MeshEngine
+        from xiaomi_mesh.mibeacon import MiBeaconCounterTracker
+
+        # 1. Old authentic IV Update beacon must NOT flip Normal(N) -> IV_Update(N) or reset SEQ
+        gw = MeshEngine()
+        gw.configure(
+            net_key_hex="00112233445566778899aabbccddeeff",
+            app_key_hex="ffeeddccbbaa99887766554433221100",
+            iv_index=5,
+            unicast_address=0x0001,
+            seq=250,
+        )
+        old_upd = _make_beacon(gw.beacon_key, gw.network_id, 5, flags=0x02)
+        self.assertIsNotNone(gw.ingest_adv_beacon(old_upd))
+        self.assertFalse(gw.iv_update_in_progress)
+        self.assertEqual(gw.seq, 250)
+
+        # 2. Runtime bind_node_identity_mac + remove_device must unlink devices_by_mac completely
+        dev = MeshDevice(did="sw_bind", name="Bind", pri_address=0x0022, saved=True)
+        gw.register_device(dev)
+        self.assertTrue(gw.bind_node_identity_mac(0x0022, "aa:bb:cc:dd:ee:99"))
+        self.assertIn("AA:BB:CC:DD:EE:99", gw.devices_by_mac)
+        self.assertTrue(gw.remove_device("sw_bind"))
+        self.assertNotIn("AA:BB:CC:DD:EE:99", gw.devices_by_mac)
+
+        # 3. MiBeaconCounterTracker passive flooding must NOT evict strict_v4 authenticated replay state
+        tr = MiBeaconCounterTracker(max_entries=16, silence_s=600.0)
+        self.assertTrue(tr.commit("11:22:33:44:55:66", 42, 100.0, strict_v4=True, payload=b"a"))
+        for i in range(40):
+            tr.accept_passive(f"FE:ED:00:00:00:{i:02X}", i, 101.0)
+        self.assertFalse(tr.should_decrypt("11:22:33:44:55:66", 10, 102.0, strict_v4=True, payload=b"a"))
+
+        # 4. KeyStore.save(fsync=True) must still fsync after identical bytes saved with fsync=False
+        with tempfile.TemporaryDirectory() as tmp:
+            ks = KeyStore(Path(tmp) / "config.json")
+            ks.save(fsync=False)
+            ks.config["mesh"]["seq"] = 77
+            ks.save(fsync=False)
+            with patch("xiaomi_mesh.key_store.os.fsync") as mock_fsync:
+                ks.save(fsync=True)
+                self.assertGreaterEqual(mock_fsync.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,7 +21,6 @@ import logging
 import os
 import re
 import secrets
-import shutil
 import stat
 import tempfile
 import threading
@@ -99,7 +98,11 @@ def default_config() -> dict:
 
 
 def _read_json_capped(path: Path, max_bytes: int = _MAX_CONFIG_BYTES) -> dict | None:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
     try:
         fd = os.open(path, flags)
     except OSError:
@@ -108,7 +111,16 @@ def _read_json_capped(path: Path, max_bytes: int = _MAX_CONFIG_BYTES) -> dict | 
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return None
-        raw = os.read(fd, max_bytes + 1)
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            part = os.read(fd, limit - total)
+            if not part:
+                break
+            chunks.append(part)
+            total += len(part)
+        raw = chunks[0] if len(chunks) == 1 else b"".join(chunks)
     except OSError:
         return None
     finally:
@@ -141,7 +153,17 @@ def _serialize_json_bytes(
     return (text + "\n").encode("utf-8")
 
 
-def _read_exact_nofollow(path: Path, expected_len: int) -> bytes | None:
+def _matches_existing_nofollow(
+    path: Path,
+    raw: bytes,
+    *,
+    mode: int,
+    fsync: bool,
+) -> bool:
+    """Return True if regular non-symlink `path` already has identical bytes (applying fchmod/fsync on open fd)."""
+    expected_len = len(raw)
+    if expected_len > 1024 * 1024:
+        return False
     flags = (
         os.O_RDONLY
         | getattr(os, "O_CLOEXEC", 0)
@@ -152,22 +174,34 @@ def _read_exact_nofollow(path: Path, expected_len: int) -> bytes | None:
         fd = os.open(path, flags)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size != expected_len:
-            return None
+            return False
         if expected_len == 0:
-            return b""
-        chunks: list[bytes] = []
-        rem = expected_len
-        while rem > 0:
-            part = os.read(fd, rem)
-            if not part:
-                break
-            chunks.append(part)
-            rem -= len(part)
-        if rem != 0:
-            return None
-        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+            existing = b""
+        else:
+            chunks: list[bytes] = []
+            rem = expected_len
+            while rem > 0:
+                part = os.read(fd, rem)
+                if not part:
+                    break
+                chunks.append(part)
+                rem -= len(part)
+            if rem != 0:
+                return False
+            existing = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        if os.read(fd, 1):
+            return False
+        if existing != raw:
+            return False
+        if (st.st_mode & 0o777) != (mode & 0o777):
+            with contextlib.suppress(OSError, AttributeError):
+                os.fchmod(fd, mode)
+        if fsync:
+            with contextlib.suppress(OSError):
+                os.fsync(fd)
+        return True
     except OSError:
-        return None
+        return False
     finally:
         if fd is not None:
             with contextlib.suppress(OSError):
@@ -189,11 +223,7 @@ def _atomic_write_bytes(
     if st is not None and stat.S_ISLNK(st.st_mode):
         raise OSError(f"refusing to write symlink: {target.name}")
     if st is not None and stat.S_ISREG(st.st_mode) and st.st_size == len(raw):
-        existing = _read_exact_nofollow(target, len(raw))
-        if existing == raw:
-            if (st.st_mode & 0o777) != (mode & 0o777):
-                with contextlib.suppress(OSError, AttributeError):
-                    os.chmod(target, mode)
+        if _matches_existing_nofollow(target, raw, mode=mode, fsync=fsync):
             return target
     if st is None:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -549,6 +579,7 @@ class KeyStore:
         self._lock = threading.RLock()
         self._write_lock = threading.Lock()
         self._last_saved_raw: bytes | None = None
+        self._last_saved_fsynced: bool = False
         self.config: dict = default_config()
         self._mb_cache: dict[str, tuple[dict, bytes]] | None = None
         self.load()
@@ -571,24 +602,48 @@ class KeyStore:
             elif self.path.exists() and not self.path.is_symlink():
                 backup = self.path.with_name(f"{self.path.name}.corrupt.{int(time.time())}")
                 try:
-                    shutil.copy2(self.path, backup)
-                    os.chmod(backup, 0o600)
-                    _LOGGER.warning("Config file %s could not be parsed; backed up to %s", self.path, backup)
+                    raw_corrupt = b""
+                    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+                    bfd = os.open(self.path, flags)
+                    try:
+                        bst = os.fstat(bfd)
+                        if stat.S_ISREG(bst.st_mode):
+                            chunks_b: list[bytes] = []
+                            tot_b = 0
+                            while tot_b < _MAX_CONFIG_BYTES:
+                                p_b = os.read(bfd, _MAX_CONFIG_BYTES - tot_b)
+                                if not p_b:
+                                    break
+                                chunks_b.append(p_b)
+                                tot_b += len(p_b)
+                            raw_corrupt = b"".join(chunks_b)
+                    finally:
+                        with contextlib.suppress(OSError):
+                            os.close(bfd)
+                    if raw_corrupt:
+                        _atomic_write_bytes(backup, raw_corrupt, mode=0o600, fsync=False)
+                        _LOGGER.warning("Config file %s could not be parsed; backed up to %s", self.path, backup)
                 except OSError as exc:
                     _LOGGER.warning("Config file %s could not be parsed and backup failed: %s", self.path, exc)
             self.config = base
             self._mb_cache = None
             self._last_saved_raw = None
+            self._last_saved_fsynced = False
             return self.config
 
     def save(self, *, fsync: bool = True) -> None:
         with self._write_lock:
             with self._lock:
                 raw_bytes = _serialize_json_bytes(self.config)
-            if self._last_saved_raw == raw_bytes and self.path.exists():
+            if (
+                self._last_saved_raw == raw_bytes
+                and (not fsync or self._last_saved_fsynced)
+                and self.path.exists()
+            ):
                 return
             _atomic_write_bytes(self.path, raw_bytes, mode=0o600, fsync=fsync)
             self._last_saved_raw = raw_bytes
+            self._last_saved_fsynced = bool(fsync)
 
     def generate_offline_mesh(self, *, force: bool = False) -> dict:
         with self._write_lock:
@@ -945,9 +1000,7 @@ class KeyStore:
             cur = max(1, int(m.get("seq") or 1))
             changed = bool(m.get("net_key") and m.get("app_key"))
             if changed:
-                bumped = (cur + max(1, int(stride))) & 0xFFFFFF
-                if bumped == 0:
-                    bumped = 1
+                bumped = min(0xFFFFFF, cur + max(1, int(stride)))
                 m["seq"] = bumped
                 res = bumped
             else:

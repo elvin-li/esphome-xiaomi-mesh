@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 
 try:
     from .mesh_crypto import (
@@ -28,7 +29,6 @@ try:
         SIG_MODEL_LIGHT_LIGHTNESS_SERVER,
         MeshEngine,
         ProxySarAssembler,
-        _aesccm_cipher,
         aes_cmac,
         encode_config_appkey_add,
         encode_config_composition_data_get,
@@ -49,7 +49,6 @@ except ImportError:  # pragma: no cover - HACS bundled copy uses `_mesh_crypto`
         SIG_MODEL_LIGHT_LIGHTNESS_SERVER,
         MeshEngine,
         ProxySarAssembler,
-        _aesccm_cipher,
         aes_cmac,
         encode_config_appkey_add,
         encode_config_composition_data_get,
@@ -143,11 +142,11 @@ def _p256_ecdh(priv: ec.EllipticCurvePrivateKey, peer_pub_xy: bytes) -> bytes:
 
 
 def _aes_ccm_encrypt_8(key: bytes, nonce13: bytes, plaintext: bytes) -> bytes:
-    return _aesccm_cipher(key, 8).encrypt(nonce13, plaintext, b"")
+    return AESCCM(key, tag_length=8).encrypt(nonce13, plaintext, b"")
 
 
 def _aes_ccm_decrypt_8(key: bytes, nonce13: bytes, ciphertext: bytes) -> bytes:
-    return _aesccm_cipher(key, 8).decrypt(nonce13, ciphertext, b"")
+    return AESCCM(key, tag_length=8).decrypt(nonce13, ciphertext, b"")
 
 
 def parse_capabilities(params: bytes) -> ProvisioningCapabilities:
@@ -462,12 +461,12 @@ async def configure_provisioned_node(
         deadline = time.monotonic() + step_timeout
         # Arm waiter before sending so replies arriving during write/drain are captured.
         wait_task = asyncio.create_task(wait_event(kind, pri_address, step_timeout))
-        await asyncio.sleep(0)
         try:
+            await asyncio.sleep(0)
             ok = await send_pdus(pdus)
-        except Exception:
+        except BaseException:
             wait_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
+            with contextlib.suppress(BaseException):
                 await wait_task
             raise
         if not ok:
