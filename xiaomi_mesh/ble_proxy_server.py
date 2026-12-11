@@ -1687,6 +1687,7 @@ class EspHomeProxyServer:
 
         self._server: asyncio.Server | None = None
         self._sessions: set[_ProxyClientSession] = set()
+        self._client_tasks: set[asyncio.Task[None]] = set()
         self._addr_owners: dict[int, set[_ProxyClientSession]] = {}
         self._mdns: EspHomeMdnsAdvertiser | None = None
         self.bound_port: int = 0
@@ -1766,12 +1767,17 @@ class EspHomeProxyServer:
                 await sess.send_packet(MSG_BLE_CONN_FREE_RESP, pb)
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._client_tasks.add(task)
         sess = _ProxyClientSession(self, reader, writer)
         self._sessions.add(sess)
         try:
             await sess.run()
         finally:
             self._sessions.discard(sess)
+            if task is not None:
+                self._client_tasks.discard(task)
 
     async def start(self) -> int:
         if hasattr(self.backend, "set_adv_subscriber_check"):
@@ -1806,13 +1812,31 @@ class EspHomeProxyServer:
         if self._mdns is not None:
             self._mdns.stop()
             self._mdns = None
-        if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
-            self._server = None
+        server = self._server
+        self._server = None
+        if server is not None:
+            server.close()
         for sess in list(self._sessions):
             await sess.close()
         self._sessions.clear()
+        pending_tasks = [t for t in list(self._client_tasks) if not t.done()]
+        for task in pending_tasks:
+            task.cancel()
+        if pending_tasks:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(
+                    asyncio.gather(*pending_tasks, return_exceptions=True),
+                    timeout=2.0,
+                )
+        self._client_tasks.clear()
+        if server is not None:
+            if hasattr(server, "close_clients"):
+                server.close_clients()
+            try:
+                await asyncio.wait_for(server.wait_closed(), timeout=3.0)
+            except TimeoutError:
+                if hasattr(server, "abort_clients"):
+                    server.abort_clients()
         await self.backend.stop()
 
 

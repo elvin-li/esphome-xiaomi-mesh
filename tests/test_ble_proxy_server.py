@@ -519,6 +519,21 @@ class TestBleProxyServer(unittest.IsolatedAsyncioTestCase):
             await client.close()
             await srv.stop()
 
+    async def test_server_stop_with_active_connected_client_does_not_hang(self) -> None:
+        backend = _FakeBleBackend(supports_adv_tx=False)
+        srv = EspHomeProxyServer(backend, host="127.0.0.1", port=0, name="n1-stop-active", advertise_mdns=False)
+        port = await srv.start()
+        client = EspHomeProxyClient("127.0.0.1", port)
+        try:
+            await client.connect(timeout=3.0)
+            await asyncio.sleep(0.03)
+            self.assertEqual(len(srv._sessions), 1)
+            await asyncio.wait_for(srv.stop(), timeout=2.0)
+            self.assertIsNone(srv._server)
+            self.assertEqual(srv._sessions, set())
+        finally:
+            await client.close()
+
 
 if __name__ == "__main__":
     unittest.main()

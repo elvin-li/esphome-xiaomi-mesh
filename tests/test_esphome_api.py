@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import os
 import struct
 import unittest
@@ -81,6 +82,7 @@ class FakeEspHomeServer:
         self.omit_cccd = bool(omit_cccd)
         self._fail_connect_errors: list[int] = list(fail_connect_errors or [])
         self._server: asyncio.Server | None = None
+        self._client_writers: set[asyncio.StreamWriter] = set()
         self.port: int = 0
         self.written_gatt: list[tuple[int, int, bytes]] = []
         self.written_descriptors: list[tuple[int, int, bytes]] = []
@@ -95,9 +97,21 @@ class FakeEspHomeServer:
         return self.port
 
     async def stop(self) -> None:
-        if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
+        server = self._server
+        self._server = None
+        for w in list(self._client_writers):
+            with contextlib.suppress(Exception):
+                w.close()
+        self._client_writers.clear()
+        if server is not None:
+            server.close()
+            if hasattr(server, "close_clients"):
+                server.close_clients()
+            try:
+                await asyncio.wait_for(server.wait_closed(), timeout=3.0)
+            except TimeoutError:
+                if hasattr(server, "abort_clients"):
+                    server.abort_clients()
 
     async def push_raw_adv(self, ble_mac: str, rssi: int, raw_ad: bytes) -> None:
         if self._client_send is None:
@@ -131,6 +145,7 @@ class FakeEspHomeServer:
         await self._client_send(MSG_BLE_SCANNER_STATE_RESP, pb)
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._client_writers.add(writer)
         enc_cs = None
         dec_cs = None
         try:
@@ -326,6 +341,7 @@ class FakeEspHomeServer:
         except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
             pass
         finally:
+            self._client_writers.discard(writer)
             writer.close()
 
 
