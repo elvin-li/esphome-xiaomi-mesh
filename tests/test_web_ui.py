@@ -488,6 +488,26 @@ class TestWebUi(unittest.IsolatedAsyncioTestCase):
         self.assertIn("['rgb_light', '彩光灯 (rgb_light)']", web_ui_mod._INDEX_HTML)
         self.assertIn("function patchKeyedRows(", web_ui_mod._INDEX_HTML)
 
+    def test_github_external_components_yaml(self) -> None:
+        from xiaomi_mesh.deploy_gen import generate_esphome_adv_yaml
+
+        root = Path(__file__).resolve().parents[1]
+        configs = {
+            "README": (root / "README.md").read_text(encoding="utf-8"),
+            "example": (root / "esphome/examples/adv_bearer_proxy.yaml").read_text(encoding="utf-8"),
+            "full": generate_esphome_adv_yaml(mode="full")["yaml"],
+            "snippet": generate_esphome_adv_yaml(mode="snippet")["yaml"],
+        }
+        for name, config in configs.items():
+            with self.subTest(name=name):
+                # ESPHome discovers esphome/components automatically. A sibling path is invalid.
+                block = config.partition("external_components:\n")[2].split("\n\n", 1)[0]
+                self.assertEqual(
+                    block,
+                    "  - source: github://elvin-li/esphome-xiaomi-mesh@main\n"
+                    "    components: [xiaomi_mesh_adv]",
+                )
+
     async def test_v012_deploy_test_tx_batch_save_sse_and_generate_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             app = BridgeApp(Path(td) / "v012.json")

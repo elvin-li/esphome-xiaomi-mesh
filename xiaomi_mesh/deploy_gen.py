@@ -658,7 +658,6 @@ def generate_esphome_adv_yaml(
         ext_block = (
             "external_components:\n"
             "  - source: github://elvin-li/esphome-xiaomi-mesh@main\n"
-            "    path: esphome/components\n"
             "    components: [xiaomi_mesh_adv]\n"
         )
 
