@@ -920,6 +920,19 @@ class TestMiotSpecMqttAndWebUi(unittest.IsolatedAsyncioTestCase):
         self.assertIn("USE_XIAOMI_MESH_ADV_STATIC_GAP_CB", adv_h)
         self.assertIn("PRIu32", adv_cpp)
         self.assertNotIn('"%u ms"', adv_cpp)
+        self.assertIn("XIAOMI_MESH_ADV_HAS_STRING_REF", adv_h)
+        self.assertIn("StringRef", adv_h)
+        self.assertNotIn("stale_config_drops_", adv_h)
+        self.assertNotIn("stale_config_drops_", adv_cpp)
+        self.assertIn("this->state_ != AdvTxState::STOPPING", adv_cpp)
+        self.assertIn("!esp32_ble::global_ble->is_active()", adv_cpp)
+        from xiaomi_mesh import deploy_gen as dg
+        self.assertEqual(dg._EMBEDDED_HEADER_H, adv_h)
+        self.assertEqual(dg._EMBEDDED_CPP, adv_cpp)
+        self.assertEqual(
+            (root / "xiaomi_mesh" / "deploy_gen.py").read_text(encoding="utf-8"),
+            (root / "custom_components" / "esphome_xiaomi_mesh" / "esphome" / "_deploy_gen.py").read_text(encoding="utf-8"),
+        )
 
     def test_r3_light_curtain_climate_specs_templates_68_168_and_query_props(self) -> None:
         from xiaomi_mesh.miot_spec import default_query_props

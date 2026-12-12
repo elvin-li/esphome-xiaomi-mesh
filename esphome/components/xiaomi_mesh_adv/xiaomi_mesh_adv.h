@@ -5,6 +5,10 @@
 #include <cstdint>
 #include <string>
 #include "esphome/core/component.h"
+#if defined(__has_include) && __has_include("esphome/core/string_ref.h")
+#include "esphome/core/string_ref.h"
+#define XIAOMI_MESH_ADV_HAS_STRING_REF 1
+#endif
 
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
 #include "esphome/components/esp32_ble/ble.h"
@@ -45,9 +49,19 @@ class XiaomiMeshAdvComponent : public Component
   }
 
   /// Decode one hex PDU or whitespace/comma/semicolon-separated batch and enqueue AD Type 0x2A bursts.
-  bool send_mesh_pdu_hex(const std::string &pdu_hex);
-  /// Decode hex PDU(s) with explicit burst duration_ms (0 = default) and repeat count (0 = default).
-  bool send_mesh_pdu_hex(const std::string &pdu_hex, uint16_t duration_ms, uint8_t repeats);
+  bool send_mesh_pdu_hex(const char *pdu_hex, size_t len, uint16_t duration_ms = 0, uint8_t repeats = 0);
+#ifdef XIAOMI_MESH_ADV_HAS_STRING_REF
+  bool send_mesh_pdu_hex(StringRef pdu_hex) { return this->send_mesh_pdu_hex(pdu_hex.c_str(), pdu_hex.size(), 0, 0); }
+  bool send_mesh_pdu_hex(StringRef pdu_hex, uint16_t duration_ms, uint8_t repeats) {
+    return this->send_mesh_pdu_hex(pdu_hex.c_str(), pdu_hex.size(), duration_ms, repeats);
+  }
+#endif
+  bool send_mesh_pdu_hex(const std::string &pdu_hex) {
+    return this->send_mesh_pdu_hex(pdu_hex.data(), pdu_hex.size(), 0, 0);
+  }
+  bool send_mesh_pdu_hex(const std::string &pdu_hex, uint16_t duration_ms, uint8_t repeats) {
+    return this->send_mesh_pdu_hex(pdu_hex.data(), pdu_hex.size(), duration_ms, repeats);
+  }
 
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
 #if defined(USE_XIAOMI_MESH_ADV_STATIC_GAP_CB)
@@ -72,7 +86,6 @@ class XiaomiMeshAdvComponent : public Component
     this->queue_head_ = 0;
     this->queue_count_ = 0;
     this->config_retry_count_ = 0;
-    this->stale_config_drops_ = 0;
   }
   bool start_next_tx_();
   void stop_current_tx_();
@@ -84,7 +97,6 @@ class XiaomiMeshAdvComponent : public Component
   uint8_t queue_head_{0};
   uint8_t queue_count_{0};
   uint8_t config_retry_count_{0};
-  uint8_t stale_config_drops_{0};
   uint32_t state_deadline_ms_{0};
   std::array<PduEntry, MAX_QUEUE_LEN> queue_{};
 };

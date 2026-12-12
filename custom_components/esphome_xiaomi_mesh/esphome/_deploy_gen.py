@@ -153,13 +153,17 @@ async def to_code(config):
     esp32.add_idf_sdkconfig_option("CONFIG_BT_BLE_42_ADV_EN", True)
 '''
 
-_EMBEDDED_HEADER_H = '''#pragma once
+_EMBEDDED_HEADER_H = r'''#pragma once
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include "esphome/core/component.h"
+#if defined(__has_include) && __has_include("esphome/core/string_ref.h")
+#include "esphome/core/string_ref.h"
+#define XIAOMI_MESH_ADV_HAS_STRING_REF 1
+#endif
 
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
 #include "esphome/components/esp32_ble/ble.h"
@@ -200,9 +204,19 @@ class XiaomiMeshAdvComponent : public Component
   }
 
   /// Decode one hex PDU or whitespace/comma/semicolon-separated batch and enqueue AD Type 0x2A bursts.
-  bool send_mesh_pdu_hex(const std::string &pdu_hex);
-  /// Decode hex PDU(s) with explicit burst duration_ms (0 = default) and repeat count (0 = default).
-  bool send_mesh_pdu_hex(const std::string &pdu_hex, uint16_t duration_ms, uint8_t repeats);
+  bool send_mesh_pdu_hex(const char *pdu_hex, size_t len, uint16_t duration_ms = 0, uint8_t repeats = 0);
+#ifdef XIAOMI_MESH_ADV_HAS_STRING_REF
+  bool send_mesh_pdu_hex(StringRef pdu_hex) { return this->send_mesh_pdu_hex(pdu_hex.c_str(), pdu_hex.size(), 0, 0); }
+  bool send_mesh_pdu_hex(StringRef pdu_hex, uint16_t duration_ms, uint8_t repeats) {
+    return this->send_mesh_pdu_hex(pdu_hex.c_str(), pdu_hex.size(), duration_ms, repeats);
+  }
+#endif
+  bool send_mesh_pdu_hex(const std::string &pdu_hex) {
+    return this->send_mesh_pdu_hex(pdu_hex.data(), pdu_hex.size(), 0, 0);
+  }
+  bool send_mesh_pdu_hex(const std::string &pdu_hex, uint16_t duration_ms, uint8_t repeats) {
+    return this->send_mesh_pdu_hex(pdu_hex.data(), pdu_hex.size(), duration_ms, repeats);
+  }
 
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
 #if defined(USE_XIAOMI_MESH_ADV_STATIC_GAP_CB)
@@ -227,7 +241,6 @@ class XiaomiMeshAdvComponent : public Component
     this->queue_head_ = 0;
     this->queue_count_ = 0;
     this->config_retry_count_ = 0;
-    this->stale_config_drops_ = 0;
   }
   bool start_next_tx_();
   void stop_current_tx_();
@@ -239,7 +252,6 @@ class XiaomiMeshAdvComponent : public Component
   uint8_t queue_head_{0};
   uint8_t queue_count_{0};
   uint8_t config_retry_count_{0};
-  uint8_t stale_config_drops_{0};
   uint32_t state_deadline_ms_{0};
   std::array<PduEntry, MAX_QUEUE_LEN> queue_{};
 };
@@ -248,7 +260,7 @@ class XiaomiMeshAdvComponent : public Component
 }  // namespace esphome
 '''
 
-_EMBEDDED_CPP = '''#include "xiaomi_mesh_adv.h"
+_EMBEDDED_CPP = r'''#include "xiaomi_mesh_adv.h"
 #include <cinttypes>
 #include <cstring>
 #include "esphome/core/hal.h"
@@ -283,7 +295,7 @@ static int hex_nibble(char c) {
 }
 
 static bool is_pdu_sep(char c) {
-  return c == ' ' || c == '\\t' || c == '\\r' || c == '\\n' || c == ',' || c == ';';
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' || c == ';';
 }
 
 void XiaomiMeshAdvComponent::setup() {
@@ -336,12 +348,11 @@ bool XiaomiMeshAdvComponent::enqueue_pdu_(const uint8_t *data, size_t len, uint1
   return true;
 }
 
-bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const std::string &pdu_hex) {
-  return this->send_mesh_pdu_hex(pdu_hex, 0, 0);
-}
-
-bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const std::string &pdu_hex, uint16_t duration_ms, uint8_t repeats) {
-  const size_t n = pdu_hex.size();
+bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const char *pdu_hex, size_t n, uint16_t duration_ms, uint8_t repeats) {
+  if (pdu_hex == nullptr) {
+    ESP_LOGW(TAG, "Null Mesh PDU hex input");
+    return false;
+  }
   size_t pos = 0;
   size_t token_count = 0;
   while (pos < n) {
@@ -405,10 +416,6 @@ bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const std::string &pdu_hex, uint1
 void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
   switch (event) {
     case ESP_GAP_BLE_ADV_DATA_RAW_SET_COMPLETE_EVT: {
-      if (this->stale_config_drops_ > 0) {
-        this->stale_config_drops_--;
-        return;
-      }
       if (this->state_ != AdvTxState::CONFIGURING_DATA)
         return;
       if (param != nullptr && param->adv_data_raw_cmpl.status != ESP_BT_STATUS_SUCCESS) {
@@ -429,7 +436,8 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
     }
     case ESP_GAP_BLE_ADV_START_COMPLETE_EVT: {
       if (this->state_ != AdvTxState::STARTING) {
-        if (param != nullptr && param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS) {
+        if (this->state_ != AdvTxState::STOPPING && param != nullptr &&
+            param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS) {
           esp_ble_gap_stop_advertising();
         }
         return;
@@ -460,6 +468,13 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
 #endif
 
 void XiaomiMeshAdvComponent::loop() {
+#if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
+  if (this->state_ != AdvTxState::IDLE &&
+      (esp32_ble::global_ble == nullptr || !esp32_ble::global_ble->is_active())) {
+    this->state_ = AdvTxState::IDLE;
+    return;
+  }
+#endif
   const uint32_t now = millis();
   switch (this->state_) {
     case AdvTxState::ADVERTISING:
@@ -476,9 +491,6 @@ void XiaomiMeshAdvComponent::loop() {
     case AdvTxState::CONFIGURING_DATA:
       if (static_cast<int32_t>(now - this->state_deadline_ms_) >= 0) {
         ESP_LOGW(TAG, "GAP TX state CONFIGURING_DATA watchdog timeout, resetting to IDLE");
-        if (this->stale_config_drops_ < 255) {
-          this->stale_config_drops_++;
-        }
         this->state_ = AdvTxState::IDLE;
       }
       return;

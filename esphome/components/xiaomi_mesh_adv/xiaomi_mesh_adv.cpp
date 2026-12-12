@@ -86,12 +86,11 @@ bool XiaomiMeshAdvComponent::enqueue_pdu_(const uint8_t *data, size_t len, uint1
   return true;
 }
 
-bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const std::string &pdu_hex) {
-  return this->send_mesh_pdu_hex(pdu_hex, 0, 0);
-}
-
-bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const std::string &pdu_hex, uint16_t duration_ms, uint8_t repeats) {
-  const size_t n = pdu_hex.size();
+bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const char *pdu_hex, size_t n, uint16_t duration_ms, uint8_t repeats) {
+  if (pdu_hex == nullptr) {
+    ESP_LOGW(TAG, "Null Mesh PDU hex input");
+    return false;
+  }
   size_t pos = 0;
   size_t token_count = 0;
   while (pos < n) {
@@ -155,10 +154,6 @@ bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const std::string &pdu_hex, uint1
 void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
   switch (event) {
     case ESP_GAP_BLE_ADV_DATA_RAW_SET_COMPLETE_EVT: {
-      if (this->stale_config_drops_ > 0) {
-        this->stale_config_drops_--;
-        return;
-      }
       if (this->state_ != AdvTxState::CONFIGURING_DATA)
         return;
       if (param != nullptr && param->adv_data_raw_cmpl.status != ESP_BT_STATUS_SUCCESS) {
@@ -179,7 +174,8 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
     }
     case ESP_GAP_BLE_ADV_START_COMPLETE_EVT: {
       if (this->state_ != AdvTxState::STARTING) {
-        if (param != nullptr && param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS) {
+        if (this->state_ != AdvTxState::STOPPING && param != nullptr &&
+            param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS) {
           esp_ble_gap_stop_advertising();
         }
         return;
@@ -210,6 +206,13 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
 #endif
 
 void XiaomiMeshAdvComponent::loop() {
+#if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
+  if (this->state_ != AdvTxState::IDLE &&
+      (esp32_ble::global_ble == nullptr || !esp32_ble::global_ble->is_active())) {
+    this->state_ = AdvTxState::IDLE;
+    return;
+  }
+#endif
   const uint32_t now = millis();
   switch (this->state_) {
     case AdvTxState::ADVERTISING:
@@ -226,9 +229,6 @@ void XiaomiMeshAdvComponent::loop() {
     case AdvTxState::CONFIGURING_DATA:
       if (static_cast<int32_t>(now - this->state_deadline_ms_) >= 0) {
         ESP_LOGW(TAG, "GAP TX state CONFIGURING_DATA watchdog timeout, resetting to IDLE");
-        if (this->stale_config_drops_ < 255) {
-          this->stale_config_drops_++;
-        }
         this->state_ = AdvTxState::IDLE;
       }
       return;
