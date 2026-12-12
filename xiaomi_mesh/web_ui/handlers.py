@@ -649,6 +649,11 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     siid = int(body.get("siid", 2))
                     piid = int(body.get("piid", 1))
                     val = body.get("value")
+                    dev_ctrl = app.mesh.devices_by_did.get(did)
+                    if dev_ctrl is not None and dev_ctrl.spec is not None and isinstance(val, (int, float)) and not isinstance(val, bool):
+                        sprop = dev_ctrl.spec.get_property(siid, piid)
+                        if sprop is not None and sprop.entity_kind == "number" and sprop.scale != 1.0:
+                            val = sprop.to_wire_value(float(val))
                     res = _run_coro_sync(loop, app.send_mesh_property_detailed(did, siid, piid, val))
                     self._send_json(200, {"ok": True, **res})
                     return
@@ -843,12 +848,16 @@ def create_web_server(app: BridgeApp, loop: asyncio.AbstractEventLoop, host: str
                     did = str(body.get("did") or "").strip()
 
                     def _del_mesh() -> None:
+                        dev_obj = app.mesh.devices_by_did.get(did)
+                        dev_mac = dev_obj.mac if dev_obj is not None else ""
                         app.mqtt.unregister_mesh_device(did)
-                        app.self_healer.pop_frozen_prefs(did)
+                        app.self_healer.forget_device(did=did, mac=dev_mac)
+                        app._unreachable_dids.discard(did)
                         app._cmd_verifier.cancel(did)
                         app._last_tx_meta.pop(did, None)
                         app.store.remove_mesh_device(did)
                         app.mesh.remove_device(did)
+                        app._save_mesh_state(fsync=False)
                         app.reload_mesh_config()
 
                     _call_in_loop(loop, _del_mesh)

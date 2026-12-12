@@ -674,6 +674,96 @@ class TestMeshSelfHealCore(unittest.IsolatedAsyncioTestCase):
         finally:
             _restore_modules(saved_mods)
 
+    async def test_unihome_self_heal_hardening_miio_id_state_and_forget(self) -> None:
+        """Verify `.router.`, `-10000`/`-4004`, monotonic miIO ID + `-9999` retry, `forget_device`, and state export/import."""
+        import json as _json
+        import struct as _struct
+        from unittest.mock import patch
+
+        from cryptography.hazmat.primitives import padding as _padding
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        import xiaomi_mesh.mesh_self_heal as sh_mod
+        from xiaomi_mesh.mesh_self_heal import is_unsupported_miio_error
+
+        self.assertTrue(is_ble_mesh_gateway_model("xiaomi.router.ax3000"))
+        self.assertTrue(is_unsupported_miio_error({"error": {"code": -10000}}))
+        self.assertTrue(is_unsupported_miio_error({"error": {"code": -4004}}))
+
+        healer = MeshSelfHealCoordinator()
+        healer.freeze_device_prefs("d_1", {"flex_enabled": True})
+        healer._cooldown_by_mac["AA:BB:CC:DD:EE:FF"] = 123.0
+        healer.record_recovery(did="d_1", mac="AA:BB:CC:DD:EE:FF", name="Sw1", path="pb_gatt", old_pri=0x0010, new_pri=0x0012)
+        exported = healer.export_state()
+
+        healer2 = MeshSelfHealCoordinator()
+        healer2.import_state(exported)
+        self.assertEqual(healer2.peek_frozen_prefs("d_1"), {"flex_enabled": True})
+        self.assertEqual(len(healer2.history), 1)
+        self.assertEqual(healer2.history[0]["did"], "d_1")
+
+        healer.forget_device(did="d_1", mac="aa-bb-cc-dd-ee-ff")
+        self.assertIsNone(healer.peek_frozen_prefs("d_1"))
+        self.assertNotIn("AA:BB:CC:DD:EE:FF", healer._cooldown_by_mac)
+
+        # Monotonic miIO UDP ID + single retry on -9999 error
+        tok_hex = "0123456789abcdef0123456789abcdef"
+        tok_bytes = bytes.fromhex(tok_hex)
+        key = __import__("hashlib").md5(tok_bytes).digest()
+        iv = __import__("hashlib").md5(key + tok_bytes).digest()
+        seen_ids: list[int] = []
+        step = 0
+
+        class _FakeSock:
+            def __init__(self, *_a: Any) -> None:
+                self._pending_resp = b""
+
+            def settimeout(self, _t: float) -> None:
+                pass
+
+            def connect(self, _addr: Any) -> None:
+                pass
+
+            def send(self, pkt: bytes) -> int:
+                nonlocal step
+                step += 1
+                if step in (1, 3):  # HELLO
+                    self._pending_resp = b"\x21\x31\x00\x20" + b"\x00" * 4 + _struct.pack(">II", 0x1234, 100) + tok_bytes
+                    return len(pkt)
+                dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+                unp = _padding.PKCS7(128).unpadder()
+                plain = unp.update(dec.update(pkt[32:]) + dec.finalize()) + unp.finalize()
+                req = _json.loads(plain.rstrip(b"\x00").decode("utf-8"))
+                seen_ids.append(req["id"])
+                body = (
+                    {"id": req["id"], "error": {"code": -9999}}
+                    if step == 2
+                    else {"id": req["id"], "result": {"ok": 1}}
+                )
+                raw = _json.dumps(body).encode("utf-8") + b"\x00"
+                padder = _padding.PKCS7(128).padder()
+                enc = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+                ct = enc.update(padder.update(raw) + padder.finalize()) + enc.finalize()
+                hdr = _struct.pack(">HH4sII", 0x2131, 32 + len(ct), b"\x00" * 4, 0x1234, 101)
+                chk = __import__("hashlib").md5(hdr + tok_bytes + ct).digest()
+                self._pending_resp = hdr + chk + ct
+                return len(pkt)
+
+            def recv(self, _n: int) -> bytes:
+                return self._pending_resp
+
+            def __enter__(self) -> "_FakeSock":
+                return self
+
+            def __exit__(self, *_a: Any) -> None:
+                pass
+
+        with patch.object(sh_mod.socket, "socket", _FakeSock):
+            res = sh_mod.send_miio_rpc("192.168.31.1", tok_hex, "miIO.info", {})
+        self.assertEqual(res["result"], {"ok": 1})
+        self.assertEqual(len(seen_ids), 2)
+        self.assertGreaterEqual(seen_ids[1] - seen_ids[0], 100)
+
 
 if __name__ == "__main__":
     unittest.main()

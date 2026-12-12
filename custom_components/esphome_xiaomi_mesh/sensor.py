@@ -497,7 +497,7 @@ class XiaomiMeshEventSensor(XiaomiMeshEntityMixin, RestoreEntity, SensorEntity):
 
     @callback
     def _on_mesh_event(self, did: str, _siid: int, _eiid: int, _evt: dict) -> None:
-        if did == self._did:
+        if did == self._did and self._can_write_state():
             self._last_snapshot = self._state_snapshot()
             self.async_write_ha_state()
 
@@ -700,8 +700,39 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
         self._last_emitted_snapshot: Any = None
         self._coalesce_handle: asyncio.TimerHandle | None = None
         self._last_write_ts: float | None = None
+        self._removed: bool = False
         self._attr_unique_id = f"{DOMAIN}_{entry_id}_active_proxy"
         self._attr_device_info = hub_device_info(entry_id)
+
+    def _can_write_state(self) -> bool:
+        if self._removed or (hasattr(self, "hass") and getattr(self, "hass", None) is None):
+            return False
+        if getattr(self, "enabled", True) is False:
+            return False
+        reg_entry = getattr(self, "registry_entry", None)
+        if reg_entry is not None and (
+            getattr(reg_entry, "disabled", False)
+            or getattr(reg_entry, "disabled_by", None) is not None
+        ):
+            return False
+        return True
+
+    async def async_will_remove_from_hass(self) -> None:
+        self._removed = True
+        self._cancel_coalesce()
+        parent = getattr(super(), "async_will_remove_from_hass", None)
+        if callable(parent):
+            res = parent()
+            if asyncio.iscoroutine(res):
+                await res
+
+    @callback
+    def add_to_platform_abort(self) -> None:
+        self._removed = True
+        self._cancel_coalesce()
+        parent = getattr(super(), "add_to_platform_abort", None)
+        if callable(parent):
+            parent()
 
     def _cancel_coalesce(self) -> None:
         handle = self._coalesce_handle
@@ -804,6 +835,8 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
 
     def _emit_snapshot_now(self, snap: tuple[tuple[object, ...], tuple[object, ...]]) -> None:
         self._cancel_coalesce()
+        if not self._can_write_state():
+            return
         self._last_write_ts = time.monotonic()
         self._last_emitted_snapshot = snap
         self._last_core_snapshot = snap[0]
@@ -811,7 +844,7 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
 
     def _flush_coalesced_write(self) -> None:
         self._coalesce_handle = None
-        if getattr(self, "hass", None) is None:
+        if not self._can_write_state() or getattr(self, "hass", None) is None:
             return
         snap = self._snapshot()
         self._last_snapshot = snap
@@ -824,6 +857,8 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
 
     @callback
     def _on_update(self) -> None:
+        if not self._can_write_state():
+            return
         snap = self._snapshot()
         if snap == self._last_snapshot:
             return
@@ -850,6 +885,7 @@ class XiaomiMeshProxyStatusSensor(SensorEntity):
                 self._emit_snapshot_now(snap)
 
     async def async_added_to_hass(self) -> None:
+        self._removed = False
         snap = self._snapshot()
         self._last_snapshot = snap
         self._last_core_snapshot = snap[0]

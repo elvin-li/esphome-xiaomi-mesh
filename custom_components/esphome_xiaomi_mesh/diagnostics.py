@@ -158,6 +158,8 @@ def _build_mesh_device_diag(coordinator: XiaomiMeshCoordinator, did: str) -> dic
         "saved": dev.saved,
         "exposed": coordinator.is_device_exposed(dev),
         "has_dev_key": bool(dev.dev_key),
+        "factory_reset_pending": dev.factory_reset_pending,
+        "unreachable": dev.did in getattr(coordinator, "_unreachable_dids", ()),
         "last_rssi": dev.last_rssi,
         "last_bearer": dev.last_bearer,
         "last_proxy": dev.last_proxy,

@@ -57,6 +57,7 @@ from .mesh_crypto import (
 )
 from .mesh_provisioner import ProvisioningError, configure_provisioned_node
 from .mesh_self_heal import (
+    PENDING_WATCHDOG_INTERVAL_S,
     WATCHDOG_INTERVAL_S,
     MeshSelfHealCoordinator,
     build_restore_writes,
@@ -87,6 +88,7 @@ from .web_ui import create_web_server, start_web_thread
 _LOGGER = logging.getLogger(__name__)
 _SEQ_PERSIST_STEP = 32
 _SEQ_STARTUP_STRIDE = 64
+_SEQ_BLOCK_RESERVE = 256
 _MISSING = object()
 
 
@@ -139,6 +141,10 @@ class BridgeApp:
             on_mibeacon_adv=self._on_mibeacon_adv,
             on_gatt_connected=self._on_gatt_connected,
         )
+        self.self_healer = MeshSelfHealCoordinator()
+        self._loaded_reset_pending_dids: set[str] = set()
+        self._last_saved_mesh_state_digest: bytes | None = None
+        self._last_saved_proxy_seeds: dict[str, dict[str, float]] | None = None
         self._load_mesh_state()
         self.local_ble: LocalBleakBackend | None = None
         self.local_ble_error: str = ""
@@ -155,6 +161,7 @@ class BridgeApp:
         self._mb_meta: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
         self._last_net_id: bytes = b""
         self._persisted_seq: int = int(self.store.config["mesh"].get("seq", 1))
+        self._reserved_seq: int = 0
         self._persisted_iv: int = int(self.store.config["mesh"].get("iv_index", 0))
         self._last_persist_ts: float = 0.0
         self._sync_task: asyncio.Task | None = None
@@ -163,7 +170,6 @@ class BridgeApp:
         self._self_heal_watchdog_task: asyncio.Task | None = None
         self._restore_tasks: set[asyncio.Task] = set()
         self._trim_handle: asyncio.TimerHandle | None = None
-        self.self_healer = MeshSelfHealCoordinator()
         self._sse_lock = threading.Lock()
         self._sse_subs: set[queue.Queue[tuple[str, dict[str, Any]] | None]] = set()
         self._stopping: bool = False
@@ -179,8 +185,9 @@ class BridgeApp:
         self._cmd_verify_get_wait_s: float = 1.2
         self._cmd_verifier = AsyncCommandVerifier()
         self._cmd_verify_stats = self._cmd_verifier.stats
+        self._unreachable_dids: set[str] = set()
+        self._restoring_dids: set[str] = set()
         self._last_tx_meta: collections.OrderedDict[str, tuple[float, str, str]] = collections.OrderedDict()
-        self._last_saved_proxy_seeds: dict[str, dict[str, float]] | None = None
 
         # Crash-safe startup SEQ stride bump so an abrupt reboot never triggers SIG Mesh replay drops
         if self.store.config["mesh"].get("net_key") and self.store.config["mesh"].get("app_key"):
@@ -271,24 +278,49 @@ class BridgeApp:
             self._last_saved_proxy_seeds = {
                 str(k): dict(v) for k, v in seeds.items() if isinstance(v, dict)
             }
+        raw_reset = data.get("reset_pending_dids")
+        if isinstance(raw_reset, list):
+            self._loaded_reset_pending_dids = {str(x).strip() for x in raw_reset if str(x or "").strip()}
+        self.self_healer.import_state(data.get("self_heal"))
 
     def _save_mesh_state(self, *, fsync: bool = True) -> None:
         exp_fn = getattr(self.pool, "export_health_seeds", None)
-        if not callable(exp_fn):
-            return
-        try:
-            seeds = exp_fn()
-        except Exception:
-            return
-        if not isinstance(seeds, dict) or not seeds:
-            return
-        if self._last_saved_proxy_seeds is not None and proxy_seeds_within_epsilon(
+        seeds: dict[str, dict[str, float]] = {}
+        if callable(exp_fn):
+            try:
+                raw_seeds = exp_fn()
+                if isinstance(raw_seeds, dict):
+                    seeds = raw_seeds
+            except Exception:
+                seeds = {}
+        if seeds and self._last_saved_proxy_seeds is not None and proxy_seeds_within_epsilon(
             seeds, self._last_saved_proxy_seeds
         ):
+            seeds_out = {str(k): dict(v) for k, v in self._last_saved_proxy_seeds.items()}
+        else:
+            seeds_out = {str(k): dict(v) for k, v in seeds.items() if isinstance(v, dict)}
+        pending_dids = sorted(
+            d.did for d in self.mesh.devices_by_did.values() if d.saved and d.factory_reset_pending
+        )
+        sh_state = self.self_healer.export_state()
+        if not seeds_out and not pending_dids and not sh_state.get("frozen_prefs") and not sh_state.get("history"):
+            return
+        payload = {
+            "proxy_seeds": seeds_out,
+            "reset_pending_dids": pending_dids,
+            "self_heal": sh_state,
+        }
+        digest = hashlib.blake2b(
+            json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
+            digest_size=16,
+        ).digest()
+        if not fsync and digest == self._last_saved_mesh_state_digest:
             return
         with contextlib.suppress(OSError):
-            atomic_write_json(self._mesh_state_path, {"proxy_seeds": seeds}, mode=0o600, fsync=fsync)
-            self._last_saved_proxy_seeds = {str(k): dict(v) for k, v in seeds.items() if isinstance(v, dict)}
+            atomic_write_json(self._mesh_state_path, payload, mode=0o600, fsync=fsync)
+            self._last_saved_mesh_state_digest = digest
+            if seeds_out:
+                self._last_saved_proxy_seeds = {str(k): dict(v) for k, v in seeds_out.items()}
 
     def _maybe_persist_mesh_state(self, *, force: bool = False) -> None:
         now = time.monotonic()
@@ -296,16 +328,16 @@ class BridgeApp:
             self._save_mesh_state(fsync=True)
         if not self.mesh.keys_ready:
             return
-        seq_delta = (self.mesh.seq - self._persisted_seq) & 0xFFFFFF
+        seq_exhausted = self.mesh.seq > self._reserved_seq
         iv_changed = self.mesh.iv_index != self._persisted_iv
-        if not force and not iv_changed:
-            if seq_delta < _SEQ_PERSIST_STEP:
-                return
-            if seq_delta < (_SEQ_PERSIST_STEP * 2) and (now - self._last_persist_ts) < 10.0:
-                return
+        if seq_exhausted:
+            self._reserved_seq = min(0xFFFFFF, self.mesh.seq + _SEQ_BLOCK_RESERVE)
+        if not force and not iv_changed and not seq_exhausted:
+            return
+        target_seq = self.mesh.seq if self._stopping else max(self.mesh.seq, self._reserved_seq)
         with contextlib.suppress(OSError):
-            self.store.persist_seq_iv(self.mesh.seq, self.mesh.iv_index, fsync=force)
-            self._persisted_seq = self.mesh.seq
+            self.store.persist_seq_iv(target_seq, self.mesh.iv_index, fsync=force or seq_exhausted or iv_changed)
+            self._persisted_seq = target_seq
             self._persisted_iv = self.mesh.iv_index
             self._last_persist_ts = now
         if not force:
@@ -394,18 +426,27 @@ class BridgeApp:
         self.mesh._registered_spans.clear()
         ok = False
         if m.get("net_key") and m.get("app_key"):
+            cur_live_seq = self.mesh.seq if (self.mesh.keys_ready and self._reserved_seq > 0) else 1
+            eff_seq = max(1, int(m.get("seq", 1)), cur_live_seq if cur_live_seq <= self._reserved_seq else 1)
             ok = self.mesh.configure(
                 net_key_hex=str(m["net_key"]),
                 app_key_hex=str(m["app_key"]),
                 iv_index=int(m.get("iv_index", 0)),
                 unicast_address=int(m.get("unicast_address", 1)),
-                seq=int(m.get("seq", 1)),
+                seq=eff_seq,
             )
             if ok:
-                self._persisted_seq = self.mesh.seq
+                new_net = self.mesh.network_id != prev_net_id
+                if self._reserved_seq <= 0 or new_net or self.mesh.seq > self._reserved_seq:
+                    self._reserved_seq = min(0xFFFFFF, self.mesh.seq + _SEQ_BLOCK_RESERVE)
+                    target_seq = self.mesh.seq if self._stopping else max(self.mesh.seq, self._reserved_seq)
+                    with contextlib.suppress(OSError):
+                        self.store.persist_seq_iv(target_seq, self.mesh.iv_index, fsync=False)
+                    self._persisted_seq = target_seq
                 self._persisted_iv = self.mesh.iv_index
         else:
             self.mesh.keys_ready = False
+            self._reserved_seq = 0
 
         new_net_id = self.mesh.network_id if self.mesh.keys_ready else b""
         network_changed = new_net_id != prev_net_id
@@ -437,8 +478,13 @@ class BridgeApp:
                         dev.urn = sp.urn
                 else:
                     needs_spec_fetch = True
+            if dev.did in self._loaded_reset_pending_dids and not dev.factory_reset_pending:
+                dev.factory_reset_pending = True
+                if dev.factory_reset_at <= 0.0:
+                    dev.factory_reset_at = time.monotonic()
             self.mesh.register_device(dev)
             self.mqtt.register_mesh_device(dev, force=force_mqtt)
+        self._loaded_reset_pending_dids.clear()
 
         if (
             needs_spec_fetch
@@ -675,6 +721,9 @@ class BridgeApp:
         dev, props, ev_out, meta_changed, removed_orphans = self.mesh.resolve_decoded_event_with_meta(evt, now)
         if dev is None:
             return
+        if dev.did in self._unreachable_dids:
+            self._unreachable_dids.discard(dev.did)
+            self.bump_rev()
         rebinds = self.mesh.pop_pending_rebinds()
 
         # Persist automatic MAC -> pri_address binding OR multi-gang lower-bound alignment for saved devices
@@ -1031,13 +1080,13 @@ class BridgeApp:
             dev = self.mesh.devices_by_did[did]
             if dev.mac and dev.mac in dev_rssi:
                 scores.update(dev_rssi[dev.mac])
-            if not scores and dev.last_proxy and isinstance(dev.last_rssi, (int, float)):
+            if not scores and dev.last_proxy and isinstance(dev.last_rssi, (int, float)) and not isinstance(dev.last_rssi, bool):
                 scores[str(dev.last_proxy)] = float(dev.last_rssi)
         if not scores and norm_mac and norm_mac in self._mb_meta:
             mrec = self._mb_meta[norm_mac]
-            if mrec.get("proxy") and isinstance(mrec.get("rssi"), (int, float)):
+            if mrec.get("proxy") and isinstance(mrec.get("rssi"), (int, float)) and not isinstance(mrec.get("rssi"), bool):
                 scores[str(mrec["proxy"])] = float(mrec["rssi"])
-        if proxy_key and isinstance(rssi, (int, float)):
+        if proxy_key and isinstance(rssi, (int, float)) and not isinstance(rssi, bool):
             scores.setdefault(str(proxy_key), float(rssi))
         if not scores:
             return None
@@ -1592,13 +1641,17 @@ class BridgeApp:
             retry_attempt=retry_attempt,
         )
 
-    async def send_mesh_property_detailed(self, did: str, siid: int, piid: int, value: object) -> dict:
+    async def send_mesh_property_detailed(
+        self, did: str, siid: int, piid: int, value: object
+    ) -> dict:
         """Send a Mesh SET command (auto-learning SIG/MIoT + dual-protocol fallback or group multicast)."""
         if not self.mesh.keys_ready:
             return {"sent": False, "bearer": "none", "detail": "Mesh 密钥尚未就绪，请先配置 NetKey / AppKey"}
         dev = self.mesh.devices_by_did.get(did)
         if dev is None:
             return {"sent": False, "bearer": "none", "detail": f"未找到设备: {did}"}
+        if dev.factory_reset_pending and did not in self._restoring_dids:
+            return {"sent": False, "bearer": "none", "detail": "设备正在等待误重置自愈恢复"}
         if dev.pri_address <= 0:
             return {
                 "sent": False,
@@ -1788,6 +1841,16 @@ class BridgeApp:
                         f"{entry.siid}:{entry.piid} 目标={entry.target}，实际返回={entry.last_reported}",
                     )
 
+                def _on_unacked(entry: PendingCommandVerify) -> None:
+                    self._unreachable_dids.add(entry.did)
+                    d = self.mesh.devices_by_did.get(entry.did)
+                    self._log_event(
+                        "tx_warn",
+                        f"指令未收到回执: {d.name if d is not None else entry.did} "
+                        f"{entry.siid}:{entry.piid}={entry.target}",
+                    )
+                    self.bump_rev()
+
                 self._cmd_verifier.activate(
                     pending,
                     create_task=lambda coro: asyncio.get_running_loop().create_task(
@@ -1799,6 +1862,7 @@ class BridgeApp:
                     send_get=_send_get,
                     is_device_active=lambda: _dev_active() is not None,
                     on_mismatch=_on_mismatch,
+                    on_unacked=_on_unacked,
                 )
             self._log_event(
                 "tx",
@@ -2430,6 +2494,7 @@ class BridgeApp:
             len(self.self_healer.history),
             len(self.store.config.get("mesh_gateways", [])),
             bool(self.store.config["mesh"].get("auto_self_heal", True)),
+            tuple(sorted(self._unreachable_dids)),
         )
 
     def status_payload(self, if_none_match: str = "") -> tuple[str, bytes | None]:
@@ -2598,6 +2663,7 @@ class BridgeApp:
         ):
             d_dict = dev.to_dict()
             d_dict.setdefault("is_group", dev.is_group)
+            d_dict["unreachable"] = dev.did in self._unreachable_dids
             pmap: dict[str, dict[str, Any]] = {}
             if isinstance(device_rssi_map, dict):
                 if dev.mac and isinstance(device_rssi_map.get(dev.mac), dict):
@@ -2773,6 +2839,7 @@ class BridgeApp:
                 "command_verify": self._cmd_verify_enabled,
                 "command_retries": self._cmd_verify_retries,
                 "command_verify_stats": dict(self._cmd_verify_stats),
+                "unreachable_dids": sorted(self._unreachable_dids),
                 "learn": learn_snap,
                 "devices": mesh_devs_out,
             },
@@ -3061,7 +3128,9 @@ class BridgeApp:
                 "heal",
                 f"检测到已保存设备疑似误重置：{dev.name} ({dev.mac}, {kind}) via {proxy_key or 'ble'}",
             )
+            self._save_mesh_state(fsync=False)
             self.bump_rev()
+        self._ensure_self_heal_watchdog()
         if bool(self.store.config["mesh"].get("auto_self_heal", True)):
             self._schedule_self_heal(target_mac=dev.mac, pb_gatt=pb_gatt, delay_s=1.5)
 
@@ -3108,7 +3177,7 @@ class BridgeApp:
         if dev is None or not dev.saved or dev.is_group:
             self.self_healer.pop_frozen_prefs(did)
             return {"ok": False, "writes": 0}
-        prefs = self.self_healer.pop_frozen_prefs(did) or dict(dev.restore_prefs)
+        prefs = self.self_healer.peek_frozen_prefs(did) or dict(dev.restore_prefs)
         if dev.spec is None and (dev.model or dev.urn):
             sp = self.spec_registry.get_cached_spec(model=dev.model, urn=dev.urn)
             if sp is None:
@@ -3123,10 +3192,13 @@ class BridgeApp:
                 dev.spec = sp
         writes = build_restore_writes(prefs, dev.spec, dev.model)
         if not writes:
+            self.self_healer.pop_frozen_prefs(did)
+            self._save_mesh_state(fsync=False)
             return {"ok": True, "writes": 0, "restored_flex": False, "restored_power_on": False}
 
         restored_flex = False
         restored_pon = False
+        all_ok = True
         flex_siid = prefs.get("flex_siid")
         flex_piid = prefs.get("flex_piid")
         pon_siid = prefs.get("power_on_siid")
@@ -3143,20 +3215,29 @@ class BridgeApp:
             if isinstance(pon_siid, int) and isinstance(pon_piid, int)
             else pon_prop
         )
-        for siid, piid, val in writes:
-            sent_ok = False
-            for attempt in range(2):
-                res = await self.send_mesh_property_detailed(did, siid, piid, val)
-                if res.get("sent"):
-                    sent_ok = True
-                    break
-                if attempt == 0:
-                    await asyncio.sleep(2.0)
-            if sent_ok:
-                if eff_flex_key is not None and (siid, piid) == eff_flex_key:
-                    restored_flex = True
-                elif eff_pon_key is not None and (siid, piid) == eff_pon_key:
-                    restored_pon = True
+        self._restoring_dids.add(did)
+        try:
+            for siid, piid, val in writes:
+                sent_ok = False
+                for attempt in range(2):
+                    res = await self.send_mesh_property_detailed(did, siid, piid, val)
+                    if res.get("sent"):
+                        sent_ok = True
+                        break
+                    if attempt == 0:
+                        await asyncio.sleep(2.0)
+                if sent_ok:
+                    if eff_flex_key is not None and (siid, piid) == eff_flex_key:
+                        restored_flex = True
+                    elif eff_pon_key is not None and (siid, piid) == eff_pon_key:
+                        restored_pon = True
+                else:
+                    all_ok = False
+        finally:
+            self._restoring_dids.discard(did)
+        if all_ok:
+            self.self_healer.pop_frozen_prefs(did)
+            self._save_mesh_state(fsync=False)
         if prefs:
             dev.restore_prefs = dict(prefs)
             with contextlib.suppress(Exception):
@@ -3325,12 +3406,18 @@ class BridgeApp:
             self.bump_rev()
         return ok
 
+    def _has_pending_reset_devices(self) -> bool:
+        return any(
+            d.saved and not d.is_group and d.mac and d.factory_reset_pending
+            for d in self.mesh.devices_by_did.values()
+        )
+
     def _ensure_self_heal_watchdog(self) -> None:
         if (
             self._loop is None
             or not self._loop.is_running()
             or not bool(self.store.config["mesh"].get("auto_self_heal", True))
-            or not self.store.config.get("mesh_gateways")
+            or (not self.store.config.get("mesh_gateways") and not self._has_pending_reset_devices())
         ):
             return
         if self._self_heal_watchdog_task is None or self._self_heal_watchdog_task.done():
@@ -3342,10 +3429,11 @@ class BridgeApp:
     async def _self_heal_watchdog_loop(self) -> None:
         try:
             while True:
-                await asyncio.sleep(WATCHDOG_INTERVAL_S)
+                interval = PENDING_WATCHDOG_INTERVAL_S if self._has_pending_reset_devices() else WATCHDOG_INTERVAL_S
+                await asyncio.sleep(interval)
                 if not bool(self.store.config["mesh"].get("auto_self_heal", True)):
                     continue
-                if not self.store.config.get("mesh_gateways"):
+                if not self.store.config.get("mesh_gateways") and not self._has_pending_reset_devices():
                     continue
                 if not any(d.saved and not d.is_group and d.mac for d in self.mesh.devices_by_did.values()):
                     continue

@@ -3619,6 +3619,7 @@ class AsyncCommandVerifier:
             "recovered": 0,
             "queries": 0,
             "mismatches": 0,
+            "unacked": 0,
         }
 
     def prepare(
@@ -3710,6 +3711,7 @@ class AsyncCommandVerifier:
         send_get: Callable[[PendingCommandVerify], Awaitable[bool]],
         is_device_active: Callable[[], bool] | None = None,
         on_mismatch: Callable[[PendingCommandVerify], None] | None = None,
+        on_unacked: Callable[[PendingCommandVerify], None] | None = None,
     ) -> bool:
         """Finalize immediate match or spawn background ACK retry + fallback GET verification."""
         if entry.matched:
@@ -3742,6 +3744,8 @@ class AsyncCommandVerifier:
                 for attempt in range(1, entry.max_retries + 1):
                     if entry.matched:
                         self.stats["confirmed"] += 1
+                        if retried_any:
+                            self.stats["recovered"] += 1
                         return
                     if not _still_active():
                         break
@@ -3776,6 +3780,10 @@ class AsyncCommandVerifier:
                     self.stats["mismatches"] += 1
                     if on_mismatch is not None:
                         on_mismatch(entry)
+                elif _still_active():
+                    self.stats["unacked"] += 1
+                    if on_unacked is not None:
+                        on_unacked(entry)
             except asyncio.CancelledError:
                 return
             finally:

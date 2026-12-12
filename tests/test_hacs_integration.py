@@ -4133,6 +4133,175 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(fired), 1)
         unsub()
 
+    async def test_unihome_seq_reserve_entity_guards_q16_reset_block_and_reload_lock(self) -> None:
+        """Verify 256-SEQ block reserve, entity lifecycle guards, Q16 number round-trip, reset blocking, and reload lock."""
+        import tempfile
+
+        from xiaomi_mesh.app import BridgeApp
+        from xiaomi_mesh.miot_spec import build_device_spec
+
+        saved, store_backend = _install_ha_stubs()
+        try:
+            cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
+            const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+            coord_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.core.coordinator")
+            num_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.number")
+            sw_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.switch")
+            eb_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.core._entity_base")
+            ha_ce = sys.modules["homeassistant.config_entries"]
+
+            hass = _FakeHass(asyncio.get_running_loop())
+            entry_data = {
+                const.CONF_NET_KEY: "00112233445566778899aabbccddeeff",
+                const.CONF_APP_KEY: "ffeeddccbbaa99887766554433221100",
+                const.CONF_IV_INDEX: 0,
+                const.CONF_UNICAST_ADDRESS: 0x7E88,
+                const.CONF_SEQ: 100,
+                const.CONF_DEVICES: [
+                    {
+                        "did": "plug_zimi",
+                        "name": "Zimi Plug",
+                        "mac": "AA:BB:CC:00:11:22",
+                        "pri_address": 0x0015,
+                        "ele_num": 1,
+                        "category": "plug",
+                        "model": "zimi.plug.zncz01",
+                    }
+                ],
+            }
+            entry = ha_ce.ConfigEntry("entry_uni", entry_data)
+            self.assertTrue(await cc.async_setup_entry(hass, entry))
+            try:
+                coord = entry.runtime_data
+                # 1. SEQ pre-reserves 256 block while running; stays quiet inside block & advances when exhausted
+                initial_reserved = coord._reserved_seq
+                self.assertEqual(initial_reserved, coord.mesh.seq + coord_mod._SEQ_BLOCK_RESERVE)
+                stored_initial = coord._serialize_runtime_state()
+                self.assertEqual(stored_initial["seq"], initial_reserved)
+
+                coord._pending_store_flush = False
+                coord._runtime_dirty = False
+                delay_calls = 0
+                orig_delay = coord._store.async_delay_save
+
+                def _spy_delay(fn: Any, delay: float = 0.0) -> None:
+                    nonlocal delay_calls
+                    delay_calls += 1
+                    orig_delay(fn, delay=delay)
+
+                coord._store.async_delay_save = _spy_delay  # type: ignore[method-assign]
+                coord.mesh.seq += 10
+                coord._schedule_runtime_save()
+                self.assertEqual(delay_calls, 0)
+
+                coord.mesh.seq = initial_reserved + 1
+                coord._schedule_runtime_save()
+                self.assertEqual(delay_calls, 1)
+                self.assertEqual(coord._reserved_seq, coord.mesh.seq + coord_mod._SEQ_BLOCK_RESERVE)
+
+                # 2. Q16.16 Number entity round-trip + PowerStrip outlet detection
+                dev = coord.mesh.devices_by_did["plug_zimi"]
+                dev.spec = build_device_spec(
+                    {
+                        "s": [
+                            {"i": 2, "t": "switch", "p": [{"i": 1, "t": "on", "f": "bool", "a": "rwn"}]},
+                            {
+                                "i": 5,
+                                "t": "power-protect",
+                                "p": [{"i": 2, "t": "power-value", "f": "uint32", "a": "rwn", "vr": [0, 163840000, 1]}],
+                            },
+                        ]
+                    },
+                    urn="urn:miot-spec-v2:device:outlet:0000A002:zimi-zncz01:1",
+                    model="zimi.plug.zncz01",
+                )
+                prop = dev.spec.get_property(5, 2)
+                assert prop is not None
+                num_ent = num_mod.XiaomiMeshSpecNumber(coord, dev, prop)
+                self.assertEqual(num_ent._attr_native_min_value, 0.0)
+                self.assertEqual(num_ent._attr_native_max_value, 2500.0)
+                dev.last_values[(5, 2)] = 131072000
+                self.assertEqual(num_ent.native_value, 2000.0)
+
+                written_props: list[tuple[str, int, int, Any]] = []
+
+                async def _fake_set_prop(d: str, s: int, p: int, v: Any) -> tuple[bool, str]:
+                    written_props.append((d, s, p, v))
+                    return True, "ok"
+
+                coord.async_set_property_detailed = _fake_set_prop  # type: ignore[method-assign]
+                await num_ent.async_set_native_value(1800.0)
+                self.assertEqual(written_props[-1], ("plug_zimi", 5, 2, 117964800))
+
+                # 3. Reset-pending marks device unavailable and blocks non-restore writes
+                sw_ent = sw_mod.XiaomiMeshSwitch(coord, dev, 0, siid=2)
+                self.assertTrue(sw_ent.available)
+                dev.factory_reset_pending = True
+                self.assertFalse(sw_ent.available)
+                coord.async_set_property_detailed = coord_mod.XiaomiMeshCoordinator.async_set_property_detailed.__get__(coord, coord_mod.XiaomiMeshCoordinator)  # type: ignore[method-assign]
+                ok_blk, reason_blk = await coord.async_set_property_detailed("plug_zimi", 2, 1, True)
+                self.assertFalse(ok_blk)
+                self.assertIn("pending factory-reset", reason_blk)
+                dev.factory_reset_pending = False
+
+                # 4. Entity lifecycle guards stop writes after removal / abort / disable
+                writes = 0
+                sw_ent.hass = hass  # type: ignore[assignment]
+
+                def _count_write() -> None:
+                    nonlocal writes
+                    writes += 1
+
+                sw_ent.async_write_ha_state = _count_write  # type: ignore[method-assign]
+                await sw_ent.async_added_to_hass()
+                dev.last_values[(2, 1)] = True
+                sw_ent._handle_coordinator_update()
+                self.assertEqual(writes, 1)
+                await sw_ent.async_will_remove_from_hass()
+                dev.last_values[(2, 1)] = False
+                sw_ent._handle_coordinator_update()
+                self.assertEqual(writes, 1)
+                self.assertIsInstance(eb_mod, types.ModuleType)
+
+                # 5. Concurrent reload serialization lock without hass.data
+                self.assertNotIn(const.DOMAIN, hass.data)
+                reload_calls: list[str] = []
+
+                async def _track_reload(eid: str) -> None:
+                    reload_calls.append(eid)
+                    await asyncio.sleep(0.01)
+
+                hass.config_entries.async_reload = _track_reload  # type: ignore[attr-defined]
+                await asyncio.gather(
+                    cc._async_update_listener(hass, entry),
+                    cc._async_update_listener(hass, entry),
+                )
+                self.assertEqual(reload_calls, ["entry_uni", "entry_uni"])
+            finally:
+                await cc.async_unload_entry(hass, entry)
+        finally:
+            _restore_modules(saved)
+
+        # 6. Standalone BridgeApp 256-SEQ block reserve skips disk writes within reserved block
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg.json"
+            app = BridgeApp(cfg)
+            app.store.set_mesh_keys(
+                net_key="00112233445566778899aabbccddeeff",
+                app_key="ffeeddccbbaa99887766554433221100",
+                iv_index=0,
+                unicast_address=0x0001,
+                seq=10,
+            )
+            app._reserved_seq = 0
+            app.reload_mesh_config()
+            reserved = app._reserved_seq
+            self.assertEqual(reserved, app.mesh.seq + 256)
+            app.mesh.seq += 5
+            prev_raw = cfg.read_bytes()
+            app._maybe_persist_mesh_state()
+            self.assertEqual(cfg.read_bytes(), prev_raw)  # zero disk writes inside reserved block
+
 
 if __name__ == "__main__":
     unittest.main()

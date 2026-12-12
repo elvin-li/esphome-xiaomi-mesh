@@ -1211,6 +1211,57 @@ class TestAsyncCommandVerifier(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(mesh_values_match(32768, 32896, category="cct_light", piid=2))
         self.assertFalse(normalize_single_light_sig_rules(dev))
 
+    async def test_command_verifier_unacked_and_retry_recovery_stats(self) -> None:
+        """Verify AsyncCommandVerifier records `unacked` + `on_unacked` and counts GET recovery after retries."""
+        import asyncio
+        from typing import Any
+
+        from xiaomi_mesh.mesh_crypto import AsyncCommandVerifier
+
+        verifier = AsyncCommandVerifier()
+        unacked: list[str] = []
+
+        # 1. Completely silent device -> unacked increments & fires on_unacked
+        entry1 = verifier.prepare("dev_silent", 2, 1, category="switch", target=True, max_retries=1)
+
+        async def _silent_retry(_e: Any, _a: int) -> bool:
+            return True
+
+        async def _silent_get(_e: Any) -> bool:
+            return True
+
+        verifier.activate(
+            entry1,
+            create_task=lambda c: asyncio.create_task(c),
+            ack_timeout_s=0.015,
+            get_wait_s=0.015,
+            send_retry=_silent_retry,
+            send_get=_silent_get,
+            on_unacked=lambda e: unacked.append(e.did),
+        )
+        await asyncio.sleep(0.08)
+        self.assertEqual(unacked, ["dev_silent"])
+        self.assertEqual(verifier.stats["unacked"], 1)
+
+        # 2. Matched asynchronously during retry attempt after GET or prior retry -> recovered increments
+        entry2 = verifier.prepare("dev_rec", 2, 1, category="switch", target=True, max_retries=1)
+
+        async def _send_get_ok(_e: Any) -> bool:
+            verifier.observe_property("dev_rec", 2, 1, True)
+            return True
+
+        verifier.activate(
+            entry2,
+            create_task=lambda c: asyncio.create_task(c),
+            ack_timeout_s=0.015,
+            get_wait_s=0.02,
+            send_retry=_silent_retry,
+            send_get=_send_get_ok,
+        )
+        await asyncio.sleep(0.08)
+        self.assertGreaterEqual(verifier.stats["recovered"], 1)
+        verifier.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

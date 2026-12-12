@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import functools
 import logging
+import re
 import sys
 import time
 from collections import OrderedDict
@@ -35,6 +36,7 @@ _MAX_NEARBY_ENTRIES = 64
 _SEEN_DEVICES_MAX = 256
 _GATT_WRITE_TIMEOUT_S = 6.0
 _DISCONNECT_TIMEOUT_S = 4.0
+_MAC_STR_RE = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
 
 _MACOS_ARP_CHECKED = False
 _MACOS_ARP_FN = None
@@ -242,6 +244,8 @@ class LocalBleakBackend:
         self._nearby_unprov_sig: OrderedDict[str, dict] = OrderedDict()
         self._nearby_unprov_xiaomi: OrderedDict[str, dict] = OrderedDict()
         self._nearby_mibeacon: OrderedDict[str, dict] = OrderedDict()
+        self._uuid_to_mac: OrderedDict[str, str] = OrderedDict()
+        self._mac_to_connect_addr: OrderedDict[str, str] = OrderedDict()
         self._tx_lock = asyncio.Lock()
         self._wake: asyncio.Event | None = None
         self._task: asyncio.Task | None = None
@@ -596,9 +600,21 @@ class LocalBleakBackend:
                         svc_uuids_16.append(0x1827)
             if not svc16 and not mfr_data and not svc_uuids_16:
                 return
-            mac = str(getattr(device, "address", "") or "").upper()
-            if not mac:
+            raw_addr = str(getattr(device, "address", "") or "").upper()
+            if not raw_addr:
                 return
+            mac = raw_addr
+            if not _MAC_STR_RE.fullmatch(raw_addr):
+                resolved_mac = ""
+                raw_fe95 = svc16.get(0xFE95)
+                if raw_fe95 and len(raw_fe95) >= 11 and (raw_fe95[0] & 0x10):
+                    resolved_mac = ":".join(f"{b:02X}" for b in reversed(raw_fe95[5:11]))
+                elif raw_addr in self._uuid_to_mac:
+                    resolved_mac = self._uuid_to_mac[raw_addr]
+                if resolved_mac:
+                    put_lru(self._uuid_to_mac, raw_addr, resolved_mac, limit=_SEEN_DEVICES_MAX * 2)
+                    put_lru(self._mac_to_connect_addr, resolved_mac, raw_addr, limit=_SEEN_DEVICES_MAX * 2)
+                    mac = resolved_mac
             raw_rssi = getattr(adv_data, "rssi", None)
             rssi = -75 if raw_rssi is None else int(raw_rssi)
             parsed = ParsedBleAdv(
@@ -683,7 +699,8 @@ class LocalBleakBackend:
                         self._wake_loop()
                         _LOGGER.info("Local BLE GATT Proxy %s disconnected", mac)
 
-                client = BleakClient(target, disconnected_callback=_on_disc, **kwargs)
+                connect_addr = self._mac_to_connect_addr.get(target, target)
+                client = BleakClient(connect_addr, disconnected_callback=_on_disc, **kwargs)
                 await client.connect(timeout=6.0)
 
                 def _on_notify(_sender, data: bytearray, assembler: ProxySarAssembler = sar) -> None:

@@ -114,7 +114,7 @@ class XiaomiMeshEventEntity(XiaomiMeshEntityMixin, EventEntity):
 
     @callback
     def _on_mesh_event(self, did: str, siid: int, eiid: int, ev_out: dict[str, Any]) -> None:
-        if did != self._did or siid != self._group.siid:
+        if did != self._did or siid != self._group.siid or not self._can_write_state():
             return
         ev_spec = self._eiid_to_event.get(eiid)
         if ev_spec is None:
@@ -140,6 +140,7 @@ class XiaomiMeshEventEntity(XiaomiMeshEntityMixin, EventEntity):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
+        self._removed = False
         self.async_on_remove(
             self._coordinator.async_add_event_listener(self._on_mesh_event, did=self._did)
         )
@@ -174,7 +175,7 @@ class XiaomiMiBeaconButtonEventEntity(XiaomiMiBeaconEntityMixin, EventEntity):
 
     @callback
     def _on_action(self, action: str) -> None:
-        if not action:
+        if not action or not self._can_write_state():
             return
         if action not in self._attr_event_types:
             self._attr_event_types = [*self._attr_event_types, action]
@@ -186,6 +187,7 @@ class XiaomiMiBeaconButtonEventEntity(XiaomiMiBeaconEntityMixin, EventEntity):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
+        self._removed = False
         self.async_on_remove(
             self._coordinator.async_add_mibeacon_action_listener(self._mac, self._on_action)
         )

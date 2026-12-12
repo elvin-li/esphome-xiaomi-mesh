@@ -229,6 +229,40 @@ class _CoalescedEntityMixin:
     _last_emitted_snap: Any = _UNSET
     _coalesce_handle: asyncio.TimerHandle | None = None
     _last_write_ts: float | None = None
+    _removed: bool = False
+
+    def _can_write_state(self) -> bool:
+        """Return False once the entity is removed, aborted, detached, or disabled."""
+        if getattr(self, "_removed", False) or (
+            hasattr(self, "hass") and getattr(self, "hass", None) is None
+        ):
+            return False
+        if getattr(self, "enabled", True) is False:
+            return False
+        reg_entry = getattr(self, "registry_entry", None)
+        if reg_entry is not None and (
+            getattr(reg_entry, "disabled", False)
+            or getattr(reg_entry, "disabled_by", None) is not None
+        ):
+            return False
+        return True
+
+    async def async_will_remove_from_hass(self) -> None:
+        self._removed = True
+        self._cancel_coalesce()
+        parent = getattr(super(), "async_will_remove_from_hass", None)
+        if callable(parent):
+            res = parent()
+            if asyncio.iscoroutine(res):
+                await res
+
+    @callback
+    def add_to_platform_abort(self) -> None:
+        self._removed = True
+        self._cancel_coalesce()
+        parent = getattr(super(), "add_to_platform_abort", None)
+        if callable(parent):
+            parent()
 
     def _state_snapshot(self) -> Any:
         """Return an immutable snapshot token to skip redundant `async_write_ha_state` calls."""
@@ -242,13 +276,15 @@ class _CoalescedEntityMixin:
 
     def _emit_state_now(self, snap: Any) -> None:
         self._cancel_coalesce()
+        if not self._can_write_state():
+            return
         self._last_write_ts = time.monotonic()
         self._last_emitted_snap = snap
         self.async_write_ha_state()  # type: ignore[attr-defined]
 
     def _flush_coalesced_write(self) -> None:
         self._coalesce_handle = None
-        if getattr(self, "hass", None) is None:
+        if not self._can_write_state() or getattr(self, "hass", None) is None:
             return
         snap = self._state_snapshot()
         self._last_snapshot = snap
@@ -260,6 +296,8 @@ class _CoalescedEntityMixin:
 
     @callback
     def _handle_coordinator_update(self) -> None:
+        if not self._can_write_state():
+            return
         snap = self._state_snapshot()
         if snap is not _UNSET and snap == self._last_snapshot:
             return
@@ -318,9 +356,14 @@ class XiaomiMeshEntityMixin(_CoalescedEntityMixin):
     @property
     def available(self) -> bool:
         dev = self._dev
-        return dev is not None and self._coordinator.is_device_exposed(dev)
+        return (
+            dev is not None
+            and not dev.factory_reset_pending
+            and self._coordinator.is_device_exposed(dev)
+        )
 
     def _subscribe_mesh_updates(self) -> None:
+        self._removed = False
         snap = self._state_snapshot()
         self._last_snapshot = snap
         self._last_emitted_snap = snap
@@ -348,6 +391,7 @@ class XiaomiMiBeaconEntityMixin(_CoalescedEntityMixin):
         return self._mac in self._coordinator.mibeacon_keys
 
     def _subscribe_mibeacon_updates(self) -> None:
+        self._removed = False
         snap = self._state_snapshot()
         self._last_snapshot = snap
         self._last_emitted_snap = snap

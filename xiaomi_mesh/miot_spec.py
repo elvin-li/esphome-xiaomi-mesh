@@ -20,6 +20,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import zlib
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
@@ -137,6 +138,7 @@ _CONFIG_SERVICE_TYPES = frozenset(
         "yeelight-scene",
         "scenes",
         "power-change",
+        "power-protect",
         "toggle",
         "switch-ext",
         "backlight",
@@ -150,6 +152,7 @@ _CONFIG_SERVICE_TYPES = frozenset(
         "radar-range",
         "mianchu-config",
         "default",
+        "alarm",
     }
 )
 
@@ -159,6 +162,21 @@ _CONFIG_PROP_TYPES = frozenset(
         "setmode",
         "power-on-state",
         "power-off-memory",
+        "power-value",
+        "physical-controls-locked",
+        "interlock",
+        "flex-switch",
+        "jog-enable",
+        "jog",
+        "inching",
+        "motor-reverse",
+        "child-lock",
+        "button-lock",
+        "key-lock",
+        "alarm",
+        "beep",
+        "buzzer",
+        "remote-switch",
         "anti-flicker",
         "brightness",
         "sensitivity",
@@ -192,6 +210,7 @@ _CONFIG_PROP_SUFFIXES = (
     "-delay",
     "-time",
     "-lock",
+    "-locked",
     "-sensitivity",
     "-distance",
 )
@@ -826,14 +845,50 @@ def _expand_catalog_urn(raw: str, dt_table: list[str], model: str = "") -> str:
     return f"{_DEVICE_URN_PREFIX}{dt_table[di]}:" + ":".join(parts)
 
 
+def _is_q16_power_protect(
+    stype: str,
+    ptype: str,
+    fmt: str,
+    raw_unit: object,
+    vr: object,
+) -> bool:
+    """Detect Q16.16 fixed-point watt limit properties such as `zimi.plug.zncz01` `power-protect.power-value`."""
+    if fmt not in ("uint32", "int32"):
+        return False
+    if str(raw_unit or "").strip().lower() not in ("", "none"):
+        return False
+    st = stype.strip().lower()
+    pt = ptype.strip().lower()
+    if pt != "power-value" and "power-protect" not in st and "power-protect" not in pt:
+        return False
+    if not isinstance(vr, (list, tuple)) or len(vr) < 2:
+        return False
+    try:
+        lo = float(vr[0])
+        hi = float(vr[1])
+    except (ValueError, TypeError):
+        return False
+    return (
+        math.isfinite(lo)
+        and math.isfinite(hi)
+        and lo >= 0.0
+        and hi >= 6_553_600.0
+        and round(hi) % 65536 == 0
+    )
+
+
 def _infer_prop_scale(
     ptype: str,
     fmt: str,
     raw_unit: object,
     comment: object,
     vr: object,
+    *,
+    stype: str = "",
 ) -> float:
-    """Detect non-unity MIoT-Spec scaling factors (notably 0.01W BLE Mesh plugs)."""
+    """Detect non-unity MIoT-Spec scaling factors (0.01W plugs and Q16.16 power limits)."""
+    if _is_q16_power_protect(stype, ptype, fmt, raw_unit, vr):
+        return 1.0 / 65536.0
     cmt = str(comment or "").lower()
     unit_low = str(raw_unit or "").strip().lower()
     if (
@@ -896,7 +951,7 @@ def compact_raw_spec(raw: dict[str, Any]) -> dict[str, Any]:
             vr = p.get("value-range")
             if isinstance(vr, list) and len(vr) >= 2:
                 item["vr"] = vr[:3]
-            k_scale = _infer_prop_scale(ptype, item["f"], unit, p.get("comment"), vr)
+            k_scale = _infer_prop_scale(ptype, item["f"], unit, p.get("comment"), vr, stype=stype)
             if k_scale != 1.0:
                 item["k"] = k_scale
             props_out.append(item)
@@ -980,8 +1035,42 @@ class MiotSpecProperty:
         fv = float(val)
         if not math.isfinite(fv):
             return val
+        scaled = fv * self.scale
+        if self.suggested_display_precision == 0:
+            return int(round(scaled))
+        if isinstance(self.suggested_display_precision, int):
+            return round(scaled, self.suggested_display_precision)
+        dec = max(2, int(math.ceil(-math.log10(abs(self.scale))))) if self.scale > 0 else 4
+        return round(scaled, dec)
+
+    def display_value_range(self) -> tuple[float, float, float] | None:
+        """Return `(min, max, step)` scaled for UI/HA display."""
+        if self.value_range is None:
+            return None
+        if self.scale == 1.0:
+            return self.value_range
+        lo, hi, step = self.value_range
+        s_lo = lo * self.scale
+        s_hi = hi * self.scale
+        s_step = step * self.scale
+        if self.suggested_display_precision == 0:
+            return (
+                float(round(s_lo)),
+                float(round(s_hi)),
+                max(1.0, float(round(s_step))) if step > 0 else 1.0,
+            )
         dec = self.suggested_display_precision if isinstance(self.suggested_display_precision, int) else 4
-        return round(fv * self.scale, max(2, dec))
+        return (round(s_lo, dec), round(s_hi, dec), round(s_step, dec) if s_step > 0 else 1.0)
+
+    def to_wire_value(self, display_val: float) -> Any:
+        """Convert a display-space value back into a clamped wire value."""
+        fv = float(display_val)
+        if not math.isfinite(fv):
+            raise ValueError(f"non-finite value {display_val!r} for {self.name or self.prop_type}")
+        raw = fv if self.scale in (0.0, 1.0) else (fv / self.scale)
+        if self.fmt in _INT_FORMATS:
+            raw = round(raw)
+        return self.clamp_value(raw)
 
     def option_labels(self) -> list[str]:
         return [lbl for _, lbl in self.value_list]
@@ -1073,10 +1162,11 @@ class MiotSpecProperty:
             out["mode"] = self.number_mode
         if self.value_list:
             out["options"] = [{"value": v, "label": lbl} for v, lbl in self.value_list]
-        if self.value_range is not None:
-            out["min"] = self.value_range[0]
-            out["max"] = self.value_range[1]
-            out["step"] = self.value_range[2]
+        dvr = self.display_value_range()
+        if dvr is not None:
+            out["min"] = dvr[0]
+            out["max"] = dvr[1]
+            out["step"] = dvr[2]
         return out
 
     def to_ui_dict(self, current_value: object = None) -> dict[str, Any]:
@@ -1362,10 +1452,13 @@ class MiotDeviceSpec:
 
     @property
     def is_outlet(self) -> bool:
-        """Return True when the device URN or lowest primary service is an `outlet`."""
+        """Return True when the device URN, model, or lowest primary service is an outlet/power strip."""
         if self._is_outlet is not None:
             return self._is_outlet
-        if self.device_type == "outlet":
+        ml = (self.model or "").strip().lower()
+        if self.device_type in ("outlet", "powerstrip", "power-strip") or any(
+            tok in ml for tok in (".plug.", ".outlet.", "powerstrip", "power-strip", "power_strip", "powerbar")
+        ):
             object.__setattr__(self, "_is_outlet", True)
             return True
         svc_siids = [
@@ -1817,7 +1910,9 @@ def infer_category(
         tok in ml for tok in (".airc.", ".aircondition.", ".airrtc.", ".heater.", ".bhf_light.")
     ):
         return "climate"
-    if dt == "outlet" or ".plug." in ml or ".outlet." in ml or "socket" in ml:
+    if dt in ("outlet", "powerstrip", "power-strip") or any(
+        tok in ml for tok in (".plug.", ".outlet.", "socket", "powerstrip", "power-strip", "power_strip", "powerbar")
+    ):
         return "plug"
     if (
         dt in _SENSOR_DEVICE_TYPES
@@ -1996,6 +2091,7 @@ def _classify_property(
     value_list: tuple[tuple[int, str], ...],
     value_range: tuple[float, float, float] | None,
     raw_unit: str = "",
+    scale: float = 1.0,
 ) -> str:
     # Primary entities handled directly by core switch/light/cover/climate/binary_sensor platforms
     if stype in ("switch", "outlet") and ptype == "on" and piid == 1:
@@ -2029,7 +2125,8 @@ def _classify_property(
             return "select"
         if value_range is not None and fmt in _NUMERIC_FORMATS:
             lo, hi, _step = value_range
-            if hi > lo and (hi - lo) <= _MAX_NUMERIC_SPAN:
+            eff_scale = scale if (math.isfinite(scale) and scale > 0.0) else 1.0
+            if hi > lo and (hi - lo) * eff_scale <= _MAX_NUMERIC_SPAN:
                 return "number"
         return ""
 
@@ -2122,6 +2219,21 @@ def _compile_spec_core(
             if stype in ("switch", "outlet") and ptype == "on" and piid == 1 and writable:
                 switch_siids.append(siid)
 
+            raw_unit_str = str(p.get("u") or "")
+            q16_power = _is_q16_power_protect(stype, ptype, fmt, raw_unit_str, vr)
+            scale = 1.0
+            raw_k = p.get("k")
+            if isinstance(raw_k, (int, float)) and not isinstance(raw_k, bool):
+                fk = float(raw_k)
+                if math.isfinite(fk) and fk > 0.0:
+                    scale = fk
+            if scale == 1.0:
+                scale = _infer_prop_scale(ptype, fmt, raw_unit_str, p.get("comment"), vr, stype=stype)
+            if q16_power and vr is not None and vr[2] < 65536.0:
+                vr = (vr[0], vr[1], 65536.0)
+                if vr_pool is not None:
+                    vr = vr_pool.setdefault(vr, vr)
+
             kind = _classify_property(
                 stype=stype,
                 ptype=ptype,
@@ -2132,10 +2244,14 @@ def _compile_spec_core(
                 notifiable=notifiable,
                 value_list=vl,
                 value_range=vr,
-                raw_unit=str(p.get("u") or ""),
+                raw_unit=raw_unit_str,
+                scale=scale,
             )
 
-            mapped_unit, dc = _map_unit_and_class(p.get("u"), ptype, kind, bool(vl))
+            mapped_unit, dc = _map_unit_and_class("watt" if q16_power else p.get("u"), ptype, kind, bool(vl))
+            if q16_power:
+                mapped_unit = "W"
+                dc = "power"
             binary_dc = _infer_binary_device_class(stype, ptype) if kind == "binary_sensor" else ""
 
             state_class = ""
@@ -2145,23 +2261,22 @@ def _compile_spec_core(
                 else:
                     state_class = "measurement"
 
-            scale = 1.0
-            raw_k = p.get("k")
-            if isinstance(raw_k, (int, float)) and not isinstance(raw_k, bool):
-                fk = float(raw_k)
-                if math.isfinite(fk) and fk > 0.0:
-                    scale = fk
-            if scale == 1.0:
-                scale = _infer_prop_scale(ptype, fmt, p.get("u"), p.get("comment"), vr)
-
             precision: int | None = None
-            if kind in ("sensor", "number") and not vl and vr is not None:
-                precision = _step_precision(vr[2], ptype)
-            if scale != 1.0 and kind == "sensor":
-                scale_dec = 2 if scale >= 0.01 else 3
-                precision = max(precision or 0, scale_dec)
+            if q16_power:
+                precision = 0
+            else:
+                if kind in ("sensor", "number") and not vl and vr is not None:
+                    precision = _step_precision(vr[2], ptype)
+                if scale != 1.0 and kind == "sensor":
+                    scale_dec = 2 if scale >= 0.01 else 3
+                    precision = max(precision or 0, scale_dec)
 
-            number_mode = _infer_number_mode(vr) if kind == "number" else ""
+            disp_vr = (
+                (vr[0] * scale, vr[1] * scale, vr[2] * scale)
+                if (vr is not None and scale != 1.0)
+                else vr
+            )
+            number_mode = _infer_number_mode(disp_vr) if kind == "number" else ""
             entity_cat = _infer_entity_category(
                 stype=stype,
                 ptype=ptype,
@@ -2484,6 +2599,9 @@ class _CatalogModelMapping(Mapping[str, str]):
         return default
 
 
+_REMOTE_INDEX_RETRY_BACKOFF_S = 300.0
+
+
 class MiotSpecRegistry:
     """Thread-safe MIoT-Spec catalog + live fetcher + persistent offline cache."""
 
@@ -2500,6 +2618,7 @@ class MiotSpecRegistry:
         "_missing_models",
         "_models_to_urn",
         "_remote_fetch_lock",
+        "_remote_instances_failed_at",
         "_remote_instances_loaded",
         "_template_lru",
     )
@@ -2517,6 +2636,7 @@ class MiotSpecRegistry:
         self._cached_compact: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()  # urn -> compact dict
         self._compiled: collections.OrderedDict[tuple[str, str], MiotDeviceSpec] = collections.OrderedDict()
         self._missing_models: set[str] = set()
+        self._remote_instances_failed_at = 0.0
         self._remote_instances_loaded = False
         self._dirty = False
 
@@ -2772,14 +2892,25 @@ class MiotSpecRegistry:
 
     def _ensure_remote_instances(self, *, timeout: float = 12.0) -> None:
         with self._remote_fetch_lock:
+            now = time.monotonic()
             with self._lock:
                 if self._remote_instances_loaded:
                     return
-            data = self._http_get_json(
-                f"{self._base_url}/instances?status=released",
-                timeout=timeout,
-                max_bytes=_MAX_INSTANCES_BYTES,
-            )
+                if (
+                    self._remote_instances_failed_at > 0.0
+                    and (now - self._remote_instances_failed_at) < _REMOTE_INDEX_RETRY_BACKOFF_S
+                ):
+                    return
+            try:
+                data = self._http_get_json(
+                    f"{self._base_url}/instances?status=released",
+                    timeout=timeout,
+                    max_bytes=_MAX_INSTANCES_BYTES,
+                )
+            except Exception:
+                with self._lock:
+                    self._remote_instances_failed_at = time.monotonic()
+                raise
             insts = data.get("instances")
             if not isinstance(insts, list):
                 return
@@ -2799,6 +2930,7 @@ class MiotSpecRegistry:
                 for m, (_, u) in best.items():
                     self._models_to_urn.setdefault(m, u)
                     self._missing_models.discard(m)
+                self._remote_instances_failed_at = 0.0
                 self._remote_instances_loaded = True
 
     def fetch_spec(

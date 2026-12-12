@@ -719,6 +719,9 @@ class EspHomeProxyPool:
         self._cluster_epoch: int = 0
         self._cluster_elected_at: float = 0.0
         self._cluster_reason: str = ""
+        self._cluster_cache_ts: float = 0.0
+        self._cluster_cache_fp: tuple[Any, ...] | None = None
+        self._cluster_cache_result: tuple[str, str] = ("", "")
         self._connect_lock = asyncio.Lock()
         self._prov_lock = asyncio.Lock()
         self._provisioning = False
@@ -823,9 +826,54 @@ class EspHomeProxyPool:
             "scores": dict(self._cluster_scores),
         }
 
+    def _invalidate_cluster_cache(self) -> None:
+        self._cluster_cache_fp = None
+        self._cluster_cache_ts = 0.0
+
+    def _cluster_election_fingerprint(self) -> tuple[Any, ...]:
+        client_sig = tuple(
+            sorted(
+                (
+                    k,
+                    bool(getattr(cl, "connected", False)),
+                    bool(getattr(cl, "supports_adv_tx", False)),
+                    int(getattr(cl, "connections_free", 0) or 0),
+                    bool(getattr(cl, "subscription_conflict", False)),
+                    round(float(getattr(cl, "ping_ms", 0.0) or 0.0), 1),
+                )
+                for k, cl in self._clients.items()
+            )
+        )
+        health_sig = tuple(
+            sorted(
+                (
+                    k,
+                    round(h.successes + h.failures, 1),
+                    round(h.success_rate, 3),
+                    round(float(h.ema_ack_ms or 0.0), 1),
+                )
+                for k, h in self._proxy_health.items()
+            )
+        )
+        breaker_sig = tuple(sorted((k, b.state) for k, b in self._breakers.items()))
+        return (
+            tuple(sorted(self._configs.keys())),
+            client_sig,
+            health_sig,
+            breaker_sig,
+            len(self._device_proxy_rssi),
+        )
+
     def elect_cluster_roles(self, now: float | None = None) -> tuple[str, str]:
         """Elect deterministic `(primary, secondary)` cluster roles with hysteresis & zone diversity."""
         t = time.monotonic() if now is None else now
+        fp: tuple[Any, ...] | None = None
+        if now is None:
+            fp = self._cluster_election_fingerprint()
+            if self._cluster_cache_fp == fp and (t - self._cluster_cache_ts) < 1.0:
+                return self._cluster_cache_result
+        else:
+            self._invalidate_cluster_cache()
         all_keys: list[str] = list(self._configs.keys())
         seen_keys = set(all_keys)
         for ck in self._clients:
@@ -839,6 +887,10 @@ class EspHomeProxyPool:
             self._cluster_roles.clear()
             self._cluster_scores.clear()
             self._cluster_reason = "no_proxies"
+            if now is None and fp is not None:
+                self._cluster_cache_fp = fp
+                self._cluster_cache_ts = t
+                self._cluster_cache_result = ("", "")
             return ("", "")
 
         rssi_cutoff = t - _AFFINITY_STALE_S
@@ -888,6 +940,10 @@ class EspHomeProxyPool:
             self._cluster_secondary = ""
             self._cluster_roles = roles
             self._cluster_reason = "no_eligible"
+            if now is None and fp is not None:
+                self._cluster_cache_fp = fp
+                self._cluster_cache_ts = t
+                self._cluster_cache_result = ("", "")
             return ("", "")
 
         eligible.sort(key=lambda pk: (scores[pk], pk), reverse=True)
@@ -960,6 +1016,10 @@ class EspHomeProxyPool:
         self._cluster_primary = new_pri
         self._cluster_secondary = new_sec
         self._cluster_roles = roles
+        if now is None and fp is not None:
+            self._cluster_cache_fp = fp
+            self._cluster_cache_ts = t
+            self._cluster_cache_result = (new_pri, new_sec)
         return (new_pri, new_sec)
 
     @property
@@ -1221,6 +1281,7 @@ class EspHomeProxyPool:
             if k in old_map and (old_map[k].noise_psk != cfg.noise_psk or old_map[k].name != cfg.name)
         }
         self._configs = new_map
+        self._invalidate_cluster_cache()
 
         for key in removed:
             self._breakers.pop(key, None)
@@ -1582,6 +1643,7 @@ class EspHomeProxyPool:
         sample = pmap.get(proxy_key)
         if sample is None:
             pmap[proxy_key] = ProxyRssiSample(rssi, now, source)
+            self._invalidate_cluster_cache()
         else:
             sample.update(rssi, now, source)
 
@@ -2402,14 +2464,16 @@ class EspHomeProxyPool:
                         )
             return sess
         except asyncio.CancelledError:
-            if ble_connected:
+            ble_addrs = getattr(client, "ble_connected_addrs", None)
+            if ble_connected or (isinstance(ble_addrs, (set, frozenset)) and addr_int in ble_addrs):
                 with contextlib.suppress(BaseException):
-                    await finish_cleanup(client.ble_disconnect(addr_int), grace=3.0)
+                    await finish_cleanup(client.ble_disconnect(addr_int), grace=2.0)
             raise
         except Exception:
-            if ble_connected:
+            ble_addrs = getattr(client, "ble_connected_addrs", None)
+            if ble_connected or (isinstance(ble_addrs, (set, frozenset)) and addr_int in ble_addrs):
                 with contextlib.suppress(Exception):
-                    await client.ble_disconnect(addr_int)
+                    await asyncio.wait_for(client.ble_disconnect(addr_int), timeout=1.5)
             raise
 
     async def connect_gatt_candidate(
@@ -2502,6 +2566,10 @@ class EspHomeProxyPool:
                     breaker.record_failure()
                     return False
 
+                prev_sess = self._sessions.get(cand.proxy_key)
+                if prev_sess is not None and prev_sess.ble_addr_int != sess.ble_addr_int:
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(client.ble_disconnect(prev_sess.ble_addr_int), timeout=2.0)
                 sess.rssi = cand.rssi
                 self._sessions[cand.proxy_key] = sess
                 became_primary = self._session is None
@@ -2525,10 +2593,20 @@ class EspHomeProxyPool:
                         self._on_gatt_connected(sess)
                 return True
             except asyncio.CancelledError:
+                ble_addrs = getattr(client, "ble_connected_addrs", None)
+                if client.connected and isinstance(ble_addrs, (set, frozenset)) and addr_int in ble_addrs:
+                    self._spawn_bg(
+                        asyncio.wait_for(client.ble_disconnect(addr_int), timeout=1.5),
+                        name=f"gatt_cancel_disc_{cand.proxy_key}",
+                    )
                 self._clear_session(proxy_key=cand.proxy_key, notify=False)
                 breaker.release()
                 raise
             except (TimeoutError, EspHomeApiError, Exception) as exc:
+                ble_addrs = getattr(client, "ble_connected_addrs", None)
+                if client.connected and isinstance(ble_addrs, (set, frozenset)) and addr_int in ble_addrs:
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(client.ble_disconnect(addr_int), timeout=1.5)
                 self.last_gatt_error = f"{cand.proxy_key} -> {cand.ble_mac}: {exc}"
                 _LOGGER.warning("GATT Proxy connect failed (%s -> %s): %s", cand.proxy_key, cand.ble_mac, exc)
                 self._clear_session(proxy_key=cand.proxy_key, notify=False)

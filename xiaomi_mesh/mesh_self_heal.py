@@ -18,6 +18,7 @@ import logging
 import re
 import socket
 import struct
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -37,14 +38,18 @@ _LOGGER = logging.getLogger(__name__)
 GATEWAY_BAD_TTL_S = 3600.0
 HEAL_MAC_COOLDOWN_S = 60.0
 WATCHDOG_INTERVAL_S = 90.0
+PENDING_WATCHDOG_INTERVAL_S = 25.0
 MIIO_UDP_PORT = 54321
 
 _MIIO_MAGIC = 0x2131
 _HELLO_PACKET = b"\x21\x31\x00\x20" + (b"\xff" * 28)
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _TRAILING_COMMA_RE = re.compile(r",\s*,")
+_MIIO_UDP_LOCK = threading.Lock()
+_MIIO_UDP_SEQ = (int(time.time()) % 100_000_000) + 100
 
 _GATEWAY_MODEL_MARKERS: tuple[str, ...] = (
+    ".router.",
     "router.rd08",
     "router.be",
     ".gateway.",
@@ -72,7 +77,17 @@ _POWER_ON_PROP_TYPES: frozenset[str] = frozenset(
         "default",
     }
 )
-_UNSUPPORTED_ERR_CODES: frozenset[int] = frozenset({-32601, -4001})
+_UNSUPPORTED_ERR_CODES: frozenset[int] = frozenset({-32601, -10000, -4001, -4004})
+
+
+def _next_miio_msg_id(step: int = 1) -> int:
+    """Return a process-wide monotonic miIO UDP request ID."""
+    global _MIIO_UDP_SEQ
+    with _MIIO_UDP_LOCK:
+        _MIIO_UDP_SEQ += max(1, int(step))
+        if _MIIO_UDP_SEQ >= 2_000_000_000:
+            _MIIO_UDP_SEQ = 100
+        return _MIIO_UDP_SEQ
 
 RpcFn = Callable[[str, str, str, Any, float], Awaitable[dict[str, Any]]]
 
@@ -276,25 +291,33 @@ def send_miio_rpc(
     port: int = MIIO_UDP_PORT,
     timeout: float = 4.0,
 ) -> dict[str, Any]:
-    """Execute a synchronous local miIO v2 encrypted UDP RPC call with 1 timeout retry."""
+    """Execute a synchronous local miIO v2 encrypted UDP RPC call with monotonic ID & retry."""
     if not is_valid_gateway_ip(ip):
         raise ValueError(f"invalid local gateway IPv4 address: {ip!r}")
     if not is_valid_miio_token(token):
         raise ValueError("invalid 32-hex miIO gateway token")
     token_bytes = bytes.fromhex(token.strip())
-    msg_id = int(time.monotonic() * 1000) & 0x7FFF or 1
+    msg_id = _next_miio_msg_id()
     eff_params = {} if params is None else params
     last_exc: Exception | None = None
     for attempt in range(2):
         try:
-            return _miio_roundtrip_once(ip.strip(), int(port), token_bytes, method, eff_params, msg_id + attempt, timeout)
+            reply = _miio_roundtrip_once(ip.strip(), int(port), token_bytes, method, eff_params, msg_id, timeout)
         except TimeoutError as exc:
             last_exc = exc
+            msg_id = _next_miio_msg_id()
             if attempt == 0:
                 time.sleep(0.12)
                 continue
         except json.JSONDecodeError as exc:
             raise MiioRpcError(f"invalid miIO JSON reply from {ip}: {exc}") from exc
+        else:
+            err = reply.get("error") if isinstance(reply, Mapping) else None
+            if attempt == 0 and isinstance(err, Mapping) and err.get("code") == -9999:
+                msg_id = _next_miio_msg_id(100)
+                time.sleep(0.05)
+                continue
+            return reply
     raise MiioRpcError(f"miIO RPC {method} to {ip}:{port} timed out: {last_exc}")
 
 
@@ -571,6 +594,38 @@ class MeshSelfHealCoordinator:
         snap = self._frozen_prefs.pop(did, None)
         return dict(snap) if snap is not None else None
 
+    def forget_device(self, *, did: str = "", mac: str = "") -> None:
+        """Clear frozen restore snapshot and bind cooldown for a removed device."""
+        if did:
+            self._frozen_prefs.pop(did, None)
+        norm = normalize_mac(mac) if mac else ""
+        if norm:
+            self._cooldown_by_mac.pop(norm, None)
+
+    def export_state(self) -> dict[str, Any]:
+        """Serialize secret-free frozen prefs and bounded recovery history for restart persistence."""
+        return {
+            "frozen_prefs": {str(k): dict(v) for k, v in self._frozen_prefs.items() if k},
+            "history": [dict(item) for item in self.history],
+        }
+
+    def import_state(self, data: Mapping[str, Any] | None) -> None:
+        """Restore frozen prefs and recovery history from persisted storage."""
+        if not isinstance(data, Mapping):
+            return
+        raw_fp = data.get("frozen_prefs")
+        if isinstance(raw_fp, Mapping):
+            for k, v in raw_fp.items():
+                ks = str(k or "").strip()
+                if ks and isinstance(v, Mapping):
+                    self.freeze_device_prefs(ks, v)
+        raw_hist = data.get("history")
+        if isinstance(raw_hist, list):
+            self.history.clear()
+            for item in raw_hist[-20:]:
+                if isinstance(item, Mapping):
+                    self.history.append(dict(item))
+
     def record_recovery(
         self,
         *,
@@ -714,7 +769,8 @@ class MeshSelfHealCoordinator:
             for mac, hits in hits_by_mac.items():
                 if not hits:
                     continue
-                if not force and (now - self._cooldown_by_mac.get(mac, -99999.0)) < HEAL_MAC_COOLDOWN_S:
+                cur_now = time.monotonic()
+                if not force and (cur_now - self._cooldown_by_mac.get(mac, -99999.0)) < HEAL_MAC_COOLDOWN_S:
                     continue
                 chosen: GatewayScanHit | None = None
                 for cand in hits[:2]:

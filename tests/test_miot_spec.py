@@ -1046,6 +1046,79 @@ class TestMiotSpecMqttAndWebUi(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p_sw.scale, 1.0)
         self.assertEqual(p_sw.apply_scale(465), 465)
 
+    def test_unihome_q16_power_protect_config_tokens_powerstrip_and_offline_backoff(self) -> None:
+        """Verify Q16.16 power-value scaling, `-locked`/power-strip categories, and 300s offline backoff."""
+        from xiaomi_mesh.miot_spec import infer_category
+
+        zimi_spec = build_device_spec(
+            {
+                "s": [
+                    {
+                        "i": 2,
+                        "t": "switch",
+                        "p": [{"i": 1, "t": "on", "f": "bool", "a": "rwn"}],
+                    },
+                    {
+                        "i": 5,
+                        "t": "power-protect",
+                        "p": [
+                            {"i": 1, "t": "physical-controls-locked", "f": "bool", "a": "rwn"},
+                            {"i": 2, "t": "power-value", "f": "uint32", "a": "rwn", "vr": [0, 163840000, 1]},
+                        ],
+                    },
+                ]
+            },
+            urn="urn:miot-spec-v2:device:outlet:0000A002:zimi-zncz01:1",
+            model="zimi.plug.zncz01",
+        )
+        p_lock = zimi_spec.get_property(5, 1)
+        p_limit = zimi_spec.get_property(5, 2)
+        assert p_lock is not None and p_limit is not None
+        self.assertEqual(p_lock.entity_kind, "switch")
+        self.assertEqual(p_lock.entity_category, "config")
+        self.assertEqual(p_limit.entity_kind, "number")
+        self.assertEqual(p_limit.entity_category, "config")
+        self.assertEqual(p_limit.unit, "W")
+        self.assertEqual(p_limit.device_class, "power")
+        self.assertEqual(p_limit.suggested_display_precision, 0)
+        self.assertEqual(p_limit.display_value_range(), (0.0, 2500.0, 1.0))
+        self.assertEqual(p_limit.apply_scale(163840000), 2500)
+        self.assertIs(type(p_limit.apply_scale(131072000)), int)
+        self.assertEqual(p_limit.to_wire_value(2000), 131072000)
+
+        ui_d = p_limit.to_ui_dict(131072000)
+        self.assertEqual(ui_d["min"], 0.0)
+        self.assertEqual(ui_d["max"], 2500.0)
+        self.assertEqual(ui_d["step"], 1.0)
+        self.assertEqual(ui_d["value"], 2000)
+
+        # Power-strip outlet classification
+        self.assertEqual(infer_category(model="qmi.powerstrip.v1"), "plug")
+        self.assertEqual(infer_category(urn="urn:miot-spec-v2:device:powerstrip:0000A002:qmi-v1:1"), "plug")
+        ps_spec = build_device_spec(
+            {"s": [{"i": 2, "t": "switch", "p": [{"i": 1, "t": "on", "f": "bool", "a": "rwn"}]}]},
+            urn="urn:miot-spec-v2:device:switch:0000A003:demo-ps:1",
+            model="demo.power-strip.s1",
+        )
+        self.assertTrue(ps_spec.is_outlet)
+
+        # Failed /instances?status=released fetch backs off for 300s
+        reg = MiotSpecRegistry()
+        reg.preload_catalog()
+        calls = 0
+
+        def _fail_http(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            raise OSError("network offline")
+
+        from unittest.mock import patch
+
+        with patch.object(MiotSpecRegistry, "_http_get_json", side_effect=_fail_http):
+            self.assertIsNone(reg.fetch_spec(model="offline.unknown.m1"))
+            self.assertIsNone(reg.fetch_spec(model="offline.unknown.m2"))
+        self.assertEqual(calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

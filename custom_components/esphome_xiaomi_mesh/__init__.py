@@ -1,6 +1,7 @@
 """Native Home Assistant integration for Xiaomi BLE Mesh 1.0/2.0 & MiBeacon via ESPHome proxies."""
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from typing import Any
 
@@ -293,11 +294,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: XiaomiMeshConfigEntry) -
     return True
 
 
+_RELOAD_LOCKS: dict[str, asyncio.Lock] = {}
+
+
 async def _async_update_listener(hass: HomeAssistant, entry: XiaomiMeshConfigEntry) -> None:
-    coordinator = entry.runtime_data
-    if coordinator is not None and coordinator._suppress_reload:
-        return
-    await hass.config_entries.async_reload(entry.entry_id)
+    lock = _RELOAD_LOCKS.setdefault(entry.entry_id, asyncio.Lock())
+    async with lock:
+        coordinator = getattr(entry, "runtime_data", None)
+        if coordinator is not None and coordinator._suppress_reload:
+            return
+        await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: XiaomiMeshConfigEntry) -> bool:
@@ -319,6 +325,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: XiaomiMeshConfigEntry) 
 
 async def async_remove_entry(hass: HomeAssistant, entry: XiaomiMeshConfigEntry) -> None:
     """Clean up runtime storage when the integration entry is deleted."""
+    _RELOAD_LOCKS.pop(entry.entry_id, None)
     store: Store[dict] = Store(hass, RUNTIME_STORE_VERSION, runtime_store_key(entry.entry_id))
     await store.async_remove()
 

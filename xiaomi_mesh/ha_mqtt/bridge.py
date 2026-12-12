@@ -538,9 +538,11 @@ class HaMqttBridge:
             channels = dev.switch_siids()
             is_outlet = bool(
                 (dev.spec is not None and getattr(dev.spec, "is_outlet", False))
-                or dev.category == "plug"
-                or ".plug." in (dev.model or "").lower()
-                or ".outlet." in (dev.model or "").lower()
+                or dev.category in ("plug", "outlet")
+                or any(
+                    tok in (dev.model or "").lower()
+                    for tok in (".plug.", ".outlet.", "powerstrip", "power-strip", "power_strip", "powerbar", "socket")
+                )
             )
             for idx, siid in enumerate(channels):
                 ent_key = f"switch_{siid}"
@@ -603,10 +605,11 @@ class HaMqttBridge:
                     pdoc["command_topic"] = f"{base_topic}/set"
                     if is_grp:
                         pdoc["optimistic"] = True
-                    if prop.value_range is not None:
-                        pdoc["min"] = prop.value_range[0]
-                        pdoc["max"] = prop.value_range[1]
-                        pdoc["step"] = prop.value_range[2]
+                    dvr = prop.display_value_range()
+                    if dvr is not None:
+                        pdoc["min"] = dvr[0]
+                        pdoc["max"] = dvr[1]
+                        pdoc["step"] = dvr[2]
                     if prop.unit:
                         pdoc["unit_of_measurement"] = prop.unit
                     if prop.device_class and prop.device_class in _NUMBER_DEVICE_CLASSES and prop.unit:
@@ -1210,12 +1213,20 @@ class HaMqttBridge:
                         cmd_val = mapped
                     elif kind == "number":
                         try:
-                            cmd_val = float(text) if getattr(sprop, "fmt", "") == "float" else round(float(text))
+                            num_val = float(text)
                         except ValueError:
                             return
-                        clamp_fn = getattr(sprop, "clamp_value", None)
-                        if callable(clamp_fn):
-                            cmd_val = clamp_fn(cmd_val)
+                        to_wire_fn = getattr(sprop, "to_wire_value", None)
+                        if callable(to_wire_fn):
+                            try:
+                                cmd_val = to_wire_fn(num_val)
+                            except (ValueError, TypeError):
+                                return
+                        else:
+                            cmd_val = num_val if getattr(sprop, "fmt", "") == "float" else round(num_val)
+                            clamp_fn = getattr(sprop, "clamp_value", None)
+                            if callable(clamp_fn):
+                                cmd_val = clamp_fn(cmd_val)
                 self._on_mesh_command(did, siid, piid, cmd_val)
             return
 

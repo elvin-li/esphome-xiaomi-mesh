@@ -57,10 +57,11 @@ class XiaomiMeshSpecNumber(XiaomiMeshEntityMixin, RestoreEntity, NumberEntity):
         self._restored: float | None = None
         self._attr_unique_id = f"{DOMAIN}_{dev.did}_spec_num_{prop.siid}_{prop.piid}"
         self._attr_name = prop.name
-        if prop.value_range is not None:
-            self._attr_native_min_value = prop.value_range[0]
-            self._attr_native_max_value = prop.value_range[1]
-            self._attr_native_step = prop.value_range[2]
+        dvr = prop.display_value_range()
+        if dvr is not None:
+            self._attr_native_min_value = dvr[0]
+            self._attr_native_max_value = dvr[1]
+            self._attr_native_step = dvr[2]
         if prop.unit:
             self._attr_native_unit_of_measurement = prop.unit
         if prop.device_class:
@@ -87,7 +88,8 @@ class XiaomiMeshSpecNumber(XiaomiMeshEntityMixin, RestoreEntity, NumberEntity):
         if dev is not None and key in dev.last_values:
             self._restored = None
             try:
-                val = float(dev.last_values[key])  # type: ignore[arg-type]
+                scaled = self._prop.apply_scale(dev.last_values[key])
+                val = float(scaled)  # type: ignore[arg-type]
                 return val if math.isfinite(val) else None
             except (ValueError, TypeError):
                 return None
@@ -110,7 +112,7 @@ class XiaomiMeshSpecNumber(XiaomiMeshEntityMixin, RestoreEntity, NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         try:
-            wire_val = self._prop.clamp_value(value)
+            wire_val = self._prop.to_wire_value(value)
         except (ValueError, TypeError) as exc:
             raise HomeAssistantError(f"Invalid value {value!r} for {self._attr_name}: {exc}") from exc
         ok, reason = await self._coordinator.async_set_property_detailed(

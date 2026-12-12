@@ -35,7 +35,10 @@ def _is_outlet_device(dev: MeshDevice) -> bool:
     if dev.spec is not None and getattr(dev.spec, "is_outlet", False):
         return True
     model_low = (dev.model or "").strip().lower()
-    return ".plug." in model_low or ".outlet." in model_low
+    return any(
+        tok in model_low
+        for tok in (".plug.", ".outlet.", "powerstrip", "power-strip", "power_strip", "powerbar", "socket")
+    )
 
 
 async def async_setup_entry(

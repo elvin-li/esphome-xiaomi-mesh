@@ -83,6 +83,7 @@ from ..esphome import (
 from ..esphome._esphome_api import finish_cleanup
 from ..esphome._esphome_pool import ConnectionBackoff, proxy_seeds_within_epsilon, put_lru
 from ..mesh import (
+    PENDING_WATCHDOG_INTERVAL_S,
     WATCHDOG_INTERVAL_S,
     GATT_PROV_DATA_IN_UUID,
     GATT_PROV_DATA_OUT_UUID,
@@ -144,6 +145,7 @@ XiaomiMeshConfigEntry: TypeAlias = ConfigEntry["XiaomiMeshCoordinator"]
 
 _LOGGER = logging.getLogger(__name__)
 _SEQ_STARTUP_STRIDE = 64
+_SEQ_BLOCK_RESERVE = 256
 _SEQ_PERSIST_STEP = 32
 _MAX_ADV_MAC_WATCHES = 128
 _MAX_AUTO_MIBEACON = 64
@@ -379,9 +381,12 @@ class XiaomiMeshCoordinator:
 
         self._scope_fingerprint: str = ""
         self._persisted_seq: int = 1
+        self._reserved_seq: int = 1
         self._persisted_iv: int = 0
         self._runtime_dirty: bool = False
         self._pending_store_flush: bool = False
+        self._unreachable_dids: set[str] = set()
+        self._restoring_dids: set[str] = set()
         self.last_gatt_error: str = ""
         self._active_repair_issues: set[str] = set()
         self._device_split_names: dict[str, dict[str, str]] = {}
@@ -624,6 +629,7 @@ class XiaomiMeshCoordinator:
             "auto_self_heal": self.auto_self_heal,
             "mesh_gateways": redact_gateway_list(self._mesh_gateways),
             "self_heal_history": list(self.self_healer.history),
+            "unreachable_dids": sorted(self._unreachable_dids),
             "ha_bluetooth": {
                 "scanner_count": self._bt_scanner_count(),
                 "candidate_count": len(self._proxy_candidates),
@@ -790,7 +796,12 @@ class XiaomiMeshCoordinator:
     def _serialize_runtime_state(self, *, update_digest: bool = True) -> dict[str, Any]:
         self._pending_store_flush = False
         self._runtime_dirty = False
-        self._persisted_seq = self.mesh.seq
+        persisted_seq = (
+            max(self.mesh.seq, self._reserved_seq)
+            if (self.mesh.keys_ready and self._running)
+            else self.mesh.seq
+        )
+        self._persisted_seq = persisted_seq
         self._persisted_iv = self.mesh.iv_index
         dev_meta: dict[str, dict[str, Any]] = {}
         auto_devs: list[dict[str, Any]] = []
@@ -806,6 +817,7 @@ class XiaomiMeshCoordinator:
                     or dev.last_rssi != -75
                     or dev.room
                     or dev.restore_prefs
+                    or dev.factory_reset_pending
                 ):
                     dev_meta[dev.did] = {
                         "pri_address": dev.pri_address,
@@ -823,6 +835,7 @@ class XiaomiMeshCoordinator:
                         "last_proxy": dev.last_proxy,
                         "room": dev.room,
                         "restore_prefs": dict(dev.restore_prefs),
+                        "factory_reset_pending": bool(dev.factory_reset_pending),
                     }
             elif dev.did not in self.suppressed_dids and dev.pri_address > 0:
                 auto_devs.append(
@@ -855,7 +868,7 @@ class XiaomiMeshCoordinator:
                 }
         payload = {
             "scope": self._scope_fingerprint,
-            "seq": self.mesh.seq,
+            "seq": persisted_seq,
             "iv_index": self.mesh.iv_index,
             "devices": dev_meta,
             "auto_devices": auto_devs,
@@ -868,6 +881,7 @@ class XiaomiMeshCoordinator:
             ],
             "miot_spec_cache": self.spec_registry.export_cache_dict(),
             "proxy_seeds": seeds_out,
+            "self_heal": self.self_healer.export_state(),
             "mibeacon_seen_keys": {
                 mac: sorted(keys)
                 for mac, keys in self.mibeacon_seen_keys.items()
@@ -895,7 +909,11 @@ class XiaomiMeshCoordinator:
 
     async def async_save_runtime_state(self) -> None:
         """Persist current runtime state (Mesh seq/devices and seen MiBeacon keys) to HA Store."""
-        self._persisted_seq = self.mesh.seq
+        self._persisted_seq = (
+            max(self.mesh.seq, self._reserved_seq)
+            if (self.mesh.keys_ready and self._running)
+            else self.mesh.seq
+        )
         self._persisted_iv = self.mesh.iv_index
         self._runtime_dirty = False
         self._pending_store_flush = False
@@ -928,6 +946,10 @@ class XiaomiMeshCoordinator:
         raw_rp = meta.get("restore_prefs")
         if isinstance(raw_rp, dict) and raw_rp:
             dev.restore_prefs = {**raw_rp, **dev.restore_prefs}
+        if bool(meta.get("factory_reset_pending")) and not dev.factory_reset_pending:
+            dev.factory_reset_pending = True
+            if dev.factory_reset_at <= 0.0:
+                dev.factory_reset_at = time.monotonic()
         lp = str(meta.get("learned_proto") or "").strip().lower()
         if lp in ("sig", "miot"):
             dev.learned_proto = lp
@@ -1011,6 +1033,7 @@ class XiaomiMeshCoordinator:
         base_seq = max(1, int(self.mesh.seq))
         base_iv = int(self.mesh.iv_index)
         if isinstance(stored, dict) and stored.get("scope") == self._scope_fingerprint:
+            self.self_healer.import_state(stored.get("self_heal"))
             if isinstance(stored.get("miot_spec_cache"), dict):
                 self.spec_registry.load_cache_dict(stored["miot_spec_cache"])
                 for dev in self.mesh.devices_by_did.values():
@@ -1090,13 +1113,14 @@ class XiaomiMeshCoordinator:
                     _restore_learned_rules(dev, meta.get("learned_rules"))
                     self.mesh.register_device(dev)
 
-        # Startup SEQ stride jump so unclean HA restarts never trigger SIG Mesh replay drops
+        # Startup SEQ stride + block pre-reservation so crashes never trigger SIG Mesh replay drops
         bumped = base_seq + _SEQ_STARTUP_STRIDE
         if bumped > 0xFFFFFF:
             bumped = 0xFFFFFF
         self.mesh.iv_index = base_iv
         self.mesh.seq = max(1, bumped)
-        self._persisted_seq = self.mesh.seq
+        self._reserved_seq = min(0xFFFFFF, self.mesh.seq + _SEQ_BLOCK_RESERVE)
+        self._persisted_seq = max(self.mesh.seq, self._reserved_seq)
         self._persisted_iv = self.mesh.iv_index
         await self._store.async_save(self._serialize_runtime_state())
 
@@ -1106,14 +1130,19 @@ class XiaomiMeshCoordinator:
             return
         if not self.mesh.keys_ready and not self._runtime_dirty and not force:
             return
-        delta = (self.mesh.seq - self._persisted_seq) & 0xFFFFFF
+        seq_exhausted = self.mesh.keys_ready and self.mesh.seq > self._reserved_seq
         iv_changed = self.mesh.iv_index != self._persisted_iv
-        if not force and not iv_changed and not self._runtime_dirty and delta < _SEQ_PERSIST_STEP:
+        if seq_exhausted:
+            self._reserved_seq = min(0xFFFFFF, self.mesh.seq + _SEQ_BLOCK_RESERVE)
+        if not force and not iv_changed and not self._runtime_dirty and not seq_exhausted:
             return
-        if self._pending_store_flush:
+        if self._pending_store_flush and not seq_exhausted and not force:
             return
         self._pending_store_flush = True
-        self._store.async_delay_save(self._serialize_runtime_state, delay=10.0)
+        self._store.async_delay_save(
+            self._serialize_runtime_state,
+            delay=0.5 if seq_exhausted else 10.0,
+        )
 
     @property
     def discovered_unsaved_devices(self) -> list[MeshDevice]:
@@ -2412,6 +2441,9 @@ class XiaomiMeshCoordinator:
 
         if dev.did in self.suppressed_dids:
             return False, None, False
+        if dev.did in self._unreachable_dids:
+            self._unreachable_dids.discard(dev.did)
+            self._notify_hub_listeners()
         tx_meta = self._last_tx_meta.get(dev.did)
         if tx_meta is not None and props:
             prev_matched = {
@@ -3971,6 +4003,8 @@ class XiaomiMeshCoordinator:
         dev = self.mesh.devices_by_did.get(did)
         if dev is None:
             return False, f"device {did} not registered"
+        if dev.factory_reset_pending and did not in self._restoring_dids:
+            return False, f"{dev.name or did} is pending factory-reset recovery"
         is_grp = dev.is_group
         key = (did, siid, piid)
         self._cmd_verifier.cancel(did, siid, piid)
@@ -4090,6 +4124,18 @@ class XiaomiMeshCoordinator:
                     entry.last_reported,
                 )
 
+            def _on_unacked(entry: PendingCommandVerify) -> None:
+                self._unreachable_dids.add(entry.did)
+                d = self.mesh.devices_by_did.get(entry.did)
+                _LOGGER.warning(
+                    "Mesh command %s (%d:%d=%r) received no ACK or GET reply",
+                    d.name if d is not None else entry.did,
+                    entry.siid,
+                    entry.piid,
+                    entry.target,
+                )
+                self._notify_hub_listeners()
+
             self._cmd_verifier.activate(
                 pending,
                 create_task=lambda coro: self._spawn_bg_task(
@@ -4107,6 +4153,7 @@ class XiaomiMeshCoordinator:
                     and not d.is_group
                 ),
                 on_mismatch=_on_mismatch,
+                on_unacked=_on_unacked,
             )
         elif pending is not None:
             self._cmd_verifier.discard(pending)
@@ -4121,6 +4168,8 @@ class XiaomiMeshCoordinator:
         dev = self.mesh.devices_by_did.get(did)
         if dev is None:
             return False, f"device {did} not registered"
+        if dev.factory_reset_pending and did not in self._restoring_dids:
+            return False, f"{dev.name or did} is pending factory-reset recovery"
         if dev.pri_address <= 0 and not self._try_bind_mac_from_seen(dev):
             return (
                 False,
@@ -4300,7 +4349,11 @@ class XiaomiMeshCoordinator:
         mibeacon_ids = {ident.lower() for ident in identifiers if ident.startswith("ble_")}
 
         for did in mesh_dids:
+            dev_obj = self.mesh.devices_by_did.get(did)
+            dev_mac = dev_obj.mac if dev_obj is not None else ""
             self._cancel_device_verifies(did)
+            self.self_healer.forget_device(did=did, mac=dev_mac)
+            self._unreachable_dids.discard(did)
             self.mesh.remove_device(did)
             self.suppressed_dids.add(did)
             self._write_locks.pop(did, None)
@@ -4719,7 +4772,11 @@ class XiaomiMeshCoordinator:
                 dev.mac,
                 kind,
             )
+            self._runtime_dirty = True
+            self._schedule_runtime_save()
+            self._notify_listeners(did=dev.did, discover=True)
             self._notify_hub_listeners()
+        self._ensure_self_heal_watchdog()
         if self.auto_self_heal and self._running:
             self._schedule_self_heal(target_mac=dev.mac, pb_gatt=pb_gatt, delay_s=1.5)
 
@@ -4776,7 +4833,7 @@ class XiaomiMeshCoordinator:
         if dev is None or not dev.saved or dev.is_group:
             self.self_healer.pop_frozen_prefs(did)
             return {"ok": False, "writes": 0}
-        prefs = self.self_healer.pop_frozen_prefs(did) or dict(dev.restore_prefs)
+        prefs = self.self_healer.peek_frozen_prefs(did) or dict(dev.restore_prefs)
         if dev.spec is None and (dev.model or dev.urn):
             self._attach_cached_spec(dev)
         if dev.spec is None and (dev.model or dev.urn):
@@ -4788,10 +4845,14 @@ class XiaomiMeshCoordinator:
                     dev.spec = sp
         writes = build_restore_writes(prefs, dev.spec, dev.model)
         if not writes:
+            self.self_healer.pop_frozen_prefs(did)
+            self._runtime_dirty = True
+            self._schedule_runtime_save()
             return {"ok": True, "writes": 0, "restored_flex": False, "restored_power_on": False}
 
         restored_flex = False
         restored_pon = False
+        all_ok = True
         flex_siid = prefs.get("flex_siid")
         flex_piid = prefs.get("flex_piid")
         pon_siid = prefs.get("power_on_siid")
@@ -4808,20 +4869,29 @@ class XiaomiMeshCoordinator:
             if isinstance(pon_siid, int) and isinstance(pon_piid, int)
             else pon_prop
         )
-        for siid, piid, val in writes:
-            sent_ok = False
-            for attempt in range(2):
-                ok_tx, _detail = await self.async_set_property_detailed(did, siid, piid, val)
-                if ok_tx:
-                    sent_ok = True
-                    break
-                if attempt == 0:
-                    await asyncio.sleep(2.0)
-            if sent_ok:
-                if eff_flex_key is not None and (siid, piid) == eff_flex_key:
-                    restored_flex = True
-                elif eff_pon_key is not None and (siid, piid) == eff_pon_key:
-                    restored_pon = True
+        self._restoring_dids.add(did)
+        try:
+            for siid, piid, val in writes:
+                sent_ok = False
+                for attempt in range(2):
+                    ok_tx, _detail = await self.async_set_property_detailed(did, siid, piid, val)
+                    if ok_tx:
+                        sent_ok = True
+                        break
+                    if attempt == 0:
+                        await asyncio.sleep(2.0)
+                if sent_ok:
+                    if eff_flex_key is not None and (siid, piid) == eff_flex_key:
+                        restored_flex = True
+                    elif eff_pon_key is not None and (siid, piid) == eff_pon_key:
+                        restored_pon = True
+                else:
+                    all_ok = False
+        finally:
+            self._restoring_dids.discard(did)
+
+        if all_ok:
+            self.self_healer.pop_frozen_prefs(did)
 
         if prefs:
             dev.restore_prefs = dict(prefs)
@@ -4952,8 +5022,16 @@ class XiaomiMeshCoordinator:
             "history": list(self.self_healer.history),
         }
 
+    def _has_pending_reset_devices(self) -> bool:
+        return any(
+            d.saved and not d.is_group and d.mac and d.factory_reset_pending
+            for d in self.mesh.devices_by_did.values()
+        )
+
     def _ensure_self_heal_watchdog(self) -> None:
-        if not self._running or not self.auto_self_heal or not self._mesh_gateways:
+        if not self._running or not self.auto_self_heal:
+            return
+        if not self._mesh_gateways and not self._has_pending_reset_devices():
             return
         if self._self_heal_watchdog_task is None or self._self_heal_watchdog_task.done():
             self._self_heal_watchdog_task = self.hass.async_create_background_task(
@@ -4964,8 +5042,11 @@ class XiaomiMeshCoordinator:
     async def _self_heal_watchdog_loop(self) -> None:
         try:
             while self._running:
-                await asyncio.sleep(WATCHDOG_INTERVAL_S)
-                if not self._running or not self.auto_self_heal or not self._mesh_gateways:
+                interval = PENDING_WATCHDOG_INTERVAL_S if self._has_pending_reset_devices() else WATCHDOG_INTERVAL_S
+                await asyncio.sleep(interval)
+                if not self._running or not self.auto_self_heal:
+                    continue
+                if not self._mesh_gateways and not self._has_pending_reset_devices():
                     continue
                 if not any(d.saved and not d.is_group and d.mac for d in self.mesh.devices_by_did.values()):
                     continue

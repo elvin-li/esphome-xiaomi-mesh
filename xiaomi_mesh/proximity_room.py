@@ -61,6 +61,8 @@ def _best_proxy_hit(scores: Mapping[str, float]) -> tuple[str, float] | None:
     best_v = -999.0
     found = False
     for k, raw_v in scores.items():
+        if isinstance(raw_v, bool):
+            continue
         ks = str(k or "").strip()
         if not ks:
             continue
@@ -112,6 +114,8 @@ def infer_nearest_room(
     remote: dict[str, float] = {}
     local: dict[str, float] = {}
     for raw_k, raw_v in proxy_scores.items():
+        if isinstance(raw_v, bool):
+            continue
         k = str(raw_k or "").strip()
         if not k:
             continue
