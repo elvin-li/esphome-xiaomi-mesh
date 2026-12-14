@@ -105,6 +105,86 @@ _CHARGING_STATES = {
     1: "Not Charging",
     2: "Full",
 }
+_MIOT_LOCK_ACTIONS = {
+    1: "lock",
+    2: "unlock",
+    3: "lock_outside",
+    4: "lock_inside",
+    5: "unlock_inside",
+    6: "child_lock_on",
+    7: "child_lock_off",
+    8: "away_mode_on",
+    9: "away_mode_off",
+    10: "add_key",
+    11: "delete_key",
+    12: "add_key",
+    13: "delete_key",
+    14: "cancel_share",
+}
+_MIOT_LOCK_METHODS = {
+    1: "mobile",
+    2: "fingerprint",
+    3: "password",
+    4: "nfc",
+    5: "face",
+    6: "finger_vein",
+    7: "palm_print",
+    8: "key",
+    9: "one_time_password",
+    10: "periodic_password",
+    11: "homekit",
+    12: "coerce",
+    13: "two_step_verification",
+    14: "turntable",
+    15: "manual",
+    16: "auto",
+    20: "member",
+}
+_MIOT_LOCK_POSITIONS = {
+    1: "indoor",
+    2: "outdoor",
+    3: "unknown",
+}
+_MIOT_LOCK_ERRORS = {
+    1: "frequent_unlock_failed",
+    2: "frequent_password_failed",
+    3: "frequent_fingerprint_failed",
+    4: "frequent_nfc_failed",
+    5: "frequent_face_failed",
+    6: "frequent_palmprint_failed",
+    7: "frequent_finger_vein_failed",
+    8: "frequent_key_failed",
+    9: "lock_damaged",
+    10: "lock_failed",
+    11: "unlock_inside_after_away",
+    12: "lock_reset",
+    13: "keyhole_foreign_object",
+    14: "key_not_removed",
+    15: "fingerprint_sensor_error",
+    16: "mechanical_failure",
+    17: "lock_sensor_failure",
+    18: "battery_overheat",
+    19: "battery_low",
+    20: "battery_depleted",
+    21: "camera_battery_low",
+    22: "camera_battery_depleted",
+    23: "door_left_open",
+    24: "door_ajar",
+    25: "door_forced_open",
+}
+_MIOT_TS_MIN = 1_500_000_000
+_MIOT_TS_MAX = 2_500_000_000
+_ES5B_CUSTOM_EVENTS = {
+    0: "device_reset",
+    1: "off_light_leave",
+    2: "off_light_leave_exit",
+    3: "off_light_sleep",
+    4: "off_light_sleep_exit",
+    5: "radar_noise_minor",
+    6: "radar_noise_critical",
+    7: "radar_noise_normal",
+    8: "radar_noise_error",
+}
 
 _PASSIVE_SVC_SET = frozenset((0xFE95, *PASSIVE_BLE_SVC_UUIDS))
 _RELEVANT_SVC_UUIDS = frozenset((0xFE95, 0x1828, 0x1827, *PASSIVE_BLE_SVC_UUIDS))
@@ -1309,6 +1389,212 @@ def _eid_locked(edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
         out.append(("locked", "ON" if (edata[0] & 0x01) else "OFF", "binary_sensor", _META_LOCK))
 
 
+def _emit_miot_lock_fields(
+    out: list[_EID_ITEM],
+    action: int,
+    method: int,
+    position: int,
+    op_id: int,
+) -> None:
+    pos_name = _MIOT_LOCK_POSITIONS.get(position)
+    act_name = _MIOT_LOCK_ACTIONS.get(action)
+    if action == 2 and pos_name == "outdoor":
+        act_name = "unlock_outside"
+    elif action == 2 and pos_name == "indoor":
+        act_name = "unlock_inside"
+    method_name = _MIOT_LOCK_METHODS.get(method)
+
+    out.append(("lock_action", act_name if act_name is not None else action, "sensor", _META_LOCK_INFO))
+    out.append(("lock_method", method_name if method_name is not None else method, "sensor", _META_LOCK_INFO))
+    out.append(("lock_key_id", op_id, "sensor", _META_LOCK_INFO))
+    if act_name is not None:
+        out.append(("lock_action_name", act_name, "sensor", _META_LOCK_INFO))
+        out.append(("action", act_name, "sensor", _META_ACTION))
+    if method_name is not None:
+        out.append(("lock_method_name", method_name, "sensor", _META_LOCK_INFO))
+    if pos_name is not None:
+        out.append(("lock_position", pos_name, "sensor", _META_LOCK_INFO))
+
+    if action in (2, 5):
+        out.append(("locked", "OFF", "binary_sensor", _META_LOCK))
+    elif action in (1, 3, 4):
+        out.append(("locked", "ON", "binary_sensor", _META_LOCK))
+    if action == 8:
+        out.append(("armed", "ON", "binary_sensor", _META_LOCK_INFO))
+    elif action == 9:
+        out.append(("armed", "OFF", "binary_sensor", _META_LOCK_INFO))
+
+
+def _eid_miot_lock_event(edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
+    """MIoT-Spec BLE Lock Event (`0x4A14` = 2.e.1020, 9-byte payload).
+
+    Different Xiaomi/Lumi/Loock lock firmwares pack the 5 event arguments in
+    their own MIoT-Spec argument order; the 4-byte Unix timestamp uniquely
+    identifies the layout:
+      - `<HIBBB` (Lumi mcn002/mcn008, Xiaomi 4cs): op_id, ts, action, method, pos
+      - `<BHIBB` (Xiaomi s20pro): method, op_id, ts, pos, action
+      - `<BBBHI` (Loock h01lyk/v2203): pos, method, action, op_id, ts
+    """
+    if len(edata) < 9:
+        return
+    ts_a = _ST_U32_LE.unpack_from(edata, 2)[0]
+    ts_c = _ST_U32_LE.unpack_from(edata, 3)[0]
+    ts_b = _ST_U32_LE.unpack_from(edata, 5)[0]
+
+    if _MIOT_TS_MIN <= ts_a <= _MIOT_TS_MAX:
+        op_id = _ST_U16_LE.unpack_from(edata, 0)[0]
+        action, method, position = edata[6], edata[7], edata[8]
+    elif _MIOT_TS_MIN <= ts_c <= _MIOT_TS_MAX:
+        method = edata[0]
+        op_id = _ST_U16_LE.unpack_from(edata, 1)[0]
+        position, action = edata[7], edata[8]
+    elif _MIOT_TS_MIN <= ts_b <= _MIOT_TS_MAX:
+        position, method, action = edata[0], edata[1], edata[2]
+        op_id = _ST_U16_LE.unpack_from(edata, 3)[0]
+    elif edata[6] in _MIOT_LOCK_ACTIONS and edata[8] in _MIOT_LOCK_POSITIONS:
+        op_id = _ST_U16_LE.unpack_from(edata, 0)[0]
+        action, method, position = edata[6], edata[7], edata[8]
+    elif edata[2] in _MIOT_LOCK_ACTIONS and edata[0] in _MIOT_LOCK_POSITIONS:
+        position, method, action = edata[0], edata[1], edata[2]
+        op_id = _ST_U16_LE.unpack_from(edata, 3)[0]
+    else:
+        return
+    _emit_miot_lock_fields(out, action, method, position, op_id)
+
+
+def _eid_miot_lock_event_3(edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
+    """MIoT-Spec BLE Lock Event on service 3 (`0x4E14` = 3.e.1020, e.g. oms.lock.dl01).
+
+    Spec args `[op_id:u16, method:u8, action:u8, pos:u8, ts:u32]` (`<HBBBI`),
+    falling back to `_eid_miot_lock_event` for other layouts.
+    """
+    if len(edata) < 9:
+        return
+    ts_d = _ST_U32_LE.unpack_from(edata, 5)[0]
+    if _MIOT_TS_MIN <= ts_d <= _MIOT_TS_MAX and edata[3] in _MIOT_LOCK_ACTIONS and edata[4] in _MIOT_LOCK_POSITIONS:
+        op_id = _ST_U16_LE.unpack_from(edata, 0)[0]
+        method, action, position = edata[2], edata[3], edata[4]
+        _emit_miot_lock_fields(out, action, method, position, op_id)
+        return
+    _eid_miot_lock_event(edata, out)
+
+
+def _eid_miot_lock_exception(edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
+    """MIoT-Spec BLE Lock Exception (`0x4A07` = 2.e.1007, 5-byte payload).
+
+    Auto-detects `<BI` (`error_id`, `ts`) vs `<IB` (`ts`, `error_id`).
+    """
+    if len(edata) < 5:
+        return
+    ts_after = _ST_U32_LE.unpack_from(edata, 1)[0]
+    ts_before = _ST_U32_LE.unpack_from(edata, 0)[0]
+    if _MIOT_TS_MIN <= ts_after <= _MIOT_TS_MAX:
+        err_id = edata[0]
+    elif _MIOT_TS_MIN <= ts_before <= _MIOT_TS_MAX:
+        err_id = edata[4]
+    elif edata[0] in _MIOT_LOCK_ERRORS:
+        err_id = edata[0]
+    elif edata[4] in _MIOT_LOCK_ERRORS:
+        err_id = edata[4]
+    else:
+        return
+
+    err_name = _MIOT_LOCK_ERRORS.get(err_id, f"error_{err_id}")
+    out.append(("lock_error", err_name, "sensor", _META_LOCK_INFO))
+    out.append(("action", err_name, "sensor", _META_ACTION))
+    if err_id in (9, 25):
+        out.append(("tamper", "ON", "binary_sensor", _META_TAMPER))
+    elif err_id in (19, 20, 21, 22):
+        out.append(("battery_low", "ON", "binary_sensor", _META_BAT_LOW))
+    elif err_id == 23:
+        out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+        out.append(("door_left_open", "ON", "binary_sensor", _META_PROBLEM))
+    elif err_id == 24:
+        out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+        out.append(("door_stuck", "ON", "binary_sensor", _META_PROBLEM))
+
+
+def _eid_miot_door_state(edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
+    """MIoT-Spec BLE Door State (`0x4C15` = 3.p.1021, `0x5015` = 4.p.1021, uint8).
+
+    1=Locked, 2=Unlocked, 3=Leaving The Door Open Timed Out, 4=Door Was Ajar.
+    """
+    if not edata:
+        return
+    code = edata[0]
+    if code == 1:
+        out.append(("opening", "OFF", "binary_sensor", _META_DOOR))
+        out.append(("locked", "ON", "binary_sensor", _META_LOCK))
+        out.append(("door_left_open", "OFF", "binary_sensor", _META_PROBLEM))
+        out.append(("door_stuck", "OFF", "binary_sensor", _META_PROBLEM))
+    elif code == 2:
+        out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+        out.append(("locked", "OFF", "binary_sensor", _META_LOCK))
+        out.append(("door_left_open", "OFF", "binary_sensor", _META_PROBLEM))
+        out.append(("door_stuck", "OFF", "binary_sensor", _META_PROBLEM))
+    elif code == 3:
+        out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+        out.append(("door_left_open", "ON", "binary_sensor", _META_PROBLEM))
+    elif code == 4:
+        out.append(("opening", "ON", "binary_sensor", _META_DOOR))
+        out.append(("door_stuck", "ON", "binary_sensor", _META_PROBLEM))
+
+
+def _eid_miot_doorbell(edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
+    """MIoT-Spec BLE Doorbell Ring (`0x5606` / `0x5A06` / `0x5E06`)."""
+    out.append(("action", "doorbell", "sensor", _META_ACTION))
+
+
+def _eid_battery_low(edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
+    """MIoT-Spec BLE Low Battery Event (`0x5201`/`0x5601`/`0x5A01`/`0x5E01` = siid 4..7, e.1001)."""
+    out.append(("battery_low", "ON", "binary_sensor", _META_BAT_LOW))
+
+
+def _unpack_uint_le(edata: bytes | memoryview) -> int | None:
+    n = len(edata)
+    if n >= 4:
+        return _ST_U32_LE.unpack_from(edata, 0)[0]
+    if n >= 2:
+        return _ST_U16_LE.unpack_from(edata, 0)[0]
+    if n == 1:
+        return edata[0]
+    return None
+
+
+def _eid_no_motion_minutes(edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
+    """MIoT-Spec BLE No-Motion / No-One Duration in minutes (`0x4835` = 2.p.1053, `0x4852` = 2.p.1082)."""
+    mins = _unpack_uint_le(edata)
+    if mins is None:
+        return
+    out.append(("no_motion_seconds", mins * 60, "sensor", _META_DUR))
+    out.append(("occupancy", "OFF" if mins > 0 else "ON", "binary_sensor", _META_OCC))
+
+
+def _eid_has_someone_minutes(edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
+    """MIoT-Spec BLE Has-Someone Duration in minutes (`0x4851` = 2.p.1081)."""
+    mins = _unpack_uint_le(edata)
+    if mins is None:
+        return
+    out.append(("has_someone_seconds", mins * 60, "sensor", _META_DUR))
+    if mins > 0:
+        out.append(("occupancy", "ON", "binary_sensor", _META_OCC))
+
+
+def _eid_device_reset(edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
+    """MIoT-Spec BLE Device Reset Event (`0x4A1C` = 2.e.1028)."""
+    out.append(("action", "device_reset", "sensor", _META_ACTION))
+
+
+def _eid_es5b_custom_event(edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
+    """MIoT-Spec BLE Linptech ES5B Customized Event 5 (`0x5661` = 5.e.1097)."""
+    if edata:
+        code = edata[0]
+        name = _ES5B_CUSTOM_EVENTS.get(code, f"custom_event_{code}")
+    else:
+        name = "device_reset"
+    out.append(("action", name, "sensor", _META_ACTION))
+
+
 def _eid_radar_zones(edata: bytes | memoryview, out: list[_EID_ITEM]) -> None:
     if not edata:
         return
@@ -1435,6 +1721,14 @@ _MIBEACON_EID_HANDLERS: dict[int, Callable[[bytes | memoryview, list[_EID_ITEM]]
     0x4803: _eid_bat,
     0x4C03: _eid_bat,
     0x5003: _eid_bat,
+    0x5403: _eid_bat,
+    0x5803: _eid_bat,
+    0x5C03: _eid_bat,
+    0x6003: _eid_bat,
+    0x5201: _eid_battery_low,
+    0x5601: _eid_battery_low,
+    0x5A01: _eid_battery_low,
+    0x5E01: _eid_battery_low,
     0x1007: _eid_lux_u24,
     0x1018: _eid_light,
     0x4805: _eid_lux_f32,
@@ -1459,7 +1753,20 @@ _MIBEACON_EID_HANDLERS: dict[int, Callable[[bytes | memoryview, list[_EID_ITEM]]
     0x0008: _eid_lock_armed,
     0x000B: _eid_lock_event,
     0x100E: _eid_locked,
+    0x4A14: _eid_miot_lock_event,
+    0x4E14: _eid_miot_lock_event_3,
+    0x4A07: _eid_miot_lock_exception,
+    0x4C15: _eid_miot_door_state,
+    0x5015: _eid_miot_door_state,
+    0x5606: _eid_miot_doorbell,
+    0x5A06: _eid_miot_doorbell,
+    0x5E06: _eid_miot_doorbell,
     0x484E: _eid_radar_zones,
+    0x4835: _eid_no_motion_minutes,
+    0x4851: _eid_has_someone_minutes,
+    0x4852: _eid_no_motion_minutes,
+    0x4A1C: _eid_device_reset,
+    0x5661: _eid_es5b_custom_event,
     0x483C: _eid_occ_u8,
     0x101B: _eid_occ_off,
     0x5412: _eid_occ_close,
