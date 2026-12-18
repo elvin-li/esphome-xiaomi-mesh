@@ -3029,6 +3029,16 @@ class XiaomiMeshCoordinator:
                 self._record_ack_latency(dev.did, (now - tx_ts) * 1000.0, bearer=tx_bearer, proxy_key=tx_proxy)
         else:
             self._cmd_verifier.observe_properties(dev.did, props)
+        if props and _LOGGER.isEnabledFor(logging.DEBUG):
+            _LOGGER.debug(
+                "Mesh RX %s (%s) src=0x%04X bearer=%s proxy=%s props=%s",
+                dev.name or dev.did,
+                dev.did,
+                src if isinstance(src, int) else 0,
+                evt.get("bearer", ""),
+                evt.get("proxy", ""),
+                [(p.get("siid"), p.get("piid"), p.get("value")) for p in props],
+            )
         if maybe_update_restore_prefs(dev, self.self_healer):
             self._runtime_dirty = True
             self._schedule_runtime_save()
@@ -4649,6 +4659,18 @@ class XiaomiMeshCoordinator:
             target_did="" if is_grp else dev.did,
             allow_on_demand=True,
         )
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            _LOGGER.debug(
+                "Mesh TX %s (%s) %d:%d=%r -> ok=%s (%s, %d pdus)",
+                dev.name or did,
+                did,
+                siid,
+                piid,
+                value,
+                ok,
+                detail,
+                len(pdus),
+            )
         if not ok:
             self._cmd_verifier.discard(pending)
             return False, detail
