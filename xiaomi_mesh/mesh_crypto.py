@@ -542,6 +542,7 @@ class MeshDevice:
     category: str = "switch"  # light | switch | dimmer | cct_light | rgb_light | sensor | plug | curtain | climate
     proto: str = "auto"  # auto | sig | miot (0x038F Vendor Model)
     learned_proto: str = ""  # "" | sig | miot (auto-detected from device reports)
+    sig_lightness_scale: str = ""  # "" | "pct" (auto-detected 0..100 SIG lightness)
     dev_key: str = ""  # Optional 32-hex DeviceKey (never leaked in to_dict)
     room: str = ""
     saved: bool = True  # False when auto-discovered from live traffic before user saves
@@ -707,13 +708,18 @@ def decode_miot_value(fmt: str, raw: bytes) -> object | None:
 
 
 _LOGGER = logging.getLogger(__name__)
-_SIG_LIGHTNESS_PCT_MODEL_PREFIXES = ("lemesh.light.", "trzn.light.")
+_SIG_LIGHTNESS_PCT_MODELS = frozenset({
+    "lemesh.light.wy0c09",
+    "lemesh.light.wy0c15",
+    "lemesh.light.wy0d02",
+    "trzn.light.wy0a01",
+})
 
 
 def _is_pct_sig_lightness_model(model: str) -> bool:
-    """Return True for OEM BLE Mesh light families whose 0x824C/0x824E uses 0..100."""
+    """Return True for OEM BLE Mesh light models whose 0x824C/0x824E uses 0..100."""
     m = (model or "").strip().lower()
-    return bool(m) and m.startswith(_SIG_LIGHTNESS_PCT_MODEL_PREFIXES)
+    return m in _SIG_LIGHTNESS_PCT_MODELS
 
 
 def _pct_to_lightness(val: int, fmt: str, *, pct_scale: bool = False) -> int:
@@ -1217,7 +1223,7 @@ class MeshEngine:
         self._raw_adv_dedup: collections.OrderedDict[bytes, tuple[int, int]] = collections.OrderedDict()
         self._sig_lightness_u16_seen: set[tuple[str, int, int]] = set()
         self._sig_lightness_pct_seen: set[tuple[str, int, int]] = set()
-        self._sig_lightness_u16_tx_ts: dict[tuple[str, int, int], float] = {}
+        self._sig_lightness_u16_tx_ts: dict[tuple[str, int, int], tuple[float, int, bool]] = {}
         self._registered_seen_ts: collections.OrderedDict[str, float] = collections.OrderedDict()
         self._unprov_seen_ts: collections.OrderedDict[str, float] = collections.OrderedDict()
         self._replay: collections.OrderedDict[int, tuple[int, int]] = collections.OrderedDict()  # src -> (iv_index, max_seq_auth)
@@ -1553,22 +1559,36 @@ class MeshEngine:
             derived_cache=self._derived_rule_cache,
         )
 
-    def _uses_pct_sig_lightness(self, dev: MeshDevice, siid: int = 2, piid: int = 2) -> bool:
+    def _uses_pct_sig_lightness(
+        self,
+        dev: MeshDevice,
+        siid: int = 2,
+        piid: int = 2,
+        _seen: set[str] | None = None,
+    ) -> bool:
         """Return True if `dev` encodes/reports SIG 0x824C/0x824E lightness on a 0..100 scale."""
         if dev.is_group:
             if not dev.member_dids:
                 return False
+            seen = set() if _seen is None else _seen
+            if dev.did in seen:
+                return False
+            seen.add(dev.did)
             members = [m for mdid in dev.member_dids if (m := self.devices_by_did.get(mdid)) is not None]
-            return bool(members) and all(self._uses_pct_sig_lightness(m, siid, piid) for m in members)
-        if _is_pct_sig_lightness_model(dev.model):
+            return len(members) == len(dev.member_dids) and all(
+                self._uses_pct_sig_lightness(m, siid, piid, seen) for m in members
+            )
+        if _is_pct_sig_lightness_model(dev.model) or dev.sig_lightness_scale == "pct":
             return True
         return (dev.did, siid, piid) in self._sig_lightness_pct_seen
 
     def _group_uses_pct_sig_lightness(self, group_addr: int) -> bool:
-        for dev in self.devices_by_did.values():
-            if dev.pri_address == group_addr and dev.is_group and dev.member_dids:
-                return self._uses_pct_sig_lightness(dev, 2, 2)
-        return False
+        groups = [
+            dev
+            for dev in self.devices_by_did.values()
+            if dev.pri_address == group_addr and dev.is_group and dev.member_dids
+        ]
+        return bool(groups) and all(self._uses_pct_sig_lightness(g, 2, 2) for g in groups)
 
     def effective_brightness_range(
         self,
@@ -2098,9 +2118,9 @@ class MeshEngine:
                     and rule.fmt in ("uint8", "")
                     and isinstance(val_for_pdu, (int, float))
                     and not isinstance(val_for_pdu, bool)
-                    and _pct_to_lightness(int(val_for_pdu), rule.fmt, pct_scale=False) > 100
+                    and (sent_u16 := _pct_to_lightness(int(val_for_pdu), rule.fmt, pct_scale=False)) > 100
                 ):
-                    self._sig_lightness_u16_tx_ts[(dev.did, siid, piid)] = time.monotonic()
+                    self._sig_lightness_u16_tx_ts[(dev.did, siid, piid)] = (time.monotonic(), sent_u16, False)
                 pdus.extend(self.build_network_pdus_for_access(dst, access, ttl=ttl))
         return pdus
 
@@ -2162,7 +2182,7 @@ class MeshEngine:
                     if sig_hsl:
                         h16, s16, l16 = rgb24_to_hsl16(rgb_val)
                         if brightness_pct is not None and not isinstance(brightness_pct, bool):
-                            l16 = _pct_to_lightness(int(brightness_pct), "uint8", pct_scale=pct_scale)
+                            l16 = _pct_to_lightness(int(brightness_pct), "uint8")
                         hsl_access = encode_hsl_set(l16, h16, s16, self.next_tid(), ack=False)
                         pdus.extend(self.build_network_pdus_for_access(group_addr, hsl_access, ttl=ttl))
         if props is not None:
@@ -2899,20 +2919,63 @@ class MeshEngine:
             if is_lightness:
                 raw_int = int(raw_val or 0)  # type: ignore[arg-type]
                 pct_scale = False
-                if eff_fmt in ("uint8", ""):
+                if eff_fmt in ("uint8", "") and kind in ("lightness_status", "ctl_status"):
                     lkey = (dev.did, s_id, p_id)
+                    now_mono = time.monotonic()
+                    tx_rec = self._sig_lightness_u16_tx_ts.get(lkey)
+                    recent_u16_tx = tx_rec is not None and (now_mono - tx_rec[0]) <= 15.0
+                    if tx_rec is not None and not recent_u16_tx:
+                        self._sig_lightness_u16_tx_ts.pop(lkey, None)
                     pct_scale = self._uses_pct_sig_lightness(dev, s_id, p_id)
-                    if not pct_scale:
-                        tx_ts = self._sig_lightness_u16_tx_ts.get(lkey)
-                        recent_u16_tx = tx_ts is not None and (time.monotonic() - tx_ts) <= 20.0
+                    if pct_scale:
+                        is_echo_reply = (
+                            recent_u16_tx
+                            and evt.get("dst") == self.unicast_address
+                            and abs(raw_int - tx_rec[1]) <= 1
+                        )
+                        if (
+                            raw_int > 100
+                            and not _is_pct_sig_lightness_model(dev.model)
+                            and not is_echo_reply
+                        ):
+                            self._sig_lightness_pct_seen.discard(lkey)
+                            self._sig_lightness_u16_seen.add(lkey)
+                            if dev.sig_lightness_scale:
+                                dev.sig_lightness_scale = ""
+                                meta_changed = True
+                            pct_scale = False
+                            _LOGGER.debug(
+                                "Reverted auto-detected 0..100 SIG lightness scale for %s (%s) on %d:%d after raw=%d (src=0x%04X)",
+                                dev.did,
+                                dev.model,
+                                s_id,
+                                p_id,
+                                raw_int,
+                                src,
+                            )
+                    else:
+                        is_echo_reply = (
+                            recent_u16_tx
+                            and evt.get("dst") == self.unicast_address
+                            and abs(raw_int - tx_rec[1]) <= 1
+                        )
                         if raw_int > 100:
-                            if not (recent_u16_tx and evt.get("dst") == self.unicast_address):
+                            if is_echo_reply:
+                                self._sig_lightness_u16_tx_ts[lkey] = (tx_rec[0], tx_rec[1], True)
+                            else:
                                 self._sig_lightness_u16_seen.add(lkey)
-                        elif kind in ("lightness_status", "ctl_status") and not has_target and 1 <= raw_int <= 100:
-                            if recent_u16_tx:
+                        elif not has_target and 1 <= raw_int <= 100:
+                            if (
+                                recent_u16_tx
+                                and lkey not in self._sig_lightness_u16_seen
+                                and (tx_rec[2] or evt.get("dst") != self.unicast_address)
+                            ):
                                 self._sig_lightness_u16_tx_ts.pop(lkey, None)
                                 self._sig_lightness_u16_seen.discard(lkey)
                                 self._sig_lightness_pct_seen.add(lkey)
+                                if dev.sig_lightness_scale != "pct":
+                                    dev.sig_lightness_scale = "pct"
+                                    meta_changed = True
                                 pct_scale = True
                                 _LOGGER.debug(
                                     "Detected 0..100 SIG lightness scale for %s (%s) on %d:%d after raw=%d (src=0x%04X)",
@@ -2935,8 +2998,9 @@ class MeshEngine:
                                     or evt.get("dst") != self.unicast_address
                                 ):
                                     _LOGGER.debug(
-                                        "Ignoring spurious tiny 0x824E lightness=%d for %s (src=0x%04X dst=0x%04X prev=%r)",
+                                        "Ignoring spurious tiny 0x824E/0x8260 lightness=%d (%s) for %s (src=0x%04X dst=0x%04X prev=%r)",
                                         raw_int,
+                                        kind,
                                         dev.did,
                                         src,
                                         int(evt.get("dst") or 0),

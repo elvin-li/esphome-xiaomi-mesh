@@ -990,6 +990,7 @@ class XiaomiMeshCoordinator:
                 if (
                     dev.pri_address > 0
                     or dev.learned_proto
+                    or dev.sig_lightness_scale
                     or rules_out
                     or dev.last_bearer
                     or dev.last_proxy
@@ -1008,6 +1009,7 @@ class XiaomiMeshCoordinator:
                         "ele_num": dev.ele_num,
                         "mac": dev.mac,
                         "learned_proto": dev.learned_proto,
+                        "sig_lightness_scale": dev.sig_lightness_scale,
                         "learned_rules": rules_out,
                         "last_rssi": dev.last_rssi,
                         "last_bearer": dev.last_bearer,
@@ -1027,6 +1029,7 @@ class XiaomiMeshCoordinator:
                         "category": dev.category,
                         "proto": dev.proto,
                         "learned_proto": dev.learned_proto,
+                        "sig_lightness_scale": dev.sig_lightness_scale,
                         "learned_rules": rules_out,
                         "last_rssi": dev.last_rssi,
                         "last_bearer": dev.last_bearer,
@@ -1185,6 +1188,9 @@ class XiaomiMeshCoordinator:
         lp = str(meta.get("learned_proto") or "").strip().lower()
         if lp in ("sig", "miot"):
             dev.learned_proto = lp
+        sls = str(meta.get("sig_lightness_scale") or "").strip().lower()
+        if sls == "pct":
+            dev.sig_lightness_scale = "pct"
         raw_rssi = meta.get("last_rssi")
         if (
             isinstance(raw_rssi, int)
@@ -1332,6 +1338,9 @@ class XiaomiMeshCoordinator:
                     lp = str(meta.get("learned_proto") or "").strip().lower()
                     if lp in ("sig", "miot"):
                         dev.learned_proto = lp
+                    sls = str(meta.get("sig_lightness_scale") or "").strip().lower()
+                    if sls == "pct":
+                        dev.sig_lightness_scale = "pct"
                     raw_rssi = meta.get("last_rssi")
                     if isinstance(raw_rssi, int) and not isinstance(raw_rssi, bool) and -127 <= raw_rssi <= 0:
                         dev.last_rssi = raw_rssi
