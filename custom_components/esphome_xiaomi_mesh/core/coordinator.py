@@ -159,6 +159,8 @@ from ._bundle import (  # noqa: F401
     VALID_CATEGORIES,
     _norm_split_names,
     compute_controller_unique_id,
+    resolve_ha_esphome_noise_psk,
+    sanitize_legacy_provisioner_devices,
 )
 from ._entity_base import strip_device_identifiers_from_config, update_config_entry_data  # noqa: F401
 from ._native_loader import load_native
@@ -459,6 +461,11 @@ class XiaomiMeshCoordinator(
         except (ValueError, TypeError):
             self.command_retries = 2
         self._proxy_configs = _parse_proxy_configs(data.get(CONF_PROXIES))
+        for p_cfg in self._proxy_configs:
+            if not p_cfg.noise_psk:
+                inherited_psk = resolve_ha_esphome_noise_psk(self.hass, p_cfg.host, p_cfg.name)
+                if inherited_psk:
+                    p_cfg.noise_psk = inherited_psk
         if self._proxy_configs:
             self.pool.set_proxies(self._proxy_configs)
 
@@ -478,7 +485,13 @@ class XiaomiMeshCoordinator(
             )
             self._persisted_seq = self.mesh.seq
             self._persisted_iv = self.mesh.iv_index
-        raw_devices = [item for item in data.get(CONF_DEVICES, []) if isinstance(item, dict)]
+        raw_devices, sanitized_notes = sanitize_legacy_provisioner_devices(data.get(CONF_DEVICES, []))
+        if sanitized_notes:
+            _LOGGER.warning(
+                "Sanitized legacy Mesh provisioner/gateway device records (%d): %s",
+                len(sanitized_notes),
+                "; ".join(sanitized_notes),
+            )
         conflicts = find_device_routing_conflicts(raw_devices, controller_addr=uni)
         if conflicts:
             summary = "; ".join(conflicts)
@@ -494,6 +507,9 @@ class XiaomiMeshCoordinator(
                         translation_placeholders={"details": summary},
                     )
             raise ConfigEntryError(f"Mesh device routing conflict: {summary}")
+        if ir is not None:
+            with contextlib.suppress(Exception):
+                ir.async_delete_issue(self.hass, DOMAIN, f"routing_conflict_{self.entry.entry_id}")
         for item in raw_devices:
             pri = int(item.get("pri_address") or 0)
             mac_s = str(item.get("mac") or "").strip().upper()
@@ -1420,7 +1436,15 @@ class XiaomiMeshCoordinator(
             discovered = await self.hass.async_add_executor_job(discover_esphome_mdns, 2.0)
             if not self._running or not discovered or self._proxy_configs:
                 return
-            cfgs = [ProxyConfig(host=d.host, port=d.port, name=d.name) for d in discovered]
+            cfgs = [
+                ProxyConfig(
+                    host=d.host,
+                    port=d.port,
+                    name=d.name,
+                    noise_psk=resolve_ha_esphome_noise_psk(self.hass, d.host, d.name),
+                )
+                for d in discovered
+            ]
             self.pool.set_proxies(cfgs)
             await self.pool.start()
             self._probe_scheduler.wake()
@@ -3453,7 +3477,13 @@ class XiaomiMeshCoordinator(
                     if d is None or d.pri_address <= 0 or d.is_group:
                         return None
                     r_pdus = self.mesh.build_set_property_pdus(
-                        entry.did, entry.siid, entry.piid, entry.target, ack=True, dual_fallback=True
+                        entry.did,
+                        entry.siid,
+                        entry.piid,
+                        entry.target,
+                        ack=True,
+                        dual_fallback=True,
+                        force_dual=True,
                     )
                     if not r_pdus:
                         return None
@@ -3504,7 +3534,7 @@ class XiaomiMeshCoordinator(
                     if d is None or d.pri_address <= 0 or d.is_group:
                         return False
                     g_pdus = self.mesh.build_get_property_pdus(
-                        entry.did, entry.siid, entry.piid, dual_fallback=True
+                        entry.did, entry.siid, entry.piid, dual_fallback=True, force_dual=True
                     )
                     if not g_pdus:
                         return False

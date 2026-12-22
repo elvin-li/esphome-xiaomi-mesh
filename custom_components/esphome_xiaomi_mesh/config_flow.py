@@ -52,6 +52,8 @@ from .core._bundle import (
     parse_proxy_host_port as _parse_proxy_host_port,
     parse_unicast as _parse_unicast,
     pick_rotated_controller_addr as _pick_rotated_controller_addr,
+    resolve_ha_esphome_noise_psk as _resolve_ha_esphome_noise_psk,
+    sanitize_legacy_provisioner_devices as _sanitize_legacy_provisioner_devices,
 )
 from .esphome import BOARD_PROFILES, discover_esphome_mdns, generate_esphome_adv_yaml
 from .mesh import (
@@ -180,6 +182,7 @@ def _apply_proxy_form_input(
     user_input: dict[str, Any],
     *,
     default_auto_discover: bool = True,
+    hass: HomeAssistant | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Apply remove/add proxy and auto_discover inputs shared by reconfigure & manage_proxies."""
     auto_discover = bool(user_input.get(CONF_AUTO_DISCOVER, default_auto_discover))
@@ -196,6 +199,8 @@ def _apply_proxy_form_input(
     proxy_room = str(user_input.get("proxy_room") or "").strip()[:64]
     if proxy_raw:
         host, port = _parse_proxy_host_port(proxy_raw)
+        if not noise_psk and hass is not None:
+            noise_psk = _resolve_ha_esphome_noise_psk(hass, host, host)
         rec_p: dict[str, Any] = {
             "host": host,
             "port": port,
@@ -524,7 +529,8 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             try:
                 if proxy_raw:
                     host, port = _parse_proxy_host_port(proxy_raw)
-                    proxies = [{"host": host, "port": port, "noise_psk": noise_psk, "name": host, "enabled": True}]
+                    eff_psk = noise_psk or _resolve_ha_esphome_noise_psk(self.hass, host, host)
+                    proxies = [{"host": host, "port": port, "noise_psk": eff_psk, "name": host, "enabled": True}]
 
                 if qr_sync:
                     self._qr_region = cloud_region if cloud_region in CLOUD_REGIONS else "cn"
@@ -692,6 +698,7 @@ class EspHomeXiaomiMeshConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     proxies,
                     user_input,
                     default_auto_discover=bool(cur.get(CONF_AUTO_DISCOVER, True)),
+                    hass=self.hass,
                 )
                 auto_discover_ble = bool(
                     user_input.get(CONF_AUTO_DISCOVER_BLE, cur.get(CONF_AUTO_DISCOVER_BLE, False))
@@ -1500,6 +1507,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                     proxies,
                     user_input,
                     default_auto_discover=bool(cur.get(CONF_AUTO_DISCOVER, True)),
+                    hass=self.hass,
                 )
                 auto_discover_ble = bool(
                     user_input.get(CONF_AUTO_DISCOVER_BLE, cur.get(CONF_AUTO_DISCOVER_BLE, False))
@@ -1826,7 +1834,8 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
             try:
                 chosen = _parse_unicast(user_input.get(CONF_UNICAST_ADDRESS, f"0x{suggested:04X}"))
                 eff_nk = str(cur.get(CONF_NET_KEY) or "").strip()
-                if find_device_routing_conflicts(cur.get(CONF_DEVICES, []), controller_addr=chosen):
+                clean_devs, _ = _sanitize_legacy_provisioner_devices(cur.get(CONF_DEVICES, []))
+                if find_device_routing_conflicts(clean_devs, controller_addr=chosen):
                     errors["base"] = "address_conflict"
                 elif (
                     eff_nk
@@ -1840,7 +1849,7 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
                 ):
                     errors["base"] = "address_conflict"
                 else:
-                    updated = {**cur, CONF_UNICAST_ADDRESS: chosen}
+                    updated = {**cur, CONF_DEVICES: clean_devs, CONF_UNICAST_ADDRESS: chosen}
                     if eff_nk:
                         new_uid = _compute_controller_unique_id(eff_nk, chosen)
                         self.hass.config_entries.async_update_entry(
@@ -1890,6 +1899,9 @@ class EspHomeXiaomiMeshOptionsFlow(config_entries.OptionsFlow):
 
                 eff_uni = int(updated.get(CONF_UNICAST_ADDRESS, 1) or 1)
                 eff_nk = str(updated.get(CONF_NET_KEY) or "").strip()
+                if not raw_json and CONF_DEVICES in updated:
+                    clean_upd_devs, _ = _sanitize_legacy_provisioner_devices(updated.get(CONF_DEVICES, []))
+                    updated[CONF_DEVICES] = clean_upd_devs
                 if find_device_routing_conflicts(updated.get(CONF_DEVICES, []), controller_addr=eff_uni):
                     errors["base"] = "address_conflict"
                 elif (

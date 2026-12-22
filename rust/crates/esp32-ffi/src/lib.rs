@@ -152,7 +152,7 @@ pub unsafe extern "C" fn xm_adv_tick(
     act.kind as u8
 }
 
-/// Notify the scheduler that BLE advertising has started at `now_ms`.
+/// Notify the scheduler that BLE advertising has started at `now_ms` (pops confirmed head frame).
 ///
 /// # Safety
 /// `ctx` must be null or point to an initialized `XmAdvContext`.
@@ -161,6 +161,15 @@ pub unsafe extern "C" fn xm_adv_on_started(ctx: *mut XmAdvContext, now_ms: u32) 
     if let Some(sched) = sched_mut(ctx) {
         sched.on_adv_started(now_ms);
     }
+}
+
+/// Notify the scheduler that pre-advertising GAP setup failed (`true` = retained for retry, `false` = dropped).
+///
+/// # Safety
+/// `ctx` must be null or point to an initialized `XmAdvContext`.
+#[no_mangle]
+pub unsafe extern "C" fn xm_adv_on_failed(ctx: *mut XmAdvContext) -> bool {
+    sched_mut(ctx).map(|s| s.on_adv_failed()).unwrap_or(false)
 }
 
 /// Notify the scheduler that BLE advertising has stopped at `now_ms`.
@@ -238,12 +247,21 @@ mod tests {
             assert_eq!(act, SchedulerActionKind::StartAdv as u8);
             assert_eq!(tick_out.adv_len, 18);
             assert_eq!(tick_out.duration_ms, 90);
-            assert_eq!(xm_adv_queue_len(&ctx), 1);
+            // Frame stays queued until xm_adv_on_started confirms GAP TX started
+            assert_eq!(xm_adv_queue_len(&ctx), 2);
+            assert!(xm_adv_on_failed(&mut ctx));
+            assert_eq!(xm_adv_queue_len(&ctx), 2);
+            let act_retry = xm_adv_tick(&mut ctx, 101, &mut tick_out);
+            assert_eq!(act_retry, SchedulerActionKind::StartAdv as u8);
             xm_adv_on_started(&mut ctx, 102);
+            assert_eq!(xm_adv_queue_len(&ctx), 1);
+
             let act2 = xm_adv_tick(&mut ctx, 195, &mut tick_out);
             assert_eq!(act2, SchedulerActionKind::StopAdv as u8);
             let act3 = xm_adv_on_stopped(&mut ctx, 200, &mut tick_out);
             assert_eq!(act3, SchedulerActionKind::StartAdv as u8);
+            assert_eq!(xm_adv_queue_len(&ctx), 1);
+            xm_adv_on_started(&mut ctx, 201);
             assert_eq!(xm_adv_queue_len(&ctx), 0);
 
             // Null-out xm_adv_on_stopped must keep phase=Idle and NOT drop queued frame
@@ -256,6 +274,7 @@ mod tests {
             let act_next = xm_adv_tick(&mut ctx, 211, &mut tick_out);
             assert_eq!(act_next, SchedulerActionKind::StartAdv as u8);
             assert_eq!(tick_out.adv_raw[2], 0xBB);
+            xm_adv_on_started(&mut ctx, 212);
             assert_eq!(xm_adv_queue_len(&ctx), 0);
 
             // Bounds checks reject oversized lengths without reading out of bounds

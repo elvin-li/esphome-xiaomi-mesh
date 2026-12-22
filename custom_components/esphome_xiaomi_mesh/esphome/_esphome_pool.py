@@ -127,6 +127,22 @@ _FAKE_IP_NETS = (
 )
 
 
+_AUTH_MISMATCH_TOKENS: tuple[str, ...] = (
+    "plaintext indicator 0x01",
+    "noise psk",
+    "noise handshake",
+    "encryption required",
+    "invalid preamble",
+    "invalid password",
+)
+
+
+def _is_esphome_auth_mismatch_error(exc: BaseException) -> bool:
+    """Return True when an ESPHome disconnect indicates missing/mismatched Noise PSK."""
+    msg = str(exc).lower()
+    return any(tok in msg for tok in _AUTH_MISMATCH_TOKENS)
+
+
 def _is_fake_ip(host: str) -> bool:
     """Return True when `host` is a TUN/Clash/Surge Fake-IP (`198.18.0.0/15` or `fdfe:dcba:9876::/64`)."""
     try:
@@ -733,6 +749,7 @@ class EspHomeProxyPool:
         self._session_generations: dict[str, int] = {}
         self._bg_tasks: set[asyncio.Task] = set()
         self._breakers: dict[str, ProxyCircuitBreaker] = {}
+        self._auth_warned_proxies: set[str] = set()
         self._proxy_health: dict[str, ProxyHealth] = {}
         self._health_seeds: collections.OrderedDict[str, dict[str, float]] = collections.OrderedDict()
         self._gatt_handle_cache: collections.OrderedDict[str, tuple[int, int, int]] = collections.OrderedDict()
@@ -1380,6 +1397,8 @@ class EspHomeProxyPool:
         self._configs = new_map
         self._invalidate_cluster_cache()
 
+        for key in removed | modified:
+            self._auth_warned_proxies.discard(key)
         for key in removed:
             self._breakers.pop(key, None)
             self._proxy_health.pop(key, None)
@@ -1527,6 +1546,7 @@ class EspHomeProxyPool:
                 return
             self._clients[cfg.key] = client
             self._client_generations[cfg.key] = gen
+            auth_mismatch = False
             try:
                 await client.connect(timeout=10.0)
                 if not self._running or not self._owns_proxy_generation(cfg.key, gen):
@@ -1535,6 +1555,7 @@ class EspHomeProxyPool:
                 if not self._running or not self._owns_proxy_generation(cfg.key, gen):
                     return
                 connected_at = time.monotonic()
+                self._auth_warned_proxies.discard(cfg.key)
                 breaker.record_success()
                 self.elect_cluster_roles(now=connected_at)
                 self._wake_gatt_manager()
@@ -1545,7 +1566,20 @@ class EspHomeProxyPool:
                 return
             except Exception as exc:
                 breaker.record_failure()
-                _LOGGER.warning("ESPHome proxy %s error: %s", cfg.key, exc)
+                if _is_esphome_auth_mismatch_error(exc):
+                    auth_mismatch = True
+                    breaker.force_open()
+                    if cfg.key not in self._auth_warned_proxies:
+                        self._auth_warned_proxies.add(cfg.key)
+                        _LOGGER.warning(
+                            "ESPHome proxy %s error: %s (configure noise_psk or add the node to Home Assistant's ESPHome integration to inherit it automatically; suppressing repeated warnings)",
+                            cfg.key,
+                            exc,
+                        )
+                    else:
+                        _LOGGER.debug("ESPHome proxy %s auth error (suppressed): %s", cfg.key, exc)
+                else:
+                    _LOGGER.warning("ESPHome proxy %s error: %s", cfg.key, exc)
             finally:
                 owns_gen = self._owns_proxy_generation(cfg.key, gen)
                 owns_client = self._clients.get(cfg.key) is client
@@ -1568,6 +1602,8 @@ class EspHomeProxyPool:
                 delay = backoff.after_session(lasted)
             else:
                 delay = backoff.next()
+            if auth_mismatch:
+                delay = max(delay, 120.0)
             await asyncio.sleep(delay)
 
     def _on_client_raw_adv(

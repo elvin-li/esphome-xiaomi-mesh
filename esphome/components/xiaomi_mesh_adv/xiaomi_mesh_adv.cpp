@@ -11,6 +11,7 @@ namespace xiaomi_mesh_adv {
 static const char *const TAG = "xiaomi_mesh_adv";
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
 static constexpr uint32_t GAP_OP_WATCHDOG_MS = 300;
+static constexpr uint8_t ADAPTIVE_BURST_QUEUE_THRESHOLD = 4;
 
 static constexpr esp_ble_adv_params_t make_adv_params() {
   esp_ble_adv_params_t params{};
@@ -58,6 +59,31 @@ void XiaomiMeshAdvComponent::reset_idle_state_() {
 #endif
 }
 
+void XiaomiMeshAdvComponent::handle_pre_adv_failure_(const char *reason, int code) {
+  this->state_ = AdvTxState::IDLE;
+#ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
+  if (xm_adv_on_failed(&this->rust_ctx_)) {
+    this->enable_loop();
+    ESP_LOGW(TAG, "%s (%d), retaining PDU for retry", reason, code);
+  } else {
+    ESP_LOGW(TAG, "%s (%d), dropping PDU after retry", reason, code);
+  }
+#else
+  if (!this->queue_.empty()) {
+    if (this->config_retry_count_ < 1) {
+      this->config_retry_count_++;
+      this->enable_loop();
+      ESP_LOGW(TAG, "%s (%d), retaining PDU for retry", reason, code);
+    } else {
+      this->config_retry_count_ = 0;
+      this->queue_.pop();
+      this->queue_.record_drop();
+      ESP_LOGW(TAG, "%s (%d), dropping PDU after retry", reason, code);
+    }
+  }
+#endif
+}
+
 void XiaomiMeshAdvComponent::on_shutdown() {
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
   if (this->state_ == AdvTxState::ADVERTISING || this->state_ == AdvTxState::STARTING) {
@@ -71,7 +97,8 @@ void XiaomiMeshAdvComponent::on_shutdown() {
 
 void XiaomiMeshAdvComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "Xiaomi Mesh ADV-Bearer TX (AD Type 0x2A Mesh Message):");
-  ESP_LOGCONFIG(TAG, "  Burst duration: %" PRIu32 " ms", static_cast<uint32_t>(this->tx_duration_ms_));
+  ESP_LOGCONFIG(TAG, "  Burst duration: %" PRIu32 " ms (adaptive 60 ms at depth >= 4)",
+                static_cast<uint32_t>(this->tx_duration_ms_));
   ESP_LOGCONFIG(TAG, "  Repeat count: %u", static_cast<unsigned>(this->repeat_count_));
   ESP_LOGCONFIG(TAG, "  Queue capacity: %u frames (zero-heap ring)", static_cast<unsigned>(MAX_QUEUE_LEN));
 }
@@ -109,8 +136,7 @@ bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const char *pdu_hex, size_t n, ui
     ESP_LOGW(TAG, "Null Mesh PDU hex input");
     return false;
   }
-  uint8_t decoded_data[MAX_QUEUE_LEN][MAX_MESH_PDU_LEN]{};
-  uint8_t decoded_len[MAX_QUEUE_LEN]{};
+  // Pass 1: Zero-buffer validation & token counting (eliminates 480-byte stack array on ESP32)
   size_t pos = 0;
   size_t token_count = 0;
   bool truncated_tokens = false;
@@ -136,13 +162,6 @@ bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const char *pdu_hex, size_t n, ui
       truncated_tokens = true;
       continue;
     }
-    const size_t raw_len = tok_len / 2;
-    for (size_t i = 0; i < raw_len; i++) {
-      const int hi = hex_nibble(pdu_hex[start + i * 2]);
-      const int lo = hex_nibble(pdu_hex[start + i * 2 + 1]);
-      decoded_data[token_count][i] = static_cast<uint8_t>((hi << 4) | lo);
-    }
-    decoded_len[token_count] = static_cast<uint8_t>(raw_len);
     token_count++;
   }
   if (truncated_tokens) {
@@ -163,11 +182,29 @@ bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const char *pdu_hex, size_t n, ui
              static_cast<unsigned>(MAX_QUEUE_LEN));
   }
 
+  // Pass 2: Stream-decode each validated token using a single 29-byte stack buffer
+  uint8_t pdu_buf[MAX_MESH_PDU_LEN]{};
   for (uint8_t rep = 0; rep < eff_repeats; rep++) {
-    for (size_t idx = 0; idx < token_count; idx++) {
-      if (!this->enqueue_pdu_(decoded_data[idx], decoded_len[idx], eff_duration)) {
+    size_t scan = 0;
+    size_t emitted = 0;
+    while (scan < n && emitted < token_count) {
+      while (scan < n && is_pdu_sep(pdu_hex[scan]))
+        scan++;
+      if (scan >= n)
+        break;
+      const size_t start = scan;
+      while (scan < n && !is_pdu_sep(pdu_hex[scan]))
+        scan++;
+      const size_t raw_len = (scan - start) / 2;
+      for (size_t i = 0; i < raw_len; i++) {
+        const int hi = hex_nibble(pdu_hex[start + i * 2]);
+        const int lo = hex_nibble(pdu_hex[start + i * 2 + 1]);
+        pdu_buf[i] = static_cast<uint8_t>((hi << 4) | lo);
+      }
+      if (!this->enqueue_pdu_(pdu_buf, raw_len, eff_duration)) {
         return false;
       }
+      emitted++;
     }
   }
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
@@ -191,14 +228,13 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
       if (this->state_ != AdvTxState::CONFIGURING_DATA)
         return;
       if (param != nullptr && param->adv_data_raw_cmpl.status != ESP_BT_STATUS_SUCCESS) {
-        ESP_LOGW(TAG, "GAP raw adv data set failed: status=%d", static_cast<int>(param->adv_data_raw_cmpl.status));
-        this->reset_idle_state_();
+        this->handle_pre_adv_failure_("GAP raw adv data set failed",
+                                      static_cast<int>(param->adv_data_raw_cmpl.status));
         return;
       }
       esp_err_t err = esp_ble_gap_start_advertising(const_cast<esp_ble_adv_params_t *>(&ADV_PARAMS));
       if (err != ESP_OK) {
-        ESP_LOGW(TAG, "esp_ble_gap_start_advertising failed: %d", static_cast<int>(err));
-        this->reset_idle_state_();
+        this->handle_pre_adv_failure_("esp_ble_gap_start_advertising failed", static_cast<int>(err));
         return;
       }
       this->state_ = AdvTxState::STARTING;
@@ -214,13 +250,16 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
         return;
       }
       if (param != nullptr && param->adv_start_cmpl.status != ESP_BT_STATUS_SUCCESS) {
-        ESP_LOGW(TAG, "GAP adv start failed: status=%d", static_cast<int>(param->adv_start_cmpl.status));
-        this->reset_idle_state_();
+        this->handle_pre_adv_failure_("GAP adv start failed",
+                                      static_cast<int>(param->adv_start_cmpl.status));
         return;
       }
       const uint32_t now = millis();
 #ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
       xm_adv_on_started(&this->rust_ctx_, now);
+#else
+      this->queue_.pop();
+      this->config_retry_count_ = 0;
 #endif
       this->state_ = AdvTxState::ADVERTISING;
       this->state_deadline_ms_ = now + this->active_duration_ms_;
@@ -265,14 +304,13 @@ void XiaomiMeshAdvComponent::loop() {
       return;
     case AdvTxState::STARTING:
       if (static_cast<int32_t>(now - this->state_deadline_ms_) >= 0) {
-        ESP_LOGW(TAG, "GAP TX state STARTING watchdog timeout, transitioning to STOPPING");
+        this->handle_pre_adv_failure_("GAP TX state STARTING watchdog timeout", -1);
         this->stop_current_tx_();
       }
       return;
     case AdvTxState::CONFIGURING_DATA:
       if (static_cast<int32_t>(now - this->state_deadline_ms_) >= 0) {
-        ESP_LOGW(TAG, "GAP TX state CONFIGURING_DATA watchdog timeout, resetting to IDLE");
-        this->reset_idle_state_();
+        this->handle_pre_adv_failure_("GAP TX state CONFIGURING_DATA watchdog timeout", -1);
       }
       return;
     case AdvTxState::STOPPING:
@@ -311,8 +349,7 @@ bool XiaomiMeshAdvComponent::start_next_tx_() {
   this->state_deadline_ms_ = millis() + GAP_OP_WATCHDOG_MS;
   esp_err_t err = esp_ble_gap_config_adv_data_raw(tick_out.adv_raw, tick_out.adv_len);
   if (err != ESP_OK) {
-    this->reset_idle_state_();
-    ESP_LOGW(TAG, "esp_ble_gap_config_adv_data_raw failed (%d)", static_cast<int>(err));
+    this->handle_pre_adv_failure_("esp_ble_gap_config_adv_data_raw failed", static_cast<int>(err));
     return false;
   }
   return true;
@@ -327,30 +364,25 @@ bool XiaomiMeshAdvComponent::start_next_tx_() {
   adv_raw[1] = 0x2A;
   std::memcpy(&adv_raw[2], entry->data, entry->len);
   const uint32_t adv_len = static_cast<uint32_t>(2 + entry->len);
-  const uint16_t eff_duration_ms = (entry->duration_ms > 0) ? entry->duration_ms : this->tx_duration_ms_;
+  uint16_t eff_duration_ms = entry->duration_ms;
+  if (eff_duration_ms == 0) {
+    eff_duration_ms = this->tx_duration_ms_;
+    if (this->queue_.size() >= ADAPTIVE_BURST_QUEUE_THRESHOLD && eff_duration_ms > 60) {
+      const uint16_t half = static_cast<uint16_t>(eff_duration_ms / 2);
+      eff_duration_ms = (half < 55) ? 55 : (half > 70 ? 70 : half);
+    }
+  }
 
   this->active_duration_ms_ = eff_duration_ms;
   this->state_ = AdvTxState::CONFIGURING_DATA;
   this->state_deadline_ms_ = millis() + GAP_OP_WATCHDOG_MS;
   esp_err_t err = esp_ble_gap_config_adv_data_raw(adv_raw, adv_len);
   if (err != ESP_OK) {
-    this->state_ = AdvTxState::IDLE;
-    if (this->config_retry_count_ < 1) {
-      this->config_retry_count_++;
-      this->enable_loop();
-      ESP_LOGW(TAG, "esp_ble_gap_config_adv_data_raw failed (%d), retrying once", static_cast<int>(err));
-    } else {
-      this->config_retry_count_ = 0;
-      this->queue_.pop();
-      ESP_LOGW(TAG, "esp_ble_gap_config_adv_data_raw failed after retry (%d), dropping PDU", static_cast<int>(err));
-    }
+    this->handle_pre_adv_failure_("esp_ble_gap_config_adv_data_raw failed", static_cast<int>(err));
     return false;
   }
 
-  this->queue_.pop();
-  this->config_retry_count_ = 0;
-
-  ESP_LOGD(TAG, "Queued 0x2A Mesh Message PDU (%u bytes, %" PRIu32 " ms)", static_cast<unsigned>(entry->len),
+  ESP_LOGD(TAG, "Configuring 0x2A Mesh Message PDU (%u bytes, %" PRIu32 " ms)", static_cast<unsigned>(entry->len),
            static_cast<uint32_t>(eff_duration_ms));
   return true;
 #endif

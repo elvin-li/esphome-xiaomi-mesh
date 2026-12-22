@@ -24,14 +24,24 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-
 try:
+    from ._native_loader import load_native as _load_native
     from .mesh_crypto import normalize_mac
     from .miot_spec import MiotDeviceSpec
 except ImportError:  # pragma: no cover - HACS bundled copy uses `_mesh_crypto` & `_miot_spec`
+    from ..core._native_loader import load_native as _load_native  # type: ignore[no-redef]
     from ._mesh_crypto import normalize_mac  # type: ignore[no-redef]
     from ._miot_spec import MiotDeviceSpec  # type: ignore[no-redef]
+
+_NATIVE_MOD: Any = None
+
+
+def _get_native_cbc() -> Any:
+    global _NATIVE_MOD
+    if _NATIVE_MOD is None:
+        with contextlib.suppress(Exception):
+            _NATIVE_MOD = _load_native()
+    return _NATIVE_MOD
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -57,6 +67,11 @@ _GATEWAY_MODEL_MARKERS: tuple[str, ...] = (
     ".gateway.",
     ".wifispeaker.",
     ".soundbox.",
+    ".soundbar.",
+    ".clock.",
+    ".screen.",
+    "zimi.clock.",
+    "xiaomi.clock.",
     "xiaomi.hub.",
 )
 _FLEX_PROP_TYPES: frozenset[str] = frozenset(
@@ -251,8 +266,14 @@ def _miio_roundtrip_once(
             separators=(",", ":"),
             ensure_ascii=False,
         ).encode("utf-8") + b"\x00"
-        encryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
-        ciphertext = encryptor.update(_pkcs7_pad(payload)) + encryptor.finalize()
+        native = _get_native_cbc()
+        if native is not None and hasattr(native, "aes128_cbc_encrypt"):
+            ciphertext = bytes(native.aes128_cbc_encrypt(key, iv, payload))
+        else:
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+            encryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+            ciphertext = encryptor.update(_pkcs7_pad(payload)) + encryptor.finalize()
 
         pkt_len = 32 + len(ciphertext)
         header = struct.pack(">HH4s4sI", _MIIO_MAGIC, pkt_len, b"\x00\x00\x00\x00", device_id, stamp)
@@ -274,8 +295,16 @@ def _miio_roundtrip_once(
             return {"id": msg_id, "result": {}}
         if len(enc_body) % 16 != 0:
             raise MiioRpcError(f"invalid miIO encrypted payload length ({len(enc_body)}) from {ip}:{port}")
-        decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
-        plain = _pkcs7_unpad(decryptor.update(enc_body) + decryptor.finalize())
+        if native is not None and hasattr(native, "aes128_cbc_decrypt"):
+            try:
+                plain = bytes(native.aes128_cbc_decrypt(key, iv, enc_body))
+            except ValueError as exc:
+                raise MiioRpcError("invalid miIO PKCS7 padding") from exc
+        else:
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+            decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+            plain = _pkcs7_unpad(decryptor.update(enc_body) + decryptor.finalize())
         text = plain.rstrip(b"\x00").decode("utf-8", errors="replace").strip()
         if not text:
             return {"id": msg_id, "result": {}}

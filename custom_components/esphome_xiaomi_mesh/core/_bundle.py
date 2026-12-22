@@ -1,6 +1,10 @@
 """Reusable bundle parsing, validation, proxy merging, and unicast address helpers for config flows."""
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Iterable, Mapping
+import contextlib
+import ipaddress
 import json
 import re
 import secrets
@@ -26,6 +30,7 @@ from ..mesh._mesh_crypto import (
     parse_mesh_address as _mc_parse_mesh_address,
     validate_device_unicast_span,
 )
+from ..mesh._mesh_self_heal import is_ble_mesh_gateway_model
 
 HEX8_RE = re.compile(r"^[0-9a-fA-F]{8}$")
 HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
@@ -250,6 +255,108 @@ def merge_proxy_lists(base: list[dict[str, Any]], extra: list[dict[str, Any]]) -
             p_entry["room"] = room_s
         merged[key] = p_entry
     return list(merged.values())
+
+
+def _norm_esphome_host(raw: Any) -> str:
+    s = str(raw or "").strip().lower().rstrip(".")
+    if s.startswith("[") and s.endswith("]"):
+        s = s[1:-1].strip()
+    return s
+
+
+def _norm_esphome_node_slug(raw: Any) -> str:
+    s = _norm_esphome_host(raw)
+    if not s:
+        return ""
+    with contextlib.suppress(ValueError):
+        ipaddress.ip_address(s.split("%", 1)[0])
+        return ""
+    if s.endswith(".local"):
+        s = s[:-6]
+    return re.sub(r"[_\s]+", "-", s).strip("-")
+
+
+def resolve_ha_esphome_noise_psk(hass: Any, host: str, name: str = "") -> str:
+    """Inherit `noise_psk` from a matching Home Assistant `esphome` ConfigEntry when available."""
+    cfg_entries = getattr(hass, "config_entries", None)
+    async_entries = getattr(cfg_entries, "async_entries", None)
+    if not callable(async_entries):
+        return ""
+    norm_host = _norm_esphome_host(host)
+    host_slug = _norm_esphome_node_slug(host)
+    name_slug = _norm_esphome_node_slug(name)
+    if not norm_host and not name_slug:
+        return ""
+    with contextlib.suppress(Exception):
+        for entry in async_entries("esphome") or ():
+            data = getattr(entry, "data", None)
+            opts = getattr(entry, "options", None)
+            d_map = data if isinstance(data, Mapping) else {}
+            o_map = opts if isinstance(opts, Mapping) else {}
+            psk = str(o_map.get("noise_psk") or d_map.get("noise_psk") or "").strip()
+            if not psk:
+                continue
+            e_host = _norm_esphome_host(
+                o_map.get("host") or d_map.get("host") or d_map.get("address") or ""
+            )
+            if norm_host and e_host and norm_host == e_host:
+                return psk
+            e_host_slug = _norm_esphome_node_slug(e_host)
+            if host_slug and e_host_slug and host_slug == e_host_slug:
+                return psk
+            for cand in (
+                d_map.get("device_name"),
+                d_map.get("name"),
+                getattr(entry, "title", ""),
+            ):
+                c_slug = _norm_esphome_node_slug(cand)
+                if c_slug and c_slug in (host_slug, name_slug):
+                    return psk
+    return ""
+
+
+def sanitize_legacy_provisioner_devices(
+    raw_devices: Iterable[Any],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Clean legacy gateway models or `0x0001` provisioner entries without masking real routing conflicts."""
+    items = [d for d in (raw_devices or ()) if isinstance(d, dict)]
+    did_counts: Counter[str] = Counter()
+    mac_counts: Counter[str] = Counter()
+    for d in items:
+        did_s = str(d.get("did") or "").strip()
+        if did_s:
+            did_counts[did_s] += 1
+        mac_s = _mc_normalize_mac(str(d.get("mac") or ""))
+        if mac_s:
+            mac_counts[mac_s] += 1
+
+    cleaned: list[dict[str, Any]] = []
+    notes: list[str] = []
+    for d in items:
+        did_s = str(d.get("did") or "").strip()
+        mac_s = _mc_normalize_mac(str(d.get("mac") or ""))
+        model_s = str(d.get("model") or "").strip()
+        has_dup = (bool(did_s) and did_counts[did_s] > 1) or (bool(mac_s) and mac_counts[mac_s] > 1)
+        try:
+            pri = int(d.get("pri_address") or 0)
+            ele = max(1, int(d.get("ele_num") or 1))
+        except (TypeError, ValueError):
+            cleaned.append(dict(d))
+            continue
+        if not has_dup and is_ble_mesh_gateway_model(model_s):
+            notes.append(f"skipped gateway node {did_s or model_s!r} ({model_s})")
+            continue
+        if not has_dup and pri == 0x0001 and ele == 1:
+            if mac_s:
+                cleaned.append({**d, "pri_address": 0})
+                notes.append(
+                    f"demoted legacy 0x0001 entry {did_s or mac_s!r} to pri_address=0 (auto-bind via MAC {mac_s})"
+                )
+            else:
+                notes.append(f"dropped legacy 0x0001 provisioner entry {did_s or '0x0001'!r} (no BLE MAC)")
+            continue
+        cleaned.append(dict(d))
+    return cleaned, notes
 
 
 def _extract_bundle_key(src: dict[str, Any], obj_key: str, str_keys: tuple[str, ...], list_key: str) -> str:

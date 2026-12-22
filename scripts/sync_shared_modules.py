@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Synchronize or verify the 13 shared standalone/HACS runtime modules.
+"""Synchronize or verify the 13 shared standalone/HACS runtime modules and embedded ESP32 C++ sources.
 
-`xiaomi_mesh/` is the single source of truth; `custom_components/esphome_xiaomi_mesh/`
-receives byte-identical copies so HACS ZIP distributions stay self-contained without
-manual dual-tree drift.
+`xiaomi_mesh/` (and `esphome/components/xiaomi_mesh_adv/`) is the single source of truth;
+`custom_components/esphome_xiaomi_mesh/` receives byte-identical copies so HACS ZIP
+distributions stay self-contained without manual dual-tree drift.
 
 Usage:
   python3 scripts/sync_shared_modules.py --sync
@@ -12,12 +12,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 XM_DIR = ROOT / "xiaomi_mesh"
 CC_DIR = ROOT / "custom_components" / "esphome_xiaomi_mesh"
+ADV_DIR = ROOT / "esphome" / "components" / "xiaomi_mesh_adv"
 
 SHARED_MODULE_PAIRS: tuple[tuple[str, str], ...] = (
     ("_native_loader.py", "core/_native_loader.py"),
@@ -36,9 +38,34 @@ SHARED_MODULE_PAIRS: tuple[tuple[str, str], ...] = (
 )
 
 
+def _sync_embedded_cpp(*, check_only: bool) -> bool:
+    dg = XM_DIR / "deploy_gen.py"
+    if not dg.is_file() or not ADV_DIR.is_dir():
+        return False
+    txt = dg.read_text(encoding="utf-8")
+    new_txt = txt
+    for const_name, fname in (
+        ("_EMBEDDED_HEADER_H", "xiaomi_mesh_adv.h"),
+        ("_EMBEDDED_CPP", "xiaomi_mesh_adv.cpp"),
+    ):
+        fpath = ADV_DIR / fname
+        if not fpath.is_file():
+            continue
+        raw = fpath.read_text(encoding="utf-8")
+        pattern = re.compile(rf"({const_name}\s*=\s*r?''')(.*?)('''\n)", re.S)
+        new_txt, _ = pattern.subn(lambda m, r=raw: m.group(1) + r + m.group(3), new_txt, count=1)
+    if new_txt != txt:
+        if not check_only:
+            dg.write_text(new_txt, encoding="utf-8")
+        return True
+    return False
+
+
 def sync_shared_modules(*, check_only: bool = False) -> list[str]:
     """Return drifted relative target paths (or sync them in place when `check_only=False`)."""
     drifted: list[str] = []
+    if _sync_embedded_cpp(check_only=check_only):
+        drifted.append("deploy_gen.py[embedded_cpp]")
     for src_name, dst_rel in SHARED_MODULE_PAIRS:
         src = XM_DIR / src_name
         dst = CC_DIR / dst_rel
@@ -64,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
         if drifted:
             print("Drifted shared modules:", ", ".join(drifted), file=sys.stderr)
             return 1
-        print(f"OK: all {len(SHARED_MODULE_PAIRS)} shared modules are byte-identical.")
+        print(f"OK: all {len(SHARED_MODULE_PAIRS)} shared modules + embedded C++ are byte-identical.")
         return 0
     print(f"Synced {len(drifted)} updated module(s) across {len(SHARED_MODULE_PAIRS)} shared pairs.")
     return 0

@@ -2116,8 +2116,10 @@ class MeshEngine:
         siid: int,
         piid: int,
         rule: MeshSpecRule | None,
+        *,
+        force_dual: bool = False,
     ) -> tuple[MeshSpecRule, int] | None:
-        """Resolve the complementary protocol `(rule, dst)` for unlearned `auto` devices."""
+        """Resolve the complementary protocol `(rule, dst)` for `auto` devices."""
         if dev.proto != "auto" or rule is None:
             return None
         is_ext_spec = bool(
@@ -2125,10 +2127,12 @@ class MeshEngine:
             and (sp := dev.spec.get_property(siid, piid)) is not None
             and sp.entity_kind != "primary"
         )
-        if (
-            is_ext_spec
-            or (siid, piid) in dev.learned_rules
-            or (siid, piid) in self.rules_by_pdid.get(dev.pdid, {})
+        if is_ext_spec or (
+            not force_dual
+            and (
+                (siid, piid) in dev.learned_rules
+                or (siid, piid) in self.rules_by_pdid.get(dev.pdid, {})
+            )
         ):
             return None
         if rule.notify != "C5":
@@ -2166,12 +2170,13 @@ class MeshEngine:
         piid: int,
         *,
         dual_fallback: bool,
+        force_dual: bool = False,
     ) -> list[tuple[MeshSpecRule | None, int]]:
         is_grp = dev.is_group
         rule = self.get_rule(dev, siid, piid)
         dst = dev.pri_address if is_grp else (dev.pri_address + (rule.index if rule is not None else 0))
         targets: list[tuple[MeshSpecRule | None, int]] = [(rule, dst)]
-        if dual_fallback and (fb := self._dual_fallback_target(dev, siid, piid, rule)) is not None:
+        if dual_fallback and (fb := self._dual_fallback_target(dev, siid, piid, rule, force_dual=force_dual)) is not None:
             fb_rule, fb_dst = fb
             if is_grp or fb_dst <= 0x7FFF:
                 targets.append((fb_rule, fb_dst))
@@ -2187,18 +2192,19 @@ class MeshEngine:
         ack: bool = True,
         ttl: int = 7,
         dual_fallback: bool = False,
+        force_dual: bool = False,
     ) -> list[bytes]:
         """Build encrypted Mesh Network PDUs for `set_property` (unacked multicast for groups).
 
-        When `dual_fallback=True` on unlearned `auto` devices, emits both SIG and Xiaomi
-        `0x038F` PDUs so Mesh 1.0 and Mesh 2.0 nodes respond immediately.
+        When `dual_fallback=True` on unlearned `auto` devices (or `force_dual=True` on retry),
+        emits both SIG and Xiaomi `0x038F` PDUs so hybrid OEM breakers and Mesh 1.0/2.0 nodes respond.
         """
         dev = self.devices_by_did.get(did)
         if dev is None or not self.keys_ready or dev.pri_address <= 0:
             return []
         eff_ack = False if dev.is_group else ack
         pdus: list[bytes] = []
-        targets = self._iter_property_targets(dev, siid, piid, dual_fallback=dual_fallback)
+        targets = self._iter_property_targets(dev, siid, piid, dual_fallback=dual_fallback, force_dual=force_dual)
         primary_rule = targets[0][0] if targets else None
         scale_c5_bri = bool(
             primary_rule is not None
@@ -2376,12 +2382,13 @@ class MeshEngine:
         *,
         ttl: int = 7,
         dual_fallback: bool = False,
+        force_dual: bool = False,
     ) -> list[bytes]:
         dev = self.devices_by_did.get(did)
         if dev is None or not self.keys_ready or dev.pri_address <= 0 or dev.is_group:
             return []
         pdus: list[bytes] = []
-        for rule, dst in self._iter_property_targets(dev, siid, piid, dual_fallback=dual_fallback):
+        for rule, dst in self._iter_property_targets(dev, siid, piid, dual_fallback=dual_fallback, force_dual=force_dual):
             pdus.extend(
                 self.build_network_pdus_for_access(dst, encode_property_get(rule, siid, piid), ttl=ttl)
             )

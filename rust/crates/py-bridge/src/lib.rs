@@ -19,9 +19,9 @@ use mesh_proto::access::{
     DecodedAccessMessage, MiotValue,
 };
 use mesh_proto::crypto::{
-    aes128_ccm_decrypt, aes128_cmac, aes128_ecb_encrypt, derive_beacon_key, derive_identity_key,
-    match_proxy_service_data, mesh_k1, mesh_k2, mesh_k3, mesh_k4, mesh_s1, rgb_to_hsl16,
-    sar_encode, verify_secure_network_beacon,
+    aes128_cbc_decrypt, aes128_cbc_encrypt, aes128_ccm_decrypt, aes128_cmac, aes128_ecb_encrypt,
+    derive_beacon_key, derive_identity_key, match_proxy_service_data, mesh_k1, mesh_k2, mesh_k3,
+    mesh_k4, mesh_s1, rgb_to_hsl16, sar_encode, verify_secure_network_beacon,
 };
 use mesh_proto::mibeacon::{
     decode_mibeacon_eid, decode_mibeacon_payload, parse_raw_ble_adv, EidVal, ParsedBleAdv,
@@ -180,6 +180,42 @@ fn aes_ecb<'py>(py: Python<'py>, key: &[u8], block: &[u8]) -> PyResult<Bound<'py
         .try_into()
         .map_err(|_| PyValueError::new_err("block must be 16 bytes"))?;
     Ok(PyBytes::new_bound(py, &aes128_ecb_encrypt(k, b)))
+}
+
+#[pyfunction]
+#[pyo3(name = "aes128_cbc_encrypt")]
+fn py_aes128_cbc_encrypt<'py>(
+    py: Python<'py>,
+    key: &[u8],
+    iv: &[u8],
+    plaintext: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let k: &[u8; 16] = key
+        .try_into()
+        .map_err(|_| PyValueError::new_err("key must be 16 bytes"))?;
+    let v: &[u8; 16] = iv
+        .try_into()
+        .map_err(|_| PyValueError::new_err("iv must be 16 bytes"))?;
+    Ok(PyBytes::new_bound(py, &aes128_cbc_encrypt(k, v, plaintext)))
+}
+
+#[pyfunction]
+#[pyo3(name = "aes128_cbc_decrypt")]
+fn py_aes128_cbc_decrypt<'py>(
+    py: Python<'py>,
+    key: &[u8],
+    iv: &[u8],
+    ciphertext: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let k: &[u8; 16] = key
+        .try_into()
+        .map_err(|_| PyValueError::new_err("key must be 16 bytes"))?;
+    let v: &[u8; 16] = iv
+        .try_into()
+        .map_err(|_| PyValueError::new_err("iv must be 16 bytes"))?;
+    let plain = aes128_cbc_decrypt(k, v, ciphertext)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(PyBytes::new_bound(py, &plain))
 }
 
 #[pyfunction]
@@ -1459,11 +1495,107 @@ fn py_atomic_write_if_changed(
         .map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))
 }
 
+#[pyfunction]
+#[pyo3(name = "evaluate_coin_cell_health", signature = (reported_pct, voltage_mv=None, ambient_temp_c=None, drain_pct_per_day=None))]
+fn py_evaluate_coin_cell_health(
+    reported_pct: u8,
+    voltage_mv: Option<u16>,
+    ambient_temp_c: Option<f32>,
+    drain_pct_per_day: Option<f32>,
+) -> (&'static str, u8, Option<u16>) {
+    let rep = mesh_core::health::evaluate_coin_cell_health(
+        reported_pct,
+        voltage_mv,
+        ambient_temp_c,
+        drain_pct_per_day,
+    );
+    (rep.status.as_str(), rep.compensated_pct, rep.estimated_days_left)
+}
+
+#[pyclass(name = "ProxyLinkScorer")]
+struct PyProxyLinkScorer {
+    inner: std::sync::Mutex<mesh_core::health::ProxyLinkScorer>,
+}
+
+#[pymethods]
+impl PyProxyLinkScorer {
+    #[new]
+    #[pyo3(signature = (ewma_alpha=0.30, stale_after_s=300.0))]
+    fn new(ewma_alpha: f64, stale_after_s: f64) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(mesh_core::health::ProxyLinkScorer::new(
+                ewma_alpha,
+                stale_after_s,
+            )),
+        }
+    }
+
+    #[pyo3(signature = (device_id, proxy_id, rssi_dbm, room_hint="", now_s=0.0))]
+    fn record_rx(
+        &self,
+        device_id: &str,
+        proxy_id: &str,
+        rssi_dbm: i16,
+        room_hint: &str,
+        now_s: f64,
+    ) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_rx(device_id, proxy_id, rssi_dbm, room_hint, now_s);
+    }
+
+    fn record_tx_ack(&self, device_id: &str, proxy_id: &str, ack_ok: bool) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_tx_ack(device_id, proxy_id, ack_ok);
+    }
+
+    #[pyo3(signature = (device_id, now_s, blocked_proxies=None))]
+    fn select_best_proxies(
+        &self,
+        device_id: &str,
+        now_s: f64,
+        blocked_proxies: Option<Vec<String>>,
+    ) -> (Option<String>, Option<String>) {
+        let blocked = blocked_proxies.unwrap_or_default();
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .select_best_proxies(device_id, now_s, |pid| !blocked.iter().any(|b| b == pid))
+    }
+
+    #[pyo3(signature = (now_s, weak_rssi_dbm=-85.0))]
+    fn detect_blindspots(
+        &self,
+        now_s: f64,
+        weak_rssi_dbm: f64,
+    ) -> Vec<(String, String, Option<String>, f64, usize)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .detect_blindspots(now_s, weak_rssi_dbm)
+            .into_iter()
+            .map(|b| {
+                (
+                    b.device_id,
+                    b.room_hint,
+                    b.sole_proxy_id,
+                    b.best_rssi_dbm,
+                    b.proxy_count,
+                )
+            })
+            .collect()
+    }
+}
+
 #[pymodule]
 fn xiaomi_mesh_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MeshRuntime>()?;
     m.add_class::<PyEsphomeStreamCodec>()?;
     m.add_class::<PyTelemetryGate>()?;
+    m.add_class::<PyProxyLinkScorer>()?;
     m.add_function(wrap_pyfunction!(native_version, m)?)?;
     m.add_function(wrap_pyfunction!(native_build_info, m)?)?;
     m.add_function(wrap_pyfunction!(s1, m)?)?;
@@ -1473,6 +1605,8 @@ fn xiaomi_mesh_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(k4, m)?)?;
     m.add_function(wrap_pyfunction!(aes_cmac, m)?)?;
     m.add_function(wrap_pyfunction!(aes_ecb, m)?)?;
+    m.add_function(wrap_pyfunction!(py_aes128_cbc_encrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(py_aes128_cbc_decrypt, m)?)?;
     m.add_function(wrap_pyfunction!(py_derive_identity_key, m)?)?;
     m.add_function(wrap_pyfunction!(py_derive_beacon_key, m)?)?;
     m.add_function(wrap_pyfunction!(py_verify_secure_network_beacon, m)?)?;
@@ -1554,5 +1688,6 @@ fn xiaomi_mesh_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_should_suppress_jitter, m)?)?;
     m.add_function(wrap_pyfunction!(py_content_fingerprint_hex, m)?)?;
     m.add_function(wrap_pyfunction!(py_atomic_write_if_changed, m)?)?;
+    m.add_function(wrap_pyfunction!(py_evaluate_coin_cell_health, m)?)?;
     Ok(())
 }

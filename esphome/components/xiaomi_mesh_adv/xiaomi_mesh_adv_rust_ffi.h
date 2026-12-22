@@ -25,6 +25,7 @@ void xm_adv_init(XmAdvContext *ctx, uint16_t default_duration_ms);
 bool xm_adv_enqueue(XmAdvContext *ctx, const uint8_t *pdu_ptr, size_t pdu_len, uint16_t duration_ms, uint8_t repeat);
 uint8_t xm_adv_tick(XmAdvContext *ctx, uint32_t now_ms, XmAdvTickOut *out);
 void xm_adv_on_started(XmAdvContext *ctx, uint32_t now_ms);
+bool xm_adv_on_failed(XmAdvContext *ctx);
 uint8_t xm_adv_on_stopped(XmAdvContext *ctx, uint32_t now_ms, XmAdvTickOut *out);
 uint16_t xm_adv_queue_len(const XmAdvContext *ctx);
 uint32_t xm_adv_dropped_count(const XmAdvContext *ctx);

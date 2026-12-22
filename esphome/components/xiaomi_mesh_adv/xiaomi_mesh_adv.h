@@ -72,6 +72,8 @@ class StaticRingQueue {
     this->count_ = 0;
   }
 
+  void record_drop() { this->dropped_++; }
+
   uint8_t size() const { return this->count_; }
   bool empty() const { return this->count_ == 0; }
   uint32_t dropped_count() const { return this->dropped_; }
@@ -145,6 +147,7 @@ class XiaomiMeshAdvComponent : public Component
     this->config_retry_count_ = 0;
   }
   void reset_idle_state_();
+  void handle_pre_adv_failure_(const char *reason, int code);
   bool start_next_tx_();
   void stop_current_tx_();
 

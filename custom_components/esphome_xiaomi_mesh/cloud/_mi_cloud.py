@@ -1503,6 +1503,9 @@ class MiCloudQrManager:
                     )
 
                 if idx in mesh_idx_set:
+                    if is_ble_mesh_gateway_model(model):
+                        _record_skipped(r)
+                        continue
                     qdev = qdev_results.get(idx, {})
                     if not mac:
                         mac = normalize_mac(str(qdev.get("mac") or ""))
@@ -1514,6 +1517,9 @@ class MiCloudQrManager:
                         pri = _parse_unicast(qdev.get(k_addr, r.get(k_addr)))
                         if pri > 0:
                             break
+                    if pri == 0x0001 or (0x7F00 <= pri <= 0x7FFF):
+                        # 0x0001 and 0x7F00..0x7FFF are SIG Mesh / Mi Home provisioner addresses, never child sub-devices.
+                        pri = 0
 
                     dkey = _extract_mesh_key_hex(qdev.get("dev_key") or qdev.get("device_key"))
                     raw_pid = _norm_pid(r.get("pid"))

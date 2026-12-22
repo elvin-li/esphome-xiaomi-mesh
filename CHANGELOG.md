@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.14] - 2026-12-22
+
+### Fixed & Changed
+- **Real-World Production Fixes (Legacy `0x0001` Gateway Conflict, HA ESPHome `noise_psk` Auto-Inheritance & OEM Breaker Dual-Protocol Retry)**:
+  - Filter out Xiaomi BLE Mesh gateway/provisioner nodes and `0x0001` / `0x7F00..0x7FFF` provisioner addresses during Mi Cloud QR sync (`mi_cloud.py`, `mesh_self_heal.py`), and automatically sanitize legacy `0x0001` / gateway entries on startup (`_bundle.py`, `coordinator.py`, `config_flow.py`) while clearing stale `routing_conflict_*` repair issues and preserving strict duplicate-DID/MAC and unicast overlap checks.
+  - Automatically inherit `noise_psk` from matching Home Assistant `esphome` config entries for direct `:6053` and mDNS-discovered proxies (`resolve_ha_esphome_noise_psk`), and deduplicate `unexpected ESPHome plaintext indicator 0x01` auth-mismatch logs with a 120s backoff (`esphome_pool.py`).
+  - Add `force_dual=True` retry/GET fallback (`mesh_crypto.py`, `coordinator.py`) so third-party OEM breakers (`QD智能通断器Mesh版`) that emit periodic `0xC5` heartbeats (`learned_rules[(2,1)] = C5`) still receive SIG Generic OnOff `0x8202` / `0x8201` on retry and auto-converge to `8204`.
+- **ESP32 Advertising Bearer Reliability & Adaptive Burst Duty (`xiaomi_mesh_adv`, `esp32-ffi`)**: Confirm BLE advertising start (`peek -> on_adv_started`) with automatic 1-retry recovery and `dropped` telemetry counter instead of popping unconfirmed TX packets; scale TX duty window from `120 ms` down to `60 ms` under burst load (`queue.len() >= 4`) and shrink `enqueue_hex` stack usage (`480 B -> 29 B`).
+- **Native Rust Crypto & Link Scoring (`smarthome-core@5dc5c0c`)**: Migrate `mesh_self_heal.py` OTA AES-128-CBC encryption to `py-bridge` (`aes128_cbc_encrypt_zero_iv_py`), expose `ProxyLinkScorer` & `< 8 °C` CR2032 cold-sag battery health (`evaluate_coin_cell_health_py`), and fix HACS dual-package `_native_loader` fallback in `mesh_self_heal.py`.
+
 ## [1.1.13] - 2026-12-22
 
 ### Fixed

@@ -1,5 +1,5 @@
 //! Zero-allocation `#![no_std]` core for BLE Mesh AD Type `0x2A` framing,
-//! bounded ring queuing, and non-blocking GAP burst scheduling.
+//! bounded ring queuing, adaptive burst compression, and non-blocking GAP TX scheduling.
 
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 
@@ -8,6 +8,7 @@ pub const MIN_MESH_PDU_LEN: usize = 14;
 pub const MAX_MESH_PDU_LEN: usize = 29;
 pub const MAX_BLE_ADV_LEN: usize = 31;
 pub const DEFAULT_QUEUE_CAP: usize = 16;
+pub const ADAPTIVE_BURST_QUEUE_THRESHOLD: usize = 4;
 
 /// Validate a raw SIG Mesh Network PDU for `AD Type 0x2A` (14..=29 bytes).
 #[inline]
@@ -58,7 +59,7 @@ impl AdvFrame {
             pdu: [0u8; MAX_MESH_PDU_LEN],
             pdu_len: 0,
             repeat: 1,
-            duration_ms: 120,
+            duration_ms: 0,
         }
     }
 
@@ -90,7 +91,7 @@ impl AdvFrame {
     }
 }
 
-/// Fixed-capacity ring buffer with O(1) push/pop, oldest-overwrite, and tail dedup.
+/// Fixed-capacity ring buffer with O(1) push/pop, oldest-overwrite, and explicit drop accounting.
 #[derive(Clone, Debug)]
 pub struct StaticRingQueue<T: Copy, const N: usize> {
     slots: [T; N],
@@ -127,6 +128,11 @@ impl<T: Copy, const N: usize> StaticRingQueue<T, N> {
     #[inline]
     pub const fn dropped_count(&self) -> u32 {
         self.dropped
+    }
+
+    #[inline]
+    pub fn record_drop(&mut self) {
+        self.dropped = self.dropped.saturating_add(1);
     }
 
     #[inline]
@@ -227,6 +233,10 @@ impl SchedulerAction {
 }
 
 /// Non-blocking `millis()`-driven GAP TX burst state machine (0 heap allocation).
+///
+/// Head frame stays in `queue` (`peek()`) during `ConfiguringData`/`Starting` and is only popped
+/// once `on_adv_started` confirms Bluedroid actually started advertising; transient GAP busy
+/// failures retry once before dropping and recording `dropped`.
 #[derive(Clone, Debug)]
 pub struct TxBurstScheduler<const N: usize = DEFAULT_QUEUE_CAP> {
     pub queue: StaticRingQueue<AdvFrame, N>,
@@ -235,6 +245,7 @@ pub struct TxBurstScheduler<const N: usize = DEFAULT_QUEUE_CAP> {
     pub active_duration_ms: u16,
     pub state_deadline_ms: u32,
     pub watchdog_ms: u32,
+    pub retry_count: u8,
 }
 
 impl<const N: usize> TxBurstScheduler<N> {
@@ -246,6 +257,7 @@ impl<const N: usize> TxBurstScheduler<N> {
             active_duration_ms: default_duration_ms,
             state_deadline_ms: 0,
             watchdog_ms: 300,
+            retry_count: 0,
         }
     }
 
@@ -258,6 +270,7 @@ impl<const N: usize> TxBurstScheduler<N> {
         while r < reps {
             if !self.queue.push_overwrite(single) {
                 clean = false;
+                self.retry_count = 0;
             }
             r += 1;
         }
@@ -269,10 +282,23 @@ impl<const N: usize> TxBurstScheduler<N> {
         now_ms.wrapping_sub(deadline_ms) < 0x8000_0000
     }
 
+    #[inline]
+    fn effective_duration(&self, frame_duration_ms: u16) -> u16 {
+        if frame_duration_ms > 0 {
+            return frame_duration_ms;
+        }
+        let base = self.default_duration_ms.clamp(20, 500);
+        if self.queue.len() >= ADAPTIVE_BURST_QUEUE_THRESHOLD && base > 60 {
+            (base / 2).clamp(55, 70)
+        } else {
+            base
+        }
+    }
+
     pub fn tick(&mut self, now_ms: u32) -> SchedulerAction {
         match self.phase {
             BurstPhase::Idle => self.try_start_next(now_ms),
-            BurstPhase::Advertising | BurstPhase::Starting => {
+            BurstPhase::Advertising => {
                 if Self::deadline_reached(now_ms, self.state_deadline_ms) {
                     self.phase = BurstPhase::Stopping;
                     self.state_deadline_ms = now_ms.wrapping_add(self.watchdog_ms);
@@ -283,7 +309,29 @@ impl<const N: usize> TxBurstScheduler<N> {
                     SchedulerAction::noop()
                 }
             }
-            BurstPhase::ConfiguringData | BurstPhase::Stopping => {
+            BurstPhase::Starting => {
+                if Self::deadline_reached(now_ms, self.state_deadline_ms) {
+                    let _ = self.on_adv_failed();
+                    self.phase = BurstPhase::Stopping;
+                    self.state_deadline_ms = now_ms.wrapping_add(self.watchdog_ms);
+                    let mut act = SchedulerAction::noop();
+                    act.kind = SchedulerActionKind::StopAdv;
+                    act
+                } else {
+                    SchedulerAction::noop()
+                }
+            }
+            BurstPhase::ConfiguringData => {
+                if Self::deadline_reached(now_ms, self.state_deadline_ms) {
+                    let _ = self.on_adv_failed();
+                    let mut act = SchedulerAction::noop();
+                    act.kind = SchedulerActionKind::ResetIdle;
+                    act
+                } else {
+                    SchedulerAction::noop()
+                }
+            }
+            BurstPhase::Stopping => {
                 if Self::deadline_reached(now_ms, self.state_deadline_ms) {
                     self.phase = BurstPhase::Idle;
                     let mut act = SchedulerAction::noop();
@@ -300,18 +348,17 @@ impl<const N: usize> TxBurstScheduler<N> {
         if self.phase != BurstPhase::Idle {
             return SchedulerAction::noop();
         }
-        let Some(frame) = self.queue.pop() else {
+        let Some(&frame) = self.queue.peek() else {
             return SchedulerAction::noop();
         };
         let mut act = SchedulerAction::noop();
         let Some(adv_len) = frame.to_adv_raw(&mut act.adv_raw) else {
+            let _ = self.queue.pop();
+            self.queue.record_drop();
+            self.retry_count = 0;
             return SchedulerAction::noop();
         };
-        let dur = if frame.duration_ms > 0 {
-            frame.duration_ms
-        } else {
-            self.default_duration_ms.clamp(20, 500)
-        };
+        let dur = self.effective_duration(frame.duration_ms);
         self.active_duration_ms = dur;
         self.phase = BurstPhase::ConfiguringData;
         self.state_deadline_ms = now_ms.wrapping_add(self.watchdog_ms);
@@ -321,10 +368,32 @@ impl<const N: usize> TxBurstScheduler<N> {
         act
     }
 
+    /// Confirm GAP advertising actually started: pop the head frame and arm the burst timer.
     pub fn on_adv_started(&mut self, now_ms: u32) {
         if self.phase == BurstPhase::ConfiguringData || self.phase == BurstPhase::Starting {
+            let _ = self.queue.pop();
+            self.retry_count = 0;
             self.phase = BurstPhase::Advertising;
             self.state_deadline_ms = now_ms.wrapping_add(self.active_duration_ms as u32);
+        }
+    }
+
+    /// Handle pre-advertising GAP failure (`config_adv_data_raw` or `start_advertising` error).
+    /// Returns `true` if the head frame was retained for an immediate retry, `false` if dropped.
+    pub fn on_adv_failed(&mut self) -> bool {
+        self.phase = BurstPhase::Idle;
+        if self.queue.is_empty() {
+            self.retry_count = 0;
+            return false;
+        }
+        if self.retry_count < 1 {
+            self.retry_count += 1;
+            true
+        } else {
+            let _ = self.queue.pop();
+            self.queue.record_drop();
+            self.retry_count = 0;
+            false
         }
     }
 
@@ -344,31 +413,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ring_queue_overwrite_and_scheduler_tick() {
+    fn ring_queue_overwrite_confirm_pop_retry_and_adaptive_burst() {
         let mut sched: TxBurstScheduler<4> = TxBurstScheduler::new(120);
         let pdu = [0x67u8; 16];
         for i in 0..5u8 {
             let mut p = pdu;
             p[15] = i;
-            let frame = AdvFrame::new(&p, 80, 1).unwrap();
+            // duration_ms=0 triggers adaptive burst compression when queue.len() >= 4
+            let frame = AdvFrame::new(&p, 0, 1).unwrap();
             sched.enqueue(frame);
         }
         assert_eq!(sched.queue.len(), 4);
         assert_eq!(sched.queue.dropped_count(), 1);
         assert_eq!(sched.queue.peek().unwrap().pdu[15], 1);
 
+        // With 4 items in queue, default 120ms compresses to 60ms, and frame remains peeked until started
         let act = sched.tick(1000);
         assert_eq!(act.kind, SchedulerActionKind::StartAdv);
         assert_eq!(act.adv_len, 18);
         assert_eq!(act.adv_raw[0], 17);
         assert_eq!(act.adv_raw[1], AD_TYPE_MESH_MESSAGE);
-        assert_eq!(act.duration_ms, 80);
+        assert_eq!(act.duration_ms, 60);
+        assert_eq!(sched.queue.len(), 4);
 
+        // Simulate transient Bluedroid config failure -> retained for 1 retry!
+        assert!(sched.on_adv_failed());
+        assert_eq!(sched.queue.len(), 4);
+        assert_eq!(sched.queue.dropped_count(), 1);
+
+        // Retry succeeds -> on_adv_started pops head frame (#1), 3 remain
+        let retry_act = sched.tick(1002);
+        assert_eq!(retry_act.kind, SchedulerActionKind::StartAdv);
+        assert_eq!(retry_act.adv_raw[17], 1);
         sched.on_adv_started(1005);
+        assert_eq!(sched.queue.len(), 3);
+
         assert_eq!(sched.tick(1050).kind, SchedulerActionKind::Noop);
-        assert_eq!(sched.tick(1085).kind, SchedulerActionKind::StopAdv);
-        let next = sched.on_adv_stopped(1090);
+        assert_eq!(sched.tick(1066).kind, SchedulerActionKind::StopAdv);
+
+        // Next frame (#2): queue.len() is 3 (< 4), so duration restores to full 120ms
+        let next = sched.on_adv_stopped(1070);
         assert_eq!(next.kind, SchedulerActionKind::StartAdv);
         assert_eq!(next.adv_raw[17], 2);
+        assert_eq!(next.duration_ms, 120);
+
+        // Simulate persistent failure twice -> drops frame #2 and increments dropped_count
+        assert!(sched.on_adv_failed());
+        let _ = sched.tick(1072);
+        assert!(!sched.on_adv_failed());
+        assert_eq!(sched.queue.len(), 2);
+        assert_eq!(sched.queue.dropped_count(), 2);
     }
 }

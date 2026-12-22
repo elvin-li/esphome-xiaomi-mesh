@@ -1,8 +1,13 @@
 {
   "domain": "esphome_xiaomi_mesh",
   "name": "ESPHome Xiaomi BLE Mesh",
-  "after_dependencies": ["bluetooth", "esphome"],
-  "codeowners": ["@elvin-li"],
+  "after_dependencies": [
+    "bluetooth",
+    "esphome"
+  ],
+  "codeowners": [
+    "@elvin-li"
+  ],
   "config_flow": true,
   "dependencies": [],
   "documentation": "https://github.com/elvin-li/esphome-xiaomi-mesh",
@@ -13,5 +18,5 @@
     "cryptography>=41.0.0",
     "bleak-retry-connector>=3.4.0"
   ],
-  "version": "1.1.13"
+  "version": "1.1.14"
 }
