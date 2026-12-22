@@ -224,7 +224,7 @@ def _make_fake_mi_cloud_server(state: dict[str, Any]) -> tuple[ThreadingHTTPServ
                     ]
                 else:
                     hlist = []
-                resp_obj = {"code": 0, "result": {"list": hlist}}
+                resp_obj = {"code": 0, "result": {("device_info" if state.get("extra_home_device") else "list"): hlist}}
             elif api_path == "/v2/blemesh/query_dev":
                 qd_res: dict[str, Any] = {
                     "did": req_data.get("did"),
@@ -551,6 +551,19 @@ class TestMiCloudQrExtractor(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(_is_mesh_device(numeric_ble_row))
         self.assertTrue(_is_mibeacon_device(numeric_ble_row))
+
+        # Xiaomi may repeat the public Internet address in localip for BLE devices.
+        cloud_ip = "198.51.100.20"
+        ble_with_cloud_ip = {**numeric_ble_row, "localip": cloud_ip, "internet_ip": cloud_ip}
+        mesh_with_cloud_ip = {
+            "did": "3005", "model": "qmi.plug.psv3", "pid": "16",
+            "localip": cloud_ip, "internet_ip": cloud_ip,
+        }
+        self.assertTrue(_is_mibeacon_device(ble_with_cloud_ip))
+        self.assertTrue(_is_mesh_device(mesh_with_cloud_ip))
+        self.assertFalse(_is_mesh_device({**mesh_with_cloud_ip, "ssid": "actual-wifi"}))
+        self.assertFalse(_is_mibeacon_device({**ble_with_cloud_ip, "localip": "192.168.1.2"}))
+        self.assertFalse(_is_mesh_device({**mesh_with_cloud_ip, "model": "xiaomi.light.bar2"}))
 
         # 2. End-to-end cloud extraction: Wi-Fi skipped with counts/examples, pid="6" routed to BLE, split_names folded
         state: dict[str, Any] = {

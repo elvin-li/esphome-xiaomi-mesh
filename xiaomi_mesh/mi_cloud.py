@@ -370,6 +370,18 @@ def _is_wifi_override_model(model: str) -> bool:
     return model.strip().lower() in _WIFI_OVERRIDE_MODELS
 
 
+def _has_wifi_evidence(row: dict[str, Any]) -> bool:
+    """Ignore duplicated Internet-IP metadata on explicitly classified BLE devices."""
+    if row.get("bssid") or row.get("ssid"):
+        return True
+    ip = str(row.get("localip") or row.get("local_ip") or "").strip()
+    internet_ip = str(row.get("internet_ip") or "").strip()
+    pid = _norm_pid(row.get("pid"))
+    if ip and internet_ip and ip == internet_ip and pid in ("6", "16", "21"):
+        return False
+    return bool(ip)
+
+
 def _is_mesh_device(row: dict[str, Any]) -> bool:
     did = str(row.get("did") or "").strip()
     if not did or did.startswith(("blt.", "miwifi.", "lumi.", "ir.", "group.")):
@@ -377,8 +389,7 @@ def _is_mesh_device(row: dict[str, Any]) -> bool:
     model_low = str(row.get("model") or "").strip().lower()
     if _is_wifi_override_model(model_low) or ".virtual" in model_low:
         return False
-    ip = str(row.get("localip") or row.get("local_ip") or "").strip()
-    if ip or row.get("bssid") or row.get("ssid"):
+    if _has_wifi_evidence(row):
         return False
     pid = _norm_pid(row.get("pid"))
     urn = str(row.get("spec_type") or row.get("urn") or "")
@@ -409,8 +420,7 @@ def _is_mibeacon_device(row: dict[str, Any]) -> bool:
     model_low = str(row.get("model") or "").strip().lower()
     if ".virtual" in model_low or _is_wifi_override_model(model_low):
         return False
-    ip = str(row.get("localip") or row.get("local_ip") or "").strip()
-    if ip or row.get("bssid") or row.get("ssid"):
+    if _has_wifi_evidence(row):
         return False
     pid = _norm_pid(row.get("pid"))
     if pid in ("0", "3", "8", "15", "16", "21"):
@@ -429,8 +439,7 @@ def _classify_skipped_kind(row: dict[str, Any]) -> str:
     did = str(row.get("did") or "").strip()
     model_low = str(row.get("model") or "").strip().lower()
     pid = _norm_pid(row.get("pid"))
-    ip = str(row.get("localip") or row.get("local_ip") or "").strip()
-    has_wifi = bool(ip or row.get("bssid") or row.get("ssid"))
+    has_wifi = _has_wifi_evidence(row)
     if (
         did.startswith("miwifi.")
         or has_wifi
@@ -1136,7 +1145,8 @@ class MiCloudQrManager:
                         with contextlib.suppress(Exception):
                             hdevs = hf.result()
                             _append_rows(
-                                hdevs.get("list") if isinstance(hdevs, dict) else None,
+                                (hdevs.get("list") if isinstance(hdevs.get("list"), list) else hdevs.get("device_info"))
+                                if isinstance(hdevs, dict) else None,
                                 home_is_shared=is_shared_hm,
                                 home_name=hm_name,
                                 hm_id=hid_s,
