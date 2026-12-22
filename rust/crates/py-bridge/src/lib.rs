@@ -1401,6 +1401,24 @@ fn py_is_wifi_override_model(model: &str) -> bool {
 }
 
 #[pyfunction]
+#[pyo3(name = "has_cloud_wifi_evidence", signature = (local_ip="", internet_ip="", ssid="", bssid="", pid=""))]
+fn py_has_cloud_wifi_evidence(
+    local_ip: &str,
+    internet_ip: &str,
+    ssid: &str,
+    bssid: &str,
+    pid: &str,
+) -> bool {
+    mesh_core::classify::has_cloud_wifi_evidence(local_ip, internet_ip, ssid, bssid, pid)
+}
+
+#[pyfunction]
+#[pyo3(name = "sanitize_cloud_local_ip", signature = (local_ip="", internet_ip="", pid="", did=""))]
+fn py_sanitize_cloud_local_ip(local_ip: &str, internet_ip: &str, pid: &str, did: &str) -> String {
+    mesh_core::classify::sanitize_cloud_local_ip(local_ip, internet_ip, pid, did).to_string()
+}
+
+#[pyfunction]
 #[pyo3(name = "is_stateless_event_or_presence_blt", signature = (did, model="", urn=""))]
 fn py_is_stateless_event_or_presence_blt(did: &str, model: &str, urn: &str) -> bool {
     mesh_core::classify::is_stateless_event_or_presence_blt(did, model, urn)
@@ -1680,6 +1698,8 @@ fn xiaomi_mesh_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(mesh_health_probe_timeout, m)?)?;
     m.add_function(wrap_pyfunction!(py_is_mains_occupancy_model, m)?)?;
     m.add_function(wrap_pyfunction!(py_is_wifi_override_model, m)?)?;
+    m.add_function(wrap_pyfunction!(py_has_cloud_wifi_evidence, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sanitize_cloud_local_ip, m)?)?;
     m.add_function(wrap_pyfunction!(py_is_stateless_event_or_presence_blt, m)?)?;
     m.add_function(wrap_pyfunction!(py_classify_mesh_power_source, m)?)?;
     m.add_function(wrap_pyfunction!(py_is_sleepy_mesh_device, m)?)?;

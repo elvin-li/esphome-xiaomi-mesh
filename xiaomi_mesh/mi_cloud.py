@@ -59,6 +59,7 @@ _CLOUD_FINISH_STS = _NATIVE.cloud_finish_sts
 _CLOUD_API_POST_RC4 = _NATIVE.cloud_api_post_rc4
 _CLOUD_POLL_LP_ONCE = _NATIVE.cloud_poll_lp_once
 _NATIVE_IS_WIFI_OVERRIDE = getattr(_NATIVE, "is_wifi_override_model", None)
+_NATIVE_HAS_CLOUD_WIFI_EVIDENCE = getattr(_NATIVE, "has_cloud_wifi_evidence", None)
 
 CLOUD_REGIONS: tuple[str, ...] = ("cn", "de", "us", "ru", "sg", "in", "i2", "tw")
 SID = "xiaomiio"
@@ -372,11 +373,15 @@ def _is_wifi_override_model(model: str) -> bool:
 
 def _has_wifi_evidence(row: dict[str, Any]) -> bool:
     """Ignore duplicated Internet-IP metadata on explicitly classified BLE devices."""
-    if row.get("bssid") or row.get("ssid"):
-        return True
+    bssid = str(row.get("bssid") or "").strip()
+    ssid = str(row.get("ssid") or "").strip()
     ip = str(row.get("localip") or row.get("local_ip") or "").strip()
     internet_ip = str(row.get("internet_ip") or "").strip()
     pid = _norm_pid(row.get("pid"))
+    if _NATIVE_HAS_CLOUD_WIFI_EVIDENCE is not None:
+        return bool(_NATIVE_HAS_CLOUD_WIFI_EVIDENCE(ip, internet_ip, ssid, bssid, pid))
+    if bssid or ssid:
+        return True
     if ip and internet_ip and ip == internet_ip and pid in ("6", "16", "21"):
         return False
     return bool(ip)
