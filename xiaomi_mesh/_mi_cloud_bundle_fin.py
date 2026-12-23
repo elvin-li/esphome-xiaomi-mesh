@@ -26,6 +26,15 @@ def _finalize_cloud_bundle(_ns: dict) -> dict:
     mesh_gateways = _ns['mesh_gateways']
     placeholder_bkey_labels = _ns['placeholder_bkey_labels']
     user_id = _ns['user_id']
+    _did_is_shared = _ns['_did_is_shared']
+    bkey_aborted = _ns['bkey_aborted']
+    key_mismatch = _ns['key_mismatch']
+    multi_mesh_networks = _ns['multi_mesh_networks']
+    other_net_filtered = _ns['other_net_filtered']
+    real_rows = _ns['real_rows']
+    selected_net_id = _ns['selected_net_id']
+    skipped_models = _ns['skipped_models']
+    target_net_id = _ns['target_net_id']
 
     if not (net_key and app_key) and not mibeacon_devices and not mesh_devices:
         detail = f"（ctl_info: {ctl_err}）" if ctl_err else ""

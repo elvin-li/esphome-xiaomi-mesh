@@ -418,7 +418,11 @@ class TestMiotSpecMqttAndWebUi(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dg._EMBEDDED_HEADER_H, adv_h)
         self.assertEqual(dg._EMBEDDED_CPP, adv_cpp)
         import importlib
-        cc_dg = importlib.import_module("custom_components.esphome_xiaomi_mesh.esphome._deploy_gen")
+        _saved_dg, _ = _install_ha_stubs()
+        try:
+            cc_dg = importlib.import_module("custom_components.esphome_xiaomi_mesh.esphome._deploy_gen")
+        finally:
+            _restore_modules(_saved_dg)
         self.assertEqual(dg._EMBEDDED_HEADER_H, cc_dg._EMBEDDED_HEADER_H)
         self.assertEqual(dg._EMBEDDED_CPP, cc_dg._EMBEDDED_CPP)
 
