@@ -1,0 +1,588 @@
+from __future__ import annotations
+
+if not globals().get('__load_split_active__'):
+    import importlib as _il
+    if __package__:
+        _pm = _il.import_module('.test_mesh_crypto', __package__)
+        globals().update({k: v for k, v in _pm.__dict__.items() if not k.startswith('__')})
+
+class _TestMeshEngineRoundtripSplitMixin1:
+    __slots__ = ()
+
+    def setUp(self) -> None:
+        self.nk = "00112233445566778899aabbccddeeff"
+        self.ak = "ffeeddccbbaa99887766554433221100"
+        self.gw = MeshEngine()
+        self.assertTrue(self.gw.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0001))
+        self.node = MeshEngine()
+        self.assertTrue(self.node.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0020))
+    def test_proxy_service_data_match(self) -> None:
+        svc = b"\x00" + self.gw.network_id
+        matched, addr = self.gw.match_proxy_adv(svc)
+        self.assertTrue(matched)
+        self.assertIsNone(addr)
+        # Wrong network ID must not match
+        matched_bad, _ = match_proxy_service_data(b"\x00" + b"\x99" * 8, self.gw.network_id)
+        self.assertFalse(matched_bad)
+    def test_sar_fragment_and_reassemble(self) -> None:
+        payload = bytes(range(50))
+        chunks = sar_encode(PROXY_MSG_NETWORK, payload, mtu=23)
+        self.assertGreater(len(chunks), 2)
+        asm = ProxySarAssembler()
+        out = None
+        for ch in chunks:
+            out = asm.feed(ch)
+        self.assertEqual(out, (PROXY_MSG_NETWORK, payload))
+    def test_gatt_proxy_and_0x2b_adv_roundtrip_and_replay_dedup(self) -> None:
+        # Register a 2-gang switch at 0x0020
+        dev = MeshDevice(did="sw_0020", name="Hall Switch", pri_address=0x0020, ele_num=2, category="switch")
+        self.gw.register_device(dev)
+
+        # Gateway builds OnOff Set for element 1 (siid=3 -> addr 0x0021)
+        pdus = self.gw.build_set_property_pdus("sw_0020", 3, 1, True)
+        self.assertEqual(len(pdus), 1)
+        dec = decrypt_network_pdu(
+            pdus[0],
+            nid=self.node.nid,
+            enc_key=self.node.enc_key,
+            priv_key=self.node.priv_key,
+            iv_index=0x12345678,
+        )
+        self.assertIsNotNone(dec)
+        assert dec is not None
+        self.assertEqual(dec.src, 0x0001)
+        self.assertEqual(dec.dst, 0x0021)
+
+        # Node sends OnOff Status (0x8204) via passive AD Type 0x2A broadcast
+        status_access = OP_GEN_ONOFF_STATUS + b"\x01"
+        node_pdus = self.node.build_network_pdus_for_access(0x0001, status_access)
+        self.assertEqual(len(node_pdus), 1)
+        evts = self.gw.ingest_adv_mesh_pdu(node_pdus[0])
+        self.assertEqual(len(evts), 1)
+        self.assertEqual(evts[0]["kind"], "gen_onoff_status")
+        self.assertEqual(evts[0]["present_onoff"], 1)
+        self.assertEqual(evts[0]["bearer"], "adv_0x2a")
+
+        # Duplicate 0x2A packet received by a second ESP32 proxy is deduplicated
+        dup = self.gw.ingest_adv_mesh_pdu(node_pdus[0])
+        self.assertEqual(dup, [])
+
+        # Resolve into device property update
+        rdev, props, ev = self.gw.resolve_decoded_event(evts[0], now=100.0)
+        self.assertIs(rdev, dev)
+        self.assertIsNone(ev)
+        self.assertEqual(props[0]["siid"], 2)
+        self.assertEqual(props[0]["piid"], 1)
+        self.assertIs(props[0]["value"], True)
+    def test_segmented_miot_status_over_gatt_proxy(self) -> None:
+        dev = MeshDevice(did="lamp_20", name="Desk Lamp", pdid=777, pri_address=0x0020, category="cct_light")
+        self.gw.register_device(dev)
+        self.gw.add_rule(777, MeshSpecRule(siid=4, piid=2, fmt="string", notify="C5"))
+
+        # Long MIoT string (>11 bytes) forces Lower Transport segmentation!
+        long_access = OP_MIOT_STATUS + bytes([4, 2]) + b"hello_xiaomi_mesh_2.0"
+        chunks = self.node.build_mesh_access_tx(0x0001, long_access, mtu=23)
+        self.assertGreater(len(chunks), 2)
+
+        received = []
+        for ch in chunks:
+            received.extend(self.gw.ingest_proxy_chunk(ch))
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0]["kind"], "miot_status")
+        _, props, _ = self.gw.resolve_decoded_event(received[0], now=200.0)
+        self.assertEqual(props[0]["value"], "hello_xiaomi_mesh_2.0")
+    def test_secure_network_beacon_updates_iv_index(self) -> None:
+        bkey = derive_beacon_key(bytes.fromhex(self.nk))
+        new_iv = 0x12345679
+        body = bytes([0x00]) + self.gw.network_id + struct.pack(">I", new_iv)
+        auth = aes_cmac(bkey, body)[:8]
+        beacon = b"\x01" + body + auth
+        info = self.gw.ingest_adv_beacon(beacon)
+        self.assertIsNotNone(info)
+        self.assertEqual(self.gw.iv_index, new_iv)
+    def test_proxy_filter_blacklist_and_auto_discover(self) -> None:
+        chunks = self.gw.build_proxy_set_filter_blacklist(mtu=23)
+        self.assertGreaterEqual(len(chunks), 1)
+
+        # Auto-discover an unregistered node broadcasting Lightness Status
+        access = OP_LIGHTNESS_STATUS + struct.pack("<H", 32768)
+        node2 = MeshEngine()
+        node2.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0055)
+        pdus = node2.build_network_pdus_for_access(0x0001, access)
+        evts = self.gw.ingest_adv_mesh_pdu(pdus[0])
+        self.assertEqual(len(evts), 1)
+        dev, props, _ = self.gw.resolve_decoded_event(evts[0], now=300.0)
+        self.assertIsNotNone(dev)
+        assert dev is not None
+        self.assertEqual(dev.did, "mesh_0055")
+        self.assertEqual(dev.category, "light")
+        self.assertEqual(props[0]["value"], 50)
+    def test_miot_auto_learning_and_dual_protocol_fallback(self) -> None:
+        # Unlearned switch with dual_fallback=True emits BOTH SIG (0x8202) and Xiaomi MIoT (0xC3 0x8F 0x03)
+        sw = MeshDevice(did="linp_30", name="Linptech 2-Gang", pri_address=0x0030, ele_num=2, category="switch")
+        self.gw.register_device(sw)
+        dual_pdus = self.gw.build_set_property_pdus("linp_30", 3, 1, True, dual_fallback=True)
+        self.assertEqual(len(dual_pdus), 2)
+
+        decoded_ops = []
+        for pdu in dual_pdus:
+            dec = decrypt_network_pdu(
+                pdu,
+                nid=self.node.nid,
+                enc_key=self.node.enc_key,
+                priv_key=self.node.priv_key,
+                iv_index=0x12345678,
+            )
+            self.assertIsNotNone(dec)
+            assert dec is not None
+            acc = decrypt_access_payload(
+                app_key=self.node.app_key,
+                iv_index=0x12345678,
+                seq=dec.seq,
+                src=dec.src,
+                dst=dec.dst,
+                enc_access=dec.transport_pdu[1:],
+            )
+            self.assertIsNotNone(acc)
+            assert acc is not None
+            decoded_ops.append((dec.dst, acc))
+        self.assertEqual(decoded_ops[0][0], 0x0031)
+        self.assertTrue(decoded_ops[0][1].startswith(OP_GEN_ONOFF_SET))
+        self.assertEqual(decoded_ops[1][0], 0x0030)
+        self.assertTrue(decoded_ops[1][1].startswith(OP_MIOT_SET + bytes([3, 1, 1])))
+
+        # Once switch reports MIoT 0xC5 status, gateway auto-learns MIoT and emits ONLY 0xC3 to pri_address
+        sw_node = MeshEngine()
+        sw_node.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0030)
+        miot_stat = sw_node.build_network_pdus_for_access(0x0001, OP_MIOT_STATUS + bytes([3, 1, 1]))
+        evts = self.gw.ingest_adv_mesh_pdu(miot_stat[0])
+        rdev, props, _ = self.gw.resolve_decoded_event(evts[0], now=400.0)
+        self.assertIs(rdev, sw)
+        self.assertEqual(sw.learned_proto, "miot")
+        self.assertIs(props[0]["value"], True)
+
+        learned_pdus = self.gw.build_set_property_pdus("linp_30", 3, 1, False, dual_fallback=True)
+        self.assertEqual(len(learned_pdus), 1)
+        dec2 = decrypt_network_pdu(
+            learned_pdus[0],
+            nid=self.node.nid,
+            enc_key=self.node.enc_key,
+            priv_key=self.node.priv_key,
+            iv_index=0x12345678,
+        )
+        assert dec2 is not None
+        acc2 = decrypt_access_payload(
+            app_key=self.node.app_key,
+            iv_index=0x12345678,
+            seq=dec2.seq,
+            src=dec2.src,
+            dst=dec2.dst,
+            enc_access=dec2.transport_pdu[1:],
+        )
+        assert acc2 is not None
+        self.assertEqual(dec2.dst, 0x0030)
+        self.assertTrue(acc2.startswith(OP_MIOT_SET + bytes([3, 1, 0])))
+    def test_hybrid_3gang_switch_per_channel_learning_and_middle_key_coalescing(self) -> None:
+        # 1. User binds a 3-gang switch by MAC and presses MIDDLE key (0x0041) first, then LEFT (0x0040), then RIGHT (0x0042)
+        sw = MeshDevice(did="linp_3g", name="客厅三键", mac="AA:BB:CC:00:00:40", pri_address=0, ele_num=3, category="switch")
+        self.gw.register_device(sw)
+        for addr in (0x0041, 0x0040, 0x0042):
+            n = MeshEngine()
+            n.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=addr)
+            pdu = n.build_network_pdus_for_access(0x0001, OP_GEN_ONOFF_STATUS + b"\x01")[0]
+            ev = self.gw.ingest_adv_mesh_pdu(pdu)[0]
+            ev["adv_mac"] = "AA:BB:CC:00:00:40"
+            rdev, _props, _ = self.gw.resolve_decoded_event(ev, now=500.0)
+            self.assertIs(rdev, sw)
+        # Auto-aligned pri_address down to 0x0040 covering 0x0040..0x0042!
+        self.assertEqual(sw.pri_address, 0x0040)
+        self.assertEqual(sw.ele_num, 3)
+
+        # 2. Auxiliary MIoT LED/mode report (siid=8, piid=2) MUST NOT poison SIG gangs 1 & 2!
+        n0 = MeshEngine()
+        n0.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0040, seq=10)
+        aux_pdu = n0.build_network_pdus_for_access(0x0001, OP_MIOT_STATUS + bytes([8, 2, 1]))[0]
+        self.gw.resolve_decoded_event(self.gw.ingest_adv_mesh_pdu(aux_pdu)[0], now=501.0)
+        self.assertEqual(sw.learned_proto, "sig")
+
+        # 3. Hybrid 3-gang switch: Gang 1 & 2 are SIG 8204, Gang 3 has NOT reported yet -> dual_fallback emits BOTH SIG + MIoT!
+        sw2 = MeshDevice(did="hyb_3g", name="混合三键", pri_address=0x0050, ele_num=3, category="switch")
+        self.gw.register_device(sw2)
+        for addr in (0x0050, 0x0051):
+            n = MeshEngine()
+            n.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=addr)
+            ev = self.gw.ingest_adv_mesh_pdu(n.build_network_pdus_for_access(0x0001, OP_GEN_ONOFF_STATUS + b"\x01")[0])[0]
+            self.gw.resolve_decoded_event(ev, now=510.0)
+        self.assertEqual(sw2.learned_proto, "sig")
+        # Gang 3 (siid=4) is unlearned -> dual_fallback emits BOTH SIG (0x0052) and MIoT (0x0050, siid=4)!
+        g3_pdus = self.gw.build_set_property_pdus("hyb_3g", 4, 1, True, dual_fallback=True)
+        self.assertEqual(len(g3_pdus), 2)
+
+        # Once Gang 3 reports via MIoT 0xC5 (siid=4, piid=1), Gang 1 stays SIG (0x0050) and Gang 3 uses MIoT C3 (0x0050)!
+        nh0 = MeshEngine()
+        nh0.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0050, seq=10)
+        g3_stat = nh0.build_network_pdus_for_access(0x0001, OP_MIOT_STATUS + bytes([4, 1, 1]))[0]
+        self.gw.resolve_decoded_event(self.gw.ingest_adv_mesh_pdu(g3_stat)[0], now=511.0)
+        self.assertEqual(self.gw.get_rule(sw2, 2, 1).notify, "8204")  # type: ignore[union-attr]
+        self.assertEqual(self.gw.get_rule(sw2, 3, 1).notify, "8204")  # type: ignore[union-attr]
+        self.assertEqual(self.gw.get_rule(sw2, 4, 1).notify, "C5")  # type: ignore[union-attr]
+
+        # Non-consecutive MIoT siid=5 bool channel appears in switch_siids()
+        g_extra = nh0.build_network_pdus_for_access(0x0001, OP_MIOT_STATUS + bytes([5, 1, 1]))[0]
+        self.gw.resolve_decoded_event(self.gw.ingest_adv_mesh_pdu(g_extra)[0], now=512.0)
+        self.assertIn(5, sw2.switch_siids())
+    def test_mesh_presence_sensor_float_lux_distance_and_event(self) -> None:
+        es1 = MeshDevice(did="es1_60", name="领普ES1", pri_address=0x0060, ele_num=1, category="sensor")
+        self.gw.register_device(es1)
+        node = MeshEngine()
+        node.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0060)
+
+        for access in (
+            OP_MIOT_STATUS + bytes([2, 1, 1]),
+            OP_MIOT_STATUS + bytes([2, 3]) + struct.pack("<f", 237.0),
+            OP_MIOT_STATUS + bytes([2, 4]) + struct.pack("<f", 1.85),
+            OP_MIOT_EVENT + bytes([2, 1, 1]),
+        ):
+            pdu = node.build_network_pdus_for_access(0x0001, access)[0]
+            ev = self.gw.ingest_adv_mesh_pdu(pdu)[0]
+            self.gw.resolve_decoded_event(ev, now=600.0)
+
+        self.assertIs(es1.last_values[(2, 1)], True)
+        self.assertEqual(es1.last_values[(2, 3)], 237.0)
+        self.assertAlmostEqual(float(es1.last_values[(2, 4)]), 1.85, places=2)  # type: ignore[arg-type]
+        self.assertEqual(es1.last_event, "2:1(01)")
+    def test_v080_proxy_filter_segment_ack_group_multicast_and_curtain_encoding(self) -> None:
+        # 1. Proxy Set Filter Type PDU: 20 bytes, SAR Type 0x02, Proxy Nonce 0x03, CTL=1, TTL=0, DST=0x0000
+        flt_pdu = self.gw.build_proxy_set_filter_type_pdu(PROXY_FILTER_BLACKLIST)
+        self.assertEqual(len(flt_pdu), 20)
+        self.assertEqual(flt_pdu[0], PROXY_MSG_CONFIG)
+        self.assertIsNone(
+            decrypt_network_pdu(
+                flt_pdu[1:],
+                nid=self.gw.nid,
+                enc_key=self.gw.enc_key,
+                priv_key=self.gw.priv_key,
+                iv_index=0x12345678,
+                is_proxy_config=False,
+            )
+        )
+        dec_flt = decrypt_network_pdu(
+            flt_pdu[1:],
+            nid=self.gw.nid,
+            enc_key=self.gw.enc_key,
+            priv_key=self.gw.priv_key,
+            iv_index=0x12345678,
+            is_proxy_config=True,
+        )
+        assert dec_flt is not None
+        self.assertTrue(dec_flt.ctl)
+        self.assertEqual(dec_flt.ttl, 0)
+        self.assertEqual(dec_flt.dst, 0x0000)
+        self.assertEqual(dec_flt.transport_pdu, bytes([PROXY_CFG_SET_FILTER_TYPE, PROXY_FILTER_BLACKLIST]))
+
+        # 2. Segment Ack PDU + auto-queue on reassembled unicast segmented PDU (not on group dst)
+        ack_raw = self.gw.build_segment_ack_pdu(0x0022, 0x123, 0x07)
+        dec_ack = decrypt_network_pdu(
+            ack_raw,
+            nid=self.gw.nid,
+            enc_key=self.gw.enc_key,
+            priv_key=self.gw.priv_key,
+            iv_index=0x12345678,
+        )
+        assert dec_ack is not None
+        self.assertTrue(dec_ack.ctl)
+        self.assertEqual(dec_ack.dst, 0x0022)
+        self.assertEqual(dec_ack.transport_pdu, b"\x00" + struct.pack(">HI", 0x123 << 2, 0x07))
+
+        node = MeshEngine()
+        node.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0022)
+        long_access = OP_MIOT_STATUS + bytes([2, 9]) + bytes(range(16))
+        self.gw.pop_pending_segment_acks()
+        seg_pdus = node.build_network_pdus_for_access(0x0001, long_access)
+        self.assertGreaterEqual(len(seg_pdus), 2)
+        for sp in seg_pdus:
+            self.gw.ingest_adv_mesh_pdu(sp)
+        queued = self.gw.pop_pending_segment_acks()
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(self.gw.pop_pending_segment_acks(), [])
+        dec_q = decrypt_network_pdu(
+            queued[0],
+            nid=self.gw.nid,
+            enc_key=self.gw.enc_key,
+            priv_key=self.gw.priv_key,
+            iv_index=0x12345678,
+        )
+        assert dec_q is not None
+        self.assertEqual(dec_q.dst, 0x0022)
+        self.assertEqual(struct.unpack_from(">I", dec_q.transport_pdu, 3)[0], (1 << len(seg_pdus)) - 1)
+
+        # Segmented multicast to group address MUST NOT queue a Segment Ack
+        grp_segs = node.build_network_pdus_for_access(0xC001, long_access)
+        for sp in grp_segs:
+            self.gw.ingest_adv_mesh_pdu(sp)
+        self.assertEqual(self.gw.pop_pending_segment_acks(), [])
+
+        # 3. is_group_address boundaries & build_group_command_pdus (forced AppKey + unack opcodes)
+        for addr, expected in (
+            (0x0000, False),
+            (0x0001, False),
+            (0x7FFF, False),
+            (0xBFFF, False),
+            (0xC000, True),
+            (0xC001, True),
+            (0xFEFF, True),
+            (0xFF00, False),
+            (0xFFFF, False),
+        ):
+            self.assertEqual(is_group_address(addr), expected)
+
+        self.assertEqual(self.gw.build_group_command_pdus(0x0010, onoff=True), [])
+
+        def _decrypt_app_access(pdu: bytes) -> tuple[int, int, bytes]:
+            d = decrypt_network_pdu(
+                pdu,
+                nid=self.gw.nid,
+                enc_key=self.gw.enc_key,
+                priv_key=self.gw.priv_key,
+                iv_index=0x12345678,
+            )
+            assert d is not None
+            akf = (d.transport_pdu[0] >> 6) & 1
+            aid = d.transport_pdu[0] & 0x3F
+            self.assertEqual(akf, 1)
+            self.assertEqual(aid, self.gw.aid)
+            acc = decrypt_access_payload(
+                app_key=self.gw.app_key,
+                iv_index=0x12345678,
+                seq=d.seq,
+                src=d.src,
+                dst=d.dst,
+                enc_access=d.transport_pdu[1:],
+            )
+            assert acc is not None
+            return d.dst, akf, acc
+
+        p_on = self.gw.build_group_command_pdus(0xC001, onoff=True)
+        dst, _akf, acc = _decrypt_app_access(p_on[0])
+        self.assertEqual(dst, 0xC001)
+        self.assertTrue(acc.startswith(OP_GEN_ONOFF_SET_UNACK + b"\x01"))
+
+        p_bri = self.gw.build_group_command_pdus(0xC001, brightness_pct=50)
+        self.assertTrue(_decrypt_app_access(p_bri[0])[2].startswith(OP_LIGHTNESS_SET_UNACK))
+
+        p_ct = self.gw.build_group_command_pdus(0xC001, color_temp_k=4000)
+        self.assertTrue(_decrypt_app_access(p_ct[0])[2].startswith(OP_CTL_TEMP_SET_UNACK))
+
+        p_ctl = self.gw.build_group_command_pdus(0xC001, brightness_pct=80, color_temp_k=4500)
+        self.assertTrue(_decrypt_app_access(p_ctl[0])[2].startswith(OP_CTL_SET_UNACK))
+
+        p_miot = self.gw.build_group_command_pdus(0xC001, siid=2, piid=2, value=50)
+        self.assertTrue(_decrypt_app_access(p_miot[0])[2].startswith(OP_MIOT_SET_UNACK + bytes([2, 2, 50])))
+
+        # Group MeshDevice: build_set_property_pdus forces unack, build_get_property_pdus returns []
+        grp_dev = MeshDevice(did="grp_c001", name="Living Group", pri_address=0xC001, category="light")
+        self.assertTrue(grp_dev.is_group)
+        self.gw.register_device(grp_dev)
+        self.assertEqual(self.gw.build_get_property_pdus("grp_c001", 2, 1), [])
+        grp_set = self.gw.build_set_property_pdus("grp_c001", 2, 1, True, ack=True, dual_fallback=True)
+        self.assertEqual(len(grp_set), 2)
+        ops = [_decrypt_app_access(p)[2] for p in grp_set]
+        self.assertTrue(any(a.startswith(OP_GEN_ONOFF_SET_UNACK) for a in ops))
+        self.assertTrue(any(a.startswith(OP_MIOT_SET_UNACK) for a in ops))
+
+        # 4. Curtain motor-control (siid=2, piid=1) close=2 MUST encode as uint8(2), never bool(2)->1
+        curt_spec = build_device_spec(
+            {
+                "s": [
+                    {
+                        "i": 2,
+                        "t": "curtain",
+                        "p": [
+                            {"i": 1, "t": "motor-control", "f": "uint8", "a": "w", "vl": [[0, "Pause"], [1, "Open"], [2, "Close"]]},
+                            {"i": 2, "t": "target-position", "f": "uint8", "a": "rwn", "vr": [0, 100, 1]},
+                            {"i": 3, "t": "current-position", "f": "uint8", "a": "rn", "vr": [0, 100, 1]},
+                        ],
+                    }
+                ]
+            },
+            urn="urn:miot-spec-v2:device:curtain:0000A00C:demo-c1:1",
+            model="demo.curtain.c1",
+        )
+        curt = MeshDevice(
+            did="curt_miot",
+            name="Curtain",
+            pri_address=0x0070,
+            category="curtain",
+            proto="miot",
+            spec=curt_spec,
+        )
+        self.gw.register_device(curt)
+        close_pdus = self.gw.build_set_property_pdus("curt_miot", 2, 1, 2, ack=True, dual_fallback=True)
+        self.assertEqual(len(close_pdus), 1)
+        _dst, _akf, close_acc = _decrypt_app_access(close_pdus[0])
+        self.assertTrue(close_acc.startswith(OP_MIOT_SET + bytes([2, 1, 2])))
+
+        # Even without spec, learned_proto='miot' curtain encodes close=2 as uint8(2), never bool
+        curt_nospec = MeshDevice(did="curt_ns", name="Raw Curtain", pri_address=0x0071, category="curtain", proto="auto")
+        self.gw.register_device(curt_nospec)
+        cnode = MeshEngine()
+        cnode.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0071)
+        st_pdu = cnode.build_network_pdus_for_access(0x0001, OP_MIOT_STATUS + bytes([2, 1, 1]))[0]
+        self.gw.resolve_decoded_event(self.gw.ingest_adv_mesh_pdu(st_pdu)[0], now=700.0)
+        self.assertEqual(curt_nospec.learned_rules[(2, 1)].fmt, "uint8")
+        close_ns = self.gw.build_set_property_pdus("curt_ns", 2, 1, 2)
+        self.assertTrue(_decrypt_app_access(close_ns[0])[2].startswith(OP_MIOT_SET + bytes([2, 1, 2])))
+    def test_r3_sar_selective_retransmit_partial_rx_ack_and_rgb_group_rules(self) -> None:
+        from xiaomi_mesh.mesh_crypto import (
+            OP_MIOT_GET,
+            OP_MIOT_STATUS,
+            decrypt_access_payload,
+            decrypt_network_pdu,
+            normalize_mac,
+            parse_mesh_address,
+        )
+        from xiaomi_mesh.miot_spec import MiotSpecRegistry
+
+        # 1. normalize_mac & parse_mesh_address
+        self.assertEqual(normalize_mac("aa-bb.cc dd:ee:ff"), "AA:BB:CC:DD:EE:FF")
+        self.assertEqual(normalize_mac("not-a-mac"), "")
+        self.assertEqual(parse_mesh_address("0x0015"), 0x0015)
+        self.assertEqual(parse_mesh_address("0xC001", allow_group=False), 0)
+        self.assertEqual(parse_mesh_address("0xC001", allow_group=True), 0xC001)
+
+        # 2. Outbound _tx_segs + inbound CTL=1 Segment Ack selective retransmit
+        long_access = OP_MIOT_SET + bytes([2, 10]) + bytes(range(14))
+        tx_pdus = self.gw.build_network_pdus_for_access(0x0010, long_access)
+        self.assertEqual(len(tx_pdus), 2)
+        dec0 = decrypt_network_pdu(
+            tx_pdus[0], nid=self.gw.nid, enc_key=self.gw.enc_key, priv_key=self.gw.priv_key, iv_index=0x12345678
+        )
+        assert dec0 is not None
+        seq_zero = ((dec0.transport_pdu[1] << 8 | dec0.transport_pdu[2]) >> 2) & 0x1FFF
+        self.assertIn((0x0010, seq_zero), self.gw._tx_segs)
+
+        # Peer sends CTL=1 Segment Ack with bit 0 set (1) and bit 1 missing -> retransmit seg 1 only
+        peer = MeshEngine()
+        peer.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0010, seq=10)
+        partial_ack = peer.build_segment_ack_pdu(0x0001, seq_zero, 0b01)
+        self.assertEqual(self.gw.ingest_adv_mesh_pdu(partial_ack), [])
+        retrans = self.gw.pop_pending_segment_acks()
+        self.assertEqual(retrans, [tx_pdus[1]])
+
+        # Full ack clears _tx_segs entry
+        full_ack = peer.build_segment_ack_pdu(0x0001, seq_zero, 0b11)
+        self.gw.ingest_adv_mesh_pdu(full_ack)
+        self.assertNotIn((0x0010, seq_zero), self.gw._tx_segs)
+
+        # 3. Incomplete inbound unicast segmented RX emits one partial Segment Ack after 1.2s
+        in_long = OP_MIOT_STATUS + bytes([2, 10]) + bytes(range(14))
+        in_pdus = peer.build_network_pdus_for_access(0x0001, in_long)
+        self.assertEqual(len(in_pdus), 2)
+        self.assertEqual(self.gw.ingest_adv_mesh_pdu(in_pdus[0]), [])
+        self.assertEqual(self.gw.pop_pending_segment_acks(), [])
+        for buf in self.gw._segs.values():
+            buf.created_at -= 1.3
+        partial_rx_acks = self.gw.pop_pending_segment_acks()
+        self.assertEqual(len(partial_rx_acks), 1)
+        dec_rack = decrypt_network_pdu(
+            partial_rx_acks[0], nid=self.gw.nid, enc_key=self.gw.enc_key, priv_key=self.gw.priv_key, iv_index=0x12345678
+        )
+        assert dec_rack is not None and dec_rack.ctl
+        self.assertEqual(struct.unpack_from(">I", dec_rack.transport_pdu, 3)[0], 0b01)
+        # Subsequent poll does not duplicate partial ack
+        self.assertEqual(self.gw.pop_pending_segment_acks(), [])
+
+        # 4. Template 68 / Template 168 get_rule + group rgb_u32
+        reg = MiotSpecRegistry()
+        spec68 = reg.get_cached_spec(model="090615.switch.akstft")
+        spec168 = reg.get_cached_spec(model="lemesh.switch.sw2d02")
+        assert spec68 is not None and spec168 is not None
+        d68 = MeshDevice(did="d68", pri_address=0x0050, category=spec68.category, model="090615.switch.akstft", spec=spec68)
+        d168 = MeshDevice(did="d168", pri_address=0x0060, category=spec168.category, model="lemesh.switch.sw2d02", spec=spec168)
+        self.gw.register_device(d68)
+        self.gw.register_device(d168)
+        r68_col = self.gw.get_rule(d68, 10, 4)
+        self.assertIsNotNone(r68_col)
+        assert r68_col is not None
+        self.assertEqual((r68_col.fmt, r68_col.notify), ("uint32", "C5"))
+        r168_fan = self.gw.get_rule(d168, 17, 1)
+        self.assertIsNotNone(r168_fan)
+        assert r168_fan is not None
+        self.assertEqual((r168_fan.fmt, r168_fan.notify), ("uint8", "C5"))
+
+        grp_rgb_pdus = self.gw.build_group_command_pdus(0xC001, siid=10, rgb_u32=0xFF8040, color_piid=4)
+        self.assertEqual(len(grp_rgb_pdus), 1)
+        d_rgb = decrypt_network_pdu(
+            grp_rgb_pdus[0], nid=self.gw.nid, enc_key=self.gw.enc_key, priv_key=self.gw.priv_key, iv_index=0x12345678
+        )
+        assert d_rgb is not None
+        acc_rgb = decrypt_access_payload(
+            app_key=self.gw.app_key, iv_index=0x12345678, seq=d_rgb.seq, src=d_rgb.src, dst=d_rgb.dst, enc_access=d_rgb.transport_pdu[1:]
+        )
+        assert acc_rgb is not None
+        self.assertTrue(acc_rgb.startswith(OP_MIOT_SET_UNACK + bytes([10, 4]) + struct.pack("<I", 0xFF8040)))
+        self.assertTrue(self.gw.build_get_property_pdus("d168", 16, 4)[0] != b"")
+        del OP_MIOT_GET
+    def test_relay_mac_dedup_and_provisioner_0001_exclusion(self) -> None:
+        """Gateway/provisioner 0x0001 and relay-hop MACs must not duplicate saved devices."""
+        engine = MeshEngine()
+        self.assertTrue(engine.configure(net_key_hex=self.nk, app_key_hex=self.ak, iv_index=0x12345678, unicast_address=0x0002))
+
+        saved_sw = MeshDevice(
+            did="sw_cloak",
+            name="Cloakroom Switch",
+            mac="AA:BB:CC:11:22:33",
+            pri_address=0x0015,
+            ele_num=1,
+            category="switch",
+            saved=True,
+        )
+        engine.register_device(saved_sw)
+
+        # 1. Gateway 0x0001 packet relayed with saved switch's MAC must never create mesh_0001.
+        dev, _props, _ev, _meta, _rm = engine.resolve_decoded_event_with_meta(
+            {"kind": "miot_status", "src": 0x0001, "siid": 2, "piid": 1, "value": False, "adv_mac": "AA:BB:CC:11:22:33"},
+            100.0,
+        )
+        self.assertIsNone(dev)
+        self.assertNotIn("mesh_0001", engine.devices_by_did)
+
+        # 2. Unbound saved device (pri_address=0) relaying 0x0001 must never bind to 0x0001.
+        pending_sw = MeshDevice(
+            did="sw_pending",
+            name="Pending Switch",
+            mac="AA:BB:CC:11:22:44",
+            pri_address=0,
+            ele_num=1,
+            category="switch",
+            saved=True,
+        )
+        engine.register_device(pending_sw)
+        dev2, *_ = engine.resolve_decoded_event_with_meta(
+            {"kind": "gen_onoff_status", "src": 0x0001, "present_onoff": 1, "adv_mac": "AA:BB:CC:11:22:44"},
+            101.0,
+        )
+        self.assertIsNone(dev2)
+        self.assertEqual(pending_sw.pri_address, 0)
+
+        # 3. Distant node 0x0040 relayed via AA:BB:CC:11:22:33 discovers mesh_0040 without stealing saved MAC.
+        dev3, *_ = engine.resolve_decoded_event_with_meta(
+            {"kind": "miot_status", "src": 0x0040, "siid": 2, "piid": 1, "value": True, "adv_mac": "AA:BB:CC:11:22:33"},
+            102.0,
+        )
+        self.assertIsNotNone(dev3)
+        assert dev3 is not None
+        self.assertEqual(dev3.did, "mesh_0040")
+        self.assertEqual(dev3.mac, "")
+        self.assertIs(engine.devices_by_mac["AA:BB:CC:11:22:33"], saved_sw)
+
+        # 4. Registering a saved device removes stale unsaved mesh_0001 and strips duplicate relay MACs.
+        stale_0001 = MeshDevice(did="mesh_0001", name="Mesh 55:66", mac="AA:BB:CC:55:66:77", pri_address=0x0001, saved=False)
+        stale_0041 = MeshDevice(did="mesh_0041", name="Mesh 55:66", mac="AA:BB:CC:55:66:77", pri_address=0x0041, saved=False)
+        engine.register_device(stale_0001)
+        engine.register_device(stale_0041)
+        saved_new = MeshDevice(did="sw_5566", name="Hall", mac="AA:BB:CC:55:66:77", pri_address=0x0018, saved=True)
+        engine.register_device(saved_new)
+        self.assertNotIn("mesh_0001", engine.devices_by_did)
+        self.assertEqual(stale_0041.mac, "")
+        self.assertIs(engine.devices_by_mac["AA:BB:CC:55:66:77"], saved_new)

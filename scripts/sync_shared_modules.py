@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Synchronize or verify the 13 shared standalone/HACS runtime modules and embedded ESP32 C++ sources.
+"""Verify embedded ESP32 C++ sources and single-source runtime shims for `custom_components/esphome_xiaomi_mesh`.
 
 `xiaomi_mesh/` (and `esphome/components/xiaomi_mesh_adv/`) is the single source of truth;
-`custom_components/esphome_xiaomi_mesh/` receives byte-identical copies so HACS ZIP
-distributions stay self-contained without manual dual-tree drift.
+`custom_components/esphome_xiaomi_mesh/` contains 18-line runtime delegating shims (resolved via
+`_bootstrap.py` from `_lib/xiaomi_mesh` in HACS ZIP releases or `xiaomi_mesh/` in source/pip installs),
+eliminating 20,000+ lines of dual-tree duplication in Git.
 
 Usage:
   python3 scripts/sync_shared_modules.py --sync
@@ -38,8 +39,37 @@ SHARED_MODULE_PAIRS: tuple[tuple[str, str], ...] = (
 )
 
 
+def render_shim(src_name: str) -> bytes:
+    stem = Path(src_name).stem
+    body = (
+        f'"""Single-source runtime shim delegating to `xiaomi_mesh.{stem}` via `_bootstrap`."""\n'
+        "from __future__ import annotations\n\n"
+        "import importlib.util\n"
+        "from pathlib import Path\n\n"
+        "def _bind() -> None:\n"
+        "    if __package__ and __package__.startswith('custom_components.esphome_xiaomi_mesh'):\n"
+        "        from ..core._bootstrap import exec_shared_module\n"
+        "    else:\n"
+        "        bs_path = Path(__file__).resolve().parents[1] / 'core' / '_bootstrap.py'\n"
+        "        spec = importlib.util.spec_from_file_location('_exm_bootstrap', bs_path)\n"
+        "        assert spec is not None and spec.loader is not None\n"
+        "        mod = importlib.util.module_from_spec(spec)\n"
+        "        spec.loader.exec_module(mod)\n"
+        "        exec_shared_module = mod.exec_shared_module\n"
+        f"    exec_shared_module({stem!r}, globals())\n\n"
+        "_bind()\n"
+        "del _bind\n"
+    )
+    return body.encode("utf-8")
+
+
+def _embedded_target_file() -> Path:
+    emb = XM_DIR / "_deploy_gen_embedded.py"
+    return emb if emb.is_file() else (XM_DIR / "deploy_gen.py")
+
+
 def _sync_embedded_cpp(*, check_only: bool) -> bool:
-    dg = XM_DIR / "deploy_gen.py"
+    dg = _embedded_target_file()
     if not dg.is_file() or not ADV_DIR.is_dir():
         return False
     txt = dg.read_text(encoding="utf-8")
@@ -62,28 +92,31 @@ def _sync_embedded_cpp(*, check_only: bool) -> bool:
 
 
 def sync_shared_modules(*, check_only: bool = False) -> list[str]:
-    """Return drifted relative target paths (or sync them in place when `check_only=False`)."""
+    """Return drifted relative target paths (or write canonical shims when `check_only=False`)."""
     drifted: list[str] = []
     if _sync_embedded_cpp(check_only=check_only):
         drifted.append("deploy_gen.py[embedded_cpp]")
     for src_name, dst_rel in SHARED_MODULE_PAIRS:
         src = XM_DIR / src_name
+        if not src.is_file():
+            drifted.append(f"missing:{src_name}")
+            continue
+        expected = render_shim(src_name)
         dst = CC_DIR / dst_rel
-        src_bytes = src.read_bytes()
         dst_bytes = dst.read_bytes() if dst.is_file() else None
-        if dst_bytes != src_bytes:
+        if dst_bytes != expected:
             drifted.append(dst_rel)
             if not check_only:
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(src_bytes)
+                dst.write_bytes(expected)
     return drifted
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--sync", action="store_true", help="Copy xiaomi_mesh/ sources into custom_components/")
-    group.add_argument("--check", action="store_true", help="Fail with exit code 1 if any shared module drifted")
+    group.add_argument("--sync", action="store_true", help="Write canonical single-source shims into custom_components/")
+    group.add_argument("--check", action="store_true", help="Fail with exit code 1 if any shim or embedded C++ drifted")
     args = parser.parse_args(argv)
     check_only = bool(args.check) and not bool(args.sync)
     drifted = sync_shared_modules(check_only=check_only)
@@ -91,9 +124,9 @@ def main(argv: list[str] | None = None) -> int:
         if drifted:
             print("Drifted shared modules:", ", ".join(drifted), file=sys.stderr)
             return 1
-        print(f"OK: all {len(SHARED_MODULE_PAIRS)} shared modules + embedded C++ are byte-identical.")
+        print(f"OK: all {len(SHARED_MODULE_PAIRS)} single-source shims + embedded C++ are verified.")
         return 0
-    print(f"Synced {len(drifted)} updated module(s) across {len(SHARED_MODULE_PAIRS)} shared pairs.")
+    print(f"Updated {len(drifted)} shim(s) across {len(SHARED_MODULE_PAIRS)} shared pairs.")
     return 0
 
 

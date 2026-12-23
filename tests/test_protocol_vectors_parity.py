@@ -133,9 +133,8 @@ class TestProtocolVectorsParity(unittest.TestCase):
             self.assertEqual([[o.eid, o.edata.hex()] for o in mibeacon.parse_mibeacon_objects(plain)], fvec["expected_objects"])
 
     def test_protocol_core_matches_hacs_bundled_and_siblings(self) -> None:
-        bundled = hashlib.sha256((_REPO_ROOT / "custom_components/esphome_xiaomi_mesh/mesh/protocol_core.py").read_bytes()).hexdigest()
-        local = hashlib.sha256((_REPO_ROOT / "xiaomi_mesh/protocol_core.py").read_bytes()).hexdigest()
-        self.assertEqual(bundled, local)
+        from scripts.sync_shared_modules import render_shim
+        self.assertEqual((_REPO_ROOT / "custom_components/esphome_xiaomi_mesh/mesh/protocol_core.py").read_bytes(), render_shim("protocol_core.py"))
 
         # Sibling repos may use their own Rust extensions (`unihome_core` etc.); verify shared primitives remain exported.
         for sym in ("has_crypto", "s1", "k1", "k2", "k3", "k4", "mesh_values_match", "parse_mibeacon_objects"):

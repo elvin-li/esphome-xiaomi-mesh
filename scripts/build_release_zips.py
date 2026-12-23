@@ -69,8 +69,13 @@ _SKIP_NAMES = frozenset({".DS_Store"})
 _FIXED_TIME = (2020, 1, 1, 0, 0, 0)
 
 
+_STANDALONE_ONLY_DIRS = frozenset({"web_ui", "ha_mqtt", "_native", "__pycache__", ".pytest_cache"})
+_STANDALONE_ONLY_FILES = frozenset({"__main__.py", "app.py", "ble_bleak.py", "ble_proxy_server.py", "key_store.py"})
+
+
 def _iter_component_files(component_dir: Path) -> list[tuple[str, Path]]:
     items: list[tuple[str, Path]] = []
+    seen_arcs: set[str] = set()
     for path in sorted(component_dir.rglob("*")):
         if not path.is_file():
             continue
@@ -80,8 +85,23 @@ def _iter_component_files(component_dir: Path) -> list[tuple[str, Path]]:
             continue
         if path.name in _SKIP_NAMES or path.suffix in _SKIP_SUFFIXES:
             continue
-        items.append((rel.as_posix(), path))
-    return items
+        arc = rel.as_posix()
+        seen_arcs.add(arc)
+        items.append((arc, path))
+
+    xm_dir = ROOT / "xiaomi_mesh"
+    if xm_dir.is_dir() and not any(a.startswith("_lib/xiaomi_mesh/") for a in seen_arcs):
+        for path in sorted(xm_dir.rglob("*.py")):
+            rel = path.relative_to(xm_dir)
+            if any(part in _STANDALONE_ONLY_DIRS for part in rel.parts):
+                continue
+            if rel.name in _STANDALONE_ONLY_FILES or any(rel.name.startswith(f"_{s[:-3]}_") for s in _STANDALONE_ONLY_FILES if s.endswith(".py")):
+                continue
+            arc = f"_lib/xiaomi_mesh/{rel.as_posix()}"
+            if arc not in seen_arcs:
+                seen_arcs.add(arc)
+                items.append((arc, path))
+    return sorted(items, key=lambda kv: kv[0])
 
 
 def _write_deterministic_zip(

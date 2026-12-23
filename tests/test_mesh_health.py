@@ -80,7 +80,7 @@ class TestMeshHealthMonitor(unittest.IsolatedAsyncioTestCase):
         # Keep test HA-free: inspect _WIFI_OVERRIDE_MODELS via ast without importing HA-bound cloud module.
         import ast
 
-        mi_cloud_src = (_CC_DIR / "cloud" / "_mi_cloud.py").read_text(encoding="utf-8")
+        mi_cloud_src = (_ROOT / "xiaomi_mesh" / "mi_cloud.py").read_text(encoding="utf-8")
         tree = ast.parse(mi_cloud_src)
         wifi_overrides: set[str] = set()
         for node in tree.body:

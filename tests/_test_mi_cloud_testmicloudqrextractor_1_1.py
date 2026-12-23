@@ -1,0 +1,425 @@
+from __future__ import annotations
+
+if not globals().get('__load_split_active__'):
+    import importlib as _il
+    if __package__:
+        _pm = _il.import_module('.test_mi_cloud', __package__)
+        globals().update({k: v for k, v in _pm.__dict__.items() if not k.startswith('__')})
+
+class _TestMiCloudQrExtractorSplitMixin1:
+    __slots__ = ()
+
+    def test_rc4_param_signing_and_response_roundtrip(self) -> None:
+        ssec = base64.b64encode(b"secret16byteskey").decode("ascii")
+        nonce = "MTIzNDU2NzgAAADk"
+        wire, sn = encrypt_params("POST", "/v2/blemesh/ctl_info", ssec, nonce, {"data": "{}"})
+        self.assertIn("rc4_hash__", wire)
+        self.assertIn("signature", wire)
+        expected_sig = signature(
+            "POST",
+            "/v2/blemesh/ctl_info",
+            sn,
+            {"data": wire["data"], "rc4_hash__": wire["rc4_hash__"]},
+        )
+        self.assertEqual(wire["signature"], expected_sig)
+
+        plain_b64 = base64.b64encode(_rc4_stream(sn).crypt(b'{"code":0,"result":{"ok":true}}'))
+        self.assertEqual(decrypt_response(sn, plain_b64)["result"]["ok"], True)
+    async def test_loopback_qr_extraction_web_ui_and_hacs_flows(self) -> None:
+        state: dict[str, Any] = {"confirm_on_call": 2}
+        srv, base = _make_fake_mi_cloud_server(state)
+        try:
+            # 1. Web UI / BridgeApp QR start + pending poll + confirmed poll + import + merge preserve pri_address
+            with tempfile.TemporaryDirectory() as td:
+                cfg_path = Path(td) / "config.json"
+                app = BridgeApp(cfg_path)
+                # Pre-save the 3-gang switch with already learned pri_address=0x0040 so cloud merge preserves it
+                app.store.upsert_mesh_device(
+                    {
+                        "did": "900001",
+                        "name": "客厅三键领普开关",
+                        "mac": "AA:BB:CC:11:22:33",
+                        "pri_address": 0x0040,
+                        "ele_num": 3,
+                        "category": "switch",
+                    }
+                )
+                loop = asyncio.get_running_loop()
+                web_srv = create_web_server(app, loop, "127.0.0.1", 0)
+                port = web_srv.server_address[1]
+                start_web_thread(web_srv)
+                try:
+                    def _post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                        try:
+                            conn.request(
+                                "POST",
+                                path,
+                                body=json.dumps(payload).encode("utf-8"),
+                                headers={
+                                    "Content-Type": "application/json",
+                                    "Authorization": f"Bearer {web_srv.auth_token}",
+                                },
+                            )
+                            resp = conn.getresponse()
+                            self.assertEqual(resp.status, 200)
+                            return json.loads(resp.read().decode("utf-8"))
+                        finally:
+                            conn.close()
+
+                    orig_for_region = app.cloud_qr.start_session
+                    with patch.object(
+                        app.cloud_qr,
+                        "start_session",
+                        side_effect=lambda region="cn", **_kw: orig_for_region(
+                            region, account_base=base, api_base=f"{base}/app", auto_poll=False
+                        ),
+                    ):
+                        r_start = await asyncio.to_thread(_post, "/api/cloud/qr/start", {"region": "cn"})
+                    self.assertTrue(r_start["qr_data_uri"].startswith("data:image/png;base64,"))
+                    fid = r_start["flow_id"]
+
+                    r_pending = await asyncio.to_thread(_post, "/api/cloud/qr/poll", {"flow_id": fid})
+                    self.assertEqual(r_pending["state"], "pending")
+
+                    r_done = await asyncio.to_thread(_post, "/api/cloud/qr/poll", {"flow_id": fid})
+                    self.assertEqual(r_done["state"], "done")
+                    self.assertTrue(r_done["summary"]["has_mesh_keys"])
+                    self.assertEqual(r_done["summary"]["mesh_devices"], 1)
+                    self.assertEqual(r_done["summary"]["mibeacon_devices"], 1)
+
+                    # Verify Mesh keys loaded, anti-replay 0x7E88 assigned, and pri_address=0x0040 preserved
+                    self.assertTrue(app.mesh.keys_ready)
+                    self.assertEqual(app.mesh.unicast_address, 0x7E88)
+                    dev_900001 = app.mesh.devices_by_did["900001"]
+                    self.assertEqual(dev_900001.pri_address, 0x0040)
+                    self.assertEqual(dev_900001.ele_num, 3)
+                    self.assertIn("11:22:33:44:55:66", app.store.mibeacon_keys_by_mac())
+                    # Ensure transient QR session wiped from memory
+                    self.assertIsNone(app.cloud_qr.get_session(fid))
+                finally:
+                    await asyncio.to_thread(web_srv.shutdown)
+                    web_srv.server_close()
+                    await app.stop()
+
+            # 2. HACS ConfigFlow (background LP polling + HTTPS QR URL + multi-home + error detail surfacing)
+            saved_mods, _backend = _install_ha_stubs()
+            try:
+                cf_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.config_flow")
+                const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+                ha_ce = sys.modules["homeassistant.config_entries"]
+                confirm_ev = threading.Event()
+                state["lp_calls"] = 0
+                state["confirm_event"] = confirm_ev
+                state["extra_home_device"] = True
+
+                orig_start = cf_mod._QR_MANAGER.start_session
+                with patch.object(
+                    cf_mod._QR_MANAGER,
+                    "start_session",
+                    side_effect=lambda region="cn", **_kw: orig_start(
+                        region, account_base=base, api_base=f"{base}/app", auto_poll=True
+                    ),
+                ):
+                    flow = cf_mod.EspHomeXiaomiMeshConfigFlow()
+                    flow.hass = _FakeHass(asyncio.get_running_loop())
+                    step_qr = await flow.async_step_user(
+                        {"qr_cloud_sync": True, "cloud_region": "cn", "esphome_proxy": "192.0.2.50"}
+                    )
+                    self.assertEqual(step_qr["type"], "form")
+                    self.assertEqual(step_qr["step_id"], "cloud_qr")
+                    # HACS Markdown uses the direct QR image URL (never data: URI which HA strips)
+                    self.assertIn(f"{base}/qr.png", step_qr["description_placeholders"]["qr_markdown"])
+                    self.assertNotIn("data:image/png;base64,", step_qr["description_placeholders"]["qr_markdown"])
+
+                    # Background LP thread catches phone confirmation BEFORE user even clicks Submit!
+                    confirm_ev.set()
+                    created = await flow.async_step_cloud_qr({})
+                    self.assertEqual(created["type"], "create_entry")
+                    self.assertEqual(created["data"][const.CONF_NET_KEY], "00112233445566778899aabbccddeeff")
+                    self.assertEqual(created["data"][const.CONF_IV_INDEX], 5)
+                    # Both /home/device_list (900001) and /v2/home/home_device_list (900099) are merged!
+                    dids = {d["did"] for d in created["data"][const.CONF_DEVICES]}
+                    self.assertEqual(dids, {"900001", "900099"})
+                    self.assertEqual(created["data"][const.CONF_MIBEACON_DEVICES][0]["mac"], "11:22:33:44:55:66")
+                    self.assertEqual(created["data"][const.CONF_PROXIES][0]["host"], "192.0.2.50")
+
+                    # Verify notificationUrl security check surfaces exact detail in HACS instead of looping pending
+                    state["confirm_event"] = None
+                    state["mode"] = "notification"
+                    flow_err = cf_mod.EspHomeXiaomiMeshConfigFlow()
+                    flow_err.hass = flow.hass
+                    await flow_err.async_step_user({"qr_cloud_sync": True, "cloud_region": "cn"})
+                    err_step = await flow_err.async_step_cloud_qr({})
+                    self.assertEqual(err_step["errors"]["base"], "cloud_sync_failed")
+                    self.assertIn("/verify-2fa", err_step["description_placeholders"]["qr_markdown"])
+
+                    # OptionsFlow cloud_qr_sync also works end-to-end
+                    state["mode"] = ""
+                    state["extra_home_device"] = False
+                    state["lp_calls"] = 0
+                    state["confirm_on_call"] = 1
+                    entry = ha_ce.ConfigEntry("e_qr", created["data"])
+                    flow.hass.register_entry(entry)
+                    opt = cf_mod.EspHomeXiaomiMeshConfigFlow.async_get_options_flow(entry)
+                    opt.hass = flow.hass
+                    opt.handler = entry.entry_id
+                    opt_qr = await opt.async_step_cloud_qr_sync(None)
+                    self.assertEqual(opt_qr["step_id"], "cloud_qr_sync")
+                    opt_done = await opt.async_step_cloud_qr_sync({"cloud_region": "cn"})
+                    self.assertEqual(opt_done["type"], "create_entry")
+                    self.assertEqual(len(opt_done["data"][const.CONF_DEVICES]), 2)
+
+                    # Secondary NetKey/AppKey selection via query_dev appkey_id_list + netkey_get/appkey_get
+                    sec_nk = "abcdef0123456789abcdef0123456789"
+                    sec_ak = "9876543210fedcba9876543210fedcba"
+                    state["secondary_net_key"] = sec_nk
+                    state["secondary_app_key"] = sec_ak
+                    state["lp_calls"] = 0
+                    state["confirm_on_call"] = 1
+                    flow_sec = cf_mod.EspHomeXiaomiMeshConfigFlow()
+                    flow_sec.hass = flow.hass
+                    await flow_sec.async_step_user({"qr_cloud_sync": True, "cloud_region": "cn"})
+                    created_sec = await flow_sec.async_step_cloud_qr({})
+                    self.assertEqual(created_sec["type"], "create_entry")
+                    self.assertEqual(created_sec["data"][const.CONF_NET_KEY], sec_nk)
+                    self.assertEqual(created_sec["data"][const.CONF_APP_KEY], sec_ak)
+                    state.pop("secondary_net_key", None)
+                    state.pop("secondary_app_key", None)
+
+                    state["shared_home_only"] = True
+                    state["omit_ctl_keys"] = False
+                    state["lp_calls"] = 0
+                    state["confirm_on_call"] = 1
+                    sess_sh = cf_mod._QR_MANAGER.start_session("cn")
+                    res_sh = await asyncio.to_thread(cf_mod._QR_MANAGER.poll_and_extract, sess_sh.flow_id, poll_timeout=4.0)
+                    self.assertEqual(res_sh["state"], "done")
+                    self.assertEqual(res_sh["summary"]["shared_mesh_devices"], 1)
+                    self.assertEqual(res_sh["summary"]["own_mesh_devices"], 0)
+                    self.assertEqual(len(res_sh["summary"]["network_id"]), 16)
+                    self.assertIn("共享家庭", res_sh["summary"]["warning"])
+
+                    # Missing NetKey rejection (never silently generate fake random keys!)
+                    state["omit_ctl_keys"] = True
+                    state["lp_calls"] = 0
+                    state["confirm_on_call"] = 1
+                    flow_shared = cf_mod.EspHomeXiaomiMeshConfigFlow()
+                    flow_shared.hass = flow.hass
+                    await flow_shared.async_step_user({"qr_cloud_sync": True, "cloud_region": "cn"})
+                    err_shared = await flow_shared.async_step_cloud_qr({})
+                    self.assertEqual(err_shared["type"], "form")
+                    self.assertEqual(err_shared["errors"]["base"], "cloud_sync_failed")
+                    self.assertIn("共享家庭", err_shared["description_placeholders"]["qr_markdown"])
+                    state.pop("shared_home_only", None)
+                    state.pop("omit_ctl_keys", None)
+
+                    # Placeholder all-f beaconkey retry with row pdid + fallback clearing & warning
+                    state["include_lock"] = True
+                    state["lp_calls"] = 0
+                    state["confirm_on_call"] = 1
+                    sess_lock = cf_mod._QR_MANAGER.start_session("cn")
+                    res_lock = await asyncio.to_thread(cf_mod._QR_MANAGER.poll_and_extract, sess_lock.flow_id, poll_timeout=4.0)
+                    self.assertEqual(res_lock["state"], "done")
+                    lock_entry = next(
+                        d for d in res_lock["bundle"]["mibeacon"]["devices"] if d["mac"] == "F6:19:6F:8C:61:DB"
+                    )
+                    self.assertEqual(lock_entry["beaconkey"], "")
+                    self.assertEqual(res_lock["summary"]["placeholder_beaconkey_devices"], ["门锁 (lumi.lock.bacn01)"])
+                    self.assertIn("全 f 占位符", res_lock["summary"]["warning"])
+
+                    # Retry with real row pdid=1890 recovers non-placeholder key when cloud returns it
+                    state["lock_retry_real_pdid"] = True
+                    state["lp_calls"] = 0
+                    state["confirm_on_call"] = 1
+                    sess_lock2 = cf_mod._QR_MANAGER.start_session("cn")
+                    res_lock2 = await asyncio.to_thread(cf_mod._QR_MANAGER.poll_and_extract, sess_lock2.flow_id, poll_timeout=4.0)
+                    lock_entry2 = next(
+                        d for d in res_lock2["bundle"]["mibeacon"]["devices"] if d["mac"] == "F6:19:6F:8C:61:DB"
+                    )
+                    self.assertEqual(lock_entry2["beaconkey"], "fedcba9876543210fedcba9876543210")
+                    self.assertNotIn("placeholder_beaconkey_devices", res_lock2["summary"])
+                    state.pop("include_lock", None)
+                    state.pop("lock_retry_real_pdid", None)
+                cf_mod._QR_MANAGER.clear()
+            finally:
+                _restore_modules(saved_mods)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+    def test_multi_brand_mesh_classification_and_manufacturer(self) -> None:
+        from xiaomi_mesh.mi_cloud import _infer_ele_num, _infer_mesh_category, _is_mesh_device
+        from xiaomi_mesh.miot_spec import infer_brand_manufacturer
+
+        self.assertEqual(_infer_mesh_category("yeelink.light.strip6", ""), "cct_light")
+        self.assertEqual(_infer_mesh_category("yeelink.light.mono1", ""), "light")
+        self.assertEqual(_infer_mesh_category("linp.switch.sw3", ""), "switch")
+        self.assertEqual(_infer_mesh_category("dooya.curtain.m1", ""), "curtain")
+        self.assertEqual(_infer_mesh_category("midea.aircondition.v1", ""), "climate")
+        self.assertEqual(_infer_ele_num("lemesh.switch.sw3b", split_count=0, model_ele_count=0), 3)
+        self.assertTrue(_is_mesh_device({"did": "123456", "model": "090615.switch.akstft", "pid": "16"}))
+        self.assertFalse(
+            _is_mesh_device({"did": "789012", "model": "linp.switch.q33", "localip": "192.168.1.2"})
+        )
+        self.assertEqual(infer_brand_manufacturer("linp.switch.q33"), "Linptech")
+        self.assertEqual(infer_brand_manufacturer("yeelink.light.color1"), "Yeelight")
+        self.assertEqual(infer_brand_manufacturer("lumi.switch.b2na"), "Aqara")
+        self.assertEqual(infer_brand_manufacturer("", protocol="bthome_v2"), "BTHome")
+    async def test_v0120_classification_split_names_and_cancel_session(self) -> None:
+        """Verify Wi-Fi/BLE device classification, split_names folding, and QR cancel_session()."""
+        from xiaomi_mesh.mi_cloud import (
+            MiCloudQrManager,
+            _classify_skipped_kind,
+            _is_mesh_device,
+            _is_mibeacon_device,
+        )
+
+        # 1. Direct classification predicates for edge-case Wi-Fi and numeric BLE devices
+        bar2_row = {"did": "2001", "name": "ScreenBar", "model": "xiaomi.light.bar2", "pid": "16"}
+        speaker_row = {"did": "2002", "name": "XiaoAI", "model": "xiaomi.wifispeaker.lx06"}
+        offline_wifi_row = {"did": "2003", "name": "Purifier", "model": "zhimi.airpurifier.mb3", "pid": "0"}
+        numeric_ble_row = {
+            "did": "3004",
+            "name": "BLE Thermometer",
+            "model": "miaomiaoce.sensor_ht.t2",
+            "mac": "AA:BB:CC:77:88:99",
+            "pid": "6",
+            "pdid": 1234,
+        }
+        for wifi_row in (bar2_row, speaker_row, offline_wifi_row):
+            self.assertFalse(_is_mesh_device(wifi_row))
+            self.assertFalse(_is_mibeacon_device(wifi_row))
+            self.assertEqual(_classify_skipped_kind(wifi_row), "wifi")
+
+        self.assertFalse(_is_mesh_device(numeric_ble_row))
+        self.assertTrue(_is_mibeacon_device(numeric_ble_row))
+
+        # Xiaomi may repeat the public Internet address in localip for BLE devices.
+        cloud_ip = "198.51.100.20"
+        ble_with_cloud_ip = {**numeric_ble_row, "localip": cloud_ip, "internet_ip": cloud_ip}
+        mesh_with_cloud_ip = {
+            "did": "3005", "model": "qmi.plug.psv3", "pid": "16",
+            "localip": cloud_ip, "internet_ip": cloud_ip,
+        }
+        self.assertTrue(_is_mibeacon_device(ble_with_cloud_ip))
+        self.assertTrue(_is_mesh_device(mesh_with_cloud_ip))
+        self.assertFalse(_is_mesh_device({**mesh_with_cloud_ip, "ssid": "actual-wifi"}))
+        self.assertFalse(_is_mibeacon_device({**ble_with_cloud_ip, "localip": "192.168.1.2"}))
+        self.assertFalse(_is_mesh_device({**mesh_with_cloud_ip, "model": "xiaomi.light.bar2"}))
+
+        # 2. End-to-end cloud extraction: Wi-Fi skipped with counts/examples, pid="6" routed to BLE, split_names folded
+        state: dict[str, Any] = {
+            "confirm_on_call": 1,
+            "extra_dev_items": [
+                bar2_row,
+                speaker_row,
+                offline_wifi_row,
+                numeric_ble_row,
+                {"did": "900001.s4", "name": "第四键", "model": "linp.switch.sw3b1", "pid": 16},
+            ],
+        }
+        srv, base = _make_fake_mi_cloud_server(state)
+        try:
+            mgr = MiCloudQrManager()
+            sess = mgr.start_session("cn", account_base=base, api_base=f"{base}/app", auto_poll=False)
+            res = await asyncio.to_thread(mgr.poll_and_extract, sess.flow_id, poll_timeout=4.0)
+            self.assertEqual(res["state"], "done")
+
+            mesh_devs = res["bundle"]["mesh"]["devices"]
+            mesh_dids = {d["did"] for d in mesh_devs}
+            self.assertEqual(mesh_dids, {"900001"})
+            self.assertNotIn("2001", mesh_dids)
+            self.assertNotIn("2002", mesh_dids)
+            self.assertNotIn("2003", mesh_dids)
+            self.assertNotIn("3004", mesh_dids)
+
+            # split_names folds child .s2/.s3/.s4 gang names sorted numerically by siid
+            dev_900001 = mesh_devs[0]
+            self.assertEqual(
+                list(dev_900001["split_names"].items()),
+                [("2", "中键"), ("3", "右键"), ("4", "第四键")],
+            )
+
+            # pid="6" numeric DID routes to MiBeacon/BLE devices
+            mb_macs = {d["mac"] for d in res["bundle"]["mibeacon"]["devices"]}
+            self.assertIn("AA:BB:CC:77:88:99", mb_macs)
+
+            # classification.skipped_non_ble reports accurate Wi-Fi counts, models, and examples
+            clf = res["summary"]["classification"]
+            self.assertEqual(clf["imported_mesh"], 1)
+            self.assertEqual(clf["imported_ble"], 2)
+            skipped = clf["skipped_non_ble"]
+            self.assertEqual(skipped["count"], 4)  # router + bar2 + lx06 + pid=0 purifier
+            self.assertEqual(skipped["by_kind"]["wifi"], 4)
+            self.assertIn("xiaomi.light.bar2", skipped["models"])
+            self.assertIn("xiaomi.wifispeaker.lx06", skipped["models"])
+            self.assertIn("zhimi.airpurifier.mb3", skipped["models"])
+            ex_dids = {e["did"] for e in skipped["examples"]}
+            self.assertTrue({"123456", "2001", "2002", "2003"}.issubset(ex_dids))
+
+            # 3. cancel_session() cancels active polling and wipes session state
+            ev_hold = threading.Event()
+            state["confirm_event"] = ev_hold
+            sess2 = mgr.start_session("cn", account_base=base, api_base=f"{base}/app", auto_poll=True)
+            fid2 = sess2.flow_id
+            self.assertIsNotNone(mgr.get_session(fid2))
+            mgr.cancel_session(fid2)
+            self.assertIsNone(mgr.get_session(fid2))
+            self.assertTrue(sess2.stop_event.is_set())
+            self.assertTrue(sess2.ready_event.is_set())
+            self.assertEqual(sess2.qr_data_uri, "")
+            self.assertIsNone(sess2.done_result)
+            mgr.cancel_session("")
+            mgr.cancel_session("missing_flow_id")
+            ev_hold.set()
+            mgr.clear()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+    async def test_v0122_cloud_roomlist_and_keystore_room_persistence(self) -> None:
+        """Verify roomlist extraction from /v2/homeroom/gethome and KeyStore room/discovery fields."""
+        import tempfile
+        from pathlib import Path
+
+        from xiaomi_mesh.key_store import KeyStore
+        from xiaomi_mesh.mi_cloud import MiCloudQrManager
+
+        state: dict[str, Any] = {
+            "confirm_on_call": 1,
+            "custom_homelist": [
+                {
+                    "id": "778899",
+                    "uid": 100012345,
+                    "roomlist": [
+                        {"name": "客厅", "dids": ["900001", "900001.s2"]},
+                        {"name": "卧室", "dids": ["blt.3.es3test"]},
+                    ],
+                }
+            ],
+        }
+        srv, base = _make_fake_mi_cloud_server(state)
+        try:
+            mgr = MiCloudQrManager()
+            sess = mgr.start_session("cn", account_base=base, api_base=f"{base}/app", auto_poll=False)
+            res = await asyncio.to_thread(mgr.poll_and_extract, sess.flow_id, poll_timeout=4.0)
+            self.assertEqual(res["state"], "done")
+            self.assertEqual(res["bundle"]["rooms"], ["客厅", "卧室"])
+            self.assertEqual(res["summary"]["rooms_count"], 2)
+            mesh_by_did = {d["did"]: d for d in res["bundle"]["mesh"]["devices"]}
+            mb_by_mac = {d["mac"]: d for d in res["bundle"]["mibeacon"]["devices"]}
+            self.assertEqual(mesh_by_did["900001"]["room"], "客厅")
+            self.assertEqual(mb_by_mac["11:22:33:44:55:66"]["room"], "卧室")
+
+            with tempfile.TemporaryDirectory() as td:
+                ks = KeyStore(Path(td) / "cfg.json")
+                ks.import_bundle(res["bundle"])
+                self.assertEqual({d.did: d.room for d in ks.mesh_devices()}["900001"], "客厅")
+                self.assertEqual(ks.mibeacon_keys_by_mac()["11:22:33:44:55:66"]["room"], "卧室")
+                opts = ks.set_discovery_options(auto_assign_room=False, auto_discover_ble=True)
+                self.assertEqual(opts, {"auto_assign_room": False, "auto_discover_ble": True})
+                ks.suppress_mibeacon_mac("11:22:33:44:55:66")
+                self.assertIn("11:22:33:44:55:66", ks.config["mibeacon"]["suppressed_macs"])
+                ks.upsert_proxy("198.51.100.12", 6053, name="esp-lr", room="客厅")
+                self.assertEqual(ks.config["proxies"][0]["room"], "客厅")
+        finally:
+            srv.shutdown()
+            srv.server_close()

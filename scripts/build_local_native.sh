@@ -48,6 +48,16 @@ if [[ "${SYS_NAME}" == "Darwin" ]]; then
   codesign --force --sign - "${TMP_FILE}"
   rm -f "${OUT_FILE}"
   mv "${TMP_FILE}" "${OUT_FILE}"
+  XM_NATIVE_DIR="${ROOT_DIR}/xiaomi_mesh/_native"
+  if [[ -d "${XM_NATIVE_DIR}" ]]; then
+    XM_OUT="${XM_NATIVE_DIR}/xiaomi_mesh_native.${TAG}.abi3.so"
+    XM_TMP="${XM_OUT}.tmp.$$"
+    cp "${SRC_LIB}" "${XM_TMP}"
+    strip -x "${XM_TMP}"
+    codesign --force --sign - "${XM_TMP}"
+    rm -f "${XM_OUT}"
+    mv "${XM_TMP}" "${XM_OUT}"
+  fi
 else
   SRC_LIB="${RUST_DIR}/target/release/libxiaomi_mesh_native.so"
   cp "${SRC_LIB}" "${OUT_FILE}"
