@@ -52,7 +52,7 @@ class _EspHomeProxyClientSplitMixin1:
         return "send_mesh_pdu" in self.services
     def _record_rtt(self, rtt_ms: float) -> None:
         sample = max(0.0, float(rtt_ms))
-        if self.rtt_ms is None:
+        if self.rtt_ms is None or (self.rtt_ms >= 35.0 and sample < 35.0):
             self.rtt_ms = sample
         else:
             self.rtt_ms = (1.0 - _RTT_EWMA_ALPHA) * self.rtt_ms + _RTT_EWMA_ALPHA * sample
@@ -131,7 +131,9 @@ class _EspHomeProxyClientSplitMixin1:
                 with contextlib.suppress(TimeoutError):
                     await self._request_one(MSG_CONNECT_REQ, b"", MSG_CONNECT_RESP, timeout=3.0)
 
+            t_info = time.monotonic()
             info_raw = await self._request_one(MSG_DEVICE_INFO_REQ, b"", MSG_DEVICE_INFO_RESP, timeout=timeout)
+            self._record_rtt((time.monotonic() - t_info) * 1000.0)
             name, mac, ver, bt_flags, bt_mac = server_name, "", "", 0, ""
             for fnum, wtype, val in pb_iter_views(info_raw):
                 if fnum == 2 and wtype == 2:

@@ -88,7 +88,12 @@ class _EspHomeProxyClientSplitMixin2:
                     break
                 t0 = time.monotonic()
                 await self._request_one(MSG_PING_REQ, b"", MSG_PING_RESP, timeout=pong_timeout)
-                self._record_rtt((time.monotonic() - t0) * 1000.0)
+                sample_ms = (time.monotonic() - t0) * 1000.0
+                self._record_rtt(sample_ms)
+                if sample_ms >= 35.0 and self._connected and not self._closing:
+                    t1 = time.monotonic()
+                    await self._request_one(MSG_PING_REQ, b"", MSG_PING_RESP, timeout=pong_timeout)
+                    self._record_rtt((time.monotonic() - t1) * 1000.0)
         except asyncio.CancelledError:
             return
         except Exception as exc:
