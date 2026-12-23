@@ -72,7 +72,13 @@ pub(crate) fn py_to_miot_val(obj: &Bound<'_, PyAny>) -> PyResult<MiotValue> {
     if let Ok(i) = obj.extract::<i64>() {
         return Ok(if i >= 0 { MiotValue::UInt(i as u64) } else { MiotValue::Int(i) });
     }
+    if let Ok(u) = obj.extract::<u64>() {
+        return Ok(MiotValue::UInt(u));
+    }
     if let Ok(f) = obj.extract::<f64>() {
+        if !f.is_finite() {
+            return Err(PyValueError::new_err("non-finite float"));
+        }
         return Ok(MiotValue::Float(f));
     }
     if let Ok(s) = obj.extract::<String>() {
