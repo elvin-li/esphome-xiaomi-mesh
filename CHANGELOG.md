@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.15] - 2026-12-23
+
+### Changed
+- Sync `smarthome-core` to `8b33f9e` (`mesh-core` BTHome v2 `0x62`–`0x67` objects and `0xF0`–`0xF2` metadata framing).
+
 ## [1.1.14] - 2026-12-22
 
 ### Fixed & Changed

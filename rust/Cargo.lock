@@ -58,7 +58,7 @@ dependencies = [
 [[package]]
 name = "catalog-engine"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=c8582c2f3a4860fde07c4f94f19359df0db03ff3#c8582c2f3a4860fde07c4f94f19359df0db03ff3"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=8b33f9ea6c6896d98e95e858793f8826bdd13551#8b33f9ea6c6896d98e95e858793f8826bdd13551"
 dependencies = [
  "anyhow",
  "flate2",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-store"
-version = "1.1.14"
+version = "1.1.15"
 dependencies = [
  "anyhow",
  "catalog-engine",
@@ -285,7 +285,7 @@ dependencies = [
 [[package]]
 name = "mesh-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=c8582c2f3a4860fde07c4f94f19359df0db03ff3#c8582c2f3a4860fde07c4f94f19359df0db03ff3"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=8b33f9ea6c6896d98e95e858793f8826bdd13551#8b33f9ea6c6896d98e95e858793f8826bdd13551"
 dependencies = [
  "aes",
  "anyhow",
@@ -309,7 +309,7 @@ version = "0.1.0"
 [[package]]
 name = "mesh-proto"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=c8582c2f3a4860fde07c4f94f19359df0db03ff3#c8582c2f3a4860fde07c4f94f19359df0db03ff3"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=8b33f9ea6c6896d98e95e858793f8826bdd13551#8b33f9ea6c6896d98e95e858793f8826bdd13551"
 dependencies = [
  "anyhow",
  "hex",
@@ -365,7 +365,7 @@ dependencies = [
 [[package]]
 name = "protocols-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=c8582c2f3a4860fde07c4f94f19359df0db03ff3#c8582c2f3a4860fde07c4f94f19359df0db03ff3"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=8b33f9ea6c6896d98e95e858793f8826bdd13551#8b33f9ea6c6896d98e95e858793f8826bdd13551"
 dependencies = [
  "anyhow",
  "base64",
@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "py-bridge"
-version = "1.1.14"
+version = "1.1.15"
 dependencies = [
  "catalog-store",
  "hex",
@@ -774,7 +774,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "xiaomi-cloud-auth"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=c8582c2f3a4860fde07c4f94f19359df0db03ff3#c8582c2f3a4860fde07c4f94f19359df0db03ff3"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=8b33f9ea6c6896d98e95e858793f8826bdd13551#8b33f9ea6c6896d98e95e858793f8826bdd13551"
 dependencies = [
  "anyhow",
  "base64",
