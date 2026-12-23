@@ -7,21 +7,7 @@ SIG BLE Mesh (`0x1827`/`0x1828`/`0x2A`/`0x2B`) and local names (`0x08`/`0x09`).
 """
 from __future__ import annotations
 
-def _load_split_part(_part: str, _g: dict) -> None:
-    import pathlib as _pl
-    _base = _pl.Path(_g.get("__xiaomi_mesh_dir__") or _g["__file__"]).resolve()
-    if _base.is_file():
-        _base = _base.parent
-    _p = _base / f"{_part}.py"
-    _prev = _g.get("__load_split_active__")
-    _g["__load_split_active__"] = True
-    try:
-        exec(compile(_p.read_bytes(), str(_p), "exec"), _g)
-    finally:
-        if _prev is None:
-            _g.pop("__load_split_active__", None)
-        else:
-            _g["__load_split_active__"] = _prev
+from xiaomi_mesh._split_loader import load_split_part as _load_split_part
 
 
 import collections

@@ -32,6 +32,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "bitflags"
+version = "2.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -52,10 +58,11 @@ dependencies = [
 [[package]]
 name = "catalog-engine"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=2ad2a31ef3c334616859a8d12f248d7c5ba28dfa#2ad2a31ef3c334616859a8d12f248d7c5ba28dfa"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=c8582c2f3a4860fde07c4f94f19359df0db03ff3#c8582c2f3a4860fde07c4f94f19359df0db03ff3"
 dependencies = [
  "anyhow",
  "flate2",
+ "parking_lot",
  "rustc-hash",
  "serde",
  "serde_json",
@@ -242,6 +249,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "lock_api"
+version = "0.4.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
 name = "md-5"
 version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -269,7 +285,7 @@ dependencies = [
 [[package]]
 name = "mesh-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=2ad2a31ef3c334616859a8d12f248d7c5ba28dfa#2ad2a31ef3c334616859a8d12f248d7c5ba28dfa"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=c8582c2f3a4860fde07c4f94f19359df0db03ff3#c8582c2f3a4860fde07c4f94f19359df0db03ff3"
 dependencies = [
  "aes",
  "anyhow",
@@ -293,7 +309,7 @@ version = "0.1.0"
 [[package]]
 name = "mesh-proto"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=2ad2a31ef3c334616859a8d12f248d7c5ba28dfa#2ad2a31ef3c334616859a8d12f248d7c5ba28dfa"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=c8582c2f3a4860fde07c4f94f19359df0db03ff3#c8582c2f3a4860fde07c4f94f19359df0db03ff3"
 dependencies = [
  "anyhow",
  "hex",
@@ -307,6 +323,29 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "parking_lot"
+version = "0.12.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
+dependencies = [
+ "lock_api",
+ "parking_lot_core",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "redox_syscall",
+ "smallvec",
+ "windows-link",
+]
 
 [[package]]
 name = "portable-atomic"
@@ -326,7 +365,7 @@ dependencies = [
 [[package]]
 name = "protocols-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=2ad2a31ef3c334616859a8d12f248d7c5ba28dfa#2ad2a31ef3c334616859a8d12f248d7c5ba28dfa"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=c8582c2f3a4860fde07c4f94f19359df0db03ff3#c8582c2f3a4860fde07c4f94f19359df0db03ff3"
 dependencies = [
  "anyhow",
  "base64",
@@ -423,6 +462,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redox_syscall"
+version = "0.5.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
+dependencies = [
+ "bitflags",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -481,6 +529,12 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "scopeguard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "serde"
@@ -639,6 +693,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-link"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
 name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -714,7 +774,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "xiaomi-cloud-auth"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=2ad2a31ef3c334616859a8d12f248d7c5ba28dfa#2ad2a31ef3c334616859a8d12f248d7c5ba28dfa"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=c8582c2f3a4860fde07c4f94f19359df0db03ff3#c8582c2f3a4860fde07c4f94f19359df0db03ff3"
 dependencies = [
  "anyhow",
  "base64",
