@@ -9,6 +9,10 @@ on:
       - "v*"
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-native:
     strategy:
@@ -46,7 +50,7 @@ jobs:
             ext: so
             use_zig: true
           - tag: darwin_arm64
-            os: macos-latest
+            os: macos-15-intel
             rust_target: aarch64-apple-darwin
             zig_target: aarch64-apple-darwin
             ext: dylib
@@ -90,7 +94,11 @@ jobs:
             export PYO3_NO_PYTHON=1
             cargo zigbuild --locked --release -p py-bridge --target "${{ matrix.zig_target }}"
           else
-            export PYO3_PYTHON="$(which python)"
+            if [ "$(uname -m)" != "arm64" ]; then
+              export PYO3_NO_PYTHON=1
+            else
+              export PYO3_PYTHON="$(which python3)"
+            fi
             cargo build --locked --release -p py-bridge --target "${{ matrix.rust_target }}"
           fi
 
@@ -100,8 +108,9 @@ jobs:
           SRC="rust/target/${{ matrix.rust_target }}/release/libxiaomi_mesh_native.${{ matrix.ext }}"
           OUT="dist-native/xiaomi_mesh_native.${{ matrix.tag }}.abi3.so"
           cp "${SRC}" "${OUT}"
-          if [ "${{ matrix.os }}" = "macos-latest" ]; then
+          if [ "${{ runner.os }}" = "macOS" ]; then
             strip -x "${OUT}"
+            file "${OUT}" | tee /dev/stderr | grep -q "Mach-O 64-bit dynamically linked shared library arm64"
           fi
           chmod 755 "${OUT}"
           ls -lh "${OUT}"

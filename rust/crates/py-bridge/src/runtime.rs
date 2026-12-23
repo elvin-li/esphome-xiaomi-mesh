@@ -5,10 +5,10 @@ use mesh_proto::runtime_core::{
     mac_str_to_u64, CommandKind, CoalescedEntry, MeshRuntimeCore, MutationValue, NativeMutation,
     PreparedBatchNative, DEFAULT_SEQ_BLOCK_STEP,
 };
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyDict, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyInt, PyList, PyString, PyTuple};
 use std::sync::{Mutex, MutexGuard};
 
 type ParsedAdvTuple = (String, u64, i16, u16, Vec<u8>, u64);
@@ -342,19 +342,31 @@ fn try_ingest_exact_tuple(
 }
 
 fn extract_adv_entry(entry: &Bound<'_, PyAny>) -> PyResult<ParsedAdvTuple> {
-    let (p_id, mac_any, rssi, svc_uuid, payload_any, now_ms): (
+    let (p_id, mac_any, rssi_any, uuid_any, payload_any, now_any): (
         String,
         Bound<'_, PyAny>,
-        i16,
-        u16,
         Bound<'_, PyAny>,
-        u64,
+        Bound<'_, PyAny>,
+        Bound<'_, PyAny>,
+        Bound<'_, PyAny>,
     ) = entry.extract()?;
+    if mac_any.is_instance_of::<PyBool>()
+        || rssi_any.is_instance_of::<PyBool>()
+        || uuid_any.is_instance_of::<PyBool>()
+        || now_any.is_instance_of::<PyBool>()
+    {
+        return Err(PyTypeError::new_err(
+            "BLE advertisement numeric fields cannot be bool",
+        ));
+    }
     let mac_u64 = if let Ok(s) = mac_any.downcast::<PyString>() {
         mac_str_to_u64(s.to_str()?)
     } else {
         mac_any.extract::<u64>()?
     };
+    let rssi = rssi_any.extract::<i16>()?;
+    let svc_uuid = uuid_any.extract::<u16>()?;
+    let now_ms = now_any.extract::<u64>()?;
     let payload = if let Ok(slice) = payload_any.extract::<&[u8]>() {
         slice.to_vec()
     } else {
