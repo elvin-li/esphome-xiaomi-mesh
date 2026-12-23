@@ -7,6 +7,7 @@ import os
 import pathlib
 import struct
 import sys
+import threading
 from types import CodeType
 from typing import Any
 
@@ -45,16 +46,21 @@ def _load_code(part_path: pathlib.Path) -> CodeType:
     _CODE_CACHE[path_str] = (mtime_ns, size, code)
 
     if pyc_path and not sys.dont_write_bytecode:
+        tmp_path = f"{pyc_path}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
             pyc_dir = os.path.dirname(pyc_path)
             os.makedirs(pyc_dir, exist_ok=True)
-            tmp_path = f"{pyc_path}.{os.getpid()}.tmp"
             with open(tmp_path, "wb") as fp:
                 fp.write(header)
                 marshal.dump(code, fp)
             os.replace(tmp_path, pyc_path)
-        except OSError:
-            pass
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            if not isinstance(sys.exc_info()[1], OSError):
+                raise
     return code
 
 

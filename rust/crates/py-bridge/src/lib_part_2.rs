@@ -235,12 +235,14 @@ pub(super) fn py_content_fingerprint_hex(data: &[u8]) -> String {
 #[pyfunction]
 #[pyo3(name = "atomic_write_if_changed", signature = (path, data, mode=None, fsync=false))]
 pub(super) fn py_atomic_write_if_changed(
+    py: Python<'_>,
     path: std::path::PathBuf,
     data: &[u8],
     mode: Option<u32>,
     fsync: bool,
 ) -> PyResult<bool> {
-    mesh_core::persist::atomic_write_if_changed(&path, data, mode, fsync)
+    let buf = data.to_vec();
+    py.allow_threads(move || mesh_core::persist::atomic_write_if_changed(&path, &buf, mode, fsync))
         .map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))
 }
 

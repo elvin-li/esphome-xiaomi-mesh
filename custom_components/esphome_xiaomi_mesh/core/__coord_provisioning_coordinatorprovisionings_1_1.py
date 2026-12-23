@@ -569,9 +569,15 @@ class _CoordinatorProvisioningSelfHealMixinSplitMixin1:
             except Exception as exc:
                 _LOGGER.debug("HA restore healed switch failed for %s: %s", did, exc)
 
+        def _reap_restore_task(t: asyncio.Task[Any]) -> None:
+            self._restore_tasks.discard(t)
+            if not t.cancelled():
+                with contextlib.suppress(BaseException):
+                    _ = t.exception()
+
         task = self.hass.async_create_background_task(
             _runner(),
             name=f"esphome_xiaomi_mesh_restore_{did}",
         )
         self._restore_tasks.add(task)
-        task.add_done_callback(self._restore_tasks.discard)
+        task.add_done_callback(_reap_restore_task)
