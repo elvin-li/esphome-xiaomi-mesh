@@ -3,13 +3,14 @@
 #![allow(unused_imports)]
 
 mod cloud;
+mod py_util;
 mod runtime;
 
 use mesh_core::esphome::{for_each_esphome_raw_adv, has_relevant_ble_ad};
 use mesh_core::mibeacon::{
     build_mibeacon_v2_nonce, build_mibeacon_v4_nonce, decrypt_mibeacon_frame,
-    expand_legacy_beaconkey, is_placeholder_beaconkey, parse_mibeacon, parse_mibeacon_objects,
-    MiBeaconFrame,
+    decrypt_mibeacon_ref_with_cipher, expand_legacy_beaconkey, is_placeholder_beaconkey,
+    mac_le_to_u64, parse_mibeacon, parse_mibeacon_objects, MiBeaconFrameRef,
 };
 use mesh_proto::access::{
     decode_access_message, decode_miot_value, encode_config_appkey_add,
@@ -37,13 +38,15 @@ use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyByteArray, PyBytes, PyDict, PyList, PyMemoryView, PyTuple};
+use py_util::{
+    extract_bytes_or_seq, maybe_allow_threads, parse_raw_ble_adv_ref, BytesLike, ParsedBleAdvRef,
+    CRYPTO_GIL_RELEASE_THRESHOLD, GIL_RELEASE_ADV_BYTES,
+};
 use runtime::MeshRuntime;
-
-const CRYPTO_GIL_RELEASE_THRESHOLD: usize = 4 * 1024;
 
 #[pyclass(name = "EsphomeStreamCodec")]
 struct PyEsphomeStreamCodec {
-    inner: protocols_core::esphome_frame::EsphomeStreamCodec,
+    inner: std::sync::Mutex<protocols_core::esphome_frame::EsphomeStreamCodec>,
 }
 
 #[pyclass(name = "TelemetryGate")]
@@ -322,17 +325,30 @@ fn py_match_proxy_service_data(
     service_data: &[u8],
     network_id: &[u8],
     identity_key: Option<&[u8]>,
-    known_addresses: Option<Vec<u16>>,
+    known_addresses: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<(bool, Option<u16>)> {
     let nid8: &[u8; 8] = network_id
         .try_into()
         .map_err(|_| PyValueError::new_err("network_id must be 8 bytes"))?;
     let ik16: Option<[u8; 16]> = identity_key.and_then(|b| b.try_into().ok());
+    let addrs: Vec<u16> = match known_addresses {
+        Some(obj) if !obj.is_none() => {
+            let mut out = Vec::with_capacity(obj.len().unwrap_or(0).min(1024));
+            for item in obj.iter()? {
+                out.push(crate::runtime::extract_int_strict::<u16>(
+                    &item?,
+                    "known_address",
+                )?);
+            }
+            out
+        }
+        _ => Vec::new(),
+    };
     Ok(match_proxy_service_data(
         service_data,
         nid8,
         ik16.as_ref(),
-        &known_addresses.unwrap_or_default(),
+        &addrs,
     ))
 }
 
@@ -622,25 +638,39 @@ fn py_parse_composition_data_page0(py: Python<'_>, data: &[u8]) -> PyResult<Opti
 
 #[pyfunction]
 #[pyo3(name = "rgb_to_hsl16")]
-fn py_rgb_to_hsl16(r: u8, g: u8, b: u8) -> (u16, u16, u16) {
+fn py_rgb_to_hsl16(
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] r: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] g: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] b: u8,
+) -> (u16, u16, u16) {
     rgb_to_hsl16(r, g, b)
 }
 
 #[pyfunction]
 #[pyo3(name = "hsl16_to_rgb")]
-fn py_hsl16_to_rgb(hue16: u16, sat16: u16, light16: u16) -> (u8, u8, u8) {
+fn py_hsl16_to_rgb(
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] hue16: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] sat16: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] light16: u16,
+) -> (u8, u8, u8) {
     hsl16_to_rgb(hue16, sat16, light16)
 }
 
 #[pyfunction]
 #[pyo3(name = "rgb24_to_hsl16")]
-fn py_rgb24_to_hsl16(rgb24: u32) -> (u16, u16, u16) {
+fn py_rgb24_to_hsl16(
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u32>")] rgb24: u32,
+) -> (u16, u16, u16) {
     rgb24_to_hsl16(rgb24)
 }
 
 #[pyfunction]
 #[pyo3(name = "hsl16_to_rgb24")]
-fn py_hsl16_to_rgb24(hue16: u16, sat16: u16, light16: u16) -> u32 {
+fn py_hsl16_to_rgb24(
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] hue16: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] sat16: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] light16: u16,
+) -> u32 {
     hsl16_to_rgb24(hue16, sat16, light16)
 }
 
@@ -648,10 +678,10 @@ fn py_hsl16_to_rgb24(hue16: u16, sat16: u16, light16: u16) -> u32 {
 #[pyo3(name = "encode_hsl_set", signature = (lightness, hue, saturation, tid, ack=true))]
 fn py_encode_hsl_set<'py>(
     py: Python<'py>,
-    lightness: u16,
-    hue: u16,
-    saturation: u16,
-    tid: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] lightness: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] hue: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] saturation: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] tid: u8,
     ack: bool,
 ) -> Bound<'py, PyBytes> {
     PyBytes::new_bound(py, &encode_hsl_set(lightness, hue, saturation, tid, ack))

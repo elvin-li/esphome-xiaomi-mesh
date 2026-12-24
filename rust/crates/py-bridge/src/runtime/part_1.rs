@@ -133,7 +133,7 @@ impl MeshRuntime {
         mac: &str,
         #[pyo3(from_py_with = "crate::runtime::py_int_strict::<i16>")] rssi: i16,
         #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] service_uuid: u16,
-        raw_payload: &[u8],
+        raw_payload: BytesLike,
         #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u64>")] now_ms: u64,
     ) -> PyResult<PyObject> {
         let (_status, muts) = self.ingest_ble_adv_with_status_inner(
@@ -142,7 +142,7 @@ impl MeshRuntime {
             mac,
             rssi,
             service_uuid,
-            raw_payload,
+            &raw_payload,
             now_ms,
         )?;
         mutations_to_py(py, muts)
@@ -157,7 +157,7 @@ impl MeshRuntime {
         mac: &str,
         #[pyo3(from_py_with = "crate::runtime::py_int_strict::<i16>")] rssi: i16,
         #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] service_uuid: u16,
-        raw_payload: &[u8],
+        raw_payload: BytesLike,
         #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u64>")] now_ms: u64,
     ) -> PyResult<(u8, PyObject)> {
         let (status, muts) = self.ingest_ble_adv_with_status_inner(
@@ -166,7 +166,7 @@ impl MeshRuntime {
             mac,
             rssi,
             service_uuid,
-            raw_payload,
+            &raw_payload,
             now_ms,
         )?;
         Ok((status, mutations_to_py(py, muts)?))
@@ -307,19 +307,18 @@ impl MeshRuntime {
         &self,
         py: Python<'_>,
         proxy_id: &str,
-        payload: &[u8],
+        payload: BytesLike,
         #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u64>")] now_ms: u64,
     ) -> PyResult<PyObject> {
-        let muts = if payload.len() < GIL_RELEASE_ADV_BYTES {
+        let slice = payload.as_slice();
+        let muts = if slice.len() < GIL_RELEASE_ADV_BYTES {
             self.lock_core()?
-                .ingest_esphome_raw_adv_batch(proxy_id, payload, now_ms)
+                .ingest_esphome_raw_adv_batch(proxy_id, slice, now_ms)
         } else {
-            let p_id = proxy_id.to_string();
-            let buf = payload.to_vec();
             py.allow_threads(|| -> PyResult<_> {
                 Ok(self
                     .lock_core()?
-                    .ingest_esphome_raw_adv_batch(&p_id, &buf, now_ms))
+                    .ingest_esphome_raw_adv_batch(proxy_id, slice, now_ms))
             })?
         };
         mutations_to_py(py, muts)

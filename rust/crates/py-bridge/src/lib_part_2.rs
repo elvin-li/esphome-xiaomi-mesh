@@ -8,45 +8,62 @@ impl PyEsphomeStreamCodec {
     #[pyo3(signature = (use_noise=false))]
     fn new(use_noise: bool) -> Self {
         Self {
-            inner: protocols_core::esphome_frame::EsphomeStreamCodec::new(use_noise),
+            inner: std::sync::Mutex::new(
+                protocols_core::esphome_frame::EsphomeStreamCodec::new(use_noise),
+            ),
         }
     }
 
     fn is_noise(&self) -> bool {
-        self.inner.is_noise()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).is_noise()
     }
 
     fn is_ready(&self) -> bool {
-        self.inner.is_ready()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).is_ready()
     }
 
     fn start_handshake<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
         psk: &str,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let out = self
-            .inner
-            .start_handshake(psk)
+        let out = py
+            .allow_threads(|| {
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .start_handshake(psk)
+            })
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(PyBytes::new_bound(py, &out))
     }
 
-    fn complete_handshake(&mut self, chunk: &[u8]) -> PyResult<bool> {
-        self.inner
-            .complete_handshake(chunk)
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+    fn complete_handshake(&self, py: Python<'_>, chunk: BytesLike) -> PyResult<bool> {
+        let slice = chunk.as_slice();
+        py.allow_threads(|| {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .complete_handshake(slice)
+        })
+        .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     fn feed_bytes<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
-        chunk: &[u8],
+        chunk: BytesLike,
     ) -> PyResult<Bound<'py, PyList>> {
-        let frames = self
-            .inner
-            .feed_bytes(chunk)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let slice = chunk.as_slice();
+        let frames = maybe_allow_threads!(
+            py,
+            slice.len(),
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .feed_bytes(slice)
+        )
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let out = PyList::empty_bound(py);
         for (msg_type, payload) in frames {
             let tup = PyTuple::new_bound(
@@ -62,15 +79,21 @@ impl PyEsphomeStreamCodec {
     }
 
     fn encode_frame<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
-        msg_type: u32,
-        payload: &[u8],
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u32>")] msg_type: u32,
+        payload: BytesLike,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let out = self
-            .inner
-            .encode_frame(msg_type, payload)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let slice = payload.as_slice();
+        let out = maybe_allow_threads!(
+            py,
+            slice.len(),
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .encode_frame(msg_type, slice)
+        )
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(PyBytes::new_bound(py, &out))
     }
 }
@@ -79,7 +102,10 @@ impl PyEsphomeStreamCodec {
 impl PyTelemetryGate {
     #[new]
     #[pyo3(signature = (min_capacity=512, window_s=60.0))]
-    fn new(min_capacity: usize, window_s: f64) -> Self {
+    fn new(
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<usize>")] min_capacity: usize,
+        window_s: f64,
+    ) -> Self {
         Self {
             inner: mesh_core::telemetry::TelemetryGate::new(min_capacity, window_s),
         }
@@ -228,8 +254,13 @@ pub(super) fn py_should_suppress_jitter(
 
 #[pyfunction]
 #[pyo3(name = "content_fingerprint_hex")]
-pub(super) fn py_content_fingerprint_hex(data: &[u8]) -> String {
-    mesh_core::persist::content_fingerprint_hex(data)
+pub(super) fn py_content_fingerprint_hex(py: Python<'_>, data: BytesLike) -> String {
+    let slice = data.as_slice();
+    maybe_allow_threads!(
+        py,
+        slice.len(),
+        mesh_core::persist::content_fingerprint_hex(slice)
+    )
 }
 
 #[pyfunction]
@@ -237,20 +268,20 @@ pub(super) fn py_content_fingerprint_hex(data: &[u8]) -> String {
 pub(super) fn py_atomic_write_if_changed(
     py: Python<'_>,
     path: std::path::PathBuf,
-    data: &[u8],
+    data: BytesLike,
     #[pyo3(from_py_with = "crate::runtime::py_opt_int_strict::<u32>")] mode: Option<u32>,
     fsync: bool,
 ) -> PyResult<bool> {
-    let buf = data.to_vec();
-    py.allow_threads(move || mesh_core::persist::atomic_write_if_changed(&path, &buf, mode, fsync))
+    let slice = data.as_slice();
+    py.allow_threads(|| mesh_core::persist::atomic_write_if_changed(&path, slice, mode, fsync))
         .map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))
 }
 
 #[pyfunction]
 #[pyo3(name = "evaluate_coin_cell_health", signature = (reported_pct, voltage_mv=None, ambient_temp_c=None, drain_pct_per_day=None))]
 pub(super) fn py_evaluate_coin_cell_health(
-    reported_pct: u8,
-    voltage_mv: Option<u16>,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] reported_pct: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_opt_int_strict::<u16>")] voltage_mv: Option<u16>,
     ambient_temp_c: Option<f32>,
     drain_pct_per_day: Option<f32>,
 ) -> (&'static str, u8, Option<u16>) {
@@ -281,7 +312,7 @@ impl PyProxyLinkScorer {
         &self,
         device_id: &str,
         proxy_id: &str,
-        rssi_dbm: i16,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<i16>")] rssi_dbm: i16,
         room_hint: &str,
         now_s: f64,
     ) {
@@ -306,10 +337,16 @@ impl PyProxyLinkScorer {
         blocked_proxies: Option<Vec<String>>,
     ) -> (Option<String>, Option<String>) {
         let blocked = blocked_proxies.unwrap_or_default();
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .select_best_proxies(device_id, now_s, |pid| !blocked.iter().any(|b| b == pid))
+        let scorer = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if blocked.len() > 8 {
+            let blocked_set: std::collections::HashSet<&str> =
+                blocked.iter().map(String::as_str).collect();
+            scorer.select_best_proxies(device_id, now_s, |pid| !blocked_set.contains(pid))
+        } else {
+            scorer.select_best_proxies(device_id, now_s, |pid| {
+                !blocked.iter().any(|b| b == pid)
+            })
+        }
     }
 
     #[pyo3(signature = (now_s, weak_rssi_dbm=-85.0))]

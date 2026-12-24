@@ -160,11 +160,11 @@ pub(super) fn py_expand_legacy_beaconkey<'py>(
 pub(super) fn py_build_mibeacon_v4_nonce<'py>(
     py: Python<'py>,
     mac_le: &[u8],
-    pdid: u16,
-    frame_cnt: u8,
-    ext0: u8,
-    ext1: u8,
-    ext2: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] pdid: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] frame_cnt: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] ext0: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] ext1: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] ext2: u8,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let m: &[u8; 6] = mac_le.try_into().map_err(|_| PyValueError::new_err("mac_le must be 6 bytes"))?;
     Ok(PyBytes::new_bound(
@@ -178,12 +178,12 @@ pub(super) fn py_build_mibeacon_v4_nonce<'py>(
 #[pyo3(name = "build_mibeacon_v2_nonce")]
 pub(super) fn py_build_mibeacon_v2_nonce<'py>(
     py: Python<'py>,
-    frame_ctrl: u16,
-    pdid: u16,
-    frame_cnt: u8,
-    ext0: u8,
-    ext1: u8,
-    ext2: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] frame_ctrl: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] pdid: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] frame_cnt: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] ext0: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] ext1: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] ext2: u8,
     mac_le: &[u8],
 ) -> PyResult<Bound<'py, PyBytes>> {
     let m: &[u8; 6] = mac_le.try_into().map_err(|_| PyValueError::new_err("mac_le must be 6 bytes"))?;
@@ -237,10 +237,10 @@ pub(super) fn py_decrypt_mibeacon<'py>(
 #[pyo3(name = "decrypt_mibeacon_parts")]
 pub(super) fn py_decrypt_mibeacon_parts<'py>(
     py: Python<'py>,
-    version: u8,
-    frame_ctrl: u16,
-    pdid: u16,
-    frame_cnt: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] version: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] frame_ctrl: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] pdid: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] frame_cnt: u8,
     mac_le: &[u8],
     payload: &[u8],
     bindkey: &[u8],
@@ -248,23 +248,23 @@ pub(super) fn py_decrypt_mibeacon_parts<'py>(
     encrypted: bool,
 ) -> Option<(Bound<'py, PyBytes>, u32)> {
     let ml: [u8; 6] = mac_le.try_into().ok()?;
-    let frame = MiBeaconFrame {
+    let frame = MiBeaconFrameRef {
         version,
         frame_ctrl,
         product_id: pdid,
         frame_cnt,
-        mac: String::new(),
         mac_le: ml,
+        mac_u64: mac_le_to_u64(&ml),
         encrypted,
         has_object,
         is_mesh: (frame_ctrl & 0x0080) != 0,
         registered: (frame_ctrl & 0x0100) != 0,
         auth_mode: ((frame_ctrl >> 10) & 0x03) as u8,
         capability: None,
-        payload: payload.to_vec(),
+        payload,
         mesh_info: 0,
     };
-    let (plain, cnt) = decrypt_mibeacon_frame(&frame, bindkey).ok()?;
+    let (plain, cnt) = decrypt_mibeacon_ref_with_cipher(&frame, None, bindkey).ok()?;
     Some((PyBytes::new_bound(py, &plain), cnt))
 }
 
@@ -272,14 +272,26 @@ pub(super) fn py_decrypt_mibeacon_parts<'py>(
 #[pyo3(name = "aes128_ccm_decrypt")]
 pub(super) fn py_aes128_ccm_decrypt<'py>(
     py: Python<'py>,
-    key: &[u8],
-    nonce: &[u8],
-    aad: &[u8],
-    ciphertext: &[u8],
-    tag: &[u8],
+    key: BytesLike,
+    nonce: BytesLike,
+    aad: BytesLike,
+    ciphertext: BytesLike,
+    tag: BytesLike,
 ) -> Option<Bound<'py, PyBytes>> {
-    let k16: &[u8; 16] = key.try_into().ok()?;
-    let plain = aes128_ccm_decrypt(k16, nonce, aad, ciphertext, tag).ok()?;
+    let k16: &[u8; 16] = key.as_slice().try_into().ok()?;
+    let total_len = aad.len().saturating_add(ciphertext.len());
+    let plain = maybe_allow_threads!(
+        py,
+        total_len,
+        aes128_ccm_decrypt(
+            k16,
+            nonce.as_slice(),
+            aad.as_slice(),
+            ciphertext.as_slice(),
+            tag.as_slice(),
+        )
+    )
+    .ok()?;
     Some(PyBytes::new_bound(py, &plain))
 }
 
@@ -300,7 +312,7 @@ pub(super) fn py_parse_mibeacon_objects<'py>(
 #[pyo3(name = "decode_mibeacon_eid", signature = (eid, edata, model=""))]
 pub(super) fn py_decode_mibeacon_eid(
     py: Python<'_>,
-    eid: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] eid: u16,
     edata: &[u8],
     model: &str,
 ) -> PyResult<PyObject> {
@@ -323,58 +335,99 @@ pub(super) fn py_has_relevant_ble_ad(raw: &[u8]) -> bool {
     has_relevant_ble_ad(raw)
 }
 
-pub(super) fn parsed_ble_adv_to_py_dict(py: Python<'_>, p: ParsedBleAdv) -> PyResult<Bound<'_, PyDict>> {
+pub(super) fn parsed_ble_adv_ref_to_py_dict<'py>(
+    py: Python<'py>,
+    p: ParsedBleAdvRef<'_>,
+) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new_bound(py);
-    let mm: Vec<Bound<'_, PyBytes>> = p.mesh_message.iter().map(|v| PyBytes::new_bound(py, v)).collect();
-    let mb: Vec<Bound<'_, PyBytes>> = p.mesh_beacon.iter().map(|v| PyBytes::new_bound(py, v)).collect();
+    let mm = PyList::new_bound(py, p.mesh_message.into_iter().map(|v| PyBytes::new_bound(py, v)));
+    let mb = PyList::new_bound(py, p.mesh_beacon.into_iter().map(|v| PyBytes::new_bound(py, v)));
     let sd16 = PyDict::new_bound(py);
     for (u, v) in p.svc_data_16 {
-        sd16.set_item(u, PyBytes::new_bound(py, &v))?;
+        sd16.set_item(u, PyBytes::new_bound(py, v))?;
     }
     let mfr = PyDict::new_bound(py);
     for (cid, v) in p.mfr_data {
-        mfr.set_item(cid, PyBytes::new_bound(py, &v))?;
+        mfr.set_item(cid, PyBytes::new_bound(py, v))?;
     }
     d.set_item(intern!(py, "mesh_message"), mm)?;
     d.set_item(intern!(py, "mesh_beacon"), mb)?;
     d.set_item(intern!(py, "service_data_16"), sd16)?;
     d.set_item(intern!(py, "uuids_16"), p.uuids_16)?;
     d.set_item(intern!(py, "manufacturer_data"), mfr)?;
-    d.set_item(intern!(py, "local_name"), p.local_name)?;
+    d.set_item(intern!(py, "local_name"), p.local_name.as_ref())?;
     d.set_item(intern!(py, "relevant"), p.relevant)?;
     Ok(d)
 }
 
 #[pyfunction]
 #[pyo3(name = "parse_raw_ble_adv", signature = (raw_ad, require_relevant=false))]
-pub(super) fn py_parse_raw_ble_adv(py: Python<'_>, raw_ad: &[u8], require_relevant: bool) -> PyResult<Option<PyObject>> {
-    let Some(p) = parse_raw_ble_adv(raw_ad, require_relevant) else {
+pub(super) fn py_parse_raw_ble_adv(
+    py: Python<'_>,
+    raw_ad: &[u8],
+    require_relevant: bool,
+) -> PyResult<Option<PyObject>> {
+    let Some(p) = parse_raw_ble_adv_ref(raw_ad, require_relevant) else {
         return Ok(None);
     };
-    Ok(Some(parsed_ble_adv_to_py_dict(py, p)?.into()))
+    Ok(Some(parsed_ble_adv_ref_to_py_dict(py, p)?.into()))
 }
 
 #[pyfunction]
 #[pyo3(name = "decode_esphome_raw_advs", signature = (payload, relevant_only=true, collect_adv=true))]
 pub(super) fn py_decode_esphome_raw_advs(
     py: Python<'_>,
-    payload: &[u8],
+    payload: BytesLike,
     relevant_only: bool,
     collect_adv: bool,
 ) -> PyResult<(usize, PyObject)> {
-    let mut total_count = 0usize;
+    let slice = payload.as_slice();
     if !collect_adv {
-        for_each_esphome_raw_adv(payload, false, |_adv| {
-            total_count += 1;
-        });
+        let count_fn = || {
+            let mut count = 0usize;
+            for_each_esphome_raw_adv(slice, false, |_adv| {
+                count += 1;
+            });
+            count
+        };
+        let total_count = if slice.len() >= GIL_RELEASE_ADV_BYTES {
+            py.allow_threads(count_fn)
+        } else {
+            count_fn()
+        };
         return Ok((total_count, PyList::empty_bound(py).into()));
     }
     let out = PyList::empty_bound(py);
     let k_address = intern!(py, "address");
     let k_rssi = intern!(py, "rssi");
     let k_address_type = intern!(py, "address_type");
+    if slice.len() >= GIL_RELEASE_ADV_BYTES {
+        let (total_count, items) = py.allow_threads(|| {
+            let mut count = 0usize;
+            let mut kept = Vec::new();
+            for_each_esphome_raw_adv(slice, false, |adv| {
+                count += 1;
+                if adv.data.is_empty() && relevant_only {
+                    return;
+                }
+                if let Some(parsed) = parse_raw_ble_adv_ref(adv.data, relevant_only) {
+                    kept.push((adv.address, adv.rssi, adv.address_type, parsed));
+                }
+            });
+            (count, kept)
+        });
+        for (address, rssi, address_type, parsed) in items {
+            let d = parsed_ble_adv_ref_to_py_dict(py, parsed)?;
+            d.set_item(k_address, address)?;
+            d.set_item(k_rssi, rssi)?;
+            d.set_item(k_address_type, address_type)?;
+            out.append(d)?;
+        }
+        return Ok((total_count, out.into()));
+    }
+    let mut total_count = 0usize;
     let mut err: Option<PyErr> = None;
-    for_each_esphome_raw_adv(payload, false, |adv| {
+    for_each_esphome_raw_adv(slice, false, |adv| {
         if err.is_some() {
             return;
         }
@@ -382,8 +435,8 @@ pub(super) fn py_decode_esphome_raw_advs(
         if adv.data.is_empty() && relevant_only {
             return;
         }
-        if let Some(parsed) = parse_raw_ble_adv(adv.data, relevant_only) {
-            match parsed_ble_adv_to_py_dict(py, parsed) {
+        if let Some(parsed) = parse_raw_ble_adv_ref(adv.data, relevant_only) {
+            match parsed_ble_adv_ref_to_py_dict(py, parsed) {
                 Ok(d) => {
                     if let Err(e) = d
                         .set_item(k_address, adv.address)
@@ -475,7 +528,8 @@ pub(super) fn catalog_lookup_template_by_urn<'py>(
     py: Python<'py>,
     urn: &str,
 ) -> Option<Bound<'py, PyBytes>> {
-    catalog_store::lookup_template_arc_by_urn(urn).map(|v| PyBytes::new_bound(py, &v))
+    py.allow_threads(|| catalog_store::lookup_template_arc_by_urn(urn))
+        .map(|v| PyBytes::new_bound(py, &v))
 }
 
 #[pyfunction]
@@ -483,7 +537,7 @@ pub(super) fn catalog_lookup_template_for_model<'py>(
     py: Python<'py>,
     model: &str,
 ) -> Option<(String, Bound<'py, PyBytes>)> {
-    catalog_store::lookup_template_arc_for_model(model)
+    py.allow_threads(|| catalog_store::lookup_template_arc_for_model(model))
         .map(|(urn, tpl)| (urn, PyBytes::new_bound(py, &tpl)))
 }
 
@@ -519,18 +573,11 @@ pub(super) fn catalog_clear_cache() {
     catalog_store::clear_cache();
 }
 
-pub(super) fn extract_bytes_cow(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
-    if let Ok(b) = obj.extract::<&[u8]>() {
-        return Ok(b.to_vec());
-    }
-    obj.extract::<Vec<u8>>()
-}
-
 #[pyfunction]
 #[pyo3(signature = (uuid16, payload, mac = "", bindkey = None))]
 pub(super) fn bthome_parse_service_data<'py>(
     py: Python<'py>,
-    uuid16: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] uuid16: u16,
     payload: &Bound<'py, PyAny>,
     mac: &str,
     bindkey: Option<&Bound<'py, PyAny>>,
@@ -543,16 +590,16 @@ pub(super) fn bthome_parse_service_data<'py>(
     Option<u32>,
     Bound<'py, PyList>,
 )> {
-    let payload_vec = extract_bytes_cow(payload)?;
-    let bk_vec = match bindkey {
-        Some(b) if !b.is_none() => Some(extract_bytes_cow(b)?),
+    let payload_bl = extract_bytes_or_seq(payload)?;
+    let bk_bl = match bindkey {
+        Some(b) if !b.is_none() => Some(extract_bytes_or_seq(b)?),
         _ => None,
     };
     let frame = mesh_core::bthome::parse_bthome_service_data(
         uuid16,
-        &payload_vec,
+        payload_bl.as_slice(),
         mac,
-        bk_vec.as_deref(),
+        bk_bl.as_ref().map(BytesLike::as_slice),
     )
     .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let meas_list = PyList::empty_bound(py);

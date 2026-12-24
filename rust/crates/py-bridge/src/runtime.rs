@@ -1,6 +1,7 @@
 //! Thin PyO3 wrapper delegating all stateful runtime logic to `mesh_proto::runtime_core::MeshRuntimeCore`.
 #![allow(unused_imports)]
 
+use crate::py_util::{BytesLike, GIL_RELEASE_ADV_BYTES};
 use mesh_proto::runtime_core::{
     mac_str_to_u64, CommandKind, CoalescedEntry, MeshRuntimeCore, MutationValue, NativeMutation,
     PreparedBatchNative, DEFAULT_SEQ_BLOCK_STEP,
@@ -9,12 +10,12 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyInt, PyList, PyString, PyTuple};
+use std::borrow::Cow;
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
 type ParsedAdvTuple = (String, u64, i16, u16, Vec<u8>, u64);
 
 pub(crate) const MAX_ADV_BATCH_RESERVE: usize = 65536;
-pub(crate) const GIL_RELEASE_ADV_BYTES: usize = 512;
 pub(crate) const INLINE_EXACT_BATCH_LIMIT: usize = 16;
 pub(crate) const MAX_COALESCE_QUEUE: usize = 1024;
 
@@ -212,12 +213,12 @@ fn mutations_to_py(py: Python<'_>, muts: Vec<NativeMutation>) -> PyResult<PyObje
     let mut last_mac: Option<(std::sync::Arc<str>, Py<PyString>)> = None;
     let mut last_proxy: Option<(std::sync::Arc<str>, Py<PyString>)> = None;
     let mut last_nearest: Option<(std::sync::Arc<str>, Py<PyString>)> = None;
-    let mut last_key: Option<(String, Py<PyString>)> = None;
+    let mut last_key: Option<(Cow<'static, str>, Py<PyString>)> = None;
     let mut last_source: Option<(*const u8, Py<PyString>)> = None;
     let mut last_component: Option<(*const u8, Py<PyString>)> = None;
-    let mut last_kind: Option<(String, Py<PyString>)> = None;
+    let mut last_kind: Option<(Cow<'static, str>, Py<PyString>)> = None;
 
-    let mut dicts: Vec<PyObject> = Vec::with_capacity(muts.len());
+    let out = PyList::empty_bound(py);
     for m in muts {
         let d = PyDict::new_bound(py);
 
@@ -252,11 +253,12 @@ fn mutations_to_py(py: Python<'_>, muts: Vec<NativeMutation>) -> PyResult<PyObje
         };
         d.set_item(k_mac, py_mac)?;
 
+        let is_raw_ack = matches!(m.kind.as_ref(), "mesh_seg_ack" | "mesh_ind_ack");
         let py_kind = match &last_kind {
-            Some((prev, s)) if prev == m.kind.as_ref() => s.bind(py).clone(),
+            Some((prev, s)) if prev.as_ref() == m.kind.as_ref() => s.bind(py).clone(),
             _ => {
                 let s = PyString::new_bound(py, m.kind.as_ref());
-                last_kind = Some((m.kind.to_string(), s.clone().unbind()));
+                last_kind = Some((m.kind, s.clone().unbind()));
                 s
             }
         };
@@ -267,19 +269,17 @@ fn mutations_to_py(py: Python<'_>, muts: Vec<NativeMutation>) -> PyResult<PyObje
         d.set_item(k_eiid, m.eiid)?;
 
         let py_key = match &last_key {
-            Some((prev, s)) if prev == m.key.as_ref() => s.bind(py).clone(),
+            Some((prev, s)) if prev.as_ref() == m.key.as_ref() => s.bind(py).clone(),
             _ => {
                 let s = PyString::new_bound(py, m.key.as_ref());
-                last_key = Some((m.key.to_string(), s.clone().unbind()));
+                last_key = Some((m.key, s.clone().unbind()));
                 s
             }
         };
         d.set_item(k_key, py_key)?;
 
-        let py_val = match (&*m.kind, m.value) {
-            ("mesh_seg_ack" | "mesh_ind_ack", MutationValue::Bytes(bs)) => {
-                PyBytes::new_bound(py, &bs).into()
-            }
+        let py_val = match (is_raw_ack, m.value) {
+            (true, MutationValue::Bytes(bs)) => PyBytes::new_bound(py, &bs).into(),
             (_, val) => mutation_val_to_py(py, val)?,
         };
         d.set_item(k_value, py_val)?;
@@ -321,9 +321,9 @@ fn mutations_to_py(py: Python<'_>, muts: Vec<NativeMutation>) -> PyResult<PyObje
             }
             None => d.set_item(k_nearest_proxy, py.None())?,
         }
-        dicts.push(d.into());
+        out.append(d)?;
     }
-    Ok(PyList::new_bound(py, dicts).into())
+    Ok(out.into())
 }
 
 #[inline]
@@ -477,32 +477,31 @@ impl MeshRuntime {
         mac: &str,
         rssi: i16,
         service_uuid: u16,
-        raw_payload: &[u8],
+        raw_payload: &BytesLike,
         now_ms: u64,
     ) -> PyResult<(u8, Vec<NativeMutation>)> {
         let mac_u64 = mac_str_to_u64(mac);
-        if raw_payload.len() < 512 {
+        let payload_slice = raw_payload.as_slice();
+        if payload_slice.len() < GIL_RELEASE_ADV_BYTES {
             let mut core = self.lock_core()?;
             let muts = core.ingest_ble_adv_inner(
                 proxy_id,
                 mac_u64,
                 rssi,
                 service_uuid,
-                raw_payload,
+                payload_slice,
                 now_ms,
             );
             Ok((core.last_ingest_status(), muts))
         } else {
-            let p_id = proxy_id.to_string();
-            let payload = raw_payload.to_vec();
             py.allow_threads(|| -> PyResult<_> {
                 let mut core = self.lock_core()?;
                 let muts = core.ingest_ble_adv_inner(
-                    &p_id,
+                    proxy_id,
                     mac_u64,
                     rssi,
                     service_uuid,
-                    &payload,
+                    payload_slice,
                     now_ms,
                 );
                 Ok((core.last_ingest_status(), muts))
