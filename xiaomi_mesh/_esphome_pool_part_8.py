@@ -6,6 +6,27 @@ if not globals().get('__load_split_active__'):
         _pm = _il.import_module('.esphome_pool', __package__)
         globals().update({k: v for k, v in _pm.__dict__.items() if not k.startswith('__')})
 
+_MAX_MDNS_RECORDS = 256
+_MAX_MDNS_TXT_KEYS = 32
+
+
+def _mdns_store_ip(
+    ip_map: dict[str, str],
+    key: str,
+    val: str,
+    srv_targets: set[str],
+) -> None:
+    if key in ip_map or len(ip_map) < _MAX_MDNS_RECORDS:
+        ip_map[key] = val
+        return
+    if key in srv_targets:
+        for old_k in ip_map:
+            if old_k not in srv_targets:
+                ip_map.pop(old_k, None)
+                ip_map[key] = val
+                return
+
+
 def discover_esphome_mdns(timeout: float = 2.0) -> list[DiscoveredEspHome]:
     """Send a one-shot mDNS PTR query for `_esphomelib._tcp.local.` (QU + multicast listener)."""
     mcast_grp = "224.0.0.251"
@@ -31,6 +52,7 @@ def discover_esphome_mdns(timeout: float = 2.0) -> list[DiscoveredEspHome]:
                 sock.sendto(_build_mdns_ptr_query(unicast_response=False), (mcast_grp, mcast_port))
 
         srv_map: dict[str, tuple[str, int]] = {}  # instance -> (target_host, port)
+        srv_targets: set[str] = set()
         a_map: dict[str, str] = {}  # target_host -> ipv4
         aaaa_map: dict[str, str] = {}  # target_host -> ipv6
         rejected_fake_targets: set[str] = set()
@@ -70,21 +92,27 @@ def discover_esphome_mdns(timeout: float = 2.0) -> list[DiscoveredEspHome]:
                     _prio, _wt, port = struct.unpack_from(">HHH", pkt, rdata_start)
                     target, _ = _dns_read_name(pkt, rdata_start + 6)
                     if "_esphomelib._tcp" in rlow:
-                        srv_map[rlow] = (target.lower(), port)
+                        tlow = target.lower()
+                        if rlow in srv_map or len(srv_map) < _MAX_MDNS_RECORDS:
+                            srv_map[rlow] = (tlow, port)
+                            if len(srv_targets) < _MAX_MDNS_RECORDS:
+                                srv_targets.add(tlow)
                 elif rtype == 1 and rdlen == 4:  # A
                     ip_str = socket.inet_ntoa(pkt[rdata_start : rdata_start + 4])
                     if _is_fake_ip(ip_str):
-                        rejected_fake_targets.add(rlow)
+                        if len(rejected_fake_targets) < _MAX_MDNS_RECORDS:
+                            rejected_fake_targets.add(rlow)
                     else:
-                        a_map[rlow] = ip_str
+                        _mdns_store_ip(a_map, rlow, ip_str, srv_targets)
                 elif rtype == 28 and rdlen == 16:  # AAAA
                     ip6_str = socket.inet_ntop(socket.AF_INET6, pkt[rdata_start : rdata_start + 16])
                     if _is_fake_ip(ip6_str):
-                        rejected_fake_targets.add(rlow)
+                        if len(rejected_fake_targets) < _MAX_MDNS_RECORDS:
+                            rejected_fake_targets.add(rlow)
                     else:
-                        aaaa_map[rlow] = ip6_str
+                        _mdns_store_ip(aaaa_map, rlow, ip6_str, srv_targets)
                 elif rtype == 16:  # TXT
-                    if "_esphomelib._tcp" in rlow:
+                    if "_esphomelib._tcp" in rlow and (rlow in txt_map or len(txt_map) < _MAX_MDNS_RECORDS):
                         kv: dict[str, str] = {}
                         p = rdata_start
                         while p < rdata_start + rdlen:
@@ -96,7 +124,9 @@ def discover_esphome_mdns(timeout: float = 2.0) -> list[DiscoveredEspHome]:
                             p += tl
                             if "=" in item:
                                 k, v = item.split("=", 1)
-                                kv[k.strip().lower()] = v.strip()
+                                kl = k.strip().lower()
+                                if kl in kv or len(kv) < _MAX_MDNS_TXT_KEYS:
+                                    kv[kl] = v.strip()
                         txt_map[rlow] = kv
 
         found: dict[str, DiscoveredEspHome] = {}

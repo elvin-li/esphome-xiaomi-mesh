@@ -15,11 +15,23 @@ class __ProxyClientSessionSplitMixin1:
             lk = asyncio.Lock()
             self._gatt_locks[addr] = lk
         return lk
-    def _spawn(self, coro: Awaitable[object]) -> None:
+    def _pop_idle_gatt_lock(self, addr: int) -> None:
+        lk = self._gatt_locks.get(addr)
+        if lk is not None and not lk.locked() and not getattr(lk, "_waiters", None):
+            self._gatt_locks.pop(addr, None)
+    def _spawn(self, coro: Awaitable[object]) -> bool:
         if self.closing or self._closed:
             if asyncio.iscoroutine(coro):
                 coro.close()
-            return
+            return False
+        if len(self._tasks) >= _MAX_SESSION_TASKS:
+            if asyncio.iscoroutine(coro):
+                coro.close()
+            _LOGGER.warning(
+                "BLE proxy session task cap (%d) reached; dropping task",
+                _MAX_SESSION_TASKS,
+            )
+            return False
         task = asyncio.create_task(coro)
         self._tasks.add(task)
 
@@ -30,6 +42,7 @@ class __ProxyClientSessionSplitMixin1:
                     t.exception()
 
         task.add_done_callback(_done)
+        return True
     def _cancel_flush_timer(self) -> None:
         if self._flush_task is not None:
             if not self._flush_task.done():
@@ -43,7 +56,8 @@ class __ProxyClientSessionSplitMixin1:
             self._cancel_flush_timer()
             if not self._flushing:
                 self._flushing = True
-                self._spawn(self._drain_advs())
+                if not self._spawn(self._drain_advs()):
+                    self._flushing = False
         elif not self._flushing and (self._flush_task is None or self._flush_task.done()):
             self._flush_task = asyncio.create_task(self._delayed_flush())
     async def _delayed_flush(self) -> None:
@@ -72,7 +86,8 @@ class __ProxyClientSessionSplitMixin1:
             if self.adv_queue and not self.closing and self.sub_adv:
                 if len(self.adv_queue) >= _MAX_ADV_BATCH:
                     self._flushing = True
-                    self._spawn(self._drain_advs())
+                    if not self._spawn(self._drain_advs()):
+                        self._flushing = False
                 elif self._flush_task is None or self._flush_task.done():
                     self._flush_task = asyncio.create_task(self._delayed_flush())
     async def flush_advs(self) -> None:
@@ -319,12 +334,23 @@ class __ProxyClientSessionSplitMixin1:
             return
         duration_ms = int_args[0] if len(int_args) >= 1 and int_args[0] > 0 else None
         repeats = int_args[1] if len(int_args) >= 2 and int_args[1] > 0 else 1
+        sent_count = 0
+        token_count = 0
+        max_tokens = _MAX_TX_BATCH_PDUS * 2
         for tok in _PDU_BATCH_SPLIT_RE.split(pdu_hex):
             if not tok:
                 continue
+            token_count += 1
+            if sent_count >= _MAX_TX_BATCH_PDUS or token_count > max_tokens:
+                _LOGGER.warning(
+                    "BLE proxy execute_service batch exceeded limit (%d PDUs); ignoring remainder",
+                    _MAX_TX_BATCH_PDUS,
+                )
+                break
             with contextlib.suppress(ValueError):
                 raw_pdu = bytes.fromhex(tok)
                 if 14 <= len(raw_pdu) <= 29:
+                    sent_count += 1
                     if duration_ms is None and repeats == 1:
                         await self.server.backend.send_mesh_pdu(raw_pdu)
                     else:
@@ -344,9 +370,7 @@ class __ProxyClientSessionSplitMixin1:
         if rtype == BLE_REQ_DISCONNECT:
             if self.server.release_addr(self, addr):
                 await self.server.backend.disconnect(addr)
-            lk = self._gatt_locks.get(addr)
-            if lk is not None and not lk.locked():
-                self._gatt_locks.pop(addr, None)
+            self._pop_idle_gatt_lock(addr)
             await self.send_packet(
                 MSG_BLE_DEVICE_CONN_RESP,
                 pb_field_varint(1, addr) + pb_field_varint(2, 0) + pb_field_varint(3, 23),
@@ -420,34 +444,55 @@ class __ProxyClientSessionSplitMixin1:
     async def _handle_gatt_write(self, payload: bytes) -> None:
         addr, handle, resp_req, data = _parse_gatt_write_req(payload)
         try:
+            if addr not in self.owned_addrs:
+                self._pop_idle_gatt_lock(addr)
+                raise BleProxyError("Not connected", error_code=22)
             async with self._gatt_lock_for(addr):
                 if addr not in self.owned_addrs:
                     raise BleProxyError("Not connected", error_code=22)
                 await self.server.backend.write_gatt(addr, handle, data, response=resp_req)
                 if resp_req:
                     await self.send_packet(MSG_BLE_GATT_WRITE_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle))
+            if addr not in self.owned_addrs:
+                self._pop_idle_gatt_lock(addr)
         except Exception as exc:
+            if addr not in self.owned_addrs:
+                self._pop_idle_gatt_lock(addr)
             if resp_req:
                 await self._send_gatt_error(addr, handle, exc)
     async def _handle_desc_write(self, payload: bytes) -> None:
         addr, handle, data = _parse_desc_write_req(payload)
         try:
+            if addr not in self.owned_addrs:
+                self._pop_idle_gatt_lock(addr)
+                raise BleProxyError("Not connected", error_code=22)
             async with self._gatt_lock_for(addr):
                 if addr not in self.owned_addrs:
                     raise BleProxyError("Not connected", error_code=22)
                 await self.server.backend.write_descriptor(addr, handle, data)
                 await self.send_packet(MSG_BLE_GATT_WRITE_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle))
+            if addr not in self.owned_addrs:
+                self._pop_idle_gatt_lock(addr)
         except Exception as exc:
+            if addr not in self.owned_addrs:
+                self._pop_idle_gatt_lock(addr)
             await self._send_gatt_error(addr, handle, exc)
     async def _handle_gatt_notify(self, payload: bytes) -> None:
         addr, handle, enable = _parse_gatt_notify_req(payload)
         try:
+            if addr not in self.owned_addrs:
+                self._pop_idle_gatt_lock(addr)
+                raise BleProxyError("Not connected", error_code=22)
             async with self._gatt_lock_for(addr):
                 if addr not in self.owned_addrs:
                     raise BleProxyError("Not connected", error_code=22)
                 await self.server.backend.set_notify(addr, handle, enable=enable)
                 await self.send_packet(MSG_BLE_GATT_NOTIFY_RESP, pb_field_varint(1, addr) + pb_field_varint(2, handle))
+            if addr not in self.owned_addrs:
+                self._pop_idle_gatt_lock(addr)
         except Exception as exc:
+            if addr not in self.owned_addrs:
+                self._pop_idle_gatt_lock(addr)
             await self._send_gatt_error(addr, handle, exc)
     async def close(self) -> None:
         if self._closed:

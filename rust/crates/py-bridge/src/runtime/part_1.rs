@@ -6,7 +6,9 @@ use super::*;
 impl MeshRuntime {
     #[new]
     #[pyo3(signature = (dedup_capacity=2048))]
-    pub fn new(dedup_capacity: usize) -> Self {
+    pub fn new(
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<usize>")] dedup_capacity: usize,
+    ) -> Self {
         Self {
             core: Mutex::new(MeshRuntimeCore::new(dedup_capacity)),
         }
@@ -17,9 +19,10 @@ impl MeshRuntime {
         &self,
         net_key: &[u8],
         app_key: &[u8],
-        iv_index: u32,
-        unicast_address: u16,
-        seq: u32,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u32>")] iv_index: u32,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] unicast_address: u16,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u32>")] seq: u32,
+        #[pyo3(from_py_with = "crate::runtime::py_opt_int_strict::<u32>")]
         committed_watermark: Option<u32>,
     ) -> PyResult<()> {
         self.lock_core()?
@@ -35,11 +38,17 @@ impl MeshRuntime {
     }
 
     #[pyo3(signature = (block_size=DEFAULT_SEQ_BLOCK_STEP))]
-    pub fn reserve_seq_block(&self, block_size: u32) -> PyResult<(u32, u32)> {
+    pub fn reserve_seq_block(
+        &self,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u32>")] block_size: u32,
+    ) -> PyResult<(u32, u32)> {
         Ok(self.lock_core()?.reserve_seq_block(block_size))
     }
 
-    pub fn commit_seq_watermark(&self, persisted_ceiling: u32) -> PyResult<u32> {
+    pub fn commit_seq_watermark(
+        &self,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u32>")] persisted_ceiling: u32,
+    ) -> PyResult<u32> {
         self.lock_core()?
             .commit_seq_watermark(persisted_ceiling)
             .map_err(|e| PyValueError::new_err(e.to_string()))
@@ -50,7 +59,7 @@ impl MeshRuntime {
     pub fn register_mesh_device(
         &self,
         did: &str,
-        pri_address: u16,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] pri_address: u16,
         mac: &str,
         model: &str,
         category: &str,
@@ -122,10 +131,10 @@ impl MeshRuntime {
         py: Python<'_>,
         proxy_id: &str,
         mac: &str,
-        rssi: i16,
-        service_uuid: u16,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<i16>")] rssi: i16,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] service_uuid: u16,
         raw_payload: &[u8],
-        now_ms: u64,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u64>")] now_ms: u64,
     ) -> PyResult<PyObject> {
         let (_status, muts) = self.ingest_ble_adv_with_status_inner(
             py,
@@ -146,10 +155,10 @@ impl MeshRuntime {
         py: Python<'_>,
         proxy_id: &str,
         mac: &str,
-        rssi: i16,
-        service_uuid: u16,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<i16>")] rssi: i16,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] service_uuid: u16,
         raw_payload: &[u8],
-        now_ms: u64,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u64>")] now_ms: u64,
     ) -> PyResult<(u8, PyObject)> {
         let (status, muts) = self.ingest_ble_adv_with_status_inner(
             py,
@@ -168,24 +177,43 @@ impl MeshRuntime {
         py: Python<'_>,
         items: &Bound<'_, PyAny>,
     ) -> PyResult<PyObject> {
-        // Zero-copy fast path for exact list/tuple of exact 6-tuples with exact CPython primitives.
-        // Never calls arbitrary Python extract() while holding Mutex; falls back to pre-extracting
-        // before locking if any element is not an exact CPython primitive.
+        // Zero-copy fast path for small, uncontended exact lists/tuples of exact 6-tuples.
+        // Large batches, contended locks, and payloads >= GIL_RELEASE_ADV_BYTES extract first
+        // and run inside `py.allow_threads` to avoid stalling Python threads on `self.core`.
         if let Ok(list) = items.downcast_exact::<PyList>() {
             let n = list.len();
-            let mut out = Vec::with_capacity(n.min(65536));
+            let mut out = Vec::with_capacity(n.min(MAX_ADV_BATCH_RESERVE));
             let mut fallback_from: Option<usize> = None;
-            {
-                let mut core = self.lock_core()?;
-                for (idx, entry) in list.iter().enumerate() {
-                    if !try_ingest_exact_tuple(&mut core, &entry, &mut out)? {
-                        fallback_from = Some(idx);
-                        break;
+            let mut force_release = n > INLINE_EXACT_BATCH_LIMIT;
+            if !force_release {
+                match self.core.try_lock() {
+                    Ok(mut core) => {
+                        let mut inline_bytes = 0usize;
+                        for (idx, entry) in list.iter().enumerate() {
+                            let budget = GIL_RELEASE_ADV_BYTES.saturating_sub(inline_bytes);
+                            match try_ingest_exact_tuple(&mut core, &entry, budget, &mut out)? {
+                                Some(len) => inline_bytes += len,
+                                None => {
+                                    fallback_from = Some(idx);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        force_release = true;
+                        fallback_from = Some(0);
+                    }
+                    Err(TryLockError::Poisoned(_)) => {
+                        return Err(PyRuntimeError::new_err("MeshRuntime mutex poisoned"));
                     }
                 }
+            } else {
+                fallback_from = Some(0);
             }
             if let Some(start_idx) = fallback_from {
-                let mut parsed = Vec::with_capacity(n.saturating_sub(start_idx));
+                let mut parsed =
+                    Vec::with_capacity(n.saturating_sub(start_idx).min(MAX_ADV_BATCH_RESERVE));
                 let mut total_bytes = 0usize;
                 for idx in start_idx..n {
                     let item = list.get_item(idx)?;
@@ -193,26 +221,51 @@ impl MeshRuntime {
                     total_bytes += row.4.len();
                     parsed.push(row);
                 }
-                self.ingest_parsed_advs(py, &parsed, total_bytes, &mut out)?;
+                self.ingest_parsed_advs_with_policy(
+                    py,
+                    &parsed,
+                    total_bytes,
+                    force_release,
+                    &mut out,
+                )?;
             }
             return mutations_to_py(py, out);
         }
 
         if let Ok(tup) = items.downcast_exact::<PyTuple>() {
             let n = tup.len();
-            let mut out = Vec::with_capacity(n.min(65536));
+            let mut out = Vec::with_capacity(n.min(MAX_ADV_BATCH_RESERVE));
             let mut fallback_from: Option<usize> = None;
-            {
-                let mut core = self.lock_core()?;
-                for (idx, entry) in tup.iter().enumerate() {
-                    if !try_ingest_exact_tuple(&mut core, &entry, &mut out)? {
-                        fallback_from = Some(idx);
-                        break;
+            let mut force_release = n > INLINE_EXACT_BATCH_LIMIT;
+            if !force_release {
+                match self.core.try_lock() {
+                    Ok(mut core) => {
+                        let mut inline_bytes = 0usize;
+                        for (idx, entry) in tup.iter().enumerate() {
+                            let budget = GIL_RELEASE_ADV_BYTES.saturating_sub(inline_bytes);
+                            match try_ingest_exact_tuple(&mut core, &entry, budget, &mut out)? {
+                                Some(len) => inline_bytes += len,
+                                None => {
+                                    fallback_from = Some(idx);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        force_release = true;
+                        fallback_from = Some(0);
+                    }
+                    Err(TryLockError::Poisoned(_)) => {
+                        return Err(PyRuntimeError::new_err("MeshRuntime mutex poisoned"));
                     }
                 }
+            } else {
+                fallback_from = Some(0);
             }
             if let Some(start_idx) = fallback_from {
-                let mut parsed = Vec::with_capacity(n.saturating_sub(start_idx));
+                let mut parsed =
+                    Vec::with_capacity(n.saturating_sub(start_idx).min(MAX_ADV_BATCH_RESERVE));
                 let mut total_bytes = 0usize;
                 for idx in start_idx..n {
                     let item = tup.get_borrowed_item(idx)?;
@@ -220,7 +273,13 @@ impl MeshRuntime {
                     total_bytes += row.4.len();
                     parsed.push(row);
                 }
-                self.ingest_parsed_advs(py, &parsed, total_bytes, &mut out)?;
+                self.ingest_parsed_advs_with_policy(
+                    py,
+                    &parsed,
+                    total_bytes,
+                    force_release,
+                    &mut out,
+                )?;
             }
             return mutations_to_py(py, out);
         }
@@ -229,7 +288,7 @@ impl MeshRuntime {
         let iter = items.iter()?;
         let mut parsed: Vec<ParsedAdvTuple> = Vec::new();
         if let Ok(len_hint) = items.len() {
-            parsed.reserve(len_hint);
+            parsed.reserve(len_hint.min(MAX_ADV_BATCH_RESERVE));
         }
         let mut total_bytes = 0usize;
         for entry in iter {
@@ -249,9 +308,9 @@ impl MeshRuntime {
         py: Python<'_>,
         proxy_id: &str,
         payload: &[u8],
-        now_ms: u64,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u64>")] now_ms: u64,
     ) -> PyResult<PyObject> {
-        let muts = if payload.len() < 512 {
+        let muts = if payload.len() < GIL_RELEASE_ADV_BYTES {
             self.lock_core()?
                 .ingest_esphome_raw_adv_batch(proxy_id, payload, now_ms)
         } else {
@@ -271,20 +330,20 @@ impl MeshRuntime {
     pub fn prepare_commands(
         &self,
         py: Python<'_>,
-        target_addr: u16,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] target_addr: u16,
         command_dict: &Bound<'_, PyDict>,
-        now_ms: u64,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u64>")] now_ms: u64,
         force_flush: bool,
-        repeat: u8,
-        interval_ms: u16,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] repeat: u8,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] interval_ms: u16,
     ) -> PyResult<PyObject> {
         let op = dict_opt::<String>(command_dict, intern!(py, "op"))?
             .unwrap_or_else(|| "miot_set".to_string());
         let ack = dict_opt::<bool>(command_dict, intern!(py, "ack"))?.unwrap_or(true);
         let cmd = match op.as_str() {
             "miot_get" => {
-                let siid = dict_opt::<u8>(command_dict, intern!(py, "siid"))?.unwrap_or(2);
-                let piid = dict_opt::<u8>(command_dict, intern!(py, "piid"))?.unwrap_or(1);
+                let siid = dict_opt_int::<u8>(command_dict, intern!(py, "siid"), "siid")?.unwrap_or(2);
+                let piid = dict_opt_int::<u8>(command_dict, intern!(py, "piid"), "piid")?.unwrap_or(1);
                 CommandKind::MiotGet { siid, piid }
             }
             "onoff" => {
@@ -293,9 +352,10 @@ impl MeshRuntime {
             }
             "ctl" => {
                 let lightness =
-                    dict_opt::<u16>(command_dict, intern!(py, "lightness"))?.unwrap_or(32768);
-                let temp_k =
-                    dict_opt::<u16>(command_dict, intern!(py, "temp_k"))?.unwrap_or(4000);
+                    dict_opt_int::<u16>(command_dict, intern!(py, "lightness"), "lightness")?
+                        .unwrap_or(32768);
+                let temp_k = dict_opt_int::<u16>(command_dict, intern!(py, "temp_k"), "temp_k")?
+                    .unwrap_or(4000);
                 CommandKind::LightCtl {
                     lightness,
                     temp_k,
@@ -303,10 +363,11 @@ impl MeshRuntime {
                 }
             }
             "hsl" => {
-                let rgb24 =
-                    dict_opt::<u32>(command_dict, intern!(py, "rgb24"))?.unwrap_or(0xFFFFFF);
+                let rgb24 = dict_opt_int::<u32>(command_dict, intern!(py, "rgb24"), "rgb24")?
+                    .unwrap_or(0xFFFFFF);
                 let lightness =
-                    dict_opt::<u16>(command_dict, intern!(py, "lightness"))?.unwrap_or(32768);
+                    dict_opt_int::<u16>(command_dict, intern!(py, "lightness"), "lightness")?
+                        .unwrap_or(32768);
                 CommandKind::LightHsl {
                     rgb24,
                     lightness,
@@ -314,8 +375,8 @@ impl MeshRuntime {
                 }
             }
             "miot_set" | "miot_prop" => {
-                let siid = dict_opt::<u8>(command_dict, intern!(py, "siid"))?.unwrap_or(2);
-                let piid = dict_opt::<u8>(command_dict, intern!(py, "piid"))?.unwrap_or(1);
+                let siid = dict_opt_int::<u8>(command_dict, intern!(py, "siid"), "siid")?.unwrap_or(2);
+                let piid = dict_opt_int::<u8>(command_dict, intern!(py, "piid"), "piid")?.unwrap_or(1);
                 let fmt = dict_opt::<String>(command_dict, intern!(py, "fmt"))?.unwrap_or_default();
                 let val_obj = match command_dict.get_item(intern!(py, "value"))? {
                     Some(v) => v,
@@ -357,6 +418,11 @@ impl MeshRuntime {
         {
             core.coalesce[pos].1.cmd = cmd;
         } else {
+            if core.coalesce.len() >= MAX_COALESCE_QUEUE {
+                return Err(PyRuntimeError::new_err(format!(
+                    "coalesce queue exceeded limit ({MAX_COALESCE_QUEUE})"
+                )));
+            }
             let slot_key = format_slot_key(target_addr, &cmd);
             core.coalesce.push((
                 slot_key,
@@ -378,9 +444,9 @@ impl MeshRuntime {
     pub fn flush_coalesced(
         &self,
         py: Python<'_>,
-        now_ms: u64,
-        repeat: u8,
-        interval_ms: u16,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u64>")] now_ms: u64,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] repeat: u8,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] interval_ms: u16,
     ) -> PyResult<PyObject> {
         let batches = self
             .lock_core()?
@@ -398,7 +464,7 @@ impl MeshRuntime {
         &self,
         mac_or_did: &str,
         current_proxy: Option<&str>,
-        hysteresis_db: i16,
+        #[pyo3(from_py_with = "crate::runtime::py_int_strict::<i16>")] hysteresis_db: i16,
     ) -> PyResult<Option<String>> {
         Ok(self
             .lock_core()?

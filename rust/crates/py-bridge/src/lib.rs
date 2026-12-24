@@ -36,8 +36,10 @@ use mesh_proto::transport::{build_segment_ack_pdu, decrypt_access_payload, encry
 use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyTuple};
+use pyo3::types::{PyAny, PyByteArray, PyBytes, PyDict, PyList, PyMemoryView, PyTuple};
 use runtime::MeshRuntime;
+
+const CRYPTO_GIL_RELEASE_THRESHOLD: usize = 4 * 1024;
 
 #[pyclass(name = "EsphomeStreamCodec")]
 struct PyEsphomeStreamCodec {
@@ -84,8 +86,17 @@ pub(crate) fn py_to_miot_val(obj: &Bound<'_, PyAny>) -> PyResult<MiotValue> {
     if let Ok(s) = obj.extract::<String>() {
         return Ok(MiotValue::Str(s));
     }
-    if let Ok(bs) = obj.extract::<Vec<u8>>() {
-        return Ok(MiotValue::Bytes(bs));
+    if let Ok(bs) = obj.downcast::<PyBytes>() {
+        return Ok(MiotValue::Bytes(bs.as_bytes().to_vec()));
+    }
+    if let Ok(ba) = obj.downcast::<PyByteArray>() {
+        return Ok(MiotValue::Bytes(ba.to_vec()));
+    }
+    if obj.is_instance_of::<PyMemoryView>() {
+        let b_obj = obj.call_method0(intern!(obj.py(), "tobytes"))?;
+        if let Ok(bs) = b_obj.downcast::<PyBytes>() {
+            return Ok(MiotValue::Bytes(bs.as_bytes().to_vec()));
+        }
     }
     Ok(MiotValue::Str(obj.str()?.to_string()))
 }
@@ -189,7 +200,14 @@ fn aes_cmac<'py>(py: Python<'py>, key: &[u8], msg: &[u8]) -> PyResult<Bound<'py,
     let k: &[u8; 16] = key
         .try_into()
         .map_err(|_| PyValueError::new_err("key must be 16 bytes"))?;
-    Ok(PyBytes::new_bound(py, &aes128_cmac(k, msg)))
+    let mac = if msg.len() >= CRYPTO_GIL_RELEASE_THRESHOLD {
+        let key_owned = *k;
+        let buf = msg.to_vec();
+        py.allow_threads(move || aes128_cmac(&key_owned, &buf))
+    } else {
+        aes128_cmac(k, msg)
+    };
+    Ok(PyBytes::new_bound(py, &mac))
 }
 
 #[pyfunction]
@@ -218,7 +236,15 @@ fn py_aes128_cbc_encrypt<'py>(
     let v: &[u8; 16] = iv
         .try_into()
         .map_err(|_| PyValueError::new_err("iv must be 16 bytes"))?;
-    Ok(PyBytes::new_bound(py, &aes128_cbc_encrypt(k, v, plaintext)))
+    let out = if plaintext.len() >= CRYPTO_GIL_RELEASE_THRESHOLD {
+        let key_owned = *k;
+        let iv_owned = *v;
+        let buf = plaintext.to_vec();
+        py.allow_threads(move || aes128_cbc_encrypt(&key_owned, &iv_owned, &buf))
+    } else {
+        aes128_cbc_encrypt(k, v, plaintext)
+    };
+    Ok(PyBytes::new_bound(py, &out))
 }
 
 #[pyfunction]
@@ -235,8 +261,15 @@ fn py_aes128_cbc_decrypt<'py>(
     let v: &[u8; 16] = iv
         .try_into()
         .map_err(|_| PyValueError::new_err("iv must be 16 bytes"))?;
-    let plain = aes128_cbc_decrypt(k, v, ciphertext)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let plain = if ciphertext.len() >= CRYPTO_GIL_RELEASE_THRESHOLD {
+        let key_owned = *k;
+        let iv_owned = *v;
+        let buf = ciphertext.to_vec();
+        py.allow_threads(move || aes128_cbc_decrypt(&key_owned, &iv_owned, &buf))
+    } else {
+        aes128_cbc_decrypt(k, v, ciphertext)
+    }
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(PyBytes::new_bound(py, &plain))
 }
 
@@ -307,9 +340,9 @@ fn py_match_proxy_service_data(
 #[pyo3(name = "sar_encode", signature = (msg_type, payload, mtu=23))]
 fn py_sar_encode<'py>(
     py: Python<'py>,
-    msg_type: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] msg_type: u8,
     payload: &[u8],
-    mtu: usize,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<usize>")] mtu: usize,
 ) -> Vec<Bound<'py, PyBytes>> {
     sar_encode(msg_type, payload, mtu)
         .into_iter()
@@ -322,15 +355,15 @@ fn py_sar_encode<'py>(
 #[pyo3(name = "encrypt_network_pdu", signature = (nid, enc_key, priv_key, iv_index, ctl, ttl, seq, src, dst, transport_pdu, is_proxy_config=false))]
 fn py_encrypt_network_pdu<'py>(
     py: Python<'py>,
-    nid: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] nid: u8,
     enc_key: &[u8],
     priv_key: &[u8],
-    iv_index: u32,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u32>")] iv_index: u32,
     ctl: bool,
-    ttl: u8,
-    seq: u32,
-    src: u16,
-    dst: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] ttl: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u32>")] seq: u32,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] src: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] dst: u16,
     transport_pdu: &[u8],
     is_proxy_config: bool,
 ) -> PyResult<Bound<'py, PyBytes>> {
@@ -358,10 +391,10 @@ fn py_encrypt_network_pdu<'py>(
 fn py_decrypt_network_pdu(
     py: Python<'_>,
     pdu: &[u8],
-    nid: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] nid: u8,
     enc_key: &[u8],
     priv_key: &[u8],
-    iv_index: u32,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u32>")] iv_index: u32,
     is_proxy_config: bool,
 ) -> PyResult<Option<PyObject>> {
     let ek: &[u8; 16] = enc_key.try_into().map_err(|_| PyValueError::new_err("bad enc_key"))?;
@@ -387,12 +420,12 @@ fn py_decrypt_network_pdu(
 fn py_encrypt_access_payload<'py>(
     py: Python<'py>,
     app_key: &[u8],
-    iv_index: u32,
-    seq: u32,
-    src: u16,
-    dst: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u32>")] iv_index: u32,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u32>")] seq: u32,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] src: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] dst: u16,
     access_payload: &[u8],
-    aszmic: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] aszmic: u8,
     is_dev_key: bool,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let k: &[u8; 16] = app_key.try_into().map_err(|_| PyValueError::new_err("bad key"))?;
@@ -407,12 +440,12 @@ fn py_encrypt_access_payload<'py>(
 fn py_decrypt_access_payload<'py>(
     py: Python<'py>,
     app_key: &[u8],
-    iv_index: u32,
-    seq: u32,
-    src: u16,
-    dst: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u32>")] iv_index: u32,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u32>")] seq: u32,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] src: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] dst: u16,
     enc_access: &[u8],
-    aszmic: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] aszmic: u8,
     is_dev_key: bool,
 ) -> PyResult<Option<Bound<'py, PyBytes>>> {
     let k: &[u8; 16] = app_key.try_into().map_err(|_| PyValueError::new_err("bad key"))?;
@@ -427,8 +460,8 @@ fn py_decrypt_access_payload<'py>(
 fn py_build_segment_ack_pdu<'py>(
     py: Python<'py>,
     obo: bool,
-    seq_zero: u16,
-    block_ack: u32,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] seq_zero: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u32>")] block_ack: u32,
 ) -> Bound<'py, PyBytes> {
     PyBytes::new_bound(py, &build_segment_ack_pdu(obo, seq_zero, block_ack))
 }
@@ -548,8 +581,8 @@ pub(crate) fn decoded_access_message_to_py(
 #[pyo3(name = "decode_access_message")]
 fn py_decode_access_message(
     py: Python<'_>,
-    src: u16,
-    dst: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] src: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] dst: u16,
     access: &[u8],
 ) -> PyResult<Option<PyObject>> {
     let Some(msg) = decode_access_message(src, dst, access) else {

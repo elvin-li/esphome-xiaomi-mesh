@@ -30,7 +30,7 @@ pub(super) fn py_decode_miot_value(
     py: Python<'_>,
     fmt: &str,
     raw: &[u8],
-    miot_type: Option<u8>,
+    #[pyo3(from_py_with = "crate::runtime::py_opt_int_strict::<u8>")] miot_type: Option<u8>,
     strict_len: bool,
 ) -> Option<PyObject> {
     decode_miot_value(fmt, raw, miot_type, strict_len).map(|mv| miot_val_to_py(py, mv))
@@ -38,7 +38,11 @@ pub(super) fn py_decode_miot_value(
 
 #[pyfunction]
 #[pyo3(name = "encode_miot_get_property")]
-pub(super) fn py_encode_miot_get_property<'py>(py: Python<'py>, siid: u8, piid: u8) -> Bound<'py, PyBytes> {
+pub(super) fn py_encode_miot_get_property<'py>(
+    py: Python<'py>,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] siid: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] piid: u8,
+) -> Bound<'py, PyBytes> {
     PyBytes::new_bound(py, &encode_miot_get_property(siid, piid))
 }
 
@@ -47,12 +51,12 @@ pub(super) fn py_encode_miot_get_property<'py>(py: Python<'py>, siid: u8, piid: 
 #[pyo3(name = "encode_miot_set_property", signature = (siid, piid, value, ack=true, tid=None, miot_type=Some(0), pad_to_4=true, omit_tail_when_no_tid=true))]
 pub(super) fn py_encode_miot_set_property<'py>(
     py: Python<'py>,
-    siid: u8,
-    piid: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] siid: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] piid: u8,
     value: &[u8],
     ack: bool,
-    tid: Option<u8>,
-    miot_type: Option<u8>,
+    #[pyo3(from_py_with = "crate::runtime::py_opt_int_strict::<u8>")] tid: Option<u8>,
+    #[pyo3(from_py_with = "crate::runtime::py_opt_int_strict::<u8>")] miot_type: Option<u8>,
     pad_to_4: bool,
     omit_tail_when_no_tid: bool,
 ) -> Bound<'py, PyBytes> {
@@ -75,9 +79,9 @@ pub(super) fn py_encode_miot_set_property<'py>(
 #[pyo3(name = "encode_miot_action", signature = (siid, aiid, tid, in_bytes=None, tid_after=true))]
 pub(super) fn py_encode_miot_action<'py>(
     py: Python<'py>,
-    siid: u8,
-    aiid: u8,
-    tid: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] siid: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] aiid: u8,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] tid: u8,
     in_bytes: Option<&[u8]>,
     tid_after: bool,
 ) -> Bound<'py, PyBytes> {
@@ -89,13 +93,20 @@ pub(super) fn py_encode_miot_action<'py>(
 
 #[pyfunction]
 #[pyo3(name = "pack_two_key_indexes")]
-pub(super) fn py_pack_two_key_indexes<'py>(py: Python<'py>, first: u16, second: u16) -> Bound<'py, PyBytes> {
+pub(super) fn py_pack_two_key_indexes<'py>(
+    py: Python<'py>,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] first: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] second: u16,
+) -> Bound<'py, PyBytes> {
     PyBytes::new_bound(py, &pack_two_key_indexes(first, second))
 }
 
 #[pyfunction]
 #[pyo3(name = "encode_config_composition_data_get", signature = (page=0))]
-pub(super) fn py_encode_config_composition_data_get<'py>(py: Python<'py>, page: u8) -> Bound<'py, PyBytes> {
+pub(super) fn py_encode_config_composition_data_get<'py>(
+    py: Python<'py>,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u8>")] page: u8,
+) -> Bound<'py, PyBytes> {
     PyBytes::new_bound(py, &encode_config_composition_data_get(page))
 }
 
@@ -104,8 +115,8 @@ pub(super) fn py_encode_config_composition_data_get<'py>(py: Python<'py>, page: 
 pub(super) fn py_encode_config_appkey_add<'py>(
     py: Python<'py>,
     app_key: &[u8],
-    net_key_idx: u16,
-    app_key_idx: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] net_key_idx: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] app_key_idx: u16,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let k: &[u8; 16] = app_key.try_into().map_err(|_| PyValueError::new_err("app_key must be 16 bytes"))?;
     Ok(PyBytes::new_bound(py, &encode_config_appkey_add(k, net_key_idx, app_key_idx)))
@@ -115,10 +126,10 @@ pub(super) fn py_encode_config_appkey_add<'py>(
 #[pyo3(name = "encode_config_model_app_bind", signature = (elem_addr, model_id, app_key_idx=0, company_id=None))]
 pub(super) fn py_encode_config_model_app_bind<'py>(
     py: Python<'py>,
-    elem_addr: u16,
-    model_id: u16,
-    app_key_idx: u16,
-    company_id: Option<u16>,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] elem_addr: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] model_id: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_int_strict::<u16>")] app_key_idx: u16,
+    #[pyo3(from_py_with = "crate::runtime::py_opt_int_strict::<u16>")] company_id: Option<u16>,
 ) -> Bound<'py, PyBytes> {
     PyBytes::new_bound(
         py,

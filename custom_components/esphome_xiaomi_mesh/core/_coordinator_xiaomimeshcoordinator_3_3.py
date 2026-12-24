@@ -22,8 +22,39 @@ class _XiaomiMeshCoordinatorSplitMixin3:
             return
         raw_rssi = getattr(service_info, "rssi", None)
         rssi = int(raw_rssi) if raw_rssi is not None else -75
-        svc_data = _normalize_svc_data(getattr(service_info, "service_data", None))
-        svc_uuids = {str(u).lower() for u in (getattr(service_info, "service_uuids", None) or ())}
+        proxy_bytes = b""
+        prov_bytes = b""
+        mb_bytes = b""
+        svc_16: dict[int, bytes] = {}
+        raw_sdata = getattr(service_info, "service_data", None)
+        if raw_sdata:
+            for k, v in raw_sdata.items():
+                if not v:
+                    continue
+                if isinstance(k, str) and k in _PASSIVE_BLE_EXACT_KEYS:
+                    kl = k
+                else:
+                    kl = str(k).strip().lower()
+                if kl == _UUID_1828 or kl == "1828":
+                    proxy_bytes = v if type(v) is bytes else bytes(v)
+                elif kl == _UUID_1827 or kl == "1827":
+                    prov_bytes = v if type(v) is bytes else bytes(v)
+                elif kl == _UUID_FE95 or kl == "fe95":
+                    mb_bytes = v if type(v) is bytes else bytes(v)
+                else:
+                    uid16 = _PASSIVE_SVC_UUID_TO_UID16.get(kl)
+                    if uid16 is not None:
+                        svc_16[uid16] = v if type(v) is bytes else bytes(v)
+        has_1827_uuid = False
+        raw_uuids = getattr(service_info, "service_uuids", None)
+        if raw_uuids:
+            for u in raw_uuids:
+                if u == _UUID_1827 or u == "1827":
+                    has_1827_uuid = True
+                    break
+                if str(u).strip().lower() in (_UUID_1827, "1827"):
+                    has_1827_uuid = True
+                    break
         now = time.monotonic()
         conn_attr = getattr(service_info, "connectable", None)
         is_connectable = bool(conn_attr if conn_attr is not None else (True if connectable_hint is None else connectable_hint))
@@ -33,7 +64,6 @@ class _XiaomiMeshCoordinatorSplitMixin3:
         should_watch = mac in self._mibeacon_keys or mac in self.mesh.devices_by_mac
 
         # 1. Check 0x1828 GATT Proxy Service Data
-        proxy_bytes = _get_svc_bytes(svc_data, _UUID_1828, "1828")
         if proxy_bytes:
             prev_proxy = self._nearby_proxies.get(mac)
             keep_dev = ble_dev_obj
@@ -82,8 +112,7 @@ class _XiaomiMeshCoordinatorSplitMixin3:
                         self._notify_hub_listeners()
 
         # 2. Check 0x1827 PB-GATT unprovisioned standard SIG Mesh devices
-        prov_bytes = _get_svc_bytes(svc_data, _UUID_1827, "1827")
-        if prov_bytes or _UUID_1827 in svc_uuids or "1827" in svc_uuids:
+        if prov_bytes or has_1827_uuid:
             uuid_hex = prov_bytes[:16].hex() if len(prov_bytes) >= 16 else ""
             loc_name = str(getattr(service_info, "name", "") or "").strip()
             prev_sig = self.nearby_unprov_sig.get(mac)
@@ -116,7 +145,6 @@ class _XiaomiMeshCoordinatorSplitMixin3:
         # 3. Check 0xFE95 Xiaomi MiBeacon & multi-brand passive BLE service/manufacturer data (both may coexist)
         local_name = str(getattr(service_info, "name", "") or "").strip()
         ha_source = str(getattr(service_info, "source", "") or "ha_bluetooth")
-        mb_bytes = _get_svc_bytes(svc_data, _UUID_FE95, "fe95")
         if mb_bytes:
             self._handle_mibeacon(
                 mac,
@@ -126,11 +154,6 @@ class _XiaomiMeshCoordinatorSplitMixin3:
                 local_name=local_name,
                 source=ha_source,
             )
-        svc_16 = {
-            uid16: raw_val
-            for uuid_full, uuid_short, uid16 in PASSIVE_BLE_UUID_META
-            if (raw_val := _get_svc_bytes(svc_data, uuid_full, uuid_short))
-        }
         raw_mfr = getattr(service_info, "manufacturer_data", None)
         mfr_val = raw_mfr.get(0x0969) if isinstance(raw_mfr, Mapping) else None
         mfr_16 = {0x0969: bytes(mfr_val)} if isinstance(mfr_val, (bytes, bytearray, memoryview)) and mfr_val else {}
@@ -171,7 +194,7 @@ class _XiaomiMeshCoordinatorSplitMixin3:
                         self._observe_known_device_reset(
                             mac,
                             kind="sig_2b",
-                            pb_gatt=bool(prov_bytes or _UUID_1827 in svc_uuids or "1827" in svc_uuids),
+                            pb_gatt=bool(prov_bytes or has_1827_uuid),
                         )
             if self.mesh.keys_ready:
                 if mesh_beacons:
@@ -184,14 +207,6 @@ class _XiaomiMeshCoordinatorSplitMixin3:
                         self._schedule_runtime_save(force=True)
                 if mesh_pdus:
                     changed_dids: dict[str, bool] = {}
-                    _sig_full_decode_kinds = (
-                        "sig",
-                        "lightness_status",
-                        "ctl_status",
-                        "ctl_temp_status",
-                        "light_hsl_status",
-                        "gen_level_status",
-                    )
                     for net_pdu in mesh_pdus:
                         rt_muts: Any = ()
                         rt_status = 0
@@ -204,12 +219,18 @@ class _XiaomiMeshCoordinatorSplitMixin3:
                                 bytes(net_pdu),
                                 int(now * 1000.0),
                             )
-                        # Rust `MeshRuntime` strips SIG transition targets/remaining_time and `src`/`dst`,
-                        # so re-decode unsegmented SIG status frames via `ingest_adv_mesh_pdu`.
+                        # Rust `MeshRuntime` strips SIG transition targets/remaining_time, so only
+                        # re-decode via `ingest_adv_mesh_pdu` when the PDU is long enough to carry
+                        # optional target/remaining_time fields.
+                        pdu_len = len(net_pdu)
                         defer_sig_to_mesh = bool(
                             rt_muts
                             and not any(m.get("kind") in ("mesh_seg_ack", "mesh_ind_ack") for m in rt_muts)
-                            and any(m.get("kind") in _sig_full_decode_kinds for m in rt_muts)
+                            and any(
+                                pdu_len >= min_len
+                                for m in rt_muts
+                                if (min_len := _SIG_FULL_DECODE_MIN_PDU_LEN.get(str(m.get("kind") or ""))) is not None
+                            )
                         )
                         if rt_muts and not defer_sig_to_mesh and self._apply_runtime_mesh_mutations(rt_muts, now, changed_dids):
                             self.mesh.rx_adv_pdus += 1

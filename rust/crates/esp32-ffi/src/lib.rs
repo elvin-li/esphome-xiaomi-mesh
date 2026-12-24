@@ -31,8 +31,26 @@ const _: () = assert!(
 );
 
 #[inline]
+fn ptr_is_aligned<T>(ptr: *const T) -> bool {
+    !ptr.is_null() && ((ptr as usize) & (core::mem::align_of::<T>() - 1)) == 0
+}
+
+#[inline]
+fn ffi_guard<T>(default: T, f: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "std")]
+    {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(default)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let _ = default;
+        f()
+    }
+}
+
+#[inline]
 unsafe fn sched_mut<'a>(ctx: *mut XmAdvContext) -> Option<&'a mut TxBurstScheduler<DEFAULT_QUEUE_CAP>> {
-    if ctx.is_null() {
+    if !ptr_is_aligned(ctx) {
         return None;
     }
     Some(&mut *(ctx as *mut TxBurstScheduler<DEFAULT_QUEUE_CAP>))
@@ -40,7 +58,7 @@ unsafe fn sched_mut<'a>(ctx: *mut XmAdvContext) -> Option<&'a mut TxBurstSchedul
 
 #[inline]
 unsafe fn sched_ref<'a>(ctx: *const XmAdvContext) -> Option<&'a TxBurstScheduler<DEFAULT_QUEUE_CAP>> {
-    if ctx.is_null() {
+    if !ptr_is_aligned(ctx) {
         return None;
     }
     Some(&*(ctx as *const TxBurstScheduler<DEFAULT_QUEUE_CAP>))
@@ -53,11 +71,13 @@ unsafe fn sched_ref<'a>(ctx: *const XmAdvContext) -> Option<&'a TxBurstScheduler
 /// `pdu_ptr` must be valid for reads of `pdu_len` contiguous bytes.
 #[no_mangle]
 pub unsafe extern "C" fn xm_adv_validate_pdu(pdu_ptr: *const u8, pdu_len: usize) -> bool {
-    if pdu_ptr.is_null() || !(MIN_MESH_PDU_LEN..=MAX_MESH_PDU_LEN).contains(&pdu_len) {
-        return false;
-    }
-    let s = slice::from_raw_parts(pdu_ptr, pdu_len);
-    validate_mesh_pdu(s)
+    ffi_guard(false, || {
+        if pdu_ptr.is_null() || !(MIN_MESH_PDU_LEN..=MAX_MESH_PDU_LEN).contains(&pdu_len) {
+            return false;
+        }
+        let s = slice::from_raw_parts(pdu_ptr, pdu_len);
+        validate_mesh_pdu(s)
+    })
 }
 
 /// Encode a BLE Mesh Network PDU into a 31-byte `0x2A` LTV BLE advertisement buffer.
@@ -71,19 +91,21 @@ pub unsafe extern "C" fn xm_adv_build_ltv(
     pdu_len: usize,
     out_adv31: *mut u8,
 ) -> u8 {
-    if pdu_ptr.is_null()
-        || out_adv31.is_null()
-        || !(MIN_MESH_PDU_LEN..=MAX_MESH_PDU_LEN).contains(&pdu_len)
-    {
-        return 0;
-    }
-    let s = slice::from_raw_parts(pdu_ptr, pdu_len);
-    let mut buf = [0u8; MAX_BLE_ADV_LEN];
-    let Some(total) = encode_mesh_adv_ltv(s, &mut buf) else {
-        return 0;
-    };
-    ptr::copy_nonoverlapping(buf.as_ptr(), out_adv31, total as usize);
-    total
+    ffi_guard(0, || {
+        if pdu_ptr.is_null()
+            || out_adv31.is_null()
+            || !(MIN_MESH_PDU_LEN..=MAX_MESH_PDU_LEN).contains(&pdu_len)
+        {
+            return 0;
+        }
+        let s = slice::from_raw_parts(pdu_ptr, pdu_len);
+        let mut buf = [0u8; MAX_BLE_ADV_LEN];
+        let Some(total) = encode_mesh_adv_ltv(s, &mut buf) else {
+            return 0;
+        };
+        ptr::copy_nonoverlapping(buf.as_ptr(), out_adv31, total as usize);
+        total
+    })
 }
 
 /// Initialize an opaque `XmAdvContext` storage slot in place.
@@ -93,11 +115,13 @@ pub unsafe extern "C" fn xm_adv_build_ltv(
 /// of `size_of::<XmAdvContext>()` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn xm_adv_init(ctx: *mut XmAdvContext, default_duration_ms: u16) {
-    if ctx.is_null() {
-        return;
-    }
-    let ptr = ctx as *mut TxBurstScheduler<DEFAULT_QUEUE_CAP>;
-    ptr.write(TxBurstScheduler::new(default_duration_ms.clamp(20, 500)));
+    ffi_guard((), || {
+        if !ptr_is_aligned(ctx) {
+            return;
+        }
+        let ptr = ctx as *mut TxBurstScheduler<DEFAULT_QUEUE_CAP>;
+        ptr.write(TxBurstScheduler::new(default_duration_ms.clamp(20, 500)));
+    });
 }
 
 /// Enqueue a BLE Mesh Network PDU burst into an initialized `XmAdvContext`.
@@ -113,54 +137,63 @@ pub unsafe extern "C" fn xm_adv_enqueue(
     duration_ms: u16,
     repeat: u8,
 ) -> bool {
-    let Some(sched) = sched_mut(ctx) else {
-        return false;
-    };
-    if pdu_ptr.is_null() || !(MIN_MESH_PDU_LEN..=MAX_MESH_PDU_LEN).contains(&pdu_len) {
-        return false;
-    }
-    let s = slice::from_raw_parts(pdu_ptr, pdu_len);
-    let Some(frame) = AdvFrame::new(s, duration_ms, repeat) else {
-        return false;
-    };
-    sched.enqueue(frame)
+    ffi_guard(false, || {
+        let Some(sched) = sched_mut(ctx) else {
+            return false;
+        };
+        if pdu_ptr.is_null() || !(MIN_MESH_PDU_LEN..=MAX_MESH_PDU_LEN).contains(&pdu_len) {
+            return false;
+        }
+        let s = slice::from_raw_parts(pdu_ptr, pdu_len);
+        let Some(frame) = AdvFrame::new(s, duration_ms, repeat) else {
+            return false;
+        };
+        sched.enqueue(frame)
+    })
 }
 
 /// Advance the TX burst scheduler state machine at `now_ms`.
 ///
 /// # Safety
 /// `ctx` must be null or point to an initialized `XmAdvContext`; `out` must be null
-/// or point to a valid writable `XmAdvTickOut`.
+/// or point to a valid aligned writable `XmAdvTickOut`.
 #[no_mangle]
 pub unsafe extern "C" fn xm_adv_tick(
     ctx: *mut XmAdvContext,
     now_ms: u32,
     out: *mut XmAdvTickOut,
 ) -> u8 {
-    let Some(sched) = sched_mut(ctx) else {
-        return SchedulerActionKind::Noop as u8;
-    };
-    let act = sched.tick(now_ms);
-    if !out.is_null() {
-        out.write(XmAdvTickOut {
-            action: act.kind as u8,
-            adv_len: act.adv_len,
-            duration_ms: act.duration_ms,
-            adv_raw: act.adv_raw,
-        });
-    }
-    act.kind as u8
+    ffi_guard(SchedulerActionKind::Noop as u8, || {
+        if !out.is_null() && !ptr_is_aligned(out) {
+            return SchedulerActionKind::Noop as u8;
+        }
+        let Some(sched) = sched_mut(ctx) else {
+            return SchedulerActionKind::Noop as u8;
+        };
+        let act = sched.tick(now_ms);
+        if !out.is_null() {
+            out.write(XmAdvTickOut {
+                action: act.kind as u8,
+                adv_len: act.adv_len,
+                duration_ms: act.duration_ms,
+                adv_raw: act.adv_raw,
+            });
+        }
+        act.kind as u8
+    })
 }
 
-/// Notify the scheduler that BLE advertising has started at `now_ms` (pops confirmed head frame).
+/// Notify the scheduler that BLE advertising has started at `now_ms` (clears confirmed in-flight frame).
 ///
 /// # Safety
 /// `ctx` must be null or point to an initialized `XmAdvContext`.
 #[no_mangle]
 pub unsafe extern "C" fn xm_adv_on_started(ctx: *mut XmAdvContext, now_ms: u32) {
-    if let Some(sched) = sched_mut(ctx) {
-        sched.on_adv_started(now_ms);
-    }
+    ffi_guard((), || {
+        if let Some(sched) = sched_mut(ctx) {
+            sched.on_adv_started(now_ms);
+        }
+    });
 }
 
 /// Notify the scheduler that pre-advertising GAP setup failed (`true` = retained for retry, `false` = dropped).
@@ -169,44 +202,53 @@ pub unsafe extern "C" fn xm_adv_on_started(ctx: *mut XmAdvContext, now_ms: u32) 
 /// `ctx` must be null or point to an initialized `XmAdvContext`.
 #[no_mangle]
 pub unsafe extern "C" fn xm_adv_on_failed(ctx: *mut XmAdvContext) -> bool {
-    sched_mut(ctx).map(|s| s.on_adv_failed()).unwrap_or(false)
+    ffi_guard(false, || {
+        sched_mut(ctx).map(|s| s.on_adv_failed()).unwrap_or(false)
+    })
 }
 
 /// Notify the scheduler that BLE advertising has stopped at `now_ms`.
 ///
 /// # Safety
 /// `ctx` must be null or point to an initialized `XmAdvContext`; `out` must be null
-/// or point to a valid writable `XmAdvTickOut`.
+/// or point to a valid aligned writable `XmAdvTickOut`.
 #[no_mangle]
 pub unsafe extern "C" fn xm_adv_on_stopped(
     ctx: *mut XmAdvContext,
     now_ms: u32,
     out: *mut XmAdvTickOut,
 ) -> u8 {
-    let Some(sched) = sched_mut(ctx) else {
-        return SchedulerActionKind::Noop as u8;
-    };
-    if out.is_null() {
-        sched.reset_to_idle();
-        return SchedulerActionKind::Noop as u8;
-    }
-    let act = sched.on_adv_stopped(now_ms);
-    out.write(XmAdvTickOut {
-        action: act.kind as u8,
-        adv_len: act.adv_len,
-        duration_ms: act.duration_ms,
-        adv_raw: act.adv_raw,
-    });
-    act.kind as u8
+    ffi_guard(SchedulerActionKind::Noop as u8, || {
+        let Some(sched) = sched_mut(ctx) else {
+            return SchedulerActionKind::Noop as u8;
+        };
+        if out.is_null() {
+            sched.reset_to_idle();
+            return SchedulerActionKind::Noop as u8;
+        }
+        if !ptr_is_aligned(out) {
+            return SchedulerActionKind::Noop as u8;
+        }
+        let act = sched.on_adv_stopped(now_ms);
+        out.write(XmAdvTickOut {
+            action: act.kind as u8,
+            adv_len: act.adv_len,
+            duration_ms: act.duration_ms,
+            adv_raw: act.adv_raw,
+        });
+        act.kind as u8
+    })
 }
 
-/// Return the current number of queued burst frames in `ctx`.
+/// Return the current number of pending burst frames (queued + in-flight) in `ctx`.
 ///
 /// # Safety
 /// `ctx` must be null or point to an initialized `XmAdvContext`.
 #[no_mangle]
 pub unsafe extern "C" fn xm_adv_queue_len(ctx: *const XmAdvContext) -> u16 {
-    sched_ref(ctx).map(|s| s.queue.len() as u16).unwrap_or(0)
+    ffi_guard(0, || {
+        sched_ref(ctx).map(|s| s.pending_len() as u16).unwrap_or(0)
+    })
 }
 
 /// Return the cumulative count of dropped burst frames in `ctx`.
@@ -215,7 +257,9 @@ pub unsafe extern "C" fn xm_adv_queue_len(ctx: *const XmAdvContext) -> u16 {
 /// `ctx` must be null or point to an initialized `XmAdvContext`.
 #[no_mangle]
 pub unsafe extern "C" fn xm_adv_dropped_count(ctx: *const XmAdvContext) -> u32 {
-    sched_ref(ctx).map(|s| s.queue.dropped_count()).unwrap_or(0)
+    ffi_guard(0, || {
+        sched_ref(ctx).map(|s| s.queue.dropped_count()).unwrap_or(0)
+    })
 }
 
 #[cfg(all(not(test), not(feature = "std")))]
@@ -284,5 +328,40 @@ mod tests {
             assert_eq!(xm_adv_build_ltv(pdu.as_ptr(), pdu.len(), adv_buf.as_mut_ptr()), 18);
             assert!(!xm_adv_enqueue(&mut ctx, pdu.as_ptr(), MAX_MESH_PDU_LEN + 1, 90, 1));
         }
+    }
+
+    #[test]
+    fn ffi_rejects_unaligned_pointers() {
+        unsafe {
+            let mut raw = [0u64; 106];
+            let unaligned_ctx = (raw.as_mut_ptr() as *mut u8).add(1) as *mut XmAdvContext;
+            let mut out_raw = [0u8; core::mem::size_of::<XmAdvTickOut>() + 4];
+            let unaligned_out = out_raw.as_mut_ptr().add(1) as *mut XmAdvTickOut;
+            let pdu = [0xCCu8; 16];
+
+            xm_adv_init(unaligned_ctx, 100);
+            assert!(!xm_adv_enqueue(unaligned_ctx, pdu.as_ptr(), pdu.len(), 90, 1));
+            assert_eq!(xm_adv_tick(unaligned_ctx, 10, ptr::null_mut()), SchedulerActionKind::Noop as u8);
+            assert_eq!(xm_adv_on_stopped(unaligned_ctx, 10, ptr::null_mut()), SchedulerActionKind::Noop as u8);
+            assert!(!xm_adv_on_failed(unaligned_ctx));
+            xm_adv_on_started(unaligned_ctx, 10);
+            assert_eq!(xm_adv_queue_len(unaligned_ctx), 0);
+            assert_eq!(xm_adv_dropped_count(unaligned_ctx), 0);
+
+            let mut ctx = XmAdvContext { _opaque: [0; 104] };
+            xm_adv_init(&mut ctx, 100);
+            assert!(xm_adv_enqueue(&mut ctx, pdu.as_ptr(), pdu.len(), 90, 1));
+            assert_eq!(xm_adv_tick(&mut ctx, 10, unaligned_out), SchedulerActionKind::Noop as u8);
+            assert_eq!(xm_adv_queue_len(&ctx), 1);
+            assert_eq!(xm_adv_on_stopped(&mut ctx, 10, unaligned_out), SchedulerActionKind::Noop as u8);
+            assert_eq!(xm_adv_queue_len(&ctx), 1);
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn ffi_guard_catches_panic_under_std() {
+        let val = ffi_guard(42u8, || panic!("boom"));
+        assert_eq!(val, 42u8);
     }
 }

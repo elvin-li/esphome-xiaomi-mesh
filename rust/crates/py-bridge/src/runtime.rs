@@ -9,9 +9,14 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyInt, PyList, PyString, PyTuple};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 type ParsedAdvTuple = (String, u64, i16, u16, Vec<u8>, u64);
+
+pub(crate) const MAX_ADV_BATCH_RESERVE: usize = 65536;
+pub(crate) const GIL_RELEASE_ADV_BYTES: usize = 512;
+pub(crate) const INLINE_EXACT_BATCH_LIMIT: usize = 16;
+pub(crate) const MAX_COALESCE_QUEUE: usize = 1024;
 
 #[pyclass(module = "xiaomi_mesh_native")]
 pub struct MeshRuntime {
@@ -34,12 +39,49 @@ fn batch_err_to_py(err: impl std::fmt::Display) -> PyErr {
     }
 }
 
+#[inline]
+pub(crate) fn extract_int_strict<'py, T: FromPyObject<'py>>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<T> {
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!("{name} cannot be bool")));
+    }
+    obj.extract::<T>()
+}
+
+#[inline]
+pub(crate) fn py_int_strict<'py, T: FromPyObject<'py>>(obj: &Bound<'py, PyAny>) -> PyResult<T> {
+    extract_int_strict(obj, "integer")
+}
+
+#[inline]
+pub(crate) fn py_opt_int_strict<'py, T: FromPyObject<'py>>(
+    obj: &Bound<'py, PyAny>,
+) -> PyResult<Option<T>> {
+    if obj.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(extract_int_strict(obj, "integer")?))
+}
+
 fn dict_opt<'py, T: FromPyObject<'py>>(
     d: &Bound<'py, PyDict>,
     key: &Bound<'py, PyString>,
 ) -> PyResult<Option<T>> {
     match d.get_item(key)? {
         Some(v) if !v.is_none() => Ok(Some(v.extract::<T>()?)),
+        _ => Ok(None),
+    }
+}
+
+fn dict_opt_int<'py, T: FromPyObject<'py>>(
+    d: &Bound<'py, PyDict>,
+    key: &Bound<'py, PyString>,
+    name: &str,
+) -> PyResult<Option<T>> {
+    match d.get_item(key)? {
+        Some(v) if !v.is_none() => Ok(Some(extract_int_strict::<T>(&v, name)?)),
         _ => Ok(None),
     }
 }
@@ -288,10 +330,11 @@ fn mutations_to_py(py: Python<'_>, muts: Vec<NativeMutation>) -> PyResult<PyObje
 fn try_ingest_exact_tuple(
     core: &mut MeshRuntimeCore,
     entry: &Bound<'_, PyAny>,
+    remaining_byte_budget: usize,
     out: &mut Vec<NativeMutation>,
-) -> PyResult<bool> {
+) -> PyResult<Option<usize>> {
     let Ok(tuple) = entry.downcast_exact::<PyTuple>() else {
-        return Ok(false);
+        return Ok(None);
     };
     if tuple.len() != 6 {
         return Err(PyValueError::new_err(
@@ -300,7 +343,7 @@ fn try_ingest_exact_tuple(
     }
     let p_item = tuple.get_borrowed_item(0)?;
     let Ok(p_str) = p_item.downcast_exact::<PyString>() else {
-        return Ok(false);
+        return Ok(None);
     };
     let p_id = p_str.to_str()?;
 
@@ -310,35 +353,38 @@ fn try_ingest_exact_tuple(
     } else if let Ok(i) = mac_item.downcast_exact::<PyInt>() {
         i.extract::<u64>()?
     } else {
-        return Ok(false);
+        return Ok(None);
     };
 
     let rssi_item = tuple.get_borrowed_item(2)?;
     let Ok(rssi_int) = rssi_item.downcast_exact::<PyInt>() else {
-        return Ok(false);
+        return Ok(None);
     };
     let rssi = rssi_int.extract::<i16>()?;
 
     let uuid_item = tuple.get_borrowed_item(3)?;
     let Ok(uuid_int) = uuid_item.downcast_exact::<PyInt>() else {
-        return Ok(false);
+        return Ok(None);
     };
     let svc_uuid = uuid_int.extract::<u16>()?;
 
     let raw_item = tuple.get_borrowed_item(4)?;
     let Ok(raw_bytes) = raw_item.downcast_exact::<PyBytes>() else {
-        return Ok(false);
+        return Ok(None);
     };
     let payload = raw_bytes.as_bytes();
+    if payload.len() >= remaining_byte_budget {
+        return Ok(None);
+    }
 
     let now_item = tuple.get_borrowed_item(5)?;
     let Ok(now_int) = now_item.downcast_exact::<PyInt>() else {
-        return Ok(false);
+        return Ok(None);
     };
     let now_ms = now_int.extract::<u64>()?;
 
     core.ingest_ble_adv_into(p_id, mac_u64, rssi, svc_uuid, payload, now_ms, out);
-    Ok(true)
+    Ok(Some(payload.len()))
 }
 
 fn extract_adv_entry(entry: &Bound<'_, PyAny>) -> PyResult<ParsedAdvTuple> {
@@ -390,10 +436,21 @@ impl MeshRuntime {
         total_bytes: usize,
         out: &mut Vec<NativeMutation>,
     ) -> PyResult<()> {
+        self.ingest_parsed_advs_with_policy(py, parsed, total_bytes, false, out)
+    }
+
+    fn ingest_parsed_advs_with_policy(
+        &self,
+        py: Python<'_>,
+        parsed: &[ParsedAdvTuple],
+        total_bytes: usize,
+        force_release: bool,
+        out: &mut Vec<NativeMutation>,
+    ) -> PyResult<()> {
         if parsed.is_empty() {
             return Ok(());
         }
-        if total_bytes < 512 {
+        if !force_release && total_bytes < GIL_RELEASE_ADV_BYTES {
             let mut core = self.lock_core()?;
             for (p_id, mac_u64, rssi, svc_uuid, payload, now_ms) in parsed {
                 core.ingest_ble_adv_into(p_id, *mac_u64, *rssi, *svc_uuid, payload, *now_ms, out);

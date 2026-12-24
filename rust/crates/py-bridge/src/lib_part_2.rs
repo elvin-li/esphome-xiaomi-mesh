@@ -238,7 +238,7 @@ pub(super) fn py_atomic_write_if_changed(
     py: Python<'_>,
     path: std::path::PathBuf,
     data: &[u8],
-    mode: Option<u32>,
+    #[pyo3(from_py_with = "crate::runtime::py_opt_int_strict::<u32>")] mode: Option<u32>,
     fsync: bool,
 ) -> PyResult<bool> {
     let buf = data.to_vec();

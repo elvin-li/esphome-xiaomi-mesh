@@ -22,6 +22,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from .._native_loader import load_native
+from ..esphome_pool import ConnectionBackoff
 from ..mesh_crypto import MeshDevice, is_group_address
 from ..miot_spec import infer_brand_manufacturer
 from .discovery import (

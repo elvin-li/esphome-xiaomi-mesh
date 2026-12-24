@@ -187,6 +187,7 @@ _MAX_ADV_MAC_WATCHES = 128
 _MAX_AUTO_MIBEACON = 64
 _MAX_PROXY_CANDIDATES = 256
 _MAX_BACKOFF_ENTRIES = 256
+_MAX_PROXIES_PER_DEV = 32
 _PROXY_CAND_TTL_S = 60.0
 _GATT_WRITE_TIMEOUT_S = 6.0
 _DISCONNECT_TIMEOUT_S = 4.0
@@ -201,6 +202,26 @@ _PASSIVE_BLE_SHORT_KEYS = (
     "1827",
     *(short for _full, short, _uid16 in PASSIVE_BLE_UUID_META),
 )
+_PASSIVE_BLE_EXACT_KEYS: frozenset[str] = frozenset(
+    {
+        _UUID_1828,
+        _UUID_1827,
+        _UUID_FE95,
+        *_PASSIVE_BLE_SHORT_KEYS,
+        *(full for full, _short, _uid16 in PASSIVE_BLE_UUID_META),
+    }
+)
+_PASSIVE_SVC_UUID_TO_UID16: dict[str, int] = {}
+for _full, _short, _uid16 in PASSIVE_BLE_UUID_META:
+    _PASSIVE_SVC_UUID_TO_UID16[_full] = _uid16
+    _PASSIVE_SVC_UUID_TO_UID16[_short] = _uid16
+_MESH_PROV_SERVICE_UUIDS: frozenset[str] = frozenset({_UUID_1828, "1828", _UUID_1827, "1827"})
+_SIG_FULL_DECODE_MIN_PDU_LEN: dict[str, int] = {
+    "sig": 23,
+    "lightness_status": 25,
+    "ctl_status": 29,
+    "ctl_temp_status": 29,
+}
 
 
 

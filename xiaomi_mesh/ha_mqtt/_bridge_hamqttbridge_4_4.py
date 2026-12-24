@@ -11,6 +11,14 @@ class _HaMqttBridgeSplitMixin4:
 
     def _run_loop(self, stop_evt: threading.Event | None = None) -> None:
         stop = stop_evt if stop_evt is not None else self._stop
+        backoff = ConnectionBackoff(
+            min_s=RECONNECT_S,
+            max_s=60.0,
+            factor=1.8,
+            spread=0.2,
+            stable_s=15.0,
+            settle_s=RECONNECT_S,
+        )
         while not stop.is_set():
             with self._lock:
                 cfg = dict(self._cfg)
@@ -22,6 +30,8 @@ class _HaMqttBridgeSplitMixin4:
             sel = selectors.DefaultSelector()
             wake_r: socket.socket | None = None
             wake_w: socket.socket | None = None
+            connected_at: float | None = None
+            auth_rejected = False
             try:
                 wake_r, wake_w = socket.socketpair()
                 wake_r.setblocking(False)
@@ -82,11 +92,13 @@ class _HaMqttBridgeSplitMixin4:
                     for ptype, _fl, body in parse_mqtt_packets(rx_buf):
                         if ptype == 2 and len(body) >= 2:
                             if body[1] != 0:
+                                auth_rejected = body[1] in (4, 5)
                                 raise ConnectionError(f"MQTT CONNACK rejected (rc={body[1]})")
                             connack_ok = True
                 if not connack_ok:
                     raise TimeoutError("MQTT CONNACK timeout")
 
+                connected_at = time.monotonic()
                 self.connected = True
                 self.last_error = ""
                 self._send_all_blocking(sock, build_mqtt_publish(avail_topic, b"online", retain=True))
@@ -197,7 +209,13 @@ class _HaMqttBridgeSplitMixin4:
                         with contextlib.suppress(OSError):
                             s_close.close()
                 self.connected = False
-            stop.wait(RECONNECT_S)
+            if connected_at is not None:
+                wait_s = backoff.after_session(time.monotonic() - connected_at)
+            else:
+                wait_s = backoff.next()
+                if auth_rejected:
+                    wait_s = max(wait_s, 15.0)
+            stop.wait(wait_s)
     @staticmethod
     def _send_all_blocking(sock: socket.socket, data: bytes) -> None:
         sock.settimeout(5.0)

@@ -33,7 +33,6 @@ class _TestMiCloudQrExtractorSplitMixin2:
             "https://ak.lp.account.xiaomi.com/lp/s?id=2",
             "https://c3.account.xiaomi.com/longPolling/login",
             "https://de.sts.api.io.mi.com/sts",
-            "https://cnbj1.fds.api.xiaomi.com/qr.png",
             "https://c.id.mi.com/auth",
         ):
             with self.subTest(ok=ok):
@@ -51,6 +50,8 @@ class _TestMiCloudQrExtractorSplitMixin2:
             "https://c3.lp.account.xiaomi.com:8443/lp",
             "https://127.0.0.1/ssrf",
             "https://user:pass@account.xiaomi.com/x",
+            # FDS object storage is restricted to QR image fetches in Rust, never general API/STS URLs.
+            "https://cnbj1.fds.api.xiaomi.com/qr.png",
         ):
             with self.subTest(bad=bad):
                 with self.assertRaises(MiCloudError):

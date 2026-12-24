@@ -234,12 +234,14 @@ impl SchedulerAction {
 
 /// Non-blocking `millis()`-driven GAP TX burst state machine (0 heap allocation).
 ///
-/// Head frame stays in `queue` (`peek()`) during `ConfiguringData`/`Starting` and is only popped
-/// once `on_adv_started` confirms Bluedroid actually started advertising; transient GAP busy
-/// failures retry once before dropping and recording `dropped`.
+/// The active frame is popped from `queue` into `in_flight` during `ConfiguringData`/`Starting`
+/// (and retained there across retry), so `queue.push_overwrite` can never overwrite an in-flight
+/// frame. `in_flight` is cleared once `on_adv_started` confirms Bluedroid started advertising;
+/// transient GAP busy failures retry once before dropping and recording `dropped`.
 #[derive(Clone, Debug)]
 pub struct TxBurstScheduler<const N: usize = DEFAULT_QUEUE_CAP> {
     pub queue: StaticRingQueue<AdvFrame, N>,
+    pub in_flight: Option<AdvFrame>,
     pub phase: BurstPhase,
     pub default_duration_ms: u16,
     pub active_duration_ms: u16,
@@ -252,6 +254,7 @@ impl<const N: usize> TxBurstScheduler<N> {
     pub const fn new(default_duration_ms: u16) -> Self {
         Self {
             queue: StaticRingQueue::new(AdvFrame::empty()),
+            in_flight: None,
             phase: BurstPhase::Idle,
             default_duration_ms,
             active_duration_ms: default_duration_ms,
@@ -259,6 +262,12 @@ impl<const N: usize> TxBurstScheduler<N> {
             watchdog_ms: 300,
             retry_count: 0,
         }
+    }
+
+    /// Total frames currently buffered (queued pending frames plus any `in_flight` frame).
+    #[inline]
+    pub const fn pending_len(&self) -> usize {
+        self.queue.len() + if self.in_flight.is_some() { 1 } else { 0 }
     }
 
     pub fn enqueue(&mut self, frame: AdvFrame) -> bool {
@@ -270,7 +279,6 @@ impl<const N: usize> TxBurstScheduler<N> {
         while r < reps {
             if !self.queue.push_overwrite(single) {
                 clean = false;
-                self.retry_count = 0;
             }
             r += 1;
         }
@@ -288,7 +296,7 @@ impl<const N: usize> TxBurstScheduler<N> {
             return frame_duration_ms;
         }
         let base = self.default_duration_ms.clamp(20, 500);
-        if self.queue.len() >= ADAPTIVE_BURST_QUEUE_THRESHOLD && base > 60 {
+        if self.pending_len() >= ADAPTIVE_BURST_QUEUE_THRESHOLD && base > 60 {
             (base / 2).clamp(55, 70)
         } else {
             base
@@ -348,12 +356,19 @@ impl<const N: usize> TxBurstScheduler<N> {
         if self.phase != BurstPhase::Idle {
             return SchedulerAction::noop();
         }
-        let Some(&frame) = self.queue.peek() else {
-            return SchedulerAction::noop();
+        let frame = match self.in_flight {
+            Some(f) => f,
+            None => {
+                let Some(f) = self.queue.pop() else {
+                    return SchedulerAction::noop();
+                };
+                self.in_flight = Some(f);
+                f
+            }
         };
         let mut act = SchedulerAction::noop();
         let Some(adv_len) = frame.to_adv_raw(&mut act.adv_raw) else {
-            let _ = self.queue.pop();
+            self.in_flight = None;
             self.queue.record_drop();
             self.retry_count = 0;
             return SchedulerAction::noop();
@@ -368,10 +383,10 @@ impl<const N: usize> TxBurstScheduler<N> {
         act
     }
 
-    /// Confirm GAP advertising actually started: pop the head frame and arm the burst timer.
+    /// Confirm GAP advertising actually started: clear `in_flight` and arm the burst timer.
     pub fn on_adv_started(&mut self, now_ms: u32) {
         if self.phase == BurstPhase::ConfiguringData || self.phase == BurstPhase::Starting {
-            let _ = self.queue.pop();
+            self.in_flight = None;
             self.retry_count = 0;
             self.phase = BurstPhase::Advertising;
             self.state_deadline_ms = now_ms.wrapping_add(self.active_duration_ms as u32);
@@ -379,10 +394,10 @@ impl<const N: usize> TxBurstScheduler<N> {
     }
 
     /// Handle pre-advertising GAP failure (`config_adv_data_raw` or `start_advertising` error).
-    /// Returns `true` if the head frame was retained for an immediate retry, `false` if dropped.
+    /// Returns `true` if `in_flight` was retained for an immediate retry, `false` if dropped.
     pub fn on_adv_failed(&mut self) -> bool {
         self.phase = BurstPhase::Idle;
-        if self.queue.is_empty() {
+        if self.in_flight.is_none() {
             self.retry_count = 0;
             return false;
         }
@@ -390,7 +405,7 @@ impl<const N: usize> TxBurstScheduler<N> {
             self.retry_count += 1;
             true
         } else {
-            let _ = self.queue.pop();
+            self.in_flight = None;
             self.queue.record_drop();
             self.retry_count = 0;
             false
@@ -427,41 +442,126 @@ mod tests {
         assert_eq!(sched.queue.dropped_count(), 1);
         assert_eq!(sched.queue.peek().unwrap().pdu[15], 1);
 
-        // With 4 items in queue, default 120ms compresses to 60ms, and frame remains peeked until started
+        // With 4 total frames (1 in-flight + 3 queued), default 120ms compresses to 60ms
         let act = sched.tick(1000);
         assert_eq!(act.kind, SchedulerActionKind::StartAdv);
         assert_eq!(act.adv_len, 18);
         assert_eq!(act.adv_raw[0], 17);
         assert_eq!(act.adv_raw[1], AD_TYPE_MESH_MESSAGE);
         assert_eq!(act.duration_ms, 60);
-        assert_eq!(sched.queue.len(), 4);
+        assert_eq!(sched.queue.len(), 3);
+        assert_eq!(sched.pending_len(), 4);
+        assert_eq!(sched.in_flight.unwrap().pdu[15], 1);
 
-        // Simulate transient Bluedroid config failure -> retained for 1 retry!
+        // Simulate transient Bluedroid config failure -> in_flight retained for 1 retry
         assert!(sched.on_adv_failed());
-        assert_eq!(sched.queue.len(), 4);
+        assert_eq!(sched.queue.len(), 3);
+        assert_eq!(sched.pending_len(), 4);
         assert_eq!(sched.queue.dropped_count(), 1);
 
-        // Retry succeeds -> on_adv_started pops head frame (#1), 3 remain
+        // Retry succeeds -> on_adv_started clears in_flight (#1), 3 remain queued
         let retry_act = sched.tick(1002);
         assert_eq!(retry_act.kind, SchedulerActionKind::StartAdv);
         assert_eq!(retry_act.adv_raw[17], 1);
         sched.on_adv_started(1005);
+        assert!(sched.in_flight.is_none());
         assert_eq!(sched.queue.len(), 3);
+        assert_eq!(sched.pending_len(), 3);
 
         assert_eq!(sched.tick(1050).kind, SchedulerActionKind::Noop);
         assert_eq!(sched.tick(1066).kind, SchedulerActionKind::StopAdv);
 
-        // Next frame (#2): queue.len() is 3 (< 4), so duration restores to full 120ms
+        // Next frame (#2): pending_len() is 3 (< 4), so duration restores to full 120ms
         let next = sched.on_adv_stopped(1070);
         assert_eq!(next.kind, SchedulerActionKind::StartAdv);
         assert_eq!(next.adv_raw[17], 2);
         assert_eq!(next.duration_ms, 120);
 
-        // Simulate persistent failure twice -> drops frame #2 and increments dropped_count
+        // Simulate persistent failure twice -> drops in_flight frame #2 and increments dropped_count
         assert!(sched.on_adv_failed());
         let _ = sched.tick(1072);
         assert!(!sched.on_adv_failed());
+        assert!(sched.in_flight.is_none());
         assert_eq!(sched.queue.len(), 2);
+        assert_eq!(sched.pending_len(), 2);
         assert_eq!(sched.queue.dropped_count(), 2);
+    }
+
+    #[test]
+    fn enqueue_overflow_during_in_flight_preserves_in_flight_and_pending_order() {
+        let mut sched: TxBurstScheduler<2> = TxBurstScheduler::new(100);
+        let mk = |tag: u8| {
+            let mut p = [0x11u8; 16];
+            p[15] = tag;
+            AdvFrame::new(&p, 0, 1).unwrap()
+        };
+        assert!(sched.enqueue(mk(10)));
+        assert!(sched.enqueue(mk(11)));
+
+        // Pop frame 10 into in_flight; queue holds [11]
+        let act0 = sched.tick(0);
+        assert_eq!(act0.kind, SchedulerActionKind::StartAdv);
+        assert_eq!(act0.adv_raw[17], 10);
+        assert_eq!(sched.queue.len(), 1);
+        assert_eq!(sched.in_flight.unwrap().pdu[15], 10);
+
+        // Overflow pending queue while frame 10 is in flight: 11 overwritten by 12,13 -> queue=[12,13]
+        assert!(sched.enqueue(mk(12)));
+        assert!(!sched.enqueue(mk(13)));
+        assert_eq!(sched.queue.dropped_count(), 1);
+        assert_eq!(sched.queue.len(), 2);
+        assert_eq!(sched.in_flight.unwrap().pdu[15], 10);
+
+        // Confirm frame 10 started: must NOT pop frame 12 from pending queue
+        sched.on_adv_started(5);
+        assert!(sched.in_flight.is_none());
+        assert_eq!(sched.queue.len(), 2);
+        assert_eq!(sched.queue.peek().unwrap().pdu[15], 12);
+
+        // Stop frame 10 -> next started frame must be 12, then 13
+        let act1 = sched.on_adv_stopped(110);
+        assert_eq!(act1.kind, SchedulerActionKind::StartAdv);
+        assert_eq!(act1.adv_raw[17], 12);
+        sched.on_adv_started(112);
+        let act2 = sched.on_adv_stopped(220);
+        assert_eq!(act2.kind, SchedulerActionKind::StartAdv);
+        assert_eq!(act2.adv_raw[17], 13);
+        sched.on_adv_started(222);
+        assert_eq!(sched.queue.len(), 0);
+        assert_eq!(sched.queue.dropped_count(), 1);
+    }
+
+    #[test]
+    fn failed_in_flight_with_full_queue_retries_and_drops_in_flight_only() {
+        let mut sched: TxBurstScheduler<2> = TxBurstScheduler::new(100);
+        let mk = |tag: u8| {
+            let mut p = [0x22u8; 16];
+            p[15] = tag;
+            AdvFrame::new(&p, 0, 1).unwrap()
+        };
+        sched.enqueue(mk(1));
+        let act = sched.tick(0);
+        assert_eq!(act.adv_raw[17], 1);
+
+        // First failure sets retry_count=1 and keeps frame 1 in_flight
+        assert!(sched.on_adv_failed());
+        assert_eq!(sched.retry_count, 1);
+
+        // Overflow pending queue with 2, 3, 4 (drops pending frame 2, must NOT reset retry_count)
+        assert!(sched.enqueue(mk(2)));
+        assert!(sched.enqueue(mk(3)));
+        assert!(!sched.enqueue(mk(4)));
+        assert_eq!(sched.queue.dropped_count(), 1);
+        assert_eq!(sched.retry_count, 1);
+        assert_eq!(sched.in_flight.unwrap().pdu[15], 1);
+
+        // Retry still sends frame 1; second failure drops ONLY frame 1, leaving [3, 4]
+        let retry = sched.tick(10);
+        assert_eq!(retry.adv_raw[17], 1);
+        assert!(!sched.on_adv_failed());
+        assert!(sched.in_flight.is_none());
+        assert_eq!(sched.queue.dropped_count(), 2);
+        assert_eq!(sched.queue.len(), 2);
+        assert_eq!(sched.queue.peek().unwrap().pdu[15], 3);
     }
 }

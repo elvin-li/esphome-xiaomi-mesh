@@ -126,9 +126,7 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
         )
         super().__init__(server_address, RequestHandlerClass)
 
-    def is_trusted_ingress_request(self, peer_ip: str, ingress_path: str) -> bool:
-        if not ingress_path or not ingress_path.startswith("/"):
-            return False
+    def is_trusted_proxy_peer(self, peer_ip: str) -> bool:
         if not self.trusted_proxies:
             return False
         addr = _normalize_ip(peer_ip)
@@ -138,6 +136,11 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
             addr.version == net.version and addr in net
             for net in self.trusted_proxies
         )
+
+    def is_trusted_ingress_request(self, peer_ip: str, ingress_path: str) -> bool:
+        if not ingress_path or not ingress_path.startswith("/"):
+            return False
+        return self.is_trusted_proxy_peer(peer_ip)
 
     def create_session(self) -> str:
         now = time.monotonic()

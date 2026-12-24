@@ -218,10 +218,12 @@ def create_web_server(
                 return False
             origin = str(self.headers.get("Origin") or "").strip()
             if origin:
-                allowed_hosts = [
-                    str(self.headers.get("Host") or "").strip(),
-                    str(self.headers.get("X-Forwarded-Host") or "").strip(),
-                ]
+                allowed_hosts = [str(self.headers.get("Host") or "").strip()]
+                peer_ip = str(self.client_address[0]) if self.client_address else ""
+                if self.server.is_trusted_proxy_peer(peer_ip):  # type: ignore[attr-defined]
+                    xfh = str(self.headers.get("X-Forwarded-Host") or "").strip()
+                    if xfh:
+                        allowed_hosts.append(xfh)
                 if not any(h and _origin_matches_host(origin, h) for h in allowed_hosts):
                     self._send_json(403, {"error": "cross-origin request blocked"})
                     return False

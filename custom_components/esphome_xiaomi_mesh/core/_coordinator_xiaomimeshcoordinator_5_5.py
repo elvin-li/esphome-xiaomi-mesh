@@ -27,8 +27,14 @@ class _XiaomiMeshCoordinatorSplitMixin5:
             connected = False
             try:
                 sar = ProxySarAssembler()
+                loop = self.hass.loop
+                setup_done = False
+                aborted = False
 
                 def _on_disc(cl) -> None:
+                    nonlocal aborted
+                    aborted = True
+
                     def _clear() -> None:
                         if self._client is cl:
                             disc_mac = self.active_proxy_mac if self.active_proxy_source == "ha_bluetooth" else ""
@@ -45,7 +51,9 @@ class _XiaomiMeshCoordinatorSplitMixin5:
                             self._wake_gatt_loop()
                             self._notify_hub_listeners()
 
-                    self.hass.loop.call_soon_threadsafe(_clear)
+                    if not loop.is_closed():
+                        with contextlib.suppress(RuntimeError):
+                            loop.call_soon_threadsafe(_clear)
 
                 client = await bleak_retry_connector.establish_connection(
                     _BleakClientCls,
@@ -56,7 +64,12 @@ class _XiaomiMeshCoordinatorSplitMixin5:
                 connected = True
 
                 def _on_notify(_sender, data: bytearray) -> None:
-                    self.hass.loop.call_soon_threadsafe(self._process_gatt_chunk, sar, bytes(data))
+                    if aborted or not self._running or loop.is_closed():
+                        return
+                    if setup_done and self._client is not client:
+                        return
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(self._process_gatt_chunk, sar, bytes(data))
 
                 await asyncio.wait_for(
                     client.start_notify(GATT_PROXY_DATA_OUT_UUID, _on_notify),
@@ -94,6 +107,7 @@ class _XiaomiMeshCoordinatorSplitMixin5:
                             )
 
                 self._client = client
+                setup_done = True
                 self.active_proxy_mac = mac
                 self.active_proxy_source = "ha_bluetooth"
                 self._rust_gatt_proxies.add(mac)
@@ -115,11 +129,13 @@ class _XiaomiMeshCoordinatorSplitMixin5:
                 await self._restart_initial_sync()
                 return True
             except asyncio.CancelledError:
+                aborted = True
                 if connected and client is not None:
                     with contextlib.suppress(BaseException):
                         await finish_cleanup(self._safe_disconnect_client(client), grace=_DISCONNECT_TIMEOUT_S)
                 raise
             except Exception as exc:
+                aborted = True
                 self.last_gatt_error = f"{mac}: {exc}"
                 _LOGGER.debug("Xiaomi Mesh GATT Proxy connect to %s failed: %s", mac, exc)
                 self._record_cand_failure(mac)

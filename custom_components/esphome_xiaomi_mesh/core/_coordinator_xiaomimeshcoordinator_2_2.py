@@ -534,8 +534,9 @@ class _XiaomiMeshCoordinatorSplitMixin2:
         raw_sdata = getattr(service_info, "service_data", None)
         if raw_sdata:
             for k in raw_sdata:
-                kl = str(k).lower()
-                if any(tok in kl for tok in _PASSIVE_BLE_SHORT_KEYS):
+                if isinstance(k, str) and k in _PASSIVE_BLE_EXACT_KEYS:
+                    return True
+                if str(k).strip().lower() in _PASSIVE_BLE_EXACT_KEYS:
                     return True
         raw_mfr = getattr(service_info, "manufacturer_data", None)
         if raw_mfr and 0x0969 in raw_mfr:
@@ -543,8 +544,9 @@ class _XiaomiMeshCoordinatorSplitMixin2:
         raw_uuids = getattr(service_info, "service_uuids", None)
         if raw_uuids:
             for u in raw_uuids:
-                ul = str(u).lower()
-                if "1828" in ul or "1827" in ul:
+                if isinstance(u, str) and u in _MESH_PROV_SERVICE_UUIDS:
+                    return True
+                if str(u).strip().lower() in _MESH_PROV_SERVICE_UUIDS:
                     return True
         raw_adv = getattr(service_info, "raw", None)
         return bool(isinstance(raw_adv, (bytes, bytearray)) and raw_adv and _has_relevant_ble_ad(memoryview(raw_adv)))
@@ -607,4 +609,9 @@ class _XiaomiMeshCoordinatorSplitMixin2:
             src_map = {}
         put_lru(self._ha_source_rssi, mac, src_map, 512)
         prev = src_map.get(ha_src)
+        if prev is None and len(src_map) >= _MAX_PROXIES_PER_DEV:
+            weakest = min(src_map, key=src_map.__getitem__)
+            if float(rssi) <= src_map[weakest]:
+                return
+            src_map.pop(weakest, None)
         src_map[ha_src] = float(rssi) if prev is None else round(0.35 * float(rssi) + 0.65 * prev, 2)

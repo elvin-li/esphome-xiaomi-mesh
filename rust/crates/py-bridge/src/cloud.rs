@@ -32,34 +32,12 @@ pub fn py_cloud_signature(
     cloud_signature(method, path, signed_nonce, &params)
 }
 
-#[pyfunction]
-#[pyo3(name = "cloud_rc4_crypt")]
-pub fn py_cloud_rc4_crypt<'py>(
-    py: Python<'py>,
-    signed_nonce: &str,
-    data: &[u8],
-) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
-    let out = cloud_rc4_crypt(signed_nonce, data)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(pyo3::types::PyBytes::new_bound(py, &out))
-}
+/// Upper bound on cloud RC4/base64 payloads (matches `xiaomi-cloud-auth` HTTP response cap).
+const MAX_CLOUD_CRYPTO_BYTES: usize = 2 * 1024 * 1024;
+/// Release the Python GIL once cloud crypto payload work reaches this threshold.
+const CLOUD_GIL_RELEASE_THRESHOLD: usize = 4 * 1024;
 
-#[pyfunction]
-#[pyo3(name = "cloud_encrypt_params")]
-pub fn py_cloud_encrypt_params(
-    method: &str,
-    path: &str,
-    ssecurity: &str,
-    nonce: &str,
-    params: Vec<(String, String)>,
-) -> PyResult<(BTreeMap<String, String>, String)> {
-    encrypt_params_map(method, path, ssecurity, nonce, params)
-        .map_err(|e| PyValueError::new_err(e.to_string()))
-}
-
-#[pyfunction]
-#[pyo3(name = "cloud_decrypt_response_json")]
-pub fn py_cloud_decrypt_response_json(signed_nonce: &str, raw_b64: &[u8]) -> PyResult<String> {
+fn decrypt_response_json_inner(signed_nonce: &str, raw_b64: &[u8]) -> PyResult<String> {
     let trimmed = std::str::from_utf8(raw_b64)
         .map_err(|e| PyValueError::new_err(e.to_string()))?
         .trim();
@@ -74,6 +52,81 @@ pub fn py_cloud_decrypt_response_json(signed_nonce: &str, raw_b64: &[u8]) -> PyR
     let plain_str = std::str::from_utf8(&plain)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(strip_json_prefix(plain_str).to_string())
+}
+
+#[pyfunction]
+#[pyo3(name = "cloud_rc4_crypt")]
+pub fn py_cloud_rc4_crypt<'py>(
+    py: Python<'py>,
+    signed_nonce: &str,
+    data: &[u8],
+) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
+    if data.len() > MAX_CLOUD_CRYPTO_BYTES {
+        return Err(PyValueError::new_err(format!(
+            "cloud RC4 payload exceeds {MAX_CLOUD_CRYPTO_BYTES} bytes"
+        )));
+    }
+    let out = if data.len() >= CLOUD_GIL_RELEASE_THRESHOLD {
+        let sn = signed_nonce.to_string();
+        let buf = data.to_vec();
+        py.allow_threads(move || cloud_rc4_crypt(&sn, &buf))
+    } else {
+        cloud_rc4_crypt(signed_nonce, data)
+    }
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(pyo3::types::PyBytes::new_bound(py, &out))
+}
+
+#[pyfunction]
+#[pyo3(name = "cloud_encrypt_params")]
+pub fn py_cloud_encrypt_params(
+    py: Python<'_>,
+    method: &str,
+    path: &str,
+    ssecurity: &str,
+    nonce: &str,
+    params: Vec<(String, String)>,
+) -> PyResult<(BTreeMap<String, String>, String)> {
+    let total_bytes = params.iter().fold(0usize, |acc, (k, v)| {
+        acc.saturating_add(k.len()).saturating_add(v.len())
+    });
+    if total_bytes > MAX_CLOUD_CRYPTO_BYTES {
+        return Err(PyValueError::new_err(format!(
+            "cloud params payload exceeds {MAX_CLOUD_CRYPTO_BYTES} bytes"
+        )));
+    }
+    if total_bytes >= CLOUD_GIL_RELEASE_THRESHOLD {
+        let m = method.to_string();
+        let p = path.to_string();
+        let ssec = ssecurity.to_string();
+        let n = nonce.to_string();
+        py.allow_threads(move || encrypt_params_map(&m, &p, &ssec, &n, params))
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    } else {
+        encrypt_params_map(method, path, ssecurity, nonce, params)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+}
+
+#[pyfunction]
+#[pyo3(name = "cloud_decrypt_response_json")]
+pub fn py_cloud_decrypt_response_json(
+    py: Python<'_>,
+    signed_nonce: &str,
+    raw_b64: &[u8],
+) -> PyResult<String> {
+    if raw_b64.len() > MAX_CLOUD_CRYPTO_BYTES {
+        return Err(PyValueError::new_err(format!(
+            "cloud response payload exceeds {MAX_CLOUD_CRYPTO_BYTES} bytes"
+        )));
+    }
+    if raw_b64.len() >= CLOUD_GIL_RELEASE_THRESHOLD {
+        let sn = signed_nonce.to_string();
+        let buf = raw_b64.to_vec();
+        py.allow_threads(move || decrypt_response_json_inner(&sn, &buf))
+    } else {
+        decrypt_response_json_inner(signed_nonce, raw_b64)
+    }
 }
 
 #[pyfunction]

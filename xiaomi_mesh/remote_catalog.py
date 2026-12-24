@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-import gzip
 import hashlib
 import json
+import os
+import stat
+import tempfile
 import threading
 import time
 import urllib.parse
 import urllib.request
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -47,12 +50,64 @@ def community_catalog_pr_url(model: str = "", urn: str = "") -> str:
     return f"https://github.com/{CATALOG_REPO}/issues/new?{urllib.parse.urlencode(params)}"
 
 
+def _decompress_gzip_bounded(raw: bytes, *, max_bytes: int) -> bytes | None:
+    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    out = decomp.decompress(raw, max_bytes + 1)
+    if len(out) > max_bytes or not decomp.eof or decomp.unconsumed_tail:
+        return None
+    return out
+
+
+def _read_cache_file(path: Path, *, max_bytes: int, ttl_s: float) -> bytes | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            if st.st_size < 0 or st.st_size > max_bytes:
+                return None
+            if (time.time() - st.st_mtime) >= ttl_s:
+                return None
+            data = fh.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                return None
+            return data
+    except OSError:
+        return None
+
+
+def _write_cache_file_atomic(path: Path, raw: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def _http_get_json_bytes(
     urls: tuple[str, ...],
     *,
     timeout: float,
     max_bytes: int,
 ) -> tuple[dict[str, Any], bytes] | None:
+    max_decompressed = max_bytes * 8
     for url in urls:
         try:
             req = urllib.request.Request(
@@ -70,9 +125,10 @@ def _http_get_json_bytes(
                     continue
                 enc = str(resp.headers.get("Content-Encoding") or "").lower()
             if "gzip" in enc or raw[:2] == b"\x1f\x8b":
-                raw = gzip.decompress(raw)
-                if len(raw) > max_bytes * 8:
+                decomp = _decompress_gzip_bounded(raw, max_bytes=max_decompressed)
+                if decomp is None:
                     continue
+                raw = decomp
             parsed = _json_loads(raw)
             if isinstance(parsed, dict):
                 return parsed, raw
@@ -110,18 +166,18 @@ def _load_profiles_map(
             return _PROFILES_MEM_CACHE[1]
 
     cache_file = (cache_dir / "miot_catalog_profiles.json") if cache_dir else None
-    if cache_file is not None and cache_file.exists():
-        try:
-            age = now - cache_file.stat().st_mtime
-            if age < ttl_s:
-                parsed = _json_loads(cache_file.read_bytes())
+    if cache_file is not None:
+        cached_raw = _read_cache_file(cache_file, max_bytes=_MAX_PROFILES_BYTES * 8, ttl_s=ttl_s)
+        if cached_raw is not None:
+            try:
+                parsed = _json_loads(cached_raw)
                 if isinstance(parsed, dict) and isinstance(parsed.get("profiles"), dict):
                     profs = parsed["profiles"]
                     with _PROFILES_LOCK:
                         _PROFILES_MEM_CACHE = (now, profs)
                     return profs
-        except Exception:
-            pass
+            except Exception:
+                pass
 
     rel = profiles_rel.strip().lstrip("/")
     if not rel or "://" in rel or ".." in rel.split("/"):
@@ -136,8 +192,7 @@ def _load_profiles_map(
         profs = parsed.get("profiles")
         if isinstance(profs, dict):
             if cache_file is not None:
-                cache_file.parent.mkdir(parents=True, exist_ok=True)
-                cache_file.write_bytes(raw)
+                _write_cache_file_atomic(cache_file, raw)
             with _PROFILES_LOCK:
                 _PROFILES_MEM_CACHE = (time.time(), profs)
             return profs
@@ -159,13 +214,13 @@ def fetch_remote_model_entry(
     shard_doc: dict[str, Any] | None = None
 
     cache_file = (cache_dir / "miot_catalog_shards" / f"{bucket}.json") if cache_dir else None
-    if cache_file is not None and cache_file.exists():
-        try:
-            age = time.time() - cache_file.stat().st_mtime
-            if age < ttl_s:
-                shard_doc = _json_loads(cache_file.read_bytes())
-        except Exception:
-            shard_doc = None
+    if cache_file is not None:
+        cached_raw = _read_cache_file(cache_file, max_bytes=_MAX_SHARD_BYTES * 8, ttl_s=ttl_s)
+        if cached_raw is not None:
+            try:
+                shard_doc = _json_loads(cached_raw)
+            except Exception:
+                shard_doc = None
 
     if shard_doc is None:
         urls = tuple(tpl.format(bucket=bucket) for tpl in SHARD_URLS)
@@ -175,8 +230,7 @@ def fetch_remote_model_entry(
             if isinstance(parsed.get("models"), dict):
                 shard_doc = parsed
                 if cache_file is not None:
-                    cache_file.parent.mkdir(parents=True, exist_ok=True)
-                    cache_file.write_bytes(raw)
+                    _write_cache_file_atomic(cache_file, raw)
 
     if not isinstance(shard_doc, dict):
         return None
