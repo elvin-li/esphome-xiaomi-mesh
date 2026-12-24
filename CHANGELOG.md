@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.16] - 2026-12-24
+
+### Changed, Optimized & Fixed
+- **Sync `smarthome-core` to `a981335` (`Waves 1–9`)**:
+  - Inherits all 12-crate security/DoS/zero-alloc hot-path improvements (`mesh-core`, `mesh-proto`, `protocols-core`, `catalog-engine`, `xiaomi-cloud-auth`), including single-hash `BleMeshEngine::check_frame_with_hash` / `commit_frame_hash` deduplication, stack MAC formatting in `bthome`, `FxHashMap` in `EventGateCore`, ESPHome 10th-byte `u64` varint overflow fix, and 84k+ PRNG/differential fuzz hardening.
+- **Single-Pass SIG Light Transition Metadata (`SigLightExtra`)**:
+  - Exposed all `SigLightExtra` fields (`src`, `dst`, `present_*`, `target_*`, `delta_uv`, `target_delta_uv`, `remaining_time`) in `py-bridge/src/runtime.rs` and forwarded them in `_coordinator_xiaomimeshcoordinator_3_3.py`, skipping redundant Python `ingest_adv_mesh_pdu` re-decryption when Rust already emitted full transition metadata.
+- **Native FFI, ESP32 & Proxy Security Hardening**:
+  - Added strict integer checks (`py_int_strict`), GIL releases, and zero-clone BLE advertisement fast paths in `py-bridge`; ring-queue hardening in `mesh-nostd`; alignment & `catch_unwind` guards in `esp32-ffi`; gzip decompression caps in `remote_catalog.py`; batch/lock caps in `_ble_proxy_server`; CSRF `X-Forwarded-Host` validation in `web_ui`; and `call_soon_threadsafe` + `O(1)` UUID checks in the HA coordinator.
+
 ## [1.1.15] - 2026-12-23
 
 ### Changed
