@@ -162,6 +162,7 @@ fn mutation_val_to_py(py: Python<'_>, val: MutationValue) -> PyResult<PyObject> 
             rgb24,
             level,
             on,
+            extra,
         } => {
             let d = PyDict::new_bound(py);
             if let Some(v) = lightness {
@@ -184,6 +185,43 @@ fn mutation_val_to_py(py: Python<'_>, val: MutationValue) -> PyResult<PyObject> 
             }
             if let Some(v) = on {
                 d.set_item(intern!(py, "on"), v)?;
+            }
+            if let Some(ex) = extra {
+                d.set_item(intern!(py, "src"), ex.src)?;
+                d.set_item(intern!(py, "dst"), ex.dst)?;
+                if let Some(v) = ex.present_onoff {
+                    d.set_item(intern!(py, "present_onoff"), v)?;
+                }
+                if let Some(v) = ex.target_onoff {
+                    d.set_item(intern!(py, "target_onoff"), v)?;
+                }
+                if let Some(v) = ex.present_lightness {
+                    d.set_item(intern!(py, "present_lightness"), v)?;
+                }
+                if let Some(v) = ex.target_lightness {
+                    d.set_item(intern!(py, "target_lightness"), v)?;
+                }
+                if let Some(v) = ex.present_temperature {
+                    d.set_item(intern!(py, "present_temperature"), v)?;
+                }
+                if let Some(v) = ex.target_temperature {
+                    d.set_item(intern!(py, "target_temperature"), v)?;
+                }
+                if let Some(v) = ex.present_level {
+                    d.set_item(intern!(py, "present_level"), v)?;
+                }
+                if let Some(v) = ex.target_level {
+                    d.set_item(intern!(py, "target_level"), v)?;
+                }
+                if let Some(v) = ex.delta_uv {
+                    d.set_item(intern!(py, "delta_uv"), v)?;
+                }
+                if let Some(v) = ex.target_delta_uv {
+                    d.set_item(intern!(py, "target_delta_uv"), v)?;
+                }
+                if let Some(v) = ex.remaining_time {
+                    d.set_item(intern!(py, "remaining_time"), v)?;
+                }
             }
             d.into()
         }

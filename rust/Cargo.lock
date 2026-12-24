@@ -58,7 +58,7 @@ dependencies = [
 [[package]]
 name = "catalog-engine"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=4879d97d7174ea7d1c16159dab9932965d6a32c8#4879d97d7174ea7d1c16159dab9932965d6a32c8"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=041f4a79109d928713b375bde43de18a704b338e#041f4a79109d928713b375bde43de18a704b338e"
 dependencies = [
  "anyhow",
  "flate2",
@@ -90,9 +90,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.14.0"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
+checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -244,9 +244,9 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "lock_api"
@@ -285,7 +285,7 @@ dependencies = [
 [[package]]
 name = "mesh-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=4879d97d7174ea7d1c16159dab9932965d6a32c8#4879d97d7174ea7d1c16159dab9932965d6a32c8"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=041f4a79109d928713b375bde43de18a704b338e#041f4a79109d928713b375bde43de18a704b338e"
 dependencies = [
  "aes",
  "anyhow",
@@ -309,7 +309,7 @@ version = "0.1.0"
 [[package]]
 name = "mesh-proto"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=4879d97d7174ea7d1c16159dab9932965d6a32c8#4879d97d7174ea7d1c16159dab9932965d6a32c8"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=041f4a79109d928713b375bde43de18a704b338e#041f4a79109d928713b375bde43de18a704b338e"
 dependencies = [
  "anyhow",
  "hex",
@@ -365,7 +365,7 @@ dependencies = [
 [[package]]
 name = "protocols-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=4879d97d7174ea7d1c16159dab9932965d6a32c8#4879d97d7174ea7d1c16159dab9932965d6a32c8"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=041f4a79109d928713b375bde43de18a704b338e#041f4a79109d928713b375bde43de18a704b338e"
 dependencies = [
  "anyhow",
  "base64",
@@ -609,9 +609,9 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "smallvec"
-version = "1.16.6"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "subtle"
@@ -774,7 +774,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "xiaomi-cloud-auth"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=4879d97d7174ea7d1c16159dab9932965d6a32c8#4879d97d7174ea7d1c16159dab9932965d6a32c8"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=041f4a79109d928713b375bde43de18a704b338e#041f4a79109d928713b375bde43de18a704b338e"
 dependencies = [
  "anyhow",
  "base64",

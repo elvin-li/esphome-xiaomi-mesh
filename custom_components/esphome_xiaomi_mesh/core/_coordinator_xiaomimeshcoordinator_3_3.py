@@ -219,15 +219,26 @@ class _XiaomiMeshCoordinatorSplitMixin3:
                                 bytes(net_pdu),
                                 int(now * 1000.0),
                             )
-                        # Rust `MeshRuntime` strips SIG transition targets/remaining_time, so only
-                        # re-decode via `ingest_adv_mesh_pdu` when the PDU is long enough to carry
-                        # optional target/remaining_time fields.
+                        # Rust `MeshRuntime` emits `SigLightExtra` (`src`, `dst`, `present_*`,
+                        # `target_*`, `delta_uv`, `remaining_time`) on `MutationValue::SigLight`
+                        # and resolves `target_onoff` for `gen_onoff_status`. Only fall back to
+                        # `ingest_adv_mesh_pdu` when running against an older native binary that
+                        # lacks those fields.
                         pdu_len = len(net_pdu)
                         defer_sig_to_mesh = bool(
                             rt_muts
                             and not any(m.get("kind") in ("mesh_seg_ack", "mesh_ind_ack") for m in rt_muts)
                             and any(
                                 pdu_len >= min_len
+                                and not (
+                                    isinstance(m.get("value"), Mapping)
+                                    and "src" in m["value"]
+                                )
+                                and not (
+                                    m.get("kind") == "sig"
+                                    and m.get("key") == "on"
+                                    and isinstance(m.get("value"), bool)
+                                )
                                 for m in rt_muts
                                 if (min_len := _SIG_FULL_DECODE_MIN_PDU_LEN.get(str(m.get("kind") or ""))) is not None
                             )
@@ -351,15 +362,21 @@ class _XiaomiMeshCoordinatorSplitMixin3:
                 val_map = m["value"]
                 evt: dict[str, Any] = {
                     "kind": kind,
-                    "src": dev.pri_address,
+                    "src": int(val_map["src"]) if "src" in val_map else dev.pri_address,
                     "adv_mac": str(m.get("mac") or dev.mac or ""),
                     "adv_rssi": int(m.get("rssi") or 0),
                     "bearer": "ha_adv_0x2a",
                     "proxy": str(m.get("proxy_id") or "ha_bluetooth"),
                 }
-                if "lightness" in val_map:
+                if "dst" in val_map:
+                    evt["dst"] = val_map["dst"]
+                if "present_lightness" in val_map:
+                    evt["present_lightness"] = val_map["present_lightness"]
+                elif "lightness" in val_map:
                     evt["present_lightness"] = val_map["lightness"]
-                if "temp_k" in val_map:
+                if "present_temperature" in val_map:
+                    evt["present_temperature"] = val_map["present_temperature"]
+                elif "temp_k" in val_map:
                     evt["present_temperature"] = val_map["temp_k"]
                 if "hue" in val_map:
                     evt["present_hue"] = val_map["hue"]
@@ -367,10 +384,25 @@ class _XiaomiMeshCoordinatorSplitMixin3:
                     evt["present_saturation"] = val_map["sat"]
                 if "rgb24" in val_map:
                     evt["rgb24"] = val_map["rgb24"]
-                if "level" in val_map:
+                if "present_level" in val_map:
+                    evt["present_level"] = val_map["present_level"]
+                elif "level" in val_map:
                     evt["present_level"] = val_map["level"]
-                if "on" in val_map:
+                if "present_onoff" in val_map:
+                    evt["present_onoff"] = val_map["present_onoff"]
+                elif "on" in val_map:
                     evt["present_onoff"] = 1 if val_map["on"] else 0
+                for extra_key in (
+                    "target_onoff",
+                    "target_lightness",
+                    "target_temperature",
+                    "target_level",
+                    "delta_uv",
+                    "target_delta_uv",
+                    "remaining_time",
+                ):
+                    if extra_key in val_map:
+                        evt[extra_key] = val_map[extra_key]
                 ok_evt, did_evt, disc_evt = self._apply_resolved_event_did_info(evt, now)
                 if ok_evt and did_evt:
                     changed_dids[did_evt] = changed_dids.get(did_evt, False) or disc_evt
