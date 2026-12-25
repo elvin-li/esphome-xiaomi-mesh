@@ -64,8 +64,7 @@ def render_shim(src_name: str) -> bytes:
 
 
 def _embedded_target_file() -> Path:
-    emb = XM_DIR / "_deploy_gen_embedded.py"
-    return emb if emb.is_file() else (XM_DIR / "deploy_gen.py")
+    return XM_DIR / "deploy_gen.py"
 
 
 def _sync_embedded_cpp(*, check_only: bool) -> bool:

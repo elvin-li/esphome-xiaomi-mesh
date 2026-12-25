@@ -1,7 +1,6 @@
 """Cross-repo parity tests validating esphome-xiaomi-mesh against shared golden vectors."""
 from __future__ import annotations
 
-import hashlib
 import json
 import unittest
 from pathlib import Path
