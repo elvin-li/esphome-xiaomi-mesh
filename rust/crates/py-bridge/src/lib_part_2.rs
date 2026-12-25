@@ -294,6 +294,99 @@ pub(super) fn py_evaluate_coin_cell_health(
     (rep.status.as_str(), rep.compensated_pct, rep.estimated_days_left)
 }
 
+fn passive_frame_to_py<'py>(
+    py: Python<'py>,
+    f: mesh_core::PassiveBleFrame,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let mut rd_items: Vec<PyObject> = Vec::with_capacity(f.readings.len());
+    for r in f.readings {
+        let v_py: PyObject = match r.value {
+            mesh_core::PassiveBleVal::Bool(b) => b.into_py(py),
+            mesh_core::PassiveBleVal::Int(i) => i.into_py(py),
+            mesh_core::PassiveBleVal::Float(fv) => fv.into_py(py),
+        };
+        rd_items.push(PyTuple::new_bound(py, &[r.key.into_py(py), v_py]).into_py(py));
+    }
+    let readings_py = PyTuple::new_bound(py, rd_items);
+    Ok(PyTuple::new_bound(
+        py,
+        &[
+            f.mac.into_py(py),
+            f.brand.into_py(py),
+            f.model.into_py(py),
+            f.protocol.into_py(py),
+            f.frame_cnt.into_py(py),
+            readings_py.into_py(py),
+            f.encrypted.into_py(py),
+        ],
+    ))
+}
+
+#[pyfunction]
+#[pyo3(name = "normalize_passive_mac")]
+pub(super) fn py_normalize_passive_mac(mac: &str) -> Option<String> {
+    mesh_core::normalize_passive_mac(mac)
+}
+
+#[pyfunction]
+#[pyo3(name = "decode_qingping", signature = (raw, fallback_mac = ""))]
+pub(super) fn py_decode_qingping<'py>(
+    py: Python<'py>,
+    raw: BytesLike,
+    fallback_mac: &str,
+) -> PyResult<Option<Bound<'py, PyTuple>>> {
+    match mesh_core::decode_qingping(raw.as_slice(), fallback_mac) {
+        Some(f) => Ok(Some(passive_frame_to_py(py, f)?)),
+        None => Ok(None),
+    }
+}
+
+#[pyfunction]
+#[pyo3(name = "decode_atc_pvvx", signature = (raw, fallback_mac = ""))]
+pub(super) fn py_decode_atc_pvvx<'py>(
+    py: Python<'py>,
+    raw: BytesLike,
+    fallback_mac: &str,
+) -> PyResult<Option<Bound<'py, PyTuple>>> {
+    match mesh_core::decode_atc_pvvx(raw.as_slice(), fallback_mac) {
+        Some(f) => Ok(Some(passive_frame_to_py(py, f)?)),
+        None => Ok(None),
+    }
+}
+
+#[pyfunction]
+#[pyo3(name = "decode_switchbot", signature = (service_data = None, manufacturer_data = None, mac = ""))]
+pub(super) fn py_decode_switchbot<'py>(
+    py: Python<'py>,
+    service_data: Option<BytesLike>,
+    manufacturer_data: Option<BytesLike>,
+    mac: &str,
+) -> PyResult<Option<Bound<'py, PyTuple>>> {
+    match mesh_core::decode_switchbot(
+        service_data.as_ref().map(|b| b.as_slice()),
+        manufacturer_data.as_ref().map(|b| b.as_slice()),
+        mac,
+    ) {
+        Some(f) => Ok(Some(passive_frame_to_py(py, f)?)),
+        None => Ok(None),
+    }
+}
+
+#[pyfunction]
+#[pyo3(name = "decode_passive_ble_raw_ad")]
+pub(super) fn py_decode_passive_ble_raw_ad<'py>(
+    py: Python<'py>,
+    mac: &str,
+    raw_ad: BytesLike,
+) -> PyResult<Bound<'py, PyList>> {
+    let frames = mesh_core::decode_passive_ble_raw_ad(mac, raw_ad.as_slice());
+    let out = PyList::empty_bound(py);
+    for f in frames {
+        out.append(passive_frame_to_py(py, f)?)?;
+    }
+    Ok(out)
+}
+
 #[pymethods]
 impl PyProxyLinkScorer {
     #[new]
@@ -474,5 +567,10 @@ pub(super) fn xiaomi_mesh_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_content_fingerprint_hex, m)?)?;
     m.add_function(wrap_pyfunction!(py_atomic_write_if_changed, m)?)?;
     m.add_function(wrap_pyfunction!(py_evaluate_coin_cell_health, m)?)?;
+    m.add_function(wrap_pyfunction!(py_normalize_passive_mac, m)?)?;
+    m.add_function(wrap_pyfunction!(py_decode_qingping, m)?)?;
+    m.add_function(wrap_pyfunction!(py_decode_atc_pvvx, m)?)?;
+    m.add_function(wrap_pyfunction!(py_decode_switchbot, m)?)?;
+    m.add_function(wrap_pyfunction!(py_decode_passive_ble_raw_ad, m)?)?;
     Ok(())
 }
