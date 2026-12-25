@@ -30,6 +30,9 @@ enum class AdvTxState : uint8_t {
   STOPPING,
 };
 
+using BackgroundAdvActiveFn = bool (*)(void *ctx);
+using BackgroundAdvResumeFn = void (*)(void *ctx);
+
 #ifndef USE_XIAOMI_MESH_ADV_RUST_FFI
 struct AdvFrame {
   static constexpr size_t MAX_PDU_LEN = 29;
@@ -110,6 +113,21 @@ class XiaomiMeshAdvComponent : public Component
     this->repeat_count_ = (repeats < 1) ? 1 : (repeats > 5 ? 5 : repeats);
   }
 
+  bool is_busy() const {
+#ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
+    return this->state_ != AdvTxState::IDLE || xm_adv_queue_len(&this->rust_ctx_) > 0;
+#else
+    return this->state_ != AdvTxState::IDLE || !this->queue_.empty();
+#endif
+  }
+
+  void set_background_advertiser(void *ctx, BackgroundAdvActiveFn is_active_fn,
+                                 BackgroundAdvResumeFn on_idle_resume_fn) {
+    this->bg_adv_ctx_ = ctx;
+    this->bg_adv_is_active_fn_ = is_active_fn;
+    this->bg_adv_resume_fn_ = on_idle_resume_fn;
+  }
+
   /// Decode one hex PDU or whitespace/comma/semicolon-separated batch and enqueue AD Type 0x2A bursts.
   bool send_mesh_pdu_hex(const char *pdu_hex, size_t len, uint16_t duration_ms = 0, uint8_t repeats = 0);
 #ifdef XIAOMI_MESH_ADV_HAS_STRING_REF
@@ -150,6 +168,7 @@ class XiaomiMeshAdvComponent : public Component
   void handle_pre_adv_failure_(const char *reason, int code);
   bool start_next_tx_();
   void stop_current_tx_();
+  void notify_idle_if_drained_();
 
   uint16_t tx_duration_ms_{120};
   uint16_t active_duration_ms_{120};
@@ -157,6 +176,9 @@ class XiaomiMeshAdvComponent : public Component
   AdvTxState state_{AdvTxState::IDLE};
   uint8_t config_retry_count_{0};
   uint32_t state_deadline_ms_{0};
+  void *bg_adv_ctx_{nullptr};
+  BackgroundAdvActiveFn bg_adv_is_active_fn_{nullptr};
+  BackgroundAdvResumeFn bg_adv_resume_fn_{nullptr};
 #ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
   XmAdvContext rust_ctx_{};
 #else

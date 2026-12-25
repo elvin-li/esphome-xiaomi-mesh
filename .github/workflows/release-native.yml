@@ -79,6 +79,11 @@ jobs:
         with:
           targets: ${{ matrix.rust_target }}
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+          shared-key: "exm-${{ matrix.tag }}"
+
       - name: Install zig & cargo-zigbuild (Linux cross targets)
         if: matrix.use_zig
         run: |

@@ -194,12 +194,15 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
                 else None
             )
             ct_unit = (ct_prop.unit or "").strip().lower() if ct_prop is not None else ""
-            if ct_unit in ("%", "percentage") or (ct_unit not in ("mired", "mireds") and ct_lo < 50 and ct_hi <= 200):
+            if (
+                ct_unit in ("%", "percentage")
+                or (ct_unit not in ("mired", "mireds") and ct_lo < 100 and ct_hi <= 1000)
+            ):
                 self._ct_mode = "percent"
                 self._ct_raw_range = (ct_lo, max(ct_lo + 1, ct_hi))
                 self._attr_min_color_temp_kelvin = 2700
                 self._attr_max_color_temp_kelvin = 6500
-            elif ct_unit in ("mired", "mireds") or ct_hi <= 1000:
+            elif ct_unit in ("mired", "mireds") or (100 <= ct_lo and ct_hi <= 1000):
                 self._ct_mode = "mired"
                 lo_m = max(1, ct_lo)
                 hi_m = max(lo_m, ct_hi)
@@ -208,9 +211,11 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
                 self._attr_max_color_temp_kelvin = round(1_000_000 / lo_m)
             else:
                 self._ct_mode = "kelvin"
-                self._ct_raw_range = (ct_lo, max(ct_lo, ct_hi))
-                self._attr_min_color_temp_kelvin = ct_lo
-                self._attr_max_color_temp_kelvin = max(ct_lo, ct_hi)
+                lo_k = max(1000, ct_lo)
+                hi_k = max(lo_k, ct_hi)
+                self._ct_raw_range = (lo_k, hi_k)
+                self._attr_min_color_temp_kelvin = lo_k
+                self._attr_max_color_temp_kelvin = hi_k
         if not modes:
             if self._lspec.brightness_piid is not None:
                 modes.add(ColorMode.BRIGHTNESS)
@@ -317,12 +322,25 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
         d = dev if dev is not None else self._dev
         if d is None:
             return self._lspec.brightness_range
-        return self._coordinator.mesh.effective_brightness_range(
+        b_piid = self._lspec.brightness_piid
+        ckey = (
+            d.proto,
+            d.learned_proto,
+            d.sig_lightness_scale,
+            d.learned_rules.get((self._siid, b_piid)) if b_piid is not None else None,
+            id(d.spec),
+        )
+        cached = getattr(self, "_bri_range_cache", None)
+        if cached is not None and cached[0] == ckey:
+            return cached[1]
+        rng = self._coordinator.mesh.effective_brightness_range(
             d,
             self._siid,
-            self._lspec.brightness_piid,
+            b_piid,
             self._lspec.brightness_range,
         )
+        self._bri_range_cache = (ckey, rng)
+        return rng
 
     @property
     def brightness(self) -> int | None:
@@ -448,6 +466,21 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
         self._subscribe_mesh_updates()
 
     async def async_turn_on(self, **kwargs: Any) -> None:
+        need_power_on = self.is_on is not True and self._lspec.on_piid is not None
+        has_attrs = bool(
+            (ATTR_BRIGHTNESS in kwargs and self._lspec.brightness_piid is not None)
+            or (ATTR_RGB_COLOR in kwargs and self._lspec.color_piid is not None)
+            or (ATTR_COLOR_TEMP_KELVIN in kwargs and self._lspec.color_temp_piid is not None)
+            or (ATTR_EFFECT in kwargs and self._lspec.mode_piid is not None and self._effect_to_val)
+        )
+        sent_on = False
+        if need_power_on and has_attrs and self._lspec.on_piid is not None:
+            ok, reason = await self._coordinator.async_set_property_detailed(
+                self._did, self._siid, self._lspec.on_piid, True
+            )
+            if not ok:
+                raise HomeAssistantError(f"Failed to turn on {self._label}: {reason}")
+            sent_on = True
         sent_attr = False
         if ATTR_BRIGHTNESS in kwargs and self._lspec.brightness_piid is not None:
             bri_min, bri_max = self._brightness_range()
@@ -491,7 +524,7 @@ class XiaomiMeshLight(XiaomiMeshEntityMixin, RestoreEntity, LightEntity):
             if not ok:
                 raise HomeAssistantError(f"Failed to set effect on {self._label}: {reason}")
             sent_attr = True
-        if (not sent_attr or self.is_on is not True) and self._lspec.on_piid is not None:
+        if not sent_on and (not sent_attr or need_power_on) and self._lspec.on_piid is not None:
             ok, reason = await self._coordinator.async_set_property_detailed(
                 self._did, self._siid, self._lspec.on_piid, True
             )

@@ -46,7 +46,9 @@ _SECRET_KEY_RE = re.compile(
     r"(?i)(net_?key|app_?key|dev(?:ice)?_?key|beaconkey|bindkey|noise_?psk|psk|"
     r"token|ssecurity|passw|cookie|secret|authorization|encryption_?key)"
 )
-_IP_VALUE_KEYS = frozenset({"host", "ip", "proxy_key", "local_ip", "last_proxy", "last_tx_proxy"})
+_IP_VALUE_KEYS = frozenset(
+    {"host", "ip", "proxy_key", "local_ip", "last_proxy", "last_tx_proxy", "from_proxy", "to_proxy"}
+)
 _MAC_RE = re.compile(r"\b[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}\b")
 _HEX_SECRET_RE = re.compile(r"\b[0-9a-fA-F]{24,}\b")
 _IPV4_INLINE_RE = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
@@ -96,21 +98,36 @@ def _redact_layered(obj: Any) -> Any:
     """Apply layered key, IP, MAC, and >=24-char hex token redaction recursively."""
     if isinstance(obj, Mapping):
         out: dict[Any, Any] = {}
+        key_collisions: dict[Any, int] = {}
         for k, v in obj.items():
             ks = str(k)
             lk = ks.lower()
             out_k = _scrub_text(_mask_host_port(ks)) if isinstance(k, str) else k
             if v in (None, "", [], {}, ()):
-                out[out_k] = v
-                continue
-            if lk in TO_REDACT or (
+                red_v: Any = v
+            elif lk in TO_REDACT or (
                 isinstance(v, (str, bytes, Mapping, list, tuple)) and _SECRET_KEY_RE.search(lk)
             ):
-                out[out_k] = REDACTED
+                red_v = REDACTED
             elif lk in _IP_VALUE_KEYS and isinstance(v, str):
-                out[out_k] = _scrub_text(_mask_host_port(v))
+                red_v = _scrub_text(_mask_host_port(v))
             else:
-                out[out_k] = _redact_layered(v)
+                red_v = _redact_layered(v)
+            if out_k in out:
+                prev_v = out[out_k]
+                if (
+                    isinstance(prev_v, int)
+                    and not isinstance(prev_v, bool)
+                    and isinstance(red_v, int)
+                    and not isinstance(red_v, bool)
+                ):
+                    out[out_k] = prev_v + red_v
+                else:
+                    n = key_collisions.get(out_k, 1) + 1
+                    key_collisions[out_k] = n
+                    out[f"{out_k}#{n}"] = red_v
+            else:
+                out[out_k] = red_v
         return out
     if isinstance(obj, (list, tuple)):
         return [_redact_layered(item) for item in obj]
@@ -149,6 +166,31 @@ def _device_rssi_by_keys(
 
 def _device_rssi_summary(coordinator: XiaomiMeshCoordinator, dev: Any) -> dict[str, dict[str, Any]]:
     return _device_rssi_by_keys(coordinator, str(getattr(dev, "did", "") or ""), str(getattr(dev, "mac", "") or ""))
+
+
+def _device_proxy_counts(
+    coordinator: XiaomiMeshCoordinator, attr: str, *keys: str
+) -> dict[str, int]:
+    raw_map = getattr(getattr(coordinator, "pool", None), attr, None)
+    if not isinstance(raw_map, Mapping):
+        return {}
+    out: dict[str, int] = {}
+    for k in keys:
+        if not k:
+            continue
+        cmap = raw_map.get(k) or raw_map.get(k.upper())
+        if isinstance(cmap, Mapping):
+            for pk, cnt in cmap.items():
+                if isinstance(cnt, int):
+                    out[str(pk)] = out.get(str(pk), 0) + cnt
+    return out
+
+
+def _device_bearer_switches(coordinator: XiaomiMeshCoordinator, did: str) -> list[dict[str, Any]]:
+    switches = getattr(getattr(coordinator, "pool", None), "_bearer_switches", None)
+    if not switches or not did:
+        return []
+    return [dict(item) for item in switches if isinstance(item, Mapping) and item.get("did") == did]
 
 
 def _device_last_tx(coordinator: XiaomiMeshCoordinator, did: str) -> tuple[str, str]:
@@ -191,6 +233,9 @@ def _build_mesh_device_diag(coordinator: XiaomiMeshCoordinator, did: str) -> dic
         "last_tx_bearer": last_tx_bearer,
         "last_tx_proxy": last_tx_proxy,
         "device_rssi": _device_rssi_summary(coordinator, dev),
+        "rx_by_proxy": _device_proxy_counts(coordinator, "_device_rx_counts", dev.did, dev.mac),
+        "tx_by_proxy": _device_proxy_counts(coordinator, "_device_tx_counts", dev.did),
+        "bearer_switches": _device_bearer_switches(coordinator, dev.did),
         "last_event": dev.last_event,
         "last_values": {f"{s}:{p}": v for (s, p), v in dev.last_values.items()},
         "learned_rule_keys": [f"{s}:{p}" for s, p in sorted(dev.learned_rules.keys())],

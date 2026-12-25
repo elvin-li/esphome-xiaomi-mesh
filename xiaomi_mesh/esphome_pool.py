@@ -746,6 +746,9 @@ class EspHomeProxyPool:
         self._device_affinity: collections.OrderedDict[str, DeviceProxyAffinity] = collections.OrderedDict()
         self._last_tx_proxy: collections.OrderedDict[str, tuple[str, str]] = collections.OrderedDict()
         self._tx_diag_history: collections.OrderedDict[str, tuple[str, str]] = collections.OrderedDict()
+        self._device_rx_counts: collections.OrderedDict[str, dict[str, int]] = collections.OrderedDict()
+        self._device_tx_counts: collections.OrderedDict[str, dict[str, int]] = collections.OrderedDict()
+        self._bearer_switches: collections.deque[dict[str, Any]] = collections.deque(maxlen=64)
         self._cluster_primary: str = ""
         self._cluster_secondary: str = ""
         self._cluster_roles: dict[str, str] = {}
@@ -1354,6 +1357,10 @@ class EspHomeProxyPool:
                 self._cand_backoff.pop(bk, None)
             for pmap in self._device_proxy_rssi.values():
                 pmap.pop(key, None)
+            for cmap in self._device_rx_counts.values():
+                cmap.pop(key, None)
+            for cmap in self._device_tx_counts.values():
+                cmap.pop(key, None)
             for dkey, aff in list(self._device_affinity.items()):
                 if aff.owner_proxy == key:
                     self._device_affinity.pop(dkey, None)
@@ -1740,6 +1747,45 @@ class EspHomeProxyPool:
                     **fields,
                 },
             )
+    @staticmethod
+    def _bump_device_proxy_counter(
+        store: collections.OrderedDict[str, dict[str, int]],
+        device_key: str,
+        proxy_key: str,
+    ) -> None:
+        if not device_key or not proxy_key:
+            return
+        cmap = store.get(device_key)
+        if cmap is None:
+            cmap = {}
+            put_lru(store, device_key, cmap, limit=_MAX_DEVICE_RSSI_ENTRIES)
+        else:
+            store.move_to_end(device_key)
+        if proxy_key not in cmap and len(cmap) >= _MAX_PROXIES_PER_DEV:
+            oldest_pk = next(iter(cmap))
+            cmap.pop(oldest_pk, None)
+        cmap[proxy_key] = cmap.get(proxy_key, 0) + 1
+
+    def _record_tx_diag(self, did: str, proxy_key: str, bearer: str) -> None:
+        clean_did = did.strip()
+        if not clean_did or not proxy_key:
+            return
+        prev = self._tx_diag_history.get(clean_did)
+        put_lru(self._last_tx_proxy, clean_did, (proxy_key, bearer), 512)
+        put_lru(self._tx_diag_history, clean_did, (proxy_key, bearer), 512)
+        self._bump_device_proxy_counter(self._device_tx_counts, clean_did, proxy_key)
+        if prev is not None and prev != (proxy_key, bearer):
+            self._bearer_switches.append(
+                {
+                    "did": clean_did,
+                    "from_proxy": prev[0],
+                    "to_proxy": proxy_key,
+                    "from_bearer": prev[1],
+                    "to_bearer": bearer,
+                    "ts": round(time.monotonic(), 1),
+                }
+            )
+
     def _observe_device_rssi(
         self,
         device_key: str,
@@ -1750,6 +1796,7 @@ class EspHomeProxyPool:
     ) -> None:
         if not device_key or not proxy_key:
             return
+        self._bump_device_proxy_counter(self._device_rx_counts, device_key, proxy_key)
         pmap = self._device_proxy_rssi.get(device_key)
         if pmap is None:
             pmap = {}
@@ -3201,8 +3248,7 @@ class EspHomeProxyPool:
             if hit is not None:
                 hit_pk, hit_name = hit
                 if tdid:
-                    put_lru(self._last_tx_proxy, tdid, (hit_pk, "adv_0x2a"), 512)
-                    put_lru(self._tx_diag_history, tdid, (hit_pk, "adv_0x2a"), 512)
+                    self._record_tx_diag(tdid, hit_pk, "adv_0x2a")
                 self.mesh_tx_total += len(net_pdus)
                 return f"adv_0x2a({hit_name})"
             return None
@@ -3238,8 +3284,7 @@ class EspHomeProxyPool:
             self._spawn_bg(_drain_stragglers(pending), name="adv-tx-straggler")
         if adv_pairs:
             if tdid:
-                put_lru(self._last_tx_proxy, tdid, (adv_pairs[0][0], "adv_0x2a"), 512)
-                put_lru(self._tx_diag_history, tdid, (adv_pairs[0][0], "adv_0x2a"), 512)
+                self._record_tx_diag(tdid, adv_pairs[0][0], "adv_0x2a")
             self.mesh_tx_total += len(net_pdus)
             return f"adv_0x2a({','.join(name for _, name in adv_pairs)})"
         return None
@@ -3271,8 +3316,7 @@ class EspHomeProxyPool:
                         self.mesh_tx_total += len(net_pdus)
                         self._health_for(sess.proxy_key).record_gatt_tx(True)
                         if target_did:
-                            put_lru(self._last_tx_proxy, target_did.strip(), (sess.proxy_key, "gatt_proxy"), 512)
-                            put_lru(self._tx_diag_history, target_did.strip(), (sess.proxy_key, "gatt_proxy"), 512)
+                            self._record_tx_diag(target_did, sess.proxy_key, "gatt_proxy")
                         sent_via.append(f"gatt_proxy({sess.ble_mac})")
                         break
                 except Exception as exc:
@@ -3302,8 +3346,7 @@ class EspHomeProxyPool:
                                 self.mesh_tx_total += len(net_pdus)
                                 self._health_for(sess2.proxy_key).record_gatt_tx(True)
                                 if target_did:
-                                    put_lru(self._last_tx_proxy, target_did.strip(), (sess2.proxy_key, "gatt_proxy"), 512)
-                                    put_lru(self._tx_diag_history, target_did.strip(), (sess2.proxy_key, "gatt_proxy"), 512)
+                                    self._record_tx_diag(target_did, sess2.proxy_key, "gatt_proxy")
                                 sent_via.append(f"gatt_proxy({sess2.ble_mac})")
                                 return
                         except Exception as exc:
@@ -3673,6 +3716,9 @@ class EspHomeProxyPool:
             "last_gatt_error": self.last_gatt_error,
             "provisioning": self._provisioning,
             "device_rssi": device_rssi_out,
+            "device_rx_counts": {dk: dict(cm) for dk, cm in self._device_rx_counts.items() if cm},
+            "device_tx_counts": {dk: dict(cm) for dk, cm in self._device_tx_counts.items() if cm},
+            "bearer_switches": list(self._bearer_switches),
             "device_assignments": self.device_assignments_snapshot(now=now),
             "nearby": {
                 "mesh_proxies": nearby_proxies,

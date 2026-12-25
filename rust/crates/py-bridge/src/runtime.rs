@@ -229,6 +229,38 @@ fn mutation_val_to_py(py: Python<'_>, val: MutationValue) -> PyResult<PyObject> 
     })
 }
 
+struct SmallArcStrCache {
+    slots: [Option<(std::sync::Arc<str>, Py<PyString>)>; 8],
+    next: usize,
+}
+
+impl SmallArcStrCache {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| None),
+            next: 0,
+        }
+    }
+
+    #[inline]
+    fn get_or_insert<'py>(
+        &mut self,
+        py: Python<'py>,
+        val: &std::sync::Arc<str>,
+    ) -> Bound<'py, PyString> {
+        for (prev, s) in self.slots.iter().flatten() {
+            if std::sync::Arc::ptr_eq(prev, val) || prev.as_ref() == val.as_ref() {
+                return s.bind(py).clone();
+            }
+        }
+        let s = PyString::new_bound(py, val.as_ref());
+        self.slots[self.next] = Some((std::sync::Arc::clone(val), s.clone().unbind()));
+        self.next = (self.next + 1) & 7;
+        s
+    }
+}
+
 fn mutations_to_py(py: Python<'_>, muts: Vec<NativeMutation>) -> PyResult<PyObject> {
     if muts.is_empty() {
         return Ok(PyTuple::empty_bound(py).into());
@@ -249,8 +281,8 @@ fn mutations_to_py(py: Python<'_>, muts: Vec<NativeMutation>) -> PyResult<PyObje
 
     let mut last_did: Option<(std::sync::Arc<str>, Py<PyString>)> = None;
     let mut last_mac: Option<(std::sync::Arc<str>, Py<PyString>)> = None;
-    let mut last_proxy: Option<(std::sync::Arc<str>, Py<PyString>)> = None;
-    let mut last_nearest: Option<(std::sync::Arc<str>, Py<PyString>)> = None;
+    let mut proxy_cache = SmallArcStrCache::new();
+    let mut nearest_cache = SmallArcStrCache::new();
     let mut last_key: Option<(Cow<'static, str>, Py<PyString>)> = None;
     let mut last_source: Option<(*const u8, Py<PyString>)> = None;
     let mut last_component: Option<(*const u8, Py<PyString>)> = None;
@@ -335,26 +367,12 @@ fn mutations_to_py(py: Python<'_>, muts: Vec<NativeMutation>) -> PyResult<PyObje
 
         d.set_item(k_rssi, m.rssi)?;
 
-        let py_proxy = match &last_proxy {
-            Some((prev, s)) if std::sync::Arc::ptr_eq(prev, &m.proxy_id) => s.bind(py).clone(),
-            _ => {
-                let s = PyString::new_bound(py, m.proxy_id.as_ref());
-                last_proxy = Some((std::sync::Arc::clone(&m.proxy_id), s.clone().unbind()));
-                s
-            }
-        };
+        let py_proxy = proxy_cache.get_or_insert(py, &m.proxy_id);
         d.set_item(k_proxy_id, py_proxy)?;
 
         match m.nearest_proxy {
             Some(ref np) => {
-                let py_np = match &last_nearest {
-                    Some((prev, s)) if std::sync::Arc::ptr_eq(prev, np) => s.bind(py).clone(),
-                    _ => {
-                        let s = PyString::new_bound(py, np.as_ref());
-                        last_nearest = Some((std::sync::Arc::clone(np), s.clone().unbind()));
-                        s
-                    }
-                };
+                let py_np = nearest_cache.get_or_insert(py, np);
                 d.set_item(k_nearest_proxy, py_np)?;
             }
             None => d.set_item(k_nearest_proxy, py.None())?,

@@ -627,10 +627,14 @@ _SIG_LIGHTNESS_PCT_MODELS = frozenset({
     "lemesh.light.wy0d02",
     "trzn.light.wy0a01",
 })
+_SIG_LIGHTNESS_PCT_PREFIXES = (
+    "lemesh.light.wy0",
+    "trzn.light.wy0",
+)
 def _is_pct_sig_lightness_model(model: str) -> bool:
     """Return True for OEM BLE Mesh light models whose 0x824C/0x824E uses 0..100."""
     m = (model or "").strip().lower()
-    return m in _SIG_LIGHTNESS_PCT_MODELS
+    return m in _SIG_LIGHTNESS_PCT_MODELS or m.startswith(_SIG_LIGHTNESS_PCT_PREFIXES)
 def _pct_to_lightness(val: int, fmt: str, *, pct_scale: bool = False) -> int:
     if fmt in ("uint8", ""):
         pct = max(0, min(100, val))

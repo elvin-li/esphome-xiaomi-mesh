@@ -1794,7 +1794,7 @@ fn py_decode_passive_ble_raw_ad<'py>(
 #[pymethods]
 impl PyProxyLinkScorer {
     #[new]
-    #[pyo3(signature = (ewma_alpha=0.30, stale_after_s=300.0))]
+    #[pyo3(signature = (ewma_alpha=0.30, stale_after_s=90.0))]
     fn new(ewma_alpha: f64, stale_after_s: f64) -> Self {
         Self {
             inner: std::sync::Mutex::new(mesh_core::health::ProxyLinkScorer::new(

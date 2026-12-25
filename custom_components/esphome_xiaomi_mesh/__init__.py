@@ -357,6 +357,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: XiaomiMeshConfigEntry) 
         if coordinator is not None:
             await coordinator.async_stop()
         entry.runtime_data = None
+        lock = _RELOAD_LOCKS.get(entry.entry_id)
+        if lock is not None and not lock.locked():
+            _RELOAD_LOCKS.pop(entry.entry_id, None)
         remaining = [
             loaded_entry
             for loaded_entry in hass.config_entries.async_loaded_entries(DOMAIN)

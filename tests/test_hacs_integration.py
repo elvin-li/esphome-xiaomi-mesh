@@ -4557,6 +4557,148 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(temp_ent._coalesce_handle)
         temp_ent._cancel_coalesce()
 
+    async def test_issues_8_and_9_per_proxy_diag_turn_on_power_order_and_ct_percent_guard(self) -> None:
+        cc = importlib.import_module("custom_components.esphome_xiaomi_mesh")
+        const = importlib.import_module("custom_components.esphome_xiaomi_mesh.const")
+        crypto = importlib.import_module("custom_components.esphome_xiaomi_mesh.mesh._mesh_crypto")
+        mspec = importlib.import_module("custom_components.esphome_xiaomi_mesh.mesh._miot_spec")
+        lt_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.light")
+        diag_mod = importlib.import_module("custom_components.esphome_xiaomi_mesh.diagnostics")
+        ha_ce = sys.modules["homeassistant.config_entries"]
+        ha_lt = sys.modules["homeassistant.components.light"]
+        hass = _FakeHass(asyncio.get_running_loop())
+
+        # 1. SIG Lightness percentage model prefix recognition (lemesh.light.wy0* / trzn.light.wy0*)
+        self.assertTrue(crypto._is_pct_sig_lightness_model("lemesh.light.wy0c15"))
+        self.assertTrue(crypto._is_pct_sig_lightness_model("trzn.light.wy0a02"))
+
+        # 2. CT range [0, 100] without unit is classified as percent (not mired), while [153, 500] is mired
+        spec_pct = mspec.build_device_spec(
+            {
+                "s": [
+                    {
+                        "i": 2,
+                        "t": "light",
+                        "p": [
+                            {"i": 1, "t": "on", "f": "bool", "a": "rwn"},
+                            {"i": 2, "t": "brightness", "f": "uint8", "a": "rwn", "vr": [1, 100, 1]},
+                            {"i": 3, "t": "color-temperature", "f": "uint8", "a": "rwn", "vr": [0, 100, 1]},
+                        ],
+                    }
+                ]
+            },
+            model="lemesh.light.wy0c15",
+        )
+        spec_mired = mspec.build_device_spec(
+            {
+                "s": [
+                    {
+                        "i": 2,
+                        "t": "light",
+                        "p": [
+                            {"i": 1, "t": "on", "f": "bool", "a": "rwn"},
+                            {"i": 3, "t": "color-temperature", "f": "uint16", "a": "rwn", "vr": [153, 370, 1]},
+                        ],
+                    }
+                ]
+            },
+            model="demo.light.mired1",
+        )
+        entry = ha_ce.ConfigEntry(
+            "entry_i8_i9",
+            {
+                const.CONF_NET_KEY: "00112233445566778899aabbccddeeff",
+                const.CONF_APP_KEY: "ffeeddccbbaa99887766554433221100",
+                const.CONF_UNICAST_ADDRESS: 1,
+                const.CONF_DEVICES: [
+                    {
+                        "did": "wy0_lamp",
+                        "name": "Lemesh Downlight",
+                        "mac": "AA:BB:CC:DD:EE:88",
+                        "pri_address": 0x0080,
+                        "ele_num": 1,
+                        "category": "cct_light",
+                        "proto": "miot",
+                        "model": "lemesh.light.wy0c15",
+                    },
+                    {
+                        "did": "mired_lamp",
+                        "name": "Mired Lamp",
+                        "pri_address": 0x0082,
+                        "ele_num": 1,
+                        "category": "cct_light",
+                        "proto": "miot",
+                        "model": "demo.light.mired1",
+                    },
+                ],
+            },
+            options={},
+        )
+        self.assertTrue(await cc.async_setup_entry(hass, entry))
+        coord = entry.runtime_data
+        dev_wy0 = coord.mesh.devices_by_did["wy0_lamp"]
+        dev_wy0.spec = spec_pct
+        dev_mired = coord.mesh.devices_by_did["mired_lamp"]
+        dev_mired.spec = spec_mired
+
+        lights: list[Any] = []
+        await lt_mod.async_setup_entry(hass, entry, lights.extend)
+        lamp_wy0 = next(e for e in lights if e._did == "wy0_lamp")
+        lamp_mired = next(e for e in lights if e._did == "mired_lamp")
+        self.assertEqual(lamp_wy0._ct_mode, "percent")
+        self.assertEqual(lamp_mired._ct_mode, "mired")
+
+        # 3. Issue #9: Turning on an OFF light with brightness + color_temp sends ON (2:1=True) FIRST!
+        sent_seq: list[tuple[int, int, Any]] = []
+
+        async def _spy_set(did: str, siid: int, piid: int, val: Any) -> tuple[bool, str]:
+            sent_seq.append((siid, piid, val))
+            coord.mesh.devices_by_did[did].last_values[(siid, piid)] = val
+            return True, "mock"
+
+        coord.async_set_property_detailed = _spy_set  # type: ignore[method-assign]
+        dev_wy0.last_values[(2, 1)] = False
+        await lamp_wy0.async_turn_on(**{ha_lt.ATTR_BRIGHTNESS: 128, ha_lt.ATTR_COLOR_TEMP_KELVIN: 4600})
+        self.assertEqual(sent_seq[0], (2, 1, True), "on_piid=True must precede brightness/CT when light is off")
+        self.assertEqual([p for _, p, _ in sent_seq], [1, 2, 3])
+        self.assertTrue(lamp_wy0.is_on)
+
+        # When already ON, brightness-only adjustment does NOT redundantly resend on_piid=True
+        sent_seq.clear()
+        await lamp_wy0.async_turn_on(**{ha_lt.ATTR_BRIGHTNESS: 255})
+        self.assertEqual([p for _, p, _ in sent_seq], [2])
+
+        # 4. Issue #8: Per-device RX/TX proxy attribution + bearer switch ring buffer + full IP masking
+        coord.pool._bump_device_proxy_counter(coord.pool._device_rx_counts, "wy0_lamp", "198.51.100.10:6053")
+        coord.pool._bump_device_proxy_counter(coord.pool._device_rx_counts, "wy0_lamp", "198.51.100.10:6053")
+        coord.pool._record_tx_diag("wy0_lamp", "198.51.100.10:6053", "adv_0x2a")
+        coord.pool._record_tx_diag("wy0_lamp", "198.51.100.20:6053", "gatt_proxy")
+        dev_diag = await diag_mod.async_get_device_diagnostics(
+            hass,
+            entry,
+            SimpleNamespace(
+                id="d_wy0",
+                name="Lemesh Downlight",
+                manufacturer="Xiaomi",
+                model="lemesh.light.wy0c15",
+                identifiers={(const.DOMAIN, "wy0_lamp")},
+            ),
+        )
+        dumped_diag = json.dumps(dev_diag)
+        self.assertNotIn("198.51.100.10", dumped_diag)
+        self.assertNotIn("198.51.100.20", dumped_diag)
+        md = dev_diag["mesh_device"]
+        self.assertEqual(md["rx_by_proxy"], {"198.51.100.x:6053": 2})
+        self.assertEqual(md["tx_by_proxy"], {"198.51.100.x:6053": 2})
+        self.assertEqual(len(md["bearer_switches"]), 1)
+        self.assertEqual(md["bearer_switches"][0]["from_proxy"], "198.51.100.x:6053")
+        self.assertEqual(md["bearer_switches"][0]["to_proxy"], "198.51.100.x:6053")
+        self.assertEqual(md["bearer_switches"][0]["from_bearer"], "adv_0x2a")
+        self.assertEqual(md["bearer_switches"][0]["to_bearer"], "gatt_proxy")
+
+        await cc.async_unload_entry(hass, entry)
+        self.assertNotIn("entry_i8_i9", cc._RELOAD_LOCKS)
+
 
 if __name__ == "__main__":
     unittest.main()

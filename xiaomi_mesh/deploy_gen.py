@@ -186,6 +186,9 @@ enum class AdvTxState : uint8_t {
   STOPPING,
 };
 
+using BackgroundAdvActiveFn = bool (*)(void *ctx);
+using BackgroundAdvResumeFn = void (*)(void *ctx);
+
 #ifndef USE_XIAOMI_MESH_ADV_RUST_FFI
 struct AdvFrame {
   static constexpr size_t MAX_PDU_LEN = 29;
@@ -266,6 +269,21 @@ class XiaomiMeshAdvComponent : public Component
     this->repeat_count_ = (repeats < 1) ? 1 : (repeats > 5 ? 5 : repeats);
   }
 
+  bool is_busy() const {
+#ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
+    return this->state_ != AdvTxState::IDLE || xm_adv_queue_len(&this->rust_ctx_) > 0;
+#else
+    return this->state_ != AdvTxState::IDLE || !this->queue_.empty();
+#endif
+  }
+
+  void set_background_advertiser(void *ctx, BackgroundAdvActiveFn is_active_fn,
+                                 BackgroundAdvResumeFn on_idle_resume_fn) {
+    this->bg_adv_ctx_ = ctx;
+    this->bg_adv_is_active_fn_ = is_active_fn;
+    this->bg_adv_resume_fn_ = on_idle_resume_fn;
+  }
+
   /// Decode one hex PDU or whitespace/comma/semicolon-separated batch and enqueue AD Type 0x2A bursts.
   bool send_mesh_pdu_hex(const char *pdu_hex, size_t len, uint16_t duration_ms = 0, uint8_t repeats = 0);
 #ifdef XIAOMI_MESH_ADV_HAS_STRING_REF
@@ -306,6 +324,7 @@ class XiaomiMeshAdvComponent : public Component
   void handle_pre_adv_failure_(const char *reason, int code);
   bool start_next_tx_();
   void stop_current_tx_();
+  void notify_idle_if_drained_();
 
   uint16_t tx_duration_ms_{120};
   uint16_t active_duration_ms_{120};
@@ -313,6 +332,9 @@ class XiaomiMeshAdvComponent : public Component
   AdvTxState state_{AdvTxState::IDLE};
   uint8_t config_retry_count_{0};
   uint32_t state_deadline_ms_{0};
+  void *bg_adv_ctx_{nullptr};
+  BackgroundAdvActiveFn bg_adv_is_active_fn_{nullptr};
+  BackgroundAdvResumeFn bg_adv_resume_fn_{nullptr};
 #ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
   XmAdvContext rust_ctx_{};
 #else
@@ -377,6 +399,12 @@ void XiaomiMeshAdvComponent::setup() {
   this->disable_loop();
 }
 
+void XiaomiMeshAdvComponent::notify_idle_if_drained_() {
+  if (this->state_ == AdvTxState::IDLE && !this->is_busy() && this->bg_adv_resume_fn_ != nullptr) {
+    this->bg_adv_resume_fn_(this->bg_adv_ctx_);
+  }
+}
+
 void XiaomiMeshAdvComponent::reset_idle_state_() {
   this->state_ = AdvTxState::IDLE;
 #ifdef USE_XIAOMI_MESH_ADV_RUST_FFI
@@ -392,6 +420,7 @@ void XiaomiMeshAdvComponent::handle_pre_adv_failure_(const char *reason, int cod
     ESP_LOGW(TAG, "%s (%d), retaining PDU for retry", reason, code);
   } else {
     ESP_LOGW(TAG, "%s (%d), dropping PDU after retry", reason, code);
+    this->notify_idle_if_drained_();
   }
 #else
   if (!this->queue_.empty()) {
@@ -404,7 +433,14 @@ void XiaomiMeshAdvComponent::handle_pre_adv_failure_(const char *reason, int cod
       this->queue_.pop();
       this->queue_.record_drop();
       ESP_LOGW(TAG, "%s (%d), dropping PDU after retry", reason, code);
+      if (!this->queue_.empty()) {
+        this->enable_loop();
+      } else {
+        this->notify_idle_if_drained_();
+      }
     }
+  } else {
+    this->notify_idle_if_drained_();
   }
 #endif
 }
@@ -461,7 +497,6 @@ bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const char *pdu_hex, size_t n, ui
     ESP_LOGW(TAG, "Null Mesh PDU hex input");
     return false;
   }
-  // Pass 1: Zero-buffer validation & token counting (eliminates 480-byte stack array on ESP32)
   size_t pos = 0;
   size_t token_count = 0;
   bool truncated_tokens = false;
@@ -507,7 +542,6 @@ bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const char *pdu_hex, size_t n, ui
              static_cast<unsigned>(MAX_QUEUE_LEN));
   }
 
-  // Pass 2: Stream-decode each validated token using a single 29-byte stack buffer
   uint8_t pdu_buf[MAX_MESH_PDU_LEN]{};
   for (uint8_t rep = 0; rep < eff_repeats; rep++) {
     size_t scan = 0;
@@ -568,7 +602,9 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
     }
     case ESP_GAP_BLE_ADV_START_COMPLETE_EVT: {
       if (this->state_ != AdvTxState::STARTING) {
-        if (this->state_ != AdvTxState::STOPPING && param != nullptr &&
+        const bool bg_owns_adv = (!this->is_busy() && this->bg_adv_is_active_fn_ != nullptr &&
+                                  this->bg_adv_is_active_fn_(this->bg_adv_ctx_));
+        if (!bg_owns_adv && this->state_ != AdvTxState::STOPPING && param != nullptr &&
             param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS) {
           esp_ble_gap_stop_advertising();
         }
@@ -603,6 +639,8 @@ void XiaomiMeshAdvComponent::gap_event_handler(esp_gap_ble_cb_event_t event, esp
       if (!this->queue_.empty()) {
 #endif
         this->start_next_tx_();
+      } else {
+        this->notify_idle_if_drained_();
       }
       break;
     }
@@ -642,6 +680,7 @@ void XiaomiMeshAdvComponent::loop() {
       if (static_cast<int32_t>(now - this->state_deadline_ms_) >= 0) {
         ESP_LOGW(TAG, "GAP TX state STOPPING watchdog timeout, resetting to IDLE");
         this->reset_idle_state_();
+        this->notify_idle_if_drained_();
       }
       return;
     case AdvTxState::IDLE:
@@ -727,9 +766,11 @@ void XiaomiMeshAdvComponent::stop_current_tx_() {
   if (err != ESP_OK) {
     ESP_LOGW(TAG, "esp_ble_gap_stop_advertising failed: %d", static_cast<int>(err));
     this->reset_idle_state_();
+    this->notify_idle_if_drained_();
   }
 #else
   this->reset_idle_state_();
+  this->notify_idle_if_drained_();
 #endif
 }
 
