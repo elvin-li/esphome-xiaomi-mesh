@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.17] - 2026-12-25
+
+### Fixed & Optimized
+- **Power-On Ordering & `wy0*` Percent Lightness/CT (`#9`)**: Explicitly prepend `on_piid = True` when turning on from `off` with brightness/color-temp/RGB/effect attributes, add `lemesh.light.wy0*` and `trzn.light.wy0*` to `_PCT_SIG_LIGHTNESS_PREFIXES`, classify unitless `[0, 100]` color-temperature specs as `percent` instead of `mired`, and key `_bri_range_cache` invalidation on `(learned_proto, rule_fmt)`.
+- **Per-Proxy RX/TX & Collision-Safe Subnet Diagnostics (`#8`)**: Added bounded LRU `rx_by_proxy` / `tx_by_proxy` packet counters, a 64-entry `bearer_switches` ring buffer, and `/24` IPv4 / `/64` IPv6 diagnostics masking that sums colliding integer counters and disambiguates same-subnet proxies (`#2`, `#3`).
+- **Native Core & GAP Arbiter Sync (`smarthome-core@1a828a80`)**: Synced 8-way sharded `CatalogEngine`, 8-slot `SmallArcStrCache` zero-alloc BLE proxy strings, `90.0s` `stale_after_s` proximity default, `_RELOAD_LOCKS` unload pruning, and P0 `0x2A` Mesh GAP arbiter preemption in `xiaomi_mesh_adv`.
+
 ## [1.1.16] - 2026-12-24
 
 ### Changed, Optimized & Fixed
