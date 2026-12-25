@@ -1870,12 +1870,166 @@ impl PyProxyLinkScorer {
     }
 }
 
+#[pyclass(name = "NativeEspHomeProxyPool")]
+struct PyNativeEspHomeProxyPool {
+    inner: std::sync::Mutex<mesh_core::EspHomeProxyPoolCore>,
+}
+
+#[pymethods]
+impl PyNativeEspHomeProxyPool {
+    #[new]
+    #[pyo3(signature = (rssi_ttl_s = 180.0, ema_alpha = 0.30, breaker_threshold = 3, breaker_base_cooldown_s = 15.0, breaker_max_cooldown_s = 120.0))]
+    fn new(
+        rssi_ttl_s: f64,
+        ema_alpha: f64,
+        breaker_threshold: u32,
+        breaker_base_cooldown_s: f64,
+        breaker_max_cooldown_s: f64,
+    ) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(mesh_core::EspHomeProxyPoolCore::new(
+                rssi_ttl_s,
+                ema_alpha,
+                breaker_threshold,
+                breaker_base_cooldown_s,
+                breaker_max_cooldown_s,
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (proxy_key, connected, supports_adv_tx, free_slots = 3, max_slots = 3, success_rate = 1.0, link_penalty = 0.0))]
+    fn upsert_proxy(
+        &self,
+        proxy_key: &str,
+        connected: bool,
+        supports_adv_tx: bool,
+        free_slots: u8,
+        max_slots: u8,
+        success_rate: f64,
+        link_penalty: f64,
+    ) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).upsert_proxy(
+            proxy_key,
+            connected,
+            supports_adv_tx,
+            free_slots,
+            max_slots,
+            success_rate,
+            link_penalty,
+        );
+    }
+
+    fn remove_proxy(&self, proxy_key: &str) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).remove_proxy(proxy_key);
+    }
+
+    fn observe_rssi(&self, mac: &str, proxy_key: &str, rssi: i32, now: f64) -> f64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe_rssi(mac, proxy_key, rssi, now)
+    }
+
+    fn record_tx_success(&self, proxy_key: &str) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_tx_success(proxy_key);
+    }
+
+    #[pyo3(signature = (proxy_key, now, reason = "tx_failed"))]
+    fn record_tx_failure(&self, proxy_key: &str, now: f64, reason: &str) -> &'static str {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_tx_failure(proxy_key, now, reason)
+            .as_str()
+    }
+
+    #[pyo3(signature = (proxy_key, now, cooldown_s = 30.0, reason = "tripped"))]
+    fn trip_breaker(&self, proxy_key: &str, now: f64, cooldown_s: f64, reason: &str) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trip_breaker(proxy_key, now, cooldown_s, reason);
+    }
+
+    fn breaker_state(&self, proxy_key: &str, now: f64) -> &'static str {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .breaker_state(proxy_key, now)
+            .as_str()
+    }
+
+    fn elect_cluster_roles(&self, now: f64) -> (Option<String>, Option<String>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elect_cluster_roles(now)
+    }
+
+    #[pyo3(signature = (mac, require_adv_tx = false, require_free_slot = false, now = 0.0))]
+    fn resolve_device_assignment(
+        &self,
+        mac: &str,
+        require_adv_tx: bool,
+        require_free_slot: bool,
+        now: f64,
+    ) -> (Option<String>, Option<String>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve_device_assignment(mac, require_adv_tx, require_free_slot, now)
+    }
+
+    #[pyo3(signature = (target_mac, sessions, now, owner_override = None))]
+    fn rank_gatt_sessions(
+        &self,
+        target_mac: &str,
+        sessions: Vec<(usize, String, String, f64)>,
+        now: f64,
+        owner_override: Option<&str>,
+    ) -> Vec<usize> {
+        let cands: Vec<mesh_core::GattSessionCandidate<'_>> = sessions
+            .iter()
+            .map(|(idx, pk, bmac, rssi)| mesh_core::GattSessionCandidate {
+                index: *idx,
+                proxy_key: pk.as_str(),
+                ble_mac: bmac.as_str(),
+                session_rssi: *rssi,
+            })
+            .collect();
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rank_gatt_sessions(target_mac, owner_override, &cands, now)
+    }
+
+    #[pyo3(signature = (target_mac, retry_attempt, now, owner_override = None, backup_override = None))]
+    fn rank_adv_tx_proxies(
+        &self,
+        target_mac: &str,
+        retry_attempt: u32,
+        now: f64,
+        owner_override: Option<&str>,
+        backup_override: Option<&str>,
+    ) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rank_adv_tx_proxies(target_mac, retry_attempt, owner_override, backup_override, now)
+    }
+}
+
 #[pymodule]
 fn xiaomi_mesh_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MeshRuntime>()?;
     m.add_class::<PyEsphomeStreamCodec>()?;
     m.add_class::<PyTelemetryGate>()?;
     m.add_class::<PyProxyLinkScorer>()?;
+    m.add_class::<PyNativeEspHomeProxyPool>()?;
     m.add_function(wrap_pyfunction!(native_version, m)?)?;
     m.add_function(wrap_pyfunction!(native_build_info, m)?)?;
     m.add_function(wrap_pyfunction!(s1, m)?)?;

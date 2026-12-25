@@ -15,8 +15,6 @@ Coordinates 1..N ESPHome `bluetooth_proxy` nodes (`:6053`) simultaneously:
 """
 from __future__ import annotations
 
-
-
 import asyncio
 import collections
 import contextlib
@@ -1817,6 +1815,16 @@ class EspHomeProxyPool:
             self._invalidate_cluster_cache()
         else:
             sample.update(rssi, now, source)
+        npool = self._get_native_proxy_pool()
+        if npool is not None:
+            npool.observe_rssi(device_key, proxy_key, int(rssi), float(now))
+            synced: set[tuple[str, str]] | None = getattr(self, "_npool_rssi_synced", None)
+            if synced is None:
+                synced = set()
+                self._npool_rssi_synced = synced
+            elif len(synced) >= 4096:
+                synced.clear()
+            synced.add((device_key.upper(), proxy_key))
 
     def _handle_raw_adv(self, proxy_key: str, adv: ParsedBleAdv) -> None:
         now = time.monotonic()
@@ -3104,6 +3112,40 @@ class EspHomeProxyPool:
                 "age_s": round(max(0.0, t - aff.assigned_at), 1) if aff.assigned_at > 0 else None,
             }
         return out
+    def _get_native_proxy_pool(self) -> Any:
+        npool = getattr(self, "_native_proxy_pool", False)
+        if npool is False:
+            try:
+                from ._native_loader import load_native
+
+                cls = getattr(load_native(), "NativeEspHomeProxyPool", None)
+                npool = cls(_DEVICE_RSSI_TTL_S, _RSSI_EWMA_ALPHA) if callable(cls) else None
+            except (ImportError, OSError, RuntimeError, AttributeError):
+                npool = None
+            self._native_proxy_pool = npool
+        return npool
+
+    def _resolve_device_rssi_key_and_map(
+        self, *, target_did: str = "", target_mac: str = ""
+    ) -> tuple[str, dict[str, ProxyRssiSample] | None]:
+        did = target_did.strip()
+        mac = target_mac.strip().upper()
+        if did and did in self._device_proxy_rssi:
+            return did, self._device_proxy_rssi[did]
+        if mac:
+            if mac in self._device_proxy_rssi:
+                return mac, self._device_proxy_rssi[mac]
+            dev = self.mesh.devices_by_mac.get(mac)
+            if dev is not None and dev.did in self._device_proxy_rssi:
+                return dev.did, self._device_proxy_rssi[dev.did]
+        if did:
+            dev = self.mesh.devices_by_did.get(did)
+            if dev is not None and dev.mac:
+                dmac = dev.mac.strip().upper()
+                if dmac in self._device_proxy_rssi:
+                    return dmac, self._device_proxy_rssi[dmac]
+        return "", None
+
     def _select_ordered_gatt_sessions(
         self, *, target_did: str = "", target_mac: str = ""
     ) -> list[tuple[ActiveGattSession, EspHomeProxyClient]]:
@@ -3119,6 +3161,44 @@ class EspHomeProxyPool:
         owner_proxy, _backup = self.resolve_device_proxy_assignment(target_did=target_did, target_mac=norm_mac)
         dev_rssi_map = self._resolve_device_rssi_map(target_did=target_did, target_mac=norm_mac)
         now = time.monotonic()
+        npool = self._get_native_proxy_pool()
+        if npool is not None and len(sessions) > 1:
+            live_pairs: list[tuple[ActiveGattSession, EspHomeProxyClient]] = []
+            cand_tuples: list[tuple[int, str, str, float]] = []
+            seen_px: set[str] = set()
+            for sess in sessions:
+                cl = self._clients.get(sess.proxy_key)
+                if cl is None or not cl.connected:
+                    continue
+                if sess.proxy_key not in seen_px:
+                    seen_px.add(sess.proxy_key)
+                    health = self._proxy_health.get(sess.proxy_key)
+                    sr = health.success_rate if health is not None else 0.75
+                    rtt = self._effective_rtt(sess.proxy_key, cl)
+                    rtt_pen = min(float(rtt), 200.0) * 0.05 if isinstance(rtt, (int, float)) else 0.0
+                    ack_ms = health.ema_ack_ms if health is not None else None
+                    ack_pen = min(float(ack_ms), 2500.0) * 0.004 if isinstance(ack_ms, (int, float)) else 0.0
+                    npool.upsert_proxy(
+                        sess.proxy_key,
+                        True,
+                        bool(getattr(cl, "supports_adv_tx", False)),
+                        3,
+                        3,
+                        float(sr),
+                        float(rtt_pen + ack_pen),
+                    )
+                target_rssi = float(sess.ema_rssi)
+                if dev_rssi_map is not None:
+                    sample = dev_rssi_map.get(sess.proxy_key)
+                    if sample is not None and (now - sample.last_seen) <= _DEVICE_RSSI_TTL_S:
+                        target_rssi = float(sample.ema_rssi)
+                idx = len(live_pairs)
+                live_pairs.append((sess, cl))
+                cand_tuples.append((idx, sess.proxy_key, sess.ble_mac, target_rssi))
+            if len(live_pairs) <= 1:
+                return live_pairs
+            order = npool.rank_gatt_sessions(norm_mac, cand_tuples, now, owner_proxy or None)
+            return [live_pairs[i] for i in order if 0 <= i < len(live_pairs)]
         ranked: list[tuple[int, int, float, ActiveGattSession, EspHomeProxyClient]] = []
         for sess in sessions:
             cl = self._clients.get(sess.proxy_key)
@@ -3141,17 +3221,79 @@ class EspHomeProxyPool:
             ranked.append((direct_hit, owner_hit, score, sess, cl))
         ranked.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
         return [(s, cl) for _d, _o, _sc, s, cl in ranked]
+
     def _select_adv_tx_clients(
         self, *, target_did: str = "", target_mac: str = "", retry_attempt: int = 0
     ) -> list[tuple[str, EspHomeProxyClient]]:
         """Select up to `_MAX_CONCURRENT_ADV_PROXIES` healthiest ADV-capable connected proxies."""
         now = time.monotonic()
-        cluster_pri, cluster_sec = self.elect_cluster_roles(now=now)
-        dev_rssi_map = self._resolve_device_rssi_map(target_did=target_did, target_mac=target_mac)
+        rssi_key, dev_rssi_map = self._resolve_device_rssi_key_and_map(
+            target_did=target_did, target_mac=target_mac
+        )
         owner_proxy, backup_proxy = self.resolve_device_proxy_assignment(
             target_did=target_did, target_mac=target_mac, require_adv_tx=True, now=now
         )
         untargeted = (not target_did and not target_mac) or dev_rssi_map is None
+        npool = self._get_native_proxy_pool()
+        if not untargeted and npool is not None and rssi_key and dev_rssi_map is not None:
+            adv_clients: dict[str, EspHomeProxyClient] = {}
+            for k, cl in list(self._clients.items()):
+                if cl.connected and getattr(cl, "supports_adv_tx", False):
+                    adv_clients[k] = cl
+            prev_adv_keys: set[str] | None = getattr(self, "_npool_adv_keys", None)
+            if prev_adv_keys:
+                for stale_k in prev_adv_keys - adv_clients.keys():
+                    npool.remove_proxy(stale_k)
+            self._npool_adv_keys = set(adv_clients)
+            if len(adv_clients) > 1:
+                synced_rssi: set[tuple[str, str]] | None = getattr(self, "_npool_rssi_synced", None)
+                if synced_rssi is None:
+                    synced_rssi = set()
+                    self._npool_rssi_synced = synced_rssi
+                upper_rkey = rssi_key.upper()
+                for k, cl in adv_clients.items():
+                    health = self._proxy_health.get(k)
+                    sr = health.success_rate if health is not None else 0.75
+                    rtt = self._effective_rtt(k, cl)
+                    rtt_pen = min(float(rtt), 200.0) * 0.05 if isinstance(rtt, (int, float)) else 0.0
+                    ack_ms = health.ema_ack_ms if health is not None else None
+                    ack_pen = min(float(ack_ms), 2500.0) * 0.004 if isinstance(ack_ms, (int, float)) else 0.0
+                    npool.upsert_proxy(k, True, True, 3, 3, float(sr), float(rtt_pen + ack_pen))
+                    br = self._breakers.get(k)
+                    st = br.state if br is not None else BreakerState.CLOSED
+                    if st is BreakerState.CLOSED:
+                        npool.record_tx_success(k)
+                    elif st is BreakerState.OPEN:
+                        if retry_attempt <= 0:
+                            npool.record_tx_success(k)
+                            npool.trip_breaker(k, -10.0, 1.0, "open_tier")
+                        else:
+                            npool.trip_breaker(k, float(now), 30.0, "open")
+                    else:
+                        npool.record_tx_success(k)
+                        npool.trip_breaker(k, -10.0, 1.0, "half_open")
+                    sample = dev_rssi_map.get(k)
+                    if (
+                        sample is not None
+                        and (now - sample.last_seen) <= _DEVICE_RSSI_TTL_S
+                        and (upper_rkey, k) not in synced_rssi
+                    ):
+                        npool.observe_rssi(rssi_key, k, round(sample.ema_rssi), float(sample.last_seen))
+                        synced_rssi.add((upper_rkey, k))
+                ordered = npool.rank_adv_tx_proxies(
+                    rssi_key,
+                    max(0, int(retry_attempt)),
+                    float(now),
+                    owner_proxy or None,
+                    backup_proxy or None,
+                )
+                return [
+                    (k, adv_clients[k])
+                    for k in ordered[:_MAX_CONCURRENT_ADV_PROXIES]
+                    if k in adv_clients
+                ]
+
+        cluster_pri, cluster_sec = self.elect_cluster_roles(now=now)
         ranked: list[tuple[int, float, str, EspHomeProxyClient]] = []
         for k, cl in list(self._clients.items()):
             if not (cl.connected and getattr(cl, "supports_adv_tx", False)):
