@@ -1931,6 +1931,21 @@ impl PyNativeEspHomeProxyPool {
             .observe_rssi(mac, proxy_key, rssi, now)
     }
 
+    fn set_rssi_snapshot(&self, mac: &str, proxy_key: &str, ema_rssi: f64, last_seen: f64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_rssi_snapshot(mac, proxy_key, ema_rssi, last_seen);
+    }
+
+    fn set_breaker_state(&self, proxy_key: &str, state: &str, now: f64) {
+        let parsed = mesh_core::ProxyBreakerState::from_mode_str(state);
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_breaker_state(proxy_key, parsed, now);
+    }
+
     fn record_tx_success(&self, proxy_key: &str) {
         self.inner
             .lock()
@@ -2007,7 +2022,7 @@ impl PyNativeEspHomeProxyPool {
             .rank_gatt_sessions(target_mac, owner_override, &cands, now)
     }
 
-    #[pyo3(signature = (target_mac, retry_attempt, now, owner_override = None, backup_override = None))]
+    #[pyo3(signature = (target_mac, retry_attempt, now, owner_override = None, backup_override = None, include_open_on_attempt_zero = false))]
     fn rank_adv_tx_proxies(
         &self,
         target_mac: &str,
@@ -2015,11 +2030,19 @@ impl PyNativeEspHomeProxyPool {
         now: f64,
         owner_override: Option<&str>,
         backup_override: Option<&str>,
+        include_open_on_attempt_zero: bool,
     ) -> Vec<String> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .rank_adv_tx_proxies(target_mac, retry_attempt, owner_override, backup_override, now)
+            .rank_adv_tx_proxies_ext(
+                target_mac,
+                retry_attempt,
+                owner_override,
+                backup_override,
+                now,
+                include_open_on_attempt_zero,
+            )
     }
 }
 

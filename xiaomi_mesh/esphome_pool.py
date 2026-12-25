@@ -1818,13 +1818,6 @@ class EspHomeProxyPool:
         npool = self._get_native_proxy_pool()
         if npool is not None:
             npool.observe_rssi(device_key, proxy_key, int(rssi), float(now))
-            synced: set[tuple[str, str]] | None = getattr(self, "_npool_rssi_synced", None)
-            if synced is None:
-                synced = set()
-                self._npool_rssi_synced = synced
-            elif len(synced) >= 4096:
-                synced.clear()
-            synced.add((device_key.upper(), proxy_key))
 
     def _handle_raw_adv(self, proxy_key: str, adv: ParsedBleAdv) -> None:
         now = time.monotonic()
@@ -3246,11 +3239,6 @@ class EspHomeProxyPool:
                     npool.remove_proxy(stale_k)
             self._npool_adv_keys = set(adv_clients)
             if len(adv_clients) > 1:
-                synced_rssi: set[tuple[str, str]] | None = getattr(self, "_npool_rssi_synced", None)
-                if synced_rssi is None:
-                    synced_rssi = set()
-                    self._npool_rssi_synced = synced_rssi
-                upper_rkey = rssi_key.upper()
                 for k, cl in adv_clients.items():
                     health = self._proxy_health.get(k)
                     sr = health.success_rate if health is not None else 0.75
@@ -3261,31 +3249,17 @@ class EspHomeProxyPool:
                     npool.upsert_proxy(k, True, True, 3, 3, float(sr), float(rtt_pen + ack_pen))
                     br = self._breakers.get(k)
                     st = br.state if br is not None else BreakerState.CLOSED
-                    if st is BreakerState.CLOSED:
-                        npool.record_tx_success(k)
-                    elif st is BreakerState.OPEN:
-                        if retry_attempt <= 0:
-                            npool.record_tx_success(k)
-                            npool.trip_breaker(k, -10.0, 1.0, "open_tier")
-                        else:
-                            npool.trip_breaker(k, float(now), 30.0, "open")
-                    else:
-                        npool.record_tx_success(k)
-                        npool.trip_breaker(k, -10.0, 1.0, "half_open")
+                    npool.set_breaker_state(k, st.value, float(now))
                     sample = dev_rssi_map.get(k)
-                    if (
-                        sample is not None
-                        and (now - sample.last_seen) <= _DEVICE_RSSI_TTL_S
-                        and (upper_rkey, k) not in synced_rssi
-                    ):
-                        npool.observe_rssi(rssi_key, k, round(sample.ema_rssi), float(sample.last_seen))
-                        synced_rssi.add((upper_rkey, k))
+                    if sample is not None and (now - sample.last_seen) <= _DEVICE_RSSI_TTL_S:
+                        npool.set_rssi_snapshot(rssi_key, k, float(sample.ema_rssi), float(sample.last_seen))
                 ordered = npool.rank_adv_tx_proxies(
                     rssi_key,
                     max(0, int(retry_attempt)),
                     float(now),
                     owner_proxy or None,
                     backup_proxy or None,
+                    True,
                 )
                 return [
                     (k, adv_clients[k])
