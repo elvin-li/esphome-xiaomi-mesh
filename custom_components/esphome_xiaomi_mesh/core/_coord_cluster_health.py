@@ -349,7 +349,8 @@ class CoordinatorClusterHealthMixin:
         target_mac: str = "",
         exclude_svc: str = "",
     ) -> tuple[bool, str]:
-        if not pdus:
+        clean_pdus = [bytes(p) for p in pdus if p]
+        if not clean_pdus or any(len(p) > 29 for p in clean_pdus):
             return False, ""
         adv_svcs = self._ha_esphome_adv_services()
         if not adv_svcs:
@@ -357,27 +358,35 @@ class CoordinatorClusterHealthMixin:
         selected = self._select_ha_adv_services(
             adv_svcs, target_did=target_did, target_mac=target_mac, exclude_svc=exclude_svc
         )
-        payload_hex = " ".join(net_pdu.hex() for net_pdu in pdus)
+        payload_batches = [
+            " ".join(net_pdu.hex() for net_pdu in clean_pdus[i : i + 16])
+            for i in range(0, len(clean_pdus), 16)
+        ]
+        settled = False
 
         async def _call_one(svc_name: str, delay_s: float = 0.0) -> str:
             st = self._ha_adv_health.setdefault(svc_name, {"ok": 0.0, "err": 0.0})
             try:
                 if delay_s > 0.0:
                     await asyncio.sleep(delay_s)
-                await asyncio.wait_for(
-                    self.hass.services.async_call(
-                        "esphome",
-                        svc_name,
-                        {"pdu_hex": payload_hex},
-                        blocking=True,
-                    ),
-                    timeout=5.0,
-                )
+                for batch_hex in payload_batches:
+                    await asyncio.wait_for(
+                        self.hass.services.async_call(
+                            "esphome",
+                            svc_name,
+                            {"pdu_hex": batch_hex},
+                            blocking=True,
+                        ),
+                        timeout=5.0,
+                    )
                 st["ok"] = st.get("ok", 0.0) + 1.0
                 return svc_name
+            except asyncio.CancelledError:
+                return ""
             except Exception as exc:
-                st["err"] = st.get("err", 0.0) + 1.0
-                _LOGGER.debug("HA esphome.%s call failed: %s", svc_name, exc)
+                if not settled:
+                    st["err"] = st.get("err", 0.0) + 1.0
+                    _LOGGER.debug("HA esphome.%s call failed: %s", svc_name, exc)
                 return ""
 
         winner = ""
@@ -400,15 +409,22 @@ class CoordinatorClusterHealthMixin:
                             if res:
                                 winners.append(res)
             except asyncio.CancelledError:
+                settled = True
                 for t in pending:
                     t.cancel()
                 if pending:
                     with contextlib.suppress(BaseException):
                         await asyncio.gather(*pending, return_exceptions=True)
                 raise
+            if winners:
+                settled = True
             if pending:
                 async def _drain(rem: set[asyncio.Task[str]]) -> None:
-                    await asyncio.gather(*rem, return_exceptions=True)
+                    _done, still_pending = await asyncio.wait(rem, timeout=0.5)
+                    for st_task in still_pending:
+                        st_task.cancel()
+                    if still_pending:
+                        await asyncio.gather(*still_pending, return_exceptions=True)
 
                 self._spawn_bg_task(_drain(pending), name="esphome_xiaomi_mesh_ha_adv_straggler")
             if winners:

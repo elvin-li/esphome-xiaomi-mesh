@@ -103,6 +103,8 @@ _DEVICE_RSSI_TTL_S = 600.0
 _SRC_TTL_S = 600.0
 _RSSI_EWMA_ALPHA = 0.35
 _MAX_CONCURRENT_ADV_PROXIES = 2
+_PRIMARY_STRONG_RSSI_DBM = -72.0
+_SECONDARY_WEAK_CUTOFF_DBM = -80.0
 _STALE_GATT_RETRY_DELAY_S = 0.35
 _AFFINITY_HYSTERESIS_DB = 6.0
 _AFFINITY_COOLDOWN_S = 30.0
@@ -580,13 +582,14 @@ def discover_esphome_mdns(timeout: float = 2.0) -> list[DiscoveredEspHome]:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
         # Join multicast group on port 5353 when permitted so multicast-only responders are captured too
         joined_mcast = False
+        mreq = b""
         try:
             sock.bind(("", mcast_port))
             mreq = socket.inet_aton(mcast_grp) + socket.inet_aton("0.0.0.0")
             sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
             joined_mcast = True
-        except OSError:
-            pass
+        except OSError as exc:
+            _LOGGER.debug("mDNS multicast bind/join skipped on 5353: %s", exc)
         sock.settimeout(0.25)
         sock.sendto(_build_mdns_ptr_query(unicast_response=True), (mcast_grp, mcast_port))
         if joined_mcast:
@@ -693,6 +696,9 @@ def discover_esphome_mdns(timeout: float = 2.0) -> list[DiscoveredEspHome]:
     except OSError:
         return []
     finally:
+        if joined_mcast and mreq:
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_DROP_MEMBERSHIP, mreq)
         sock.close()
 
 
@@ -3253,19 +3259,33 @@ class EspHomeProxyPool:
                     sample = dev_rssi_map.get(k)
                     if sample is not None and (now - sample.last_seen) <= _DEVICE_RSSI_TTL_S:
                         npool.set_rssi_snapshot(rssi_key, k, float(sample.ema_rssi), float(sample.last_seen))
-                ordered = npool.rank_adv_tx_proxies(
-                    rssi_key,
-                    max(0, int(retry_attempt)),
-                    float(now),
-                    owner_proxy or None,
-                    backup_proxy or None,
-                    True,
-                )
-                return [
-                    (k, adv_clients[k])
-                    for k in ordered[:_MAX_CONCURRENT_ADV_PROXIES]
+                ordered = [
+                    k
+                    for k in npool.rank_adv_tx_proxies(
+                        rssi_key,
+                        max(0, int(retry_attempt)),
+                        float(now),
+                        owner_proxy or None,
+                        backup_proxy or None,
+                        True,
+                    )
                     if k in adv_clients
                 ]
+                limit = _MAX_CONCURRENT_ADV_PROXIES
+                if retry_attempt <= 0 and ordered:
+                    top_k = ordered[0]
+                    top_br = self._breakers.get(top_k)
+                    top_s = dev_rssi_map.get(top_k)
+                    if (top_br is None or top_br.healthy) and top_s is not None and (now - top_s.last_seen) <= _DEVICE_RSSI_TTL_S:
+                        top_rssi = float(top_s.ema_rssi)
+                        sec_rssi = -105.0
+                        if len(ordered) > 1:
+                            sec_s = dev_rssi_map.get(ordered[1])
+                            if sec_s is not None and (now - sec_s.last_seen) <= _DEVICE_RSSI_TTL_S:
+                                sec_rssi = float(sec_s.ema_rssi)
+                        if top_rssi >= _PRIMARY_STRONG_RSSI_DBM and sec_rssi < _SECONDARY_WEAK_CUTOFF_DBM:
+                            limit = 1
+                return [(k, adv_clients[k]) for k in ordered[:limit]]
 
         cluster_pri, cluster_sec = self.elect_cluster_roles(now=now)
         ranked: list[tuple[int, float, str, EspHomeProxyClient]] = []
@@ -3300,7 +3320,20 @@ class EspHomeProxyPool:
                 score += 10.0
             ranked.append((br_tier, score, k, cl))
         ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        return [(k, cl) for _, _, k, cl in ranked[:_MAX_CONCURRENT_ADV_PROXIES]]
+        limit = _MAX_CONCURRENT_ADV_PROXIES
+        if not untargeted and retry_attempt <= 0 and ranked and dev_rssi_map is not None:
+            top_tier, _top_sc, top_k, _top_cl = ranked[0]
+            top_s = dev_rssi_map.get(top_k)
+            if top_tier == 2 and top_s is not None and (now - top_s.last_seen) <= _DEVICE_RSSI_TTL_S:
+                top_rssi = float(top_s.ema_rssi)
+                sec_rssi = -105.0
+                if len(ranked) > 1:
+                    sec_s = dev_rssi_map.get(ranked[1][2])
+                    if sec_s is not None and (now - sec_s.last_seen) <= _DEVICE_RSSI_TTL_S:
+                        sec_rssi = float(sec_s.ema_rssi)
+                if top_rssi >= _PRIMARY_STRONG_RSSI_DBM and sec_rssi < _SECONDARY_WEAK_CUTOFF_DBM:
+                    limit = 1
+        return [(k, cl) for _, _, k, cl in ranked[:limit]]
     def _fail_gatt_tx(
         self,
         sess: ActiveGattSession,
@@ -3328,34 +3361,45 @@ class EspHomeProxyPool:
         target_mac: str = "",
         retry_attempt: int = 0,
     ) -> str | None:
+        clean_pdus = [bytes(p) for p in net_pdus if p]
+        if not clean_pdus or any(len(p) > 29 for p in clean_pdus):
+            return None
         adv_targets = self._select_adv_tx_clients(
             target_did=target_did, target_mac=target_mac, retry_attempt=retry_attempt
         )
         if not adv_targets:
             return None
+        pdu_batches = [clean_pdus[i : i + 16] for i in range(0, len(clean_pdus), 16)]
+        settled = False
 
         async def _send_one_adv(pk: str, cl: EspHomeProxyClient, delay_s: float = 0.0) -> tuple[str, str] | None:
             try:
                 if delay_s > 0.0:
                     await asyncio.sleep(delay_s)
                 ok_any = False
-                if len(net_pdus) == 1:
-                    ok_any = bool(await asyncio.wait_for(cl.send_adv_mesh_pdu(net_pdus[0]), timeout=4.0))
+                if len(clean_pdus) == 1:
+                    ok_any = bool(await asyncio.wait_for(cl.send_adv_mesh_pdu(clean_pdus[0]), timeout=4.0))
                 elif isinstance(cl, EspHomeProxyClient):
-                    ok_any = bool(await asyncio.wait_for(cl.send_adv_mesh_pdu(net_pdus), timeout=4.0))
+                    for batch in pdu_batches:
+                        if await asyncio.wait_for(cl.send_adv_mesh_pdu(batch), timeout=4.0):
+                            ok_any = True
                 else:
-                    for net_pdu in net_pdus:
+                    for net_pdu in clean_pdus:
                         if await asyncio.wait_for(cl.send_adv_mesh_pdu(net_pdu), timeout=4.0):
                             ok_any = True
                 if ok_any:
                     self._health_for(pk).record_adv_tx(True)
                     return (pk, cl.name)
-                self._health_for(pk).record_adv_tx(False)
+                if not settled:
+                    self._health_for(pk).record_adv_tx(False)
+                return None
+            except asyncio.CancelledError:
                 return None
             except Exception as exc:
-                self._health_for(pk).record_adv_tx(False)
-                self._breaker_for(pk).record_failure()
-                _LOGGER.warning("ESPHome ADV TX failed on %s: %s", cl.name, exc)
+                if not settled:
+                    self._health_for(pk).record_adv_tx(False)
+                    self._breaker_for(pk).record_failure()
+                    _LOGGER.warning("ESPHome ADV TX failed on %s: %s", cl.name, exc)
                 return None
 
         tdid = target_did.strip()
@@ -3365,7 +3409,7 @@ class EspHomeProxyPool:
                 hit_pk, hit_name = hit
                 if tdid:
                     self._record_tx_diag(tdid, hit_pk, "adv_0x2a")
-                self.mesh_tx_total += len(net_pdus)
+                self.mesh_tx_total += len(clean_pdus)
                 return f"adv_0x2a({hit_name})"
             return None
 
@@ -3387,21 +3431,28 @@ class EspHomeProxyPool:
                         if res is not None:
                             adv_pairs.append(res)
         except asyncio.CancelledError:
+            settled = True
             for t in pending:
                 t.cancel()
             if pending:
                 with contextlib.suppress(BaseException):
                     await asyncio.gather(*pending, return_exceptions=True)
             raise
+        if adv_pairs:
+            settled = True
         if pending:
             async def _drain_stragglers(rem: set[asyncio.Task[tuple[str, str] | None]]) -> None:
-                await asyncio.gather(*rem, return_exceptions=True)
+                _done, still_pending = await asyncio.wait(rem, timeout=0.5)
+                for st in still_pending:
+                    st.cancel()
+                if still_pending:
+                    await asyncio.gather(*still_pending, return_exceptions=True)
 
             self._spawn_bg(_drain_stragglers(pending), name="adv-tx-straggler")
         if adv_pairs:
             if tdid:
                 self._record_tx_diag(tdid, adv_pairs[0][0], "adv_0x2a")
-            self.mesh_tx_total += len(net_pdus)
+            self.mesh_tx_total += len(clean_pdus)
             return f"adv_0x2a({','.join(name for _, name in adv_pairs)})"
         return None
     async def send_mesh_pdus_detailed(
@@ -3420,7 +3471,25 @@ class EspHomeProxyPool:
 
         sent_via: list[str] = []
 
-        async def _try_gatt_tx() -> None:
+        async def _try_backup_gatt_tx(failed_cand: tuple[str, str]) -> None:
+            alt = self.select_best_candidate(ignore_backoff=False, exclude=failed_cand)
+            if alt is not None and await self.connect_gatt_candidate(alt, timeout=4.0):
+                for sess2, cl2 in self._select_ordered_gatt_sessions(target_did=target_did, target_mac=target_mac):
+                    try:
+                        async with self._proxy_tx_lock(sess2.proxy_key):
+                            if self._sessions.get(sess2.proxy_key) is not sess2 and self._session is not sess2:
+                                continue
+                            await self._write_gatt_pdus_locked(sess2, cl2, net_pdus)
+                            self.mesh_tx_total += len(net_pdus)
+                            self._health_for(sess2.proxy_key).record_gatt_tx(True)
+                            if target_did:
+                                self._record_tx_diag(target_did, sess2.proxy_key, "gatt_proxy")
+                            sent_via.append(f"gatt_proxy({sess2.ble_mac})")
+                            return
+                    except Exception as exc:
+                        self._fail_gatt_tx(sess2, cl2, "GATT 切换写入失败", exc, record_health=False)
+
+        async def _try_gatt_tx(*, defer_backup_to_adv: bool = False) -> tuple[str, str] | None:
             failed_cand: tuple[str, str] | None = None
             failed_list: list[tuple[ActiveGattSession, EspHomeProxyClient, Exception]] = []
             for sess, client in self._select_ordered_gatt_sessions(target_did=target_did, target_mac=target_mac):
@@ -3448,25 +3517,11 @@ class EspHomeProxyPool:
                         self._clear_session(proxy_key=sess.proxy_key, notify=True)
 
             if not sent_via and failed_cand is not None:
-                if prefer_adv_fallback and self.has_adv_tx:
+                if defer_backup_to_adv:
                     self._wake_gatt_manager()
-                    return
-                alt = self.select_best_candidate(ignore_backoff=False, exclude=failed_cand)
-                if alt is not None and await self.connect_gatt_candidate(alt, timeout=4.0):
-                    for sess2, cl2 in self._select_ordered_gatt_sessions(target_did=target_did, target_mac=target_mac):
-                        try:
-                            async with self._proxy_tx_lock(sess2.proxy_key):
-                                if self._sessions.get(sess2.proxy_key) is not sess2 and self._session is not sess2:
-                                    continue
-                                await self._write_gatt_pdus_locked(sess2, cl2, net_pdus)
-                                self.mesh_tx_total += len(net_pdus)
-                                self._health_for(sess2.proxy_key).record_gatt_tx(True)
-                                if target_did:
-                                    self._record_tx_diag(target_did, sess2.proxy_key, "gatt_proxy")
-                                sent_via.append(f"gatt_proxy({sess2.ble_mac})")
-                                return
-                        except Exception as exc:
-                            self._fail_gatt_tx(sess2, cl2, "GATT 切换写入失败", exc, record_health=False)
+                    return failed_cand
+                await _try_backup_gatt_tx(failed_cand)
+            return None
 
         eff_prefer_bearer = prefer_bearer
         if not eff_prefer_bearer and retry_attempt == 0 and target_did:
@@ -3487,15 +3542,19 @@ class EspHomeProxyPool:
             if adv_detail:
                 sent_via.append(adv_detail)
             else:
-                await _try_gatt_tx()
+                await _try_gatt_tx(defer_backup_to_adv=False)
         else:
-            await _try_gatt_tx()
+            deferred_failed_cand = await _try_gatt_tx(
+                defer_backup_to_adv=bool(prefer_adv_fallback and self.has_adv_tx)
+            )
             if not sent_via and prefer_adv_fallback:
                 adv_detail = await self._dispatch_adv_tx(
                     net_pdus, target_did=target_did, target_mac=target_mac, retry_attempt=retry_attempt
                 )
                 if adv_detail:
                     sent_via.append(adv_detail)
+                elif deferred_failed_cand is not None:
+                    await _try_backup_gatt_tx(deferred_failed_cand)
 
         if sent_via:
             bearer = "gatt_proxy" if sent_via[0].startswith("gatt_proxy") else "adv_0x2a"

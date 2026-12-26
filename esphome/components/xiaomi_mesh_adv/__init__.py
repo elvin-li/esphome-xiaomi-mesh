@@ -38,6 +38,5 @@ async def to_code(config):
         parent = await cg.get_variable(config[CONF_BLE_ID])
         esp32_ble.register_gap_event_handler(parent, var)
         cg.add_define("USE_XIAOMI_MESH_ADV_STATIC_GAP_CB")
-    # Enable Bluedroid BLE 4.2 raw advertising APIs on ESP-IDF 5.x (C3/S3/C6)
-    esp32.add_idf_sdkconfig_option("CONFIG_BT_BLE_42_FEATURES_SUPPORTED", True)
+    # Enable Bluedroid BLE 4.2 raw advertising APIs across ESP-IDF 5.x / 6.x
     esp32.add_idf_sdkconfig_option("CONFIG_BT_BLE_42_ADV_EN", True)

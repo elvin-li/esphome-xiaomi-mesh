@@ -1207,6 +1207,143 @@ class TestEspHomeProxyPool(unittest.IsolatedAsyncioTestCase):
         be._mac_to_connect_addr[resolved_mac] = raw_addr
         self.assertEqual(be._mac_to_connect_addr.get("11:22:33:44:55:66"), uuid_addr)
 
+    async def test_wave2_adv_chunking_straggler_health_and_backup_gatt_failover(self) -> None:
+        from xiaomi_mesh.esphome_api import EspHomeProxyClient, EspHomeServiceDef
+        from xiaomi_mesh.esphome_pool import ActiveGattSession, ProxyCandidate
+
+        # 1. W2-PY-02 & W2-PY-04: EspHomeProxyClient.send_adv_mesh_pdu rejects >29B, chunks >16 PDUs (20 -> 16+4),
+        #    and encodes repeats=0 when repeats is None
+        cl_real = EspHomeProxyClient("10.0.0.9", 6053, name="adv-node")
+        cl_real._connected = True
+        cl_real.services["send_mesh_pdu"] = EspHomeServiceDef(
+            name="send_mesh_pdu",
+            key=0x55AA1122,
+            args=(("pdu_hex", 3), ("duration_ms", 1), ("repeats", 1)),
+            supports_response=False,
+        )
+        sent_frames: list[tuple[int, bytes]] = []
+
+        async def _capture_write(frames: list[tuple[int, bytes]], **_kw: Any) -> None:
+            sent_frames.extend(frames)
+
+        cl_real._write_and_drain = _capture_write  # type: ignore[method-assign]
+        self.assertFalse(await cl_real.send_adv_mesh_pdu(b""))
+        self.assertFalse(await cl_real.send_adv_mesh_pdu(b"\x01" * 30))
+        twenty_pdus = [bytes([i + 1]) * 10 for i in range(20)]
+        self.assertTrue(await cl_real.send_adv_mesh_pdu(twenty_pdus))
+        self.assertEqual(len(sent_frames), 2)
+        # repeats=None -> eff_rep=0 -> encoded varint(2, 0) + sint32(5, 0) = 0x10 0x00 0x28 0x00
+        self.assertIn(b"\x10\x00\x28\x00", sent_frames[0][1])
+
+        # 2. W2-PY-03: Slow co-TX straggler cancelled after fast winner settles does not poison slow proxy health
+        gw = MeshEngine()
+        gw.configure(
+            net_key_hex="0102030405060708090a0b0c0d0e0f10",
+            app_key_hex="100f0e0d0c0b0a090807060504030201",
+            iv_index=5,
+            unicast_address=0x0001,
+        )
+        pool = EspHomeProxyPool(gw)
+        pk1, pk2 = "10.0.1.1:6053", "10.0.1.2:6053"
+        pool.set_proxies([ProxyConfig("10.0.1.1", 6053, name="fast1"), ProxyConfig("10.0.1.2", 6053, name="slow2")])
+
+        class _SlowFailClient:
+            def __init__(self, name: str, slow: bool) -> None:
+                self.name = name
+                self.slow = slow
+                self.connected = True
+                self.supports_adv_tx = True
+                self.subscription_conflict = False
+                self.connections_free = 3
+                self.connections_limit = 3
+                self.adv_count = 10
+                self.rtt_ms = 8.0
+                self.last_error = ""
+
+            async def send_adv_mesh_pdu(self, _pdu: object) -> bool:
+                if self.slow:
+                    await asyncio.sleep(0.25)
+                    raise RuntimeError("late straggler timeout")
+                return True
+
+        pool._clients = {pk1: _SlowFailClient("fast1", False), pk2: _SlowFailClient("slow2", True)}  # type: ignore[dict-item]
+        adv_res = await pool._dispatch_adv_tx([b"\x01\x02\x03\x04"])
+        self.assertEqual(adv_res, "adv_0x2a(fast1)")
+        await asyncio.sleep(0.35)
+        self.assertEqual(pool._health_for(pk2).adv_tx_err, 0)
+
+        # 3. W2-PY-06: Primary GATT fails + ADV fallback fails -> falls back to backup GATT candidate!
+        pool2 = EspHomeProxyPool(gw)
+        pool2.set_proxies([ProxyConfig("10.0.2.1", 6053, name="px1"), ProxyConfig("10.0.2.2", 6053, name="px2")])
+        c_fail_adv = SimpleNamespace(
+            name="px1",
+            connected=True,
+            supports_adv_tx=True,
+            subscription_conflict=False,
+            connections_free=2,
+            connections_limit=3,
+            adv_count=10,
+            rtt_ms=10.0,
+            last_error="",
+            ble_connected_addrs={0x112233445566},
+            send_adv_mesh_pdu=lambda _p: asyncio.sleep(0, result=False),
+            ble_disconnect=lambda _a: asyncio.sleep(0),
+        )
+        c_backup_gatt = SimpleNamespace(
+            name="px2",
+            connected=True,
+            supports_adv_tx=False,
+            subscription_conflict=False,
+            connections_free=2,
+            connections_limit=3,
+            adv_count=10,
+            rtt_ms=12.0,
+            last_error="",
+            ble_connected_addrs=set(),
+        )
+        pool2._clients = {"10.0.2.1:6053": c_fail_adv, "10.0.2.2:6053": c_backup_gatt}  # type: ignore[dict-item]
+        sess1 = ActiveGattSession(
+            proxy_key="10.0.2.1:6053",
+            ble_mac="11:22:33:44:55:66",
+            ble_addr_int=0x112233445566,
+            mtu=69,
+            handle_data_in=11,
+            handle_data_out=14,
+            connected_at=time.monotonic(),
+        )
+        sess2 = ActiveGattSession(
+            proxy_key="10.0.2.2:6053",
+            ble_mac="AA:BB:CC:DD:EE:FF",
+            ble_addr_int=0xAABBCCDDEEFF,
+            mtu=69,
+            handle_data_in=11,
+            handle_data_out=14,
+            connected_at=time.monotonic(),
+        )
+        pool2._sessions = {"10.0.2.1:6053": sess1}
+        pool2._session = sess1
+        pool2._candidates[("10.0.2.2:6053", "AA:BB:CC:DD:EE:FF")] = ProxyCandidate(
+            "10.0.2.2:6053", "AA:BB:CC:DD:EE:FF", -50, 0, time.monotonic()
+        )
+
+        async def _fake_write_locked(sess: ActiveGattSession, _cl: Any, _pdus: list[bytes]) -> None:
+            if sess.proxy_key == "10.0.2.1:6053":
+                raise RuntimeError("primary gatt broken")
+
+        async def _fake_connect_cand(cand: ProxyCandidate, **_kw: Any) -> bool:
+            if cand.proxy_key == "10.0.2.2:6053":
+                pool2._sessions["10.0.2.2:6053"] = sess2
+                pool2._session = sess2
+                return True
+            return False
+
+        pool2._write_gatt_pdus_locked = _fake_write_locked  # type: ignore[method-assign]
+        pool2.connect_gatt_candidate = _fake_connect_cand  # type: ignore[method-assign]
+        ok_fb, bearer_fb, detail_fb = await pool2.send_mesh_pdus_detailed([b"\x01\x02\x03\x04"])
+        self.assertTrue(ok_fb)
+        self.assertEqual(bearer_fb, "gatt_proxy")
+        self.assertIn("AA:BB:CC:DD:EE:FF", detail_fb)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -766,8 +766,13 @@ class EspHomeProxyClient:
             await self._write_and_drain([(msg_type, payload)], timeout=3.0, allow_closing=close_after)
         if close_after:
             self._connected = False
-            self._fire_disconnect("peer requested disconnect")
+            should_fire = not self._disconnect_fired and not self._closing
+            if should_fire:
+                self._disconnect_fired = True
             await self.close()
+            if should_fire and self._on_disconnect is not None:
+                with contextlib.suppress(Exception):
+                    self._on_disconnect(self.name, "peer requested disconnect")
     async def connect(self, timeout: float = 10.0) -> EspHomeDeviceInfo:
         """Connect, perform optional Noise NNpsk0 handshake, Hello, DeviceInfo & service list."""
         self._reset_session_state()
@@ -1282,18 +1287,30 @@ class EspHomeProxyClient:
         if svc is None or not self._connected:
             return False
         if isinstance(net_pdu, (bytes, bytearray, memoryview)):
-            pdu_hex = bytes(net_pdu).hex()
+            raw_b = bytes(net_pdu)
+            if not (1 <= len(raw_b) <= 29):
+                return False
+            pdu_list = [raw_b]
         else:
-            pdu_hex = " ".join(bytes(p).hex() for p in net_pdu if p)
-        if not pdu_hex:
-            return False
+            pdu_list = [bytes(p) for p in net_pdu if p]
+            if not pdu_list or any(len(b) > 29 for b in pdu_list):
+                return False
+        if len(pdu_list) > 16:
+            ok_all = True
+            for idx in range(0, len(pdu_list), 16):
+                if not await self.send_adv_mesh_pdu(
+                    pdu_list[idx : idx + 16], duration_ms=duration_ms, repeats=repeats
+                ):
+                    ok_all = False
+            return ok_all
+        pdu_hex = " ".join(b.hex() for b in pdu_list)
 
         arg_chunks: list[bytes] = []
         if not svc.args:
             arg_chunks.append(pb_field_bytes(2, pb_field_str(4, pdu_hex, force=True)))
         else:
             eff_dur = 0 if duration_ms is None else max(20, min(500, int(duration_ms)))
-            eff_rep = 1 if repeats is None else max(1, min(5, int(repeats)))
+            eff_rep = 0 if repeats is None else max(1, min(5, int(repeats)))
             hex_emitted = False
             for arg_name, arg_type in svc.args:
                 lname = arg_name.strip().lower()
@@ -1361,8 +1378,13 @@ class EspHomeProxyClient:
             reason = f"ping timeout: {exc}"
             self.last_error = reason
             self._connected = False
-            self._fire_disconnect(reason)
+            should_fire = not self._disconnect_fired and not self._closing
+            if should_fire:
+                self._disconnect_fired = True
             await self.close()
+            if should_fire and self._on_disconnect is not None:
+                with contextlib.suppress(Exception):
+                    self._on_disconnect(self.name, reason)
     async def _rx_loop(self) -> None:
         reason = "closed"
         try:
@@ -1377,8 +1399,11 @@ class EspHomeProxyClient:
         finally:
             self._connected = False
             self._fail_pending(EspHomeApiError(f"disconnected: {reason}"))
-            self._fire_disconnect(reason)
-            # Clean up ping task, subscription watchdog, and writer promptly on unexpected socket exit
+            should_fire = not self._disconnect_fired and not self._closing
+            if should_fire:
+                self._disconnect_fired = True
+            # Clean up ping task, subscription watchdog, and writer BEFORE firing _on_disconnect
+            # so an immediate reconnect inside _on_disconnect never gets its new state clobbered.
             self._cancel_subscription_watchdog()
             ping = self._ping_task
             if ping is not None and not ping.done():
@@ -1389,6 +1414,9 @@ class EspHomeProxyClient:
                 with contextlib.suppress(BaseException):
                     writer.close()
                     await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
+            if should_fire and self._on_disconnect is not None:
+                with contextlib.suppress(Exception):
+                    self._on_disconnect(self.name, reason)
     def _dispatch_packet(self, msg_type: int, payload: bytes | memoryview) -> None:
         if msg_type == MSG_BLE_RAW_ADV_RESP:
             cb = self._on_raw_adv
