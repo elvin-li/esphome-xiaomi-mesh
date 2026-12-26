@@ -179,6 +179,60 @@ class TestForumV1114Fixes(unittest.IsolatedAsyncioTestCase):
             "cHNrMTk1X3NlY3JldF8zMmJ5dGVzX2Jhc2U2NA==",
         )
 
+        # Disabled/ignored official esphome entries must not hijack reassigned DHCP IPs on different nodes
+        esphome_ignored = SimpleNamespace(
+            entry_id="esp_ign",
+            domain="esphome",
+            source="ignore",
+            disabled_by=None,
+            title="Ignored Proxy",
+            data={"host": "192.168.3.210", "noise_psk": "aWdub3JlZF9wc2tfMzJieXRlc19iYXNlNjQ9PQ==", "device_name": "study-proxy"},
+            options={},
+        )
+        esphome_disabled_retired = SimpleNamespace(
+            entry_id="esp_old",
+            domain="esphome",
+            source="user",
+            disabled_by="user",
+            title="Retired Plug",
+            data={"host": "192.168.3.210", "noise_psk": "c3RhbGVfb2xkX3Bza18zMmJ5dGVzX2Jhc2U2NA==", "device_name": "retired-plug"},
+            options={},
+        )
+        esphome_active_new = SimpleNamespace(
+            entry_id="esp_new",
+            domain="esphome",
+            source="zeroconf",
+            disabled_by=None,
+            title="Study Proxy",
+            data={"host": "192.168.3.210", "noise_psk": "YWN0aXZlX25ld19wc2tfMzJieXRlc19iYXNlNjQ=", "device_name": "study-proxy"},
+            options={},
+        )
+        hass.config_entries.async_entries = lambda domain=None: (  # type: ignore[assignment]
+            [esphome_ignored, esphome_disabled_retired, esphome_active_new]
+            if domain == "esphome"
+            else orig_async_entries(domain)
+        )
+        self.assertEqual(
+            bundle_mod.resolve_ha_esphome_noise_psk(hass, "192.168.3.210", "study-proxy"),
+            "YWN0aXZlX25ld19wc2tfMzJieXRlc19iYXNlNjQ=",
+        )
+        hass.config_entries.async_entries = lambda domain=None: (  # type: ignore[assignment]
+            [esphome_ignored, esphome_disabled_retired]
+            if domain == "esphome"
+            else orig_async_entries(domain)
+        )
+        self.assertEqual(
+            bundle_mod.resolve_ha_esphome_noise_psk(hass, "192.168.3.210", "study-proxy"),
+            "",
+        )
+        self.assertEqual(
+            bundle_mod.resolve_ha_esphome_noise_psk(hass, "192.168.3.210", "retired-plug"),
+            "c3RhbGVfb2xkX3Bza18zMmJ5dGVzX2Jhc2U2NA==",
+        )
+        hass.config_entries.async_entries = lambda domain=None: (  # type: ignore[assignment]
+            [esphome_e1, esphome_e2] if domain == "esphome" else orig_async_entries(domain)
+        )
+
         entry = ha_ce.ConfigEntry(
             "entry_psk",
             {

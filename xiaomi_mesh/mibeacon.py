@@ -729,11 +729,13 @@ def decrypt_mibeacon(frame: MiBeaconFrame, beaconkey: bytes) -> tuple[bytes, int
         frame.is_encrypted,
     )
 def parse_mibeacon_objects(plaintext: bytes) -> list[MiBeaconObject]:
-    """Decode TLV objects `[eid:u16le][len:u8][data:len]` from decrypted payload."""
-    return [
-        MiBeaconObject(eid=eid, edata=data)
-        for eid, data in _pc.parse_mibeacon_objects(plaintext, stop_on_zero_len=False)
-    ]
+    """Decode TLV objects `[eid:u16le][len:u8][data:len]`, truncating `00 00 00` padding."""
+    out: list[MiBeaconObject] = []
+    for eid, data in _pc.parse_mibeacon_objects(plaintext, stop_on_zero_len=False):
+        if eid == 0 and not data:
+            break
+        out.append(MiBeaconObject(eid=eid, edata=data))
+    return out
 def _emit_temp(out: list[_EID_ITEM], raw_temp: float, *, ndigits: int = 1) -> None:
     if math.isfinite(raw_temp):
         temp = round(raw_temp, ndigits)

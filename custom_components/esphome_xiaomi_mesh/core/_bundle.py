@@ -276,6 +276,42 @@ def _norm_esphome_node_slug(raw: Any) -> str:
     return re.sub(r"[_\s]+", "-", s).strip("-")
 
 
+def _match_esphome_entry_psk(
+    entry: Any,
+    *,
+    norm_host: str,
+    host_slug: str,
+    name_slug: str,
+    allow_bare_host: bool,
+) -> str:
+    data = getattr(entry, "data", None)
+    opts = getattr(entry, "options", None)
+    d_map = data if isinstance(data, Mapping) else {}
+    o_map = opts if isinstance(opts, Mapping) else {}
+    psk = str(o_map.get("noise_psk") or d_map.get("noise_psk") or "").strip()
+    if not psk:
+        return ""
+    e_host = _norm_esphome_host(o_map.get("host") or d_map.get("host") or d_map.get("address") or "")
+    e_host_slug = _norm_esphome_node_slug(e_host)
+    entry_slugs = {
+        s
+        for s in (
+            e_host_slug,
+            _norm_esphome_node_slug(d_map.get("device_name")),
+            _norm_esphome_node_slug(d_map.get("name")),
+            _norm_esphome_node_slug(getattr(entry, "title", "")),
+        )
+        if s
+    }
+    if host_slug and host_slug in entry_slugs:
+        return psk
+    if name_slug and name_slug in entry_slugs:
+        return psk
+    if allow_bare_host and norm_host and e_host and norm_host == e_host:
+        return psk
+    return ""
+
+
 def resolve_ha_esphome_noise_psk(hass: Any, host: str, name: str = "") -> str:
     """Inherit `noise_psk` from a matching Home Assistant `esphome` ConfigEntry when available."""
     cfg_entries = getattr(hass, "config_entries", None)
@@ -288,30 +324,40 @@ def resolve_ha_esphome_noise_psk(hass: Any, host: str, name: str = "") -> str:
     if not norm_host and not name_slug:
         return ""
     with contextlib.suppress(Exception):
+        active_entries: list[Any] = []
+        disabled_entries: list[Any] = []
         for entry in async_entries("esphome") or ():
-            data = getattr(entry, "data", None)
-            opts = getattr(entry, "options", None)
-            d_map = data if isinstance(data, Mapping) else {}
-            o_map = opts if isinstance(opts, Mapping) else {}
-            psk = str(o_map.get("noise_psk") or d_map.get("noise_psk") or "").strip()
-            if not psk:
+            if getattr(entry, "source", None) == "ignore":
                 continue
-            e_host = _norm_esphome_host(
-                o_map.get("host") or d_map.get("host") or d_map.get("address") or ""
-            )
-            if norm_host and e_host and norm_host == e_host:
-                return psk
-            e_host_slug = _norm_esphome_node_slug(e_host)
-            if host_slug and e_host_slug and host_slug == e_host_slug:
-                return psk
-            for cand in (
-                d_map.get("device_name"),
-                d_map.get("name"),
-                getattr(entry, "title", ""),
+            if getattr(entry, "disabled_by", None) is None:
+                active_entries.append(entry)
+            else:
+                disabled_entries.append(entry)
+        for entry in active_entries:
+            if psk := _match_esphome_entry_psk(
+                entry,
+                norm_host=norm_host,
+                host_slug=host_slug,
+                name_slug=name_slug,
+                allow_bare_host=True,
             ):
-                c_slug = _norm_esphome_node_slug(cand)
-                if c_slug and c_slug in (host_slug, name_slug):
-                    return psk
+                return psk
+        for entry in disabled_entries:
+            data = getattr(entry, "data", None)
+            d_map = data if isinstance(data, Mapping) else {}
+            has_entry_slug = any(
+                _norm_esphome_node_slug(cand)
+                for cand in (d_map.get("device_name"), d_map.get("name"), getattr(entry, "title", ""))
+            )
+            allow_disabled_ip = not (name_slug and has_entry_slug)
+            if psk := _match_esphome_entry_psk(
+                entry,
+                norm_host=norm_host,
+                host_slug=host_slug,
+                name_slug=name_slug,
+                allow_bare_host=allow_disabled_ip,
+            ):
+                return psk
     return ""
 
 

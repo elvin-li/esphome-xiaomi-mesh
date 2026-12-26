@@ -771,6 +771,49 @@ class TestMiBeaconAndRawAdv(unittest.TestCase):
         self.assertEqual(decoded["locked"], "OFF")
         self.assertEqual(decoded["battery"], 82)
 
+    def test_ks2bb_zero_len_button_tlvs_v5_v3_and_zero_padding_stop(self) -> None:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        mac = "A4:C1:38:AB:E6:D7"
+        mac_le = bytes(int(x, 16) for x in mac.split(":"))[::-1]
+        pdid = 21003  # linp.sensor_ht.ks2bb
+        bkey = bytes.fromhex("11223344556677889900aabbccddeeff")
+
+        for idx, (eid, expected) in enumerate(((0x560C, "single"), (0x560D, "double"), (0x560E, "long")), start=1):
+            plain = struct.pack("<HB", eid, 0)
+            ext_cnt = bytes([idx, 0, 0])
+            nonce_v5 = mac_le + struct.pack("<HB", pdid, idx) + ext_cnt
+            ct_mic = AESCCM(bkey, tag_length=4).encrypt(nonce_v5, plain, b"\x11")
+            raw_v5 = struct.pack("<HHB", 0x5058, pdid, idx) + mac_le + ct_mic[:-4] + ext_cnt + ct_mic[-4:]
+            f_v5 = parse_mibeacon(raw_v5, rssi=-25)
+            assert f_v5 is not None
+            dec_v5 = decrypt_mibeacon(f_v5, bkey)
+            self.assertIsNotNone(dec_v5)
+            assert dec_v5 is not None
+            objs_v5 = parse_mibeacon_objects(dec_v5[0])
+            self.assertEqual([(o.eid, o.edata) for o in objs_v5], [(eid, b"")])
+            self.assertEqual(decode_mibeacon_payload(dec_v5[0])[0][:2], ("action", expected))
+
+            # Legacy MiBeacon v3 CTR zero-length button event TLV
+            fctrl_v3 = 0x3058
+            nonce_v3 = struct.pack("<HHB", fctrl_v3, pdid, idx) + ext_cnt + mac_le[:5]
+            ctr_iv = b"\x01" + nonce_v3 + b"\x00\x01"
+            enc = Cipher(algorithms.AES(bkey), modes.CTR(ctr_iv)).encryptor()
+            ct_v3 = enc.update(plain) + enc.finalize()
+            raw_v3 = struct.pack("<HHB", fctrl_v3, pdid, idx) + mac_le + ct_v3 + ext_cnt + b"\xaa"
+            f_v3 = parse_mibeacon(raw_v3, rssi=-28)
+            assert f_v3 is not None
+            dec_v3 = decrypt_mibeacon(f_v3, bkey)
+            self.assertIsNotNone(dec_v3)
+            assert dec_v3 is not None
+            self.assertEqual([(o.eid, o.edata) for o in parse_mibeacon_objects(dec_v3[0])], [(eid, b"")])
+            self.assertEqual(decode_mibeacon_payload(dec_v3[0])[0][:2], ("action", expected))
+
+        # Trailing 00 00 00 zero-padding or corrupt non-event len=0 TLV stops cleanly without unhandled 0x0000
+        padded = struct.pack("<HB", 0x560C, 0) + b"\x00\x00\x00\x0a\x10\x01\x50"
+        self.assertEqual([(o.eid, o.edata) for o in parse_mibeacon_objects(padded)], [(0x560C, b"")])
+        self.assertEqual([x[:2] for x in decode_mibeacon_payload(padded)], [("action", "single")])
+
 
 if __name__ == "__main__":
     unittest.main()

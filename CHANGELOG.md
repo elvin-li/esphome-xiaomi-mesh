@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.18] - 2026-12-26
+
+### Fixed & Optimized
+- **Zero-Length MiBeacon Event TLVs & Padding Truncation (`smarthome-core@45264d1e`, `UniHome #140`)**: Synced `mesh-core` / `mesh-proto` so zero-length MiBeacon v2/v3/v5 button/event TLVs (`0x560C`–`0x560E` on `linp.sensor_ht.ks2bb`, `0x4A0C`–`0x4A0E`, `0x4E0C`–`0x4E0E`, `0x4A13`, `0x4A1C`/`0x561C`/`0x5661`, etc.) decrypt and decode cleanly across all protocol versions while trailing `00 00 00` padding or corrupt empty non-event TLVs stop immediately without polluting `_mibeacon_unhandled_eids`.
+- **Active-First HA ESPHome `noise_psk` Inheritance (`core/_bundle.py`)**: Prioritize active Home Assistant `esphome` entries, skip ignored entries (`source == "ignore"`), and require node-slug agreement before falling back to disabled entries when a node name is known, preventing retired disabled entries from leaking stale `noise_psk` values after DHCP IP reassignment.
+- **Native Proxy Pool Core (`smarthome-core@6bd10f6`–`45264d1e`)**: Delegated multi-proxy GATT & targeted ADV-TX ranking, exact open/half-open circuit-breaker tiering, and idempotent RSSI snapshots to shared `EspHomeProxyPoolCore`.
+
 ## [1.1.17] - 2026-12-25
 
 ### Fixed & Optimized
