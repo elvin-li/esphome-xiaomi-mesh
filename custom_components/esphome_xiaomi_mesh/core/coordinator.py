@@ -3671,7 +3671,14 @@ class XiaomiMeshCoordinator(CoordinatorPersistenceMixin, CoordinatorRoomProximit
                     for w in waiters:
                         if not w.done():
                             w.set_result(res)
-            except BaseException as exc:
+            except asyncio.CancelledError:
+                cur = self._coalesced_writes.pop(key, None)
+                waiters = cur[1] if cur is not None else pending[1]
+                for w in waiters:
+                    if not w.done():
+                        w.cancel()
+                raise
+            except Exception as exc:
                 cur = self._coalesced_writes.pop(key, None)
                 waiters = cur[1] if cur is not None else pending[1]
                 for w in waiters:

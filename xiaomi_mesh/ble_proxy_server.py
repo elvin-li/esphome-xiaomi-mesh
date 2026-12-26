@@ -667,7 +667,7 @@ class LinuxRawHciMeshTransport:
                     if adv_enabled:
                         try:
                             await finish_cleanup(loop.sock_sendall(sock, cmds[3]), grace=1.5)
-                        except BaseException:
+                        except (Exception, asyncio.CancelledError):
                             with contextlib.suppress(OSError):
                                 sock.send(cmds[3])
             return True

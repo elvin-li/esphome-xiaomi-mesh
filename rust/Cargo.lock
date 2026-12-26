@@ -58,7 +58,7 @@ dependencies = [
 [[package]]
 name = "catalog-engine"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=45264d1e1542883dc57d109eb1a2b42be4f81609#45264d1e1542883dc57d109eb1a2b42be4f81609"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=88d34e0c8b243f51e60e2ef5e65051c93b04e139#88d34e0c8b243f51e60e2ef5e65051c93b04e139"
 dependencies = [
  "anyhow",
  "flate2",
@@ -285,7 +285,7 @@ dependencies = [
 [[package]]
 name = "mesh-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=45264d1e1542883dc57d109eb1a2b42be4f81609#45264d1e1542883dc57d109eb1a2b42be4f81609"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=88d34e0c8b243f51e60e2ef5e65051c93b04e139#88d34e0c8b243f51e60e2ef5e65051c93b04e139"
 dependencies = [
  "aes",
  "anyhow",
@@ -309,7 +309,7 @@ version = "0.1.0"
 [[package]]
 name = "mesh-proto"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=45264d1e1542883dc57d109eb1a2b42be4f81609#45264d1e1542883dc57d109eb1a2b42be4f81609"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=88d34e0c8b243f51e60e2ef5e65051c93b04e139#88d34e0c8b243f51e60e2ef5e65051c93b04e139"
 dependencies = [
  "anyhow",
  "hex",
@@ -365,7 +365,7 @@ dependencies = [
 [[package]]
 name = "protocols-core"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=45264d1e1542883dc57d109eb1a2b42be4f81609#45264d1e1542883dc57d109eb1a2b42be4f81609"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=88d34e0c8b243f51e60e2ef5e65051c93b04e139#88d34e0c8b243f51e60e2ef5e65051c93b04e139"
 dependencies = [
  "anyhow",
  "base64",
@@ -774,7 +774,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "xiaomi-cloud-auth"
 version = "0.1.0"
-source = "git+https://github.com/elvin-li/smarthome-core.git?rev=45264d1e1542883dc57d109eb1a2b42be4f81609#45264d1e1542883dc57d109eb1a2b42be4f81609"
+source = "git+https://github.com/elvin-li/smarthome-core.git?rev=88d34e0c8b243f51e60e2ef5e65051c93b04e139#88d34e0c8b243f51e60e2ef5e65051c93b04e139"
 dependencies = [
  "anyhow",
  "base64",
