@@ -9,6 +9,7 @@ import os
 import struct
 import time
 from types import SimpleNamespace
+from typing import Any
 import unittest
 from unittest.mock import AsyncMock
 
@@ -1343,6 +1344,101 @@ class TestEspHomeProxyPool(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok_fb)
         self.assertEqual(bearer_fb, "gatt_proxy")
         self.assertIn("AA:BB:CC:DD:EE:FF", detail_fb)
+
+
+
+    async def test_v1120_anti_storm_proxy_blacklist_reply_ttl_and_single_proxy_seg_ack(self) -> None:
+        from xiaomi_mesh.deploy_gen import generate_esphome_adv_yaml
+        from xiaomi_mesh.mesh_crypto import (
+            MESH_PROXY_BLACKLIST_CONTROL_GROUPS,
+            OP_MIOT_STATUS,
+            PROXY_CFG_ADD_ADDRESSES,
+            PROXY_MSG_CONFIG,
+            reply_ttl_for_rx,
+        )
+
+        # 1. Hop-bounded reply TTL (2..5)
+        self.assertEqual(reply_ttl_for_rx(7), 2)
+        self.assertEqual(reply_ttl_for_rx(6), 3)
+        self.assertEqual(reply_ttl_for_rx(5), 4)
+        self.assertEqual(reply_ttl_for_rx(3), 5)
+        self.assertEqual(reply_ttl_for_rx(0), 5)
+        self.assertEqual(reply_ttl_for_rx(99), 4)
+
+        # 2. GATT Proxy control-group blacklist chunks decrypt to PROXY_CFG_ADD_ADDRESSES + 0xFFFC..0xFFFE
+        nk = "0102030405060708090a0b0c0d0e0f10"
+        ak = "100f0e0d0c0b0a090807060504030201"
+        gw = MeshEngine()
+        gw.configure(net_key_hex=nk, app_key_hex=ak, iv_index=5, unicast_address=0x0001)
+        chunks = gw.build_proxy_add_filter_addresses_chunks(mtu=69)
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(chunks[0][0] & 0x3F, PROXY_MSG_CONFIG)
+        dec_cfg = decrypt_network_pdu(
+            chunks[0][1:],
+            nid=gw.nid,
+            enc_key=gw.enc_key,
+            priv_key=gw.priv_key,
+            iv_index=5,
+            is_proxy_config=True,
+        )
+        self.assertIsNotNone(dec_cfg)
+        assert dec_cfg is not None
+        self.assertTrue(dec_cfg.ctl)
+        self.assertEqual(dec_cfg.ttl, 0)
+        expected_cfg = bytes([PROXY_CFG_ADD_ADDRESSES]) + b"".join(
+            struct.pack(">H", a) for a in MESH_PROXY_BLACKLIST_CONTROL_GROUPS
+        )
+        self.assertEqual(dec_cfg.transport_pdu, expected_cfg)
+
+        # 3. Completed RX segmented PDU uses hop-bounded reply TTL, caches duplicate relay ACKs,
+        #    and dispatches 0x2A Segment-ACK strictly to 1 proxy (max_proxies=1)
+        node = MeshEngine()
+        node.configure(net_key_hex=nk, app_key_hex=ak, iv_index=5, unicast_address=0x0010)
+        long_access = OP_MIOT_STATUS + bytes([2, 10]) + bytes(range(14))
+        seg_pdus = node.build_network_pdus_for_access(0x0001, long_access, ttl=6)
+        self.assertGreaterEqual(len(seg_pdus), 2)
+        evts: list[dict] = []
+        for sp in seg_pdus:
+            evts.extend(gw.ingest_adv_mesh_pdu(sp))
+        self.assertEqual(len(evts), 1)
+        acks = gw.pop_pending_segment_acks()
+        self.assertEqual(len(acks), 1)
+        dec_ack = decrypt_network_pdu(
+            acks[0], nid=gw.nid, enc_key=gw.enc_key, priv_key=gw.priv_key, iv_index=5
+        )
+        self.assertIsNotNone(dec_ack)
+        assert dec_ack is not None
+        self.assertEqual(dec_ack.ttl, 3)
+
+        pool = EspHomeProxyPool(gw)
+        pk1, pk2 = "10.0.9.1:6053", "10.0.9.2:6053"
+        pool.set_proxies([ProxyConfig("10.0.9.1", 6053, name="px1"), ProxyConfig("10.0.9.2", 6053, name="px2")])
+        tx_hits: list[str] = []
+
+        class _AckAdvClient:
+            def __init__(self, name: str) -> None:
+                self.name = name
+                self.connected = True
+                self.supports_adv_tx = True
+                self.subscription_conflict = False
+                self.connections_free = 3
+                self.connections_limit = 3
+                self.adv_count = 5
+                self.rtt_ms = 8.0
+                self.last_error = ""
+
+            async def send_adv_mesh_pdu(self, _pdu: object) -> bool:
+                tx_hits.append(self.name)
+                return True
+
+        pool._clients = {pk1: _AckAdvClient("px1"), pk2: _AckAdvClient("px2")}  # type: ignore[dict-item]
+        await pool._send_segment_acks(acks)
+        self.assertEqual(len(tx_hits), 1)
+
+        # 4. Generated ESPHome ADV YAML includes BTDM DATA_DEVICE scan dedup & send_raw_hex
+        gen_res = generate_esphome_adv_yaml(source_mode="github")
+        self.assertIn("CONFIG_BTDM_SCAN_DUPL_TYPE_DATA_DEVICE", gen_res["yaml"])
+        self.assertIn("send_raw_hex", gen_res["yaml"])
 
 
 if __name__ == "__main__":

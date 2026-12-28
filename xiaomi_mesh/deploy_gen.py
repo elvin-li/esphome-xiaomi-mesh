@@ -256,6 +256,30 @@ class XiaomiMeshAdvComponent : public Component
     return this->send_mesh_pdu_hex(pdu_hex.data(), pdu_hex.size(), duration_ms, repeats);
   }
 
+  /// Decode one raw 3..31-byte BLE ADV frame or pipe/whitespace/comma/semicolon-separated burst
+  /// (e.g. Midea HomLux 0x06A8 "ctrl_hex|end_hex") and transmit verbatim via the shared GAP arbiter.
+  bool send_raw_adv_hex(const char *hex_data, size_t len, uint16_t duration_ms = 180, uint8_t repeats = 1);
+#ifdef XIAOMI_MESH_ADV_HAS_STRING_REF
+  bool send_raw_adv_hex(StringRef hex_data) {
+    return this->send_raw_adv_hex(hex_data.c_str(), hex_data.size(), 180, 1);
+  }
+  bool send_raw_adv_hex(StringRef hex_data, uint16_t duration_ms, uint8_t repeats) {
+    return this->send_raw_adv_hex(hex_data.c_str(), hex_data.size(), duration_ms, repeats);
+  }
+#endif
+  bool send_raw_adv_hex(const char *hex_data) {
+    return this->send_raw_adv_hex(hex_data, hex_data != nullptr ? std::strlen(hex_data) : 0, 180, 1);
+  }
+  bool send_raw_adv_hex(const char *hex_data, uint16_t duration_ms, uint8_t repeats) {
+    return this->send_raw_adv_hex(hex_data, hex_data != nullptr ? std::strlen(hex_data) : 0, duration_ms, repeats);
+  }
+  bool send_raw_adv_hex(const std::string &hex_data) {
+    return this->send_raw_adv_hex(hex_data.data(), hex_data.size(), 180, 1);
+  }
+  bool send_raw_adv_hex(const std::string &hex_data, uint16_t duration_ms, uint8_t repeats) {
+    return this->send_raw_adv_hex(hex_data.data(), hex_data.size(), duration_ms, repeats);
+  }
+
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
 #if defined(USE_XIAOMI_MESH_ADV_STATIC_GAP_CB)
   void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param);
@@ -267,11 +291,13 @@ class XiaomiMeshAdvComponent : public Component
  protected:
   static constexpr uint8_t MAX_QUEUE_LEN = 32;
   static constexpr size_t MAX_MESH_PDU_LEN = 29;  // 31-byte BLE ADV cap minus [len][0x2A]
+  static constexpr size_t MAX_RAW_ADV_LEN = 31;   // Full 31-byte BLE legacy ADV payload
   static constexpr uint8_t MAX_TX_RETRIES = 2;    // up to 3 total attempts per PDU
 
   struct PduEntry {
-    uint8_t data[MAX_MESH_PDU_LEN];
+    uint8_t data[MAX_RAW_ADV_LEN];
     uint8_t len{0};
+    bool is_raw_adv{false};
     uint16_t duration_ms{0};  // 0 = use tx_duration_ms_
   };
 
@@ -286,7 +312,7 @@ class XiaomiMeshAdvComponent : public Component
 #endif
   }
 
-  bool enqueue_pdu_(const uint8_t *data, size_t len, uint16_t duration_ms = 0);
+  bool enqueue_pdu_(const uint8_t *data, size_t len, uint16_t duration_ms = 0, bool is_raw_adv = false);
   void clear_queue_locked_() {
     this->queue_head_ = 0;
     this->queue_count_ = 0;
@@ -339,7 +365,7 @@ static const char *const TAG = "xiaomi_mesh_adv";
 static constexpr uint32_t STALE_START_GUARD_MS = 2000;
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
 static constexpr uint32_t GAP_OP_WATCHDOG_MS = 300;
-static constexpr uint8_t ADAPTIVE_BURST_QUEUE_THRESHOLD = 4;
+static constexpr uint8_t ADAPTIVE_BURST_QUEUE_THRESHOLD = 2;
 
 static constexpr esp_ble_adv_params_t make_adv_params() {
   esp_ble_adv_params_t params{};
@@ -364,6 +390,29 @@ static int hex_nibble(char c) {
 
 static bool is_pdu_sep(char c) {
   return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' || c == ';';
+}
+
+static bool is_raw_adv_sep(char c) {
+  return is_pdu_sep(c) || c == '|';
+}
+
+static bool validate_raw_ble_adv_ltv(const uint8_t *data, size_t len) {
+  if (data == nullptr || len < 3 || len > 31)
+    return false;
+  size_t pos = 0;
+  bool saw_non_empty = false;
+  while (pos < len) {
+    const uint8_t ad_len = data[pos];
+    if (ad_len == 0) {
+      ++pos;
+      continue;
+    }
+    if (pos + 1U + static_cast<size_t>(ad_len) > len)
+      return false;
+    saw_non_empty = true;
+    pos += 1U + static_cast<size_t>(ad_len);
+  }
+  return saw_non_empty;
 }
 
 void XiaomiMeshAdvComponent::setup() {
@@ -407,8 +456,13 @@ void XiaomiMeshAdvComponent::on_shutdown() {
 
 void XiaomiMeshAdvComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "Xiaomi Mesh ADV-Bearer TX (AD Type 0x2A Mesh Message):");
-  ESP_LOGCONFIG(TAG, "  Burst duration: %" PRIu32 " ms (adaptive 60 ms at depth >= 4)",
-                static_cast<uint32_t>(this->tx_duration_ms_));
+#if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
+  ESP_LOGCONFIG(TAG, "  Burst duration: %" PRIu32 " ms (adaptive 60 ms at depth >= %u)",
+                static_cast<uint32_t>(this->tx_duration_ms_),
+                static_cast<unsigned>(ADAPTIVE_BURST_QUEUE_THRESHOLD));
+#else
+  ESP_LOGCONFIG(TAG, "  Burst duration: %" PRIu32 " ms", static_cast<uint32_t>(this->tx_duration_ms_));
+#endif
   ESP_LOGCONFIG(TAG, "  Repeat count: %u", static_cast<unsigned>(this->repeat_count_));
   ESP_LOGCONFIG(TAG, "  Queue capacity: %u frames (zero-heap ring)", static_cast<unsigned>(MAX_QUEUE_LEN));
 }
@@ -430,8 +484,13 @@ void XiaomiMeshAdvComponent::notify_idle_if_drained_() {
   }
 }
 
-bool XiaomiMeshAdvComponent::enqueue_pdu_(const uint8_t *data, size_t len, uint16_t duration_ms) {
-  if (data == nullptr || len < 14 || len > MAX_MESH_PDU_LEN) {
+bool XiaomiMeshAdvComponent::enqueue_pdu_(const uint8_t *data, size_t len, uint16_t duration_ms, bool is_raw_adv) {
+  if (is_raw_adv) {
+    if (!validate_raw_ble_adv_ltv(data, len)) {
+      ESP_LOGW(TAG, "Raw BLE ADV frame invalid or out of bounds: %u", static_cast<unsigned>(len));
+      return false;
+    }
+  } else if (data == nullptr || len < 14 || len > MAX_MESH_PDU_LEN) {
     ESP_LOGW(TAG, "Mesh PDU length out of bounds: %u", static_cast<unsigned>(len));
     return false;
   }
@@ -463,6 +522,7 @@ bool XiaomiMeshAdvComponent::enqueue_pdu_(const uint8_t *data, size_t len, uint1
   }
   std::memcpy(this->queue_[slot].data, data, len);
   this->queue_[slot].len = static_cast<uint8_t>(len);
+  this->queue_[slot].is_raw_adv = is_raw_adv;
   this->queue_[slot].duration_ms = duration_ms;
   this->exit_lock_();
 
@@ -564,6 +624,110 @@ bool XiaomiMeshAdvComponent::send_mesh_pdu_hex(const char *pdu_hex, size_t n, ui
   this->exit_lock_();
 
   ESP_LOGI(TAG, "Queued 0x2A Mesh burst: %u PDU(s) x %u repeat(s) (queue=%u)",
+           static_cast<unsigned>(token_count), static_cast<unsigned>(eff_repeats),
+           static_cast<unsigned>(q_after));
+  if (should_start) {
+    this->start_next_tx_();
+  }
+  return true;
+}
+
+bool XiaomiMeshAdvComponent::send_raw_adv_hex(const char *hex_data, size_t n, uint16_t duration_ms, uint8_t repeats) {
+  if (hex_data == nullptr) {
+    ESP_LOGW(TAG, "Null raw BLE ADV hex input");
+    return false;
+  }
+  size_t pos = 0;
+  size_t token_count = 0;
+  bool truncated_tokens = false;
+  uint8_t probe_raw[MAX_RAW_ADV_LEN];
+  while (pos < n) {
+    while (pos < n && is_raw_adv_sep(hex_data[pos]))
+      pos++;
+    if (pos >= n)
+      break;
+    const size_t start = pos;
+    while (pos < n && !is_raw_adv_sep(hex_data[pos])) {
+      if (hex_nibble(hex_data[pos]) < 0) {
+        ESP_LOGW(TAG, "Invalid hex character in raw BLE ADV");
+        return false;
+      }
+      pos++;
+    }
+    const size_t tok_len = pos - start;
+    if (tok_len < 6 || (tok_len % 2) != 0 || tok_len > MAX_RAW_ADV_LEN * 2) {
+      ESP_LOGW(TAG, "Invalid raw BLE ADV hex length: %u", static_cast<unsigned>(tok_len));
+      return false;
+    }
+    const size_t raw_len = tok_len / 2;
+    for (size_t i = 0; i < raw_len; i++) {
+      const int hi = hex_nibble(hex_data[start + i * 2]);
+      const int lo = hex_nibble(hex_data[start + i * 2 + 1]);
+      probe_raw[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    if (!validate_raw_ble_adv_ltv(probe_raw, raw_len)) {
+      ESP_LOGW(TAG, "Invalid BLE LTV framing in raw ADV payload");
+      return false;
+    }
+    if (token_count >= MAX_QUEUE_LEN) {
+      truncated_tokens = true;
+      continue;
+    }
+    token_count++;
+  }
+  if (truncated_tokens) {
+    ESP_LOGW(TAG, "Raw ADV batch exceeded %u frames; truncated extra tokens", static_cast<unsigned>(MAX_QUEUE_LEN));
+  }
+  if (token_count == 0) {
+    ESP_LOGW(TAG, "Empty raw BLE ADV hex input");
+    return false;
+  }
+
+  const uint16_t eff_duration =
+      (duration_ms == 0) ? 180 : (duration_ms < 20 ? 20 : (duration_ms > 500 ? 500 : duration_ms));
+  uint8_t eff_repeats = (repeats == 0) ? 1 : (repeats > 5 ? 5 : repeats);
+
+  this->enter_lock_();
+  const uint8_t cur_q = this->queue_count_;
+  this->exit_lock_();
+
+  const size_t avail_slots = (cur_q < MAX_QUEUE_LEN) ? static_cast<size_t>(MAX_QUEUE_LEN - cur_q) : 1U;
+  const size_t max_reps = std::max<size_t>(1, avail_slots / token_count);
+  if (eff_repeats > max_reps) {
+    eff_repeats = static_cast<uint8_t>(max_reps);
+  }
+
+  uint8_t raw[MAX_RAW_ADV_LEN];
+  for (uint8_t rep = 0; rep < eff_repeats; rep++) {
+    size_t scan = 0;
+    size_t emitted = 0;
+    while (scan < n && emitted < token_count) {
+      while (scan < n && is_raw_adv_sep(hex_data[scan]))
+        scan++;
+      if (scan >= n)
+        break;
+      const size_t start = scan;
+      while (scan < n && !is_raw_adv_sep(hex_data[scan]))
+        scan++;
+      const size_t raw_len = (scan - start) / 2;
+      for (size_t i = 0; i < raw_len; i++) {
+        const int hi = hex_nibble(hex_data[start + i * 2]);
+        const int lo = hex_nibble(hex_data[start + i * 2 + 1]);
+        raw[i] = static_cast<uint8_t>((hi << 4) | lo);
+      }
+      if (!this->enqueue_pdu_(raw, raw_len, eff_duration, true)) {
+        return false;
+      }
+      emitted++;
+    }
+  }
+
+  this->enter_lock_();
+  const uint8_t q_after = this->queue_count_;
+  const bool should_start = (this->state_ == AdvTxState::IDLE && q_after > 0);
+  this->exit_lock_();
+
+  ESP_LOGI(TAG, "Queued raw BLE ADV burst: %u frame(s) x %u repeat(s) (queue=%u)",
            static_cast<unsigned>(token_count), static_cast<unsigned>(eff_repeats),
            static_cast<unsigned>(q_after));
   if (should_start) {
@@ -787,6 +951,8 @@ void XiaomiMeshAdvComponent::loop() {
           action = LoopAction::TIMEOUT_STOPPING_FAIL;
         } else if (this->queue_count_ == 0) {
           action = LoopAction::TIMEOUT_STOPPING_DRAINED;
+        } else {
+          action = LoopAction::START_NEXT;
         }
       }
       break;
@@ -939,7 +1105,7 @@ bool XiaomiMeshAdvComponent::start_next_tx_() {
   eff_duration_ms = entry.duration_ms;
   if (eff_duration_ms == 0) {
     eff_duration_ms = this->tx_duration_ms_;
-    if (this->queue_count_ >= ADAPTIVE_BURST_QUEUE_THRESHOLD && eff_duration_ms > 60) {
+    if (!entry.is_raw_adv && this->queue_count_ >= ADAPTIVE_BURST_QUEUE_THRESHOLD && eff_duration_ms > 60) {
       const uint16_t half = static_cast<uint16_t>(eff_duration_ms / 2);
       eff_duration_ms = (half < 55) ? 55 : (half > 70 ? 70 : half);
     }
@@ -950,12 +1116,18 @@ bool XiaomiMeshAdvComponent::start_next_tx_() {
   attempt_num = static_cast<uint8_t>(this->tx_retry_count_ + 1U);
   this->exit_lock_();
 
-  // Build BLE Advertising LTV structure: [len = 1 + entry.len][0x2A (SIG Mesh Message)][net_pdu...]
   uint8_t adv_raw[31];
-  adv_raw[0] = static_cast<uint8_t>(1 + entry.len);
-  adv_raw[1] = 0x2A;
-  std::memcpy(&adv_raw[2], entry.data, entry.len);
-  const uint32_t adv_len = static_cast<uint32_t>(2 + entry.len);
+  uint32_t adv_len = 0;
+  if (entry.is_raw_adv) {
+    std::memcpy(adv_raw, entry.data, entry.len);
+    adv_len = static_cast<uint32_t>(entry.len);
+  } else {
+    // Build BLE Advertising LTV structure: [len = 1 + entry.len][0x2A (SIG Mesh Message)][net_pdu...]
+    adv_raw[0] = static_cast<uint8_t>(1 + entry.len);
+    adv_raw[1] = 0x2A;
+    std::memcpy(&adv_raw[2], entry.data, entry.len);
+    adv_len = static_cast<uint32_t>(2 + entry.len);
+  }
 
   esp_err_t err = esp_ble_gap_config_adv_data_raw(adv_raw, adv_len);
   if (err != ESP_OK) {
@@ -995,34 +1167,46 @@ void XiaomiMeshAdvComponent::stop_current_tx_() {
   esp_err_t err = esp_ble_gap_stop_advertising();
   if (err != ESP_OK) {
     bool do_fail = false;
+    bool has_more = false;
     this->enter_lock_();
     if (this->state_ == AdvTxState::STOPPING) {
       this->state_ = AdvTxState::IDLE;
       this->state_deadline_ms_ = 0;
     }
+    this->preempt_stopping_ = false;
     this->awaiting_stale_start_stop_ = false;
     this->stale_start_guard_until_ms_ = 0;
     do_fail = this->pending_fail_on_stop_;
     this->pending_fail_on_stop_ = false;
+    has_more = (this->queue_count_ > 0);
     this->exit_lock_();
     if (do_fail) {
       this->fail_current_tx_();
+      this->start_next_tx_();
+    } else if (has_more) {
+      this->start_next_tx_();
     } else {
       this->notify_idle_if_drained_();
     }
   }
 #else
   bool do_fail = false;
+  bool has_more = false;
   this->enter_lock_();
   this->state_ = AdvTxState::IDLE;
   this->state_deadline_ms_ = 0;
+  this->preempt_stopping_ = false;
   this->awaiting_stale_start_stop_ = false;
   this->stale_start_guard_until_ms_ = 0;
   do_fail = this->pending_fail_on_stop_;
   this->pending_fail_on_stop_ = false;
+  has_more = (this->queue_count_ > 0);
   this->exit_lock_();
   if (do_fail) {
     this->fail_current_tx_();
+    this->start_next_tx_();
+  } else if (has_more) {
+    this->start_next_tx_();
   } else {
     this->notify_idle_if_drained_();
   }
@@ -1170,6 +1354,12 @@ def generate_esphome_adv_yaml(
             "      then:\n"
             "        - lambda: |-\n"
             "            id(xiaomi_mesh_adv_tx).send_mesh_pdu_hex(pdu_hex);\n"
+            "    - service: send_raw_hex\n"
+            "      variables:\n"
+            "        hex_data: string\n"
+            "      then:\n"
+            "        - lambda: |-\n"
+            "            id(xiaomi_mesh_adv_tx).send_raw_adv_hex(hex_data);\n"
         )
     else:
         api_block = (
@@ -1181,6 +1371,12 @@ def generate_esphome_adv_yaml(
             "      then:\n"
             "        - lambda: |-\n"
             "            id(xiaomi_mesh_adv_tx).send_mesh_pdu_hex(pdu_hex);\n"
+            "    - action: send_raw_hex\n"
+            "      variables:\n"
+            "        hex_data: string\n"
+            "      then:\n"
+            "        - lambda: |-\n"
+            "            id(xiaomi_mesh_adv_tx).send_raw_adv_hex(hex_data);\n"
         )
 
     adv_block = (
@@ -1196,7 +1392,11 @@ def generate_esphome_adv_yaml(
             "esp32:\n"
             f"  board: {prof.board}\n"
             "  framework:\n"
-            "    type: esp-idf\n\n"
+            "    type: esp-idf\n"
+            "    sdkconfig_options:\n"
+            "      CONFIG_BTDM_SCAN_DUPL_TYPE_DATA_DEVICE: \"y\"\n"
+            "      CONFIG_BTDM_SCAN_DUPL_CACHE_REFRESH_PERIOD: \"3\"\n"
+            "      CONFIG_BTDM_BLE_MESH_SCAN_DUPL_EN: \"n\"\n\n"
             "api:\n"
             f"{api_block}\n"
             f"{ext_block}\n"
@@ -1230,7 +1430,11 @@ def generate_esphome_adv_yaml(
             "esp32:\n"
             f"  board: {prof.board}\n"
             "  framework:\n"
-            "    type: esp-idf\n\n"
+            "    type: esp-idf\n"
+            "    sdkconfig_options:\n"
+            "      CONFIG_BTDM_SCAN_DUPL_TYPE_DATA_DEVICE: \"y\"\n"
+            "      CONFIG_BTDM_SCAN_DUPL_CACHE_REFRESH_PERIOD: \"3\"\n"
+            "      CONFIG_BTDM_BLE_MESH_SCAN_DUPL_EN: \"n\"\n\n"
             f"{net_block}\n"
             "logger:\n\n"
             "api:\n"

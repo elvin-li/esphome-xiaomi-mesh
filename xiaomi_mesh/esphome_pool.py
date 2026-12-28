@@ -2167,7 +2167,7 @@ class EspHomeProxyPool:
             except Exception as exc:
                 _LOGGER.debug("Best-effort Segment Ack TX failed on %s: %s", sess.ble_mac, exc)
         if self.has_adv_tx:
-            await self._dispatch_adv_tx(ack_pdus)
+            await self._dispatch_adv_tx(ack_pdus, max_proxies=1)
     def _emit_mesh_event(self, evt: dict, proxy_key: str) -> None:
         evt["proxy"] = proxy_key
         kind = str(evt.get("kind") or "")
@@ -2727,14 +2727,21 @@ class EspHomeProxyPool:
                 cccd_timeout=_budget(4.0),
             )
 
-            # Initialize Mesh Proxy Filter to Blacklist (accept all) on 0x2ADD (required for session readiness)
+            # Initialize Mesh Proxy Filter to Blacklist and block fixed control-group chatter (0xFFFC..0xFFFE)
             filter_pdu = self.mesh.build_proxy_set_filter_type_pdu(PROXY_FILTER_BLACKLIST)
+            ctrl_chunks = self.mesh.build_proxy_add_filter_addresses_chunks(mtu=sess.mtu)
             if filter_pdu:
                 async with self._proxy_tx_lock(cand.proxy_key):
                     await asyncio.wait_for(
                         client.ble_write_gatt(addr_int, h_in, filter_pdu, response=False),
                         timeout=_budget(4.0),
                     )
+                    for c_chunk in ctrl_chunks:
+                        await asyncio.sleep(0.012)
+                        await asyncio.wait_for(
+                            client.ble_write_gatt(addr_int, h_in, c_chunk, response=False),
+                            timeout=_budget(4.0),
+                        )
             return sess
         except asyncio.CancelledError:
             ble_addrs = getattr(client, "ble_connected_addrs", None)
@@ -3222,7 +3229,7 @@ class EspHomeProxyPool:
         return [(s, cl) for _d, _o, _sc, s, cl in ranked]
 
     def _select_adv_tx_clients(
-        self, *, target_did: str = "", target_mac: str = "", retry_attempt: int = 0
+        self, *, target_did: str = "", target_mac: str = "", retry_attempt: int = 0, max_proxies: int | None = None
     ) -> list[tuple[str, EspHomeProxyClient]]:
         """Select up to `_MAX_CONCURRENT_ADV_PROXIES` healthiest ADV-capable connected proxies."""
         now = time.monotonic()
@@ -3271,7 +3278,7 @@ class EspHomeProxyPool:
                     )
                     if k in adv_clients
                 ]
-                limit = _MAX_CONCURRENT_ADV_PROXIES
+                limit = max(1, min(_MAX_CONCURRENT_ADV_PROXIES, int(max_proxies))) if max_proxies is not None else _MAX_CONCURRENT_ADV_PROXIES
                 if retry_attempt <= 0 and ordered:
                     top_k = ordered[0]
                     top_br = self._breakers.get(top_k)
@@ -3320,7 +3327,7 @@ class EspHomeProxyPool:
                 score += 10.0
             ranked.append((br_tier, score, k, cl))
         ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        limit = _MAX_CONCURRENT_ADV_PROXIES
+        limit = max(1, min(_MAX_CONCURRENT_ADV_PROXIES, int(max_proxies))) if max_proxies is not None else _MAX_CONCURRENT_ADV_PROXIES
         if not untargeted and retry_attempt <= 0 and ranked and dev_rssi_map is not None:
             top_tier, _top_sc, top_k, _top_cl = ranked[0]
             top_s = dev_rssi_map.get(top_k)
@@ -3360,12 +3367,13 @@ class EspHomeProxyPool:
         target_did: str = "",
         target_mac: str = "",
         retry_attempt: int = 0,
+        max_proxies: int | None = None,
     ) -> str | None:
         clean_pdus = [bytes(p) for p in net_pdus if p]
         if not clean_pdus or any(len(p) > 29 for p in clean_pdus):
             return None
         adv_targets = self._select_adv_tx_clients(
-            target_did=target_did, target_mac=target_mac, retry_attempt=retry_attempt
+            target_did=target_did, target_mac=target_mac, retry_attempt=retry_attempt, max_proxies=max_proxies
         )
         if not adv_targets:
             return None

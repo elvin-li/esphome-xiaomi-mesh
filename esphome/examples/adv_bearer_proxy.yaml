@@ -18,6 +18,10 @@ esp32:
   board: esp32dev
   framework:
     type: esp-idf
+    sdkconfig_options:
+      CONFIG_BTDM_SCAN_DUPL_TYPE_DATA_DEVICE: "y"
+      CONFIG_BTDM_SCAN_DUPL_CACHE_REFRESH_PERIOD: "3"
+      CONFIG_BTDM_BLE_MESH_SCAN_DUPL_EN: "n"
 
 wifi:
   ssid: !secret wifi_ssid
@@ -37,6 +41,12 @@ api:
       then:
         - lambda: |-
             id(xiaomi_mesh_adv_tx).send_mesh_pdu_hex(pdu_hex);
+    - action: send_raw_hex
+      variables:
+        hex_data: string
+      then:
+        - lambda: |-
+            id(xiaomi_mesh_adv_tx).send_raw_adv_hex(hex_data);
 
 ota:
   - platform: esphome

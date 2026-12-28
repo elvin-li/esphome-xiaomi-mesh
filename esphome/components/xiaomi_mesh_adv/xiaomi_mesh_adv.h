@@ -101,6 +101,30 @@ class XiaomiMeshAdvComponent : public Component
     return this->send_mesh_pdu_hex(pdu_hex.data(), pdu_hex.size(), duration_ms, repeats);
   }
 
+  /// Decode one raw 3..31-byte BLE ADV frame or pipe/whitespace/comma/semicolon-separated burst
+  /// (e.g. Midea HomLux 0x06A8 "ctrl_hex|end_hex") and transmit verbatim via the shared GAP arbiter.
+  bool send_raw_adv_hex(const char *hex_data, size_t len, uint16_t duration_ms = 180, uint8_t repeats = 1);
+#ifdef XIAOMI_MESH_ADV_HAS_STRING_REF
+  bool send_raw_adv_hex(StringRef hex_data) {
+    return this->send_raw_adv_hex(hex_data.c_str(), hex_data.size(), 180, 1);
+  }
+  bool send_raw_adv_hex(StringRef hex_data, uint16_t duration_ms, uint8_t repeats) {
+    return this->send_raw_adv_hex(hex_data.c_str(), hex_data.size(), duration_ms, repeats);
+  }
+#endif
+  bool send_raw_adv_hex(const char *hex_data) {
+    return this->send_raw_adv_hex(hex_data, hex_data != nullptr ? std::strlen(hex_data) : 0, 180, 1);
+  }
+  bool send_raw_adv_hex(const char *hex_data, uint16_t duration_ms, uint8_t repeats) {
+    return this->send_raw_adv_hex(hex_data, hex_data != nullptr ? std::strlen(hex_data) : 0, duration_ms, repeats);
+  }
+  bool send_raw_adv_hex(const std::string &hex_data) {
+    return this->send_raw_adv_hex(hex_data.data(), hex_data.size(), 180, 1);
+  }
+  bool send_raw_adv_hex(const std::string &hex_data, uint16_t duration_ms, uint8_t repeats) {
+    return this->send_raw_adv_hex(hex_data.data(), hex_data.size(), duration_ms, repeats);
+  }
+
 #if defined(USE_ESP32) && defined(CONFIG_BT_BLUEDROID_ENABLED)
 #if defined(USE_XIAOMI_MESH_ADV_STATIC_GAP_CB)
   void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param);
@@ -112,11 +136,13 @@ class XiaomiMeshAdvComponent : public Component
  protected:
   static constexpr uint8_t MAX_QUEUE_LEN = 32;
   static constexpr size_t MAX_MESH_PDU_LEN = 29;  // 31-byte BLE ADV cap minus [len][0x2A]
+  static constexpr size_t MAX_RAW_ADV_LEN = 31;   // Full 31-byte BLE legacy ADV payload
   static constexpr uint8_t MAX_TX_RETRIES = 2;    // up to 3 total attempts per PDU
 
   struct PduEntry {
-    uint8_t data[MAX_MESH_PDU_LEN];
+    uint8_t data[MAX_RAW_ADV_LEN];
     uint8_t len{0};
+    bool is_raw_adv{false};
     uint16_t duration_ms{0};  // 0 = use tx_duration_ms_
   };
 
@@ -131,7 +157,7 @@ class XiaomiMeshAdvComponent : public Component
 #endif
   }
 
-  bool enqueue_pdu_(const uint8_t *data, size_t len, uint16_t duration_ms = 0);
+  bool enqueue_pdu_(const uint8_t *data, size_t len, uint16_t duration_ms = 0, bool is_raw_adv = false);
   void clear_queue_locked_() {
     this->queue_head_ = 0;
     this->queue_count_ = 0;

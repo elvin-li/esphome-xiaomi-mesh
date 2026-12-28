@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.20] - 2026-12-27
+
+### Added & Optimized
+- **Unified SIG BLE Mesh Anti-Storm & ESP32 `xiaomi_mesh_adv` 3-Way Parity (`smarthome-core@090dabe3`)**:
+  - Synced `xiaomi_mesh_adv` (`xiaomi_mesh_adv.h`, `xiaomi_mesh_adv.cpp`, `deploy_gen.py`) 0-diff with Daikin `BRY88AB151K v3.7.3`: lowered adaptive 60ms burst threshold from 4 to 2 segments (`ADAPTIVE_BURST_QUEUE_THRESHOLD = 2`), fixed `STOPPING` watchdog drain recovery (`LoopAction::START_NEXT`), added zero-heap `send_raw_adv_hex` / `send_raw_hex` 31-byte raw BLE LTV advertising TX, and included `CONFIG_BTDM_SCAN_DUPL_TYPE_DATA_DEVICE=y` (3s refresh, `BLE_MESH_SCAN_DUPL_EN=n`) in generated ESP-IDF templates.
+  - Added automatic `0x1828` GATT Proxy fixed control-group (`0xFFFC`/`0xFFFD`/`0xFFFE`) blacklist filtering (`PROXY_CFG_ADD_ADDRESSES`), hop-bounded `reply_ttl_for_rx` (`TTL=2..5`) on Segment-ACKs and `0xCE -> 0xCF` indication ACKs, cached multi-proxy completed Segment-ACK deduplication, and strict single-proxy (`max_proxies=1`) `0x2A` Segment-ACK dispatch (`xiaomi_mesh/{mesh_crypto,esphome_pool}.py`).
+  - Bumped shared Rust kernel `smarthome-core` to `090dabe3c098`.
+
+## [1.1.19] - 2026-12-26
+
+### Fixed & Optimized
+- **Dual-Core `xiaomi_mesh_adv` State Machine, Secondary ADV-TX Airtime Pruning & Backup GATT Failover**:
+  - Hardened Bluedroid `portMUX` critical sections and positive stale-start GAP ownership tracking in `xiaomi_mesh_adv`, added `-72 dBm` / `-80 dBm` secondary ADV-TX airtime pruning and backup GATT candidate failover when primary GATT and ADV fallback fail, and chunked `>16`-PDU `send_mesh_pdu` batches cleanly.
+
 ## [1.1.18] - 2026-12-26
 
 ### Fixed & Optimized

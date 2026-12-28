@@ -82,8 +82,17 @@ PROXY_MSG_BEACON = 0x01
 PROXY_MSG_CONFIG = 0x02
 PROXY_MSG_PROV = 0x03
 PROXY_CFG_SET_FILTER_TYPE = 0x00
+PROXY_CFG_ADD_ADDRESSES = 0x01
 PROXY_CFG_FILTER_STATUS = 0x03
 PROXY_FILTER_BLACKLIST = 0x01
+MESH_PROXY_BLACKLIST_CONTROL_GROUPS: tuple[int, ...] = (0xFFFC, 0xFFFD, 0xFFFE)
+
+
+def reply_ttl_for_rx(rx_ttl: int) -> int:
+    """Compute hop-bounded reply TTL (2..5) from inbound Network PDU TTL."""
+    if 0 <= rx_ttl <= 7:
+        return min(5, max(2, (7 - rx_ttl) + 2))
+    return 4
 MESH_GROUP_ADDR_MIN = 0xC000
 MESH_GROUP_ADDR_MAX = 0xFEFF
 # Xiaomi Vendor Model (Company ID 0x038F -> LE bytes 0x8F 0x03)
@@ -1057,6 +1066,7 @@ class MeshEngine:
     __slots__ = (
         "_app_ccm4",
         "_app_ccm8",
+        "_completed_seg_acks",
         "_derived_rule_cache",
         "_enc_ccm4",
         "_enc_ccm8",
@@ -1165,6 +1175,7 @@ class MeshEngine:
         self.last_adv_dedup_hit: tuple[int, int] | None = None
         self._sar = ProxySarAssembler()
         self._segs: collections.OrderedDict[tuple[int, int], _SegBuffer] = collections.OrderedDict()
+        self._completed_seg_acks: collections.OrderedDict[tuple[int, int], tuple[float, int, int, int]] = collections.OrderedDict()
         self._tx_segs: collections.OrderedDict[tuple[int, int], _TxSegSession] = collections.OrderedDict()
         self._pending_rebinds: collections.deque[dict[str, Any]] = collections.deque(maxlen=32)
         self._pending_seg_acks: collections.deque[bytes] = collections.deque(maxlen=64)
@@ -1265,6 +1276,7 @@ class MeshEngine:
         self._raw_adv_dedup.clear()
         self.last_adv_dedup_hit = None
         self._segs.clear()
+        self._completed_seg_acks.clear()
         self._tx_segs.clear()
         self._pending_rebinds.clear()
         self._pending_seg_acks.clear()
@@ -1308,6 +1320,8 @@ class MeshEngine:
             self._net_dedup.pop(key, None)
         for skey in [k for k in self._segs if k[0] in addr_set]:
             self._segs.pop(skey, None)
+        for ckey in [k for k in self._completed_seg_acks if k[0] in addr_set]:
+            self._completed_seg_acks.pop(ckey, None)
         self._raw_adv_dedup.clear()
     def mark_device_factory_reset(
         self,
@@ -1726,6 +1740,41 @@ class MeshEngine:
         net_pdu = self._build_proxy_set_filter_net_pdu(PROXY_FILTER_BLACKLIST)
         if not net_pdu:
             return []
+        return sar_encode(PROXY_MSG_CONFIG, net_pdu, mtu=mtu)
+
+    def build_proxy_add_filter_addresses_chunks(
+        self,
+        addresses: Iterable[int] = MESH_PROXY_BLACKLIST_CONTROL_GROUPS,
+        *,
+        mtu: int = 23,
+    ) -> list[bytes]:
+        """Build GATT Proxy Config SAR chunks adding control-group addresses to the active filter."""
+        if not self.keys_ready:
+            return []
+        clean_addrs = [int(a) & 0xFFFF for a in addresses if 0 < (int(a) & 0xFFFF) <= 0xFFFF]
+        if not clean_addrs:
+            return []
+        cfg_pdu = bytes((PROXY_CFG_ADD_ADDRESSES,)) + b"".join(_ST_U16_BE.pack(a) for a in clean_addrs[:8])
+        net_pdu = encrypt_network_pdu(
+            nid=self.nid,
+            enc_key=self.enc_key,
+            priv_key=self.priv_key,
+            iv_index=self.tx_iv_index,
+            ctl=True,
+            ttl=0,
+            seq=self.next_seq(),
+            src=self.unicast_address,
+            dst=0x0000,
+            transport_pdu=cfg_pdu,
+            is_proxy_config=True,
+            enc_ccm=self._enc_ccm8,
+            priv_enc=self._priv_enc,
+            scratch_in=self._priv_in,
+            scratch_out=self._priv_out,
+        )
+        if not net_pdu:
+            return []
+        self.tx_pdus += 1
         return sar_encode(PROXY_MSG_CONFIG, net_pdu, mtu=mtu)
 
     def build_control_network_pdus(
@@ -2243,7 +2292,7 @@ class MeshEngine:
             ):
                 b.partial_ack_sent = True
                 mask = sum(1 << i for i in b.parts)
-                ack_pdu = self.build_segment_ack_pdu(b.src, b.seq_auth & 0x1FFF, mask)
+                ack_pdu = self.build_segment_ack_pdu(b.src, b.seq_auth & 0x1FFF, mask, ttl=reply_ttl_for_rx(b.ttl))
                 if ack_pdu:
                     self._pending_seg_acks.append(ack_pdu)
         for k in expired:
@@ -2429,6 +2478,18 @@ class MeshEngine:
         if self._segs:
             self._prune_stale_segments(now)
         key = (dec.src, seq_zero)
+        done_rec = self._completed_seg_acks.get(key)
+        if done_rec is not None:
+            last_ack_ts, done_iv, done_block_ack, done_rttl = done_rec
+            if done_iv == dec.iv_index and (now - last_ack_ts) <= _SEG_TIMEOUT_S:
+                if dec.dst == self.unicast_address and 1 <= dec.src <= 0x7FFF and (now - last_ack_ts) >= 0.35:
+                    self._completed_seg_acks[key] = (now, done_iv, done_block_ack, done_rttl)
+                    self._completed_seg_acks.move_to_end(key)
+                    ack_pdu = self.build_segment_ack_pdu(dec.src, seq_zero, done_block_ack, ttl=done_rttl)
+                    if ack_pdu:
+                        self._pending_seg_acks.append(ack_pdu)
+                return []
+            self._completed_seg_acks.pop(key, None)
         buf = self._segs.get(key)
         if buf is None:
             seq_auth = (dec.seq & ~0x1FFF) | seq_zero
@@ -2492,7 +2553,12 @@ class MeshEngine:
             return []
         if buf.dst == self.unicast_address and 1 <= buf.src <= 0x7FFF:
             block_ack = (1 << (buf.seg_n + 1)) - 1
-            ack_pdu = self.build_segment_ack_pdu(buf.src, buf.seq_auth & 0x1FFF, block_ack)
+            rttl = reply_ttl_for_rx(buf.ttl)
+            self._completed_seg_acks[key] = (now, buf.iv_index, block_ack, rttl)
+            self._completed_seg_acks.move_to_end(key)
+            while len(self._completed_seg_acks) > _MAX_SEG_SESSIONS:
+                self._completed_seg_acks.popitem(last=False)
+            ack_pdu = self.build_segment_ack_pdu(buf.src, buf.seq_auth & 0x1FFF, block_ack, ttl=rttl)
             if ack_pdu:
                 self._pending_seg_acks.append(ack_pdu)
         decoded = decode_access_message(buf.src, buf.dst, access)
@@ -3052,7 +3118,7 @@ class MeshEngine:
                     and isinstance(evt.get("_raw_params"), (bytes, bytearray))
                 ):
                     ack_access = OP_MIOT_INDICATION_ACK + bytes(evt["_raw_params"])
-                    self._pending_seg_acks.extend(self.build_network_pdus_for_access(src, ack_access))
+                    self._pending_seg_acks.extend(self.build_network_pdus_for_access(src, ack_access, ttl=reply_ttl_for_rx(int(evt.get('ttl', 4)))))
         elif kind == "gen_onoff_status":
             if (int(evt.get("remaining_time") or 0) & 0x3F) > 0 and "target_onoff" in evt:
                 onoff_val = bool(evt["target_onoff"])
