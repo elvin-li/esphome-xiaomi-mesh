@@ -1127,7 +1127,6 @@ class TestEspHomeProxyPool(unittest.IsolatedAsyncioTestCase):
     async def test_unihome_pool_gatt_leak_cluster_cache_bleak_macos_and_bool_rssi(self) -> None:
         """Verify stale GATT cleanup, cluster 1s cache, macOS UUID<->MAC Bleak correlation, and bool RSSI guard."""
         from types import SimpleNamespace
-        from typing import Any
 
         from xiaomi_mesh.ble_bleak import LocalBleakBackend
         from xiaomi_mesh.proximity_room import infer_nearest_room

@@ -211,12 +211,18 @@ def _is_stale_gatt_connect_error(exc: Exception, client: EspHomeProxyClient) -> 
 # Shared Connection Resilience Primitives (zero external dependencies)
 # ---------------------------------------------------------------------------
 
-def put_lru(store: collections.OrderedDict, key: object, value: object, limit: int = 128) -> None:
-    """Insert or refresh `key` in a bounded LRU `OrderedDict`."""
-    store[key] = value
-    store.move_to_end(key)
-    while len(store) > limit:
-        store.popitem(last=False)
+def put_lru(store: dict | collections.OrderedDict, key: object, value: object, limit: int = 128) -> None:
+    """Insert or refresh `key` in a bounded LRU `OrderedDict` or insertion-ordered `dict`."""
+    if isinstance(store, collections.OrderedDict):
+        store[key] = value
+        store.move_to_end(key)
+        while len(store) > limit:
+            store.popitem(last=False)
+    else:
+        store.pop(key, None)
+        store[key] = value
+        while len(store) > limit:
+            del store[next(iter(store))]
 class ConnectionBackoff:
     """Exponential reconnect backoff with spread jitter and short-session storm guard."""
 

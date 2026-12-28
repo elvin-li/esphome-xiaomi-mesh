@@ -54,11 +54,13 @@ jobs:
             chmod +x scripts/build_local_native.sh
             PYO3_PYTHON="$(which python)" ./scripts/build_local_native.sh
           fi
-          pip install -r requirements.txt pytest
+          pip install -r requirements.txt pytest ruff
           pip install --no-deps .
 
-      - name: Run unit & E2E tests
-        run: pytest -q
+      - name: Run Ruff lint & unit/E2E tests
+        run: |
+          ruff check .
+          pytest -q
 
       - name: Verify Python bytecode compilation
         run: python -m compileall -q xiaomi_mesh custom_components tests

@@ -8,7 +8,6 @@ import re
 import time
 from typing import Any
 
-from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr
 
 from ..esphome._esphome_pool import put_lru
@@ -20,8 +19,7 @@ from ..mesh import (
     classify_power_source,
     is_sleepy_mesh_device,
 )
-from ..mesh._mesh_crypto import is_group_address, normalize_mac
-from ..mesh._miot_spec import query_props_for_device
+from ..mesh._mesh_crypto import normalize_mac
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -365,7 +363,10 @@ class CoordinatorClusterHealthMixin:
         settled = False
 
         async def _call_one(svc_name: str, delay_s: float = 0.0) -> str:
-            st = self._ha_adv_health.setdefault(svc_name, {"ok": 0.0, "err": 0.0})
+            st = self._ha_adv_health.get(svc_name)
+            if st is None:
+                st = {"ok": 0.0, "err": 0.0}
+            put_lru(self._ha_adv_health, svc_name, st, 64)
             try:
                 if delay_s > 0.0:
                     await asyncio.sleep(delay_s)

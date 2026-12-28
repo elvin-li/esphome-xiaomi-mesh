@@ -25,3 +25,15 @@ include = ["xiaomi_mesh*"]
 
 [tool.setuptools.package-data]
 xiaomi_mesh = ["_native/*.abi3.so"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+extend-exclude = [".venv", "build", "dist", "release-dist", "rust"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W", "B", "UP"]
+ignore = ["B905", "UP040", "UP042", "UP047", "E741"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B023", "E402", "F811"]

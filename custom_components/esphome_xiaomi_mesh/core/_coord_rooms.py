@@ -16,7 +16,6 @@ except ImportError:  # minimal stubbed test runners without area_registry
     ar = None  # type: ignore[assignment]
 
 from ..const import DOMAIN
-from ..esphome._esphome_pool import put_lru
 from ..mesh import (
     PeerRoomSample,
     canonicalize_room_name,

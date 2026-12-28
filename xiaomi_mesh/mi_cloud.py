@@ -741,7 +741,6 @@ def _finalize_cloud_bundle(_ns: dict) -> dict:
     known_rooms = _ns['known_rooms']
     mesh_gateways = _ns['mesh_gateways']
     placeholder_bkey_labels = _ns['placeholder_bkey_labels']
-    user_id = _ns['user_id']
     _did_is_shared = _ns['_did_is_shared']
     bkey_aborted = _ns['bkey_aborted']
     key_mismatch = _ns['key_mismatch']

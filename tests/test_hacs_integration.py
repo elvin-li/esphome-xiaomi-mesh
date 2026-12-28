@@ -23,7 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 def _install_ha_entity_platform_stubs(_ns: dict) -> None:
-    _reg, ha, ha_helpers, RestoreEntity = _ns['_reg'], _ns['ha'], _ns['ha_helpers'], _ns['RestoreEntity']
+    _reg, ha_helpers = _ns['_reg'], _ns['ha_helpers']
     ha_er = _reg("homeassistant.helpers.entity_registry", types.ModuleType("homeassistant.helpers.entity_registry"))
 
     class _FakeEntityRegistry:

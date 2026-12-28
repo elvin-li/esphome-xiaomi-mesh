@@ -360,7 +360,7 @@ class XiaomiMeshCoordinator(CoordinatorPersistenceMixin, CoordinatorRoomProximit
         self.suppressed_mibeacon_macs: set[str] = set()
         self._auto_mibeacon_macs: set[str] = set()
         self._ha_source_rssi: collections.OrderedDict[str, dict[str, float]] = collections.OrderedDict()
-        self._ha_adv_health: dict[str, dict[str, float]] = {}
+        self._ha_adv_health: collections.OrderedDict[str, dict[str, float]] = collections.OrderedDict()
         self._ha_adv_affinity: collections.OrderedDict[str, tuple[str, float, float]] = collections.OrderedDict()
         self._ha_adv_primary: str = ""
         self._ha_adv_secondary: str = ""
@@ -415,7 +415,7 @@ class XiaomiMeshCoordinator(CoordinatorPersistenceMixin, CoordinatorRoomProximit
         self._health_tracker = MeshHealthTracker(HealthMonitorConfig())
         self._lifeguard = LifeguardObserver()
         self._active_health_controls: int = 0
-        self._last_health_adv_ts: dict[str, float] = {}
+        self._last_health_adv_ts: collections.OrderedDict[str, float] = collections.OrderedDict()
         self._probe_scheduler = MeshProbeScheduler(
             self._health_tracker,
             self._probe_health_device,
@@ -1643,19 +1643,23 @@ class XiaomiMeshCoordinator(CoordinatorPersistenceMixin, CoordinatorRoomProximit
         if not mac:
             return
         if self._health_monitor_enabled:
-            dev_hit = self.mesh.devices_by_mac.get(mac) if hasattr(self.mesh, "devices_by_mac") else None
+            by_mac = getattr(self.mesh, "devices_by_mac", None)
+            dev_hit = by_mac.get(mac) if isinstance(by_mac, dict) else None
             if dev_hit is None:
                 norm_m = normalize_mac(mac)
-                dev_hit = next(
-                    (d for d in self.mesh.devices_by_did.values() if d.mac and normalize_mac(d.mac) == norm_m),
-                    None,
-                )
+                if norm_m and isinstance(by_mac, dict):
+                    dev_hit = by_mac.get(norm_m)
+                if dev_hit is None and norm_m:
+                    dev_hit = next(
+                        (d for d in self.mesh.devices_by_did.values() if d.mac and normalize_mac(d.mac) == norm_m),
+                        None,
+                    )
             if dev_hit is not None and not dev_hit.is_group:
                 now = time.monotonic()
                 self._lifeguard.record_rx(now)
                 prev_adv = self._last_health_adv_ts.get(dev_hit.did)
                 if prev_adv is None or (now - prev_adv) >= 5.0:
-                    self._last_health_adv_ts[dev_hit.did] = now
+                    put_lru(self._last_health_adv_ts, dev_hit.did, now, 512)
                     self._register_health_device(dev_hit)
                     self._health_tracker.record_seen(
                         dev_hit.did, source=TrafficSource.PASSIVE_BEACON, now=now
@@ -3202,9 +3206,10 @@ class XiaomiMeshCoordinator(CoordinatorPersistenceMixin, CoordinatorRoomProximit
         val = max(1.0, min(15000.0, float(latency_ms)))
         self.avg_ack_ms = val if self.avg_ack_ms is None else round(0.25 * val + 0.75 * self.avg_ack_ms, 1)
         if bearer == "ha_esphome_adv_0x2a" and proxy_key:
-            st = self._ha_adv_health.setdefault(proxy_key, {"ok": 0.0, "err": 0.0})
+            st = self._ha_adv_health.get(proxy_key) or {"ok": 0.0, "err": 0.0}
             prev_ema = st.get("ema_ack_ms")
             st["ema_ack_ms"] = val if prev_ema is None else (0.25 * val + 0.75 * prev_ema)
+            put_lru(self._ha_adv_health, proxy_key, st, 64)
         elif self.pool is not None:
             self.pool.record_device_ack(did, val, proxy_key=proxy_key, bearer=bearer)
     async def _send_any_mesh_pdus_targeted(

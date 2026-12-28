@@ -756,7 +756,7 @@ class TestMeshSelfHealCore(unittest.IsolatedAsyncioTestCase):
             def recv(self, _n: int) -> bytes:
                 return self._pending_resp
 
-            def __enter__(self) -> "_FakeSock":
+            def __enter__(self) -> _FakeSock:
                 return self
 
             def __exit__(self, *_a: Any) -> None:

@@ -639,7 +639,7 @@ class LinuxRawHciMeshTransport:
                         try:
                             await loop.sock_sendall(sock, cmds[0])
                             status = await asyncio.wait_for(waiter_fut, timeout=0.05)
-                        except asyncio.TimeoutError:
+                        except TimeoutError:
                             status = -1
                         finally:
                             if self._cmd_status_waiter is not None and self._cmd_status_waiter[1] is waiter_fut:

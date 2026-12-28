@@ -502,7 +502,7 @@ def _dispatch_web_post(self, app, loop) -> None:
                     "Set-Cookie": f"{_SESSION_COOKIE_NAME}={sess_id}; Path=/; HttpOnly; SameSite=Strict"
                 },
             )
-        except (TimeoutError, socket.timeout):
+        except TimeoutError:
             self.close_connection = True
             self._send_json(408, {"error": "request timeout"})
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -928,7 +928,7 @@ def _dispatch_web_post(self, app, loop) -> None:
             self._send_json(200, {"ok": True})
             return
         self._send_json(404, {"error": "not found"})
-    except (TimeoutError, socket.timeout):
+    except TimeoutError:
         self.close_connection = True
         self._send_json(408, {"error": "request timeout"})
     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -979,7 +979,7 @@ def create_web_server(
                 pass
             try:
                 super().handle_one_request()
-            except (TimeoutError, socket.timeout):
+            except TimeoutError:
                 self.close_connection = True
                 try:
                     self._send_json(408, {"error": "request timeout"})
@@ -1389,7 +1389,7 @@ def create_web_server(
                     self._send_json(200, {"ok": True, "removed": bool(removed)})
                     return
                 self._send_json(404, {"error": "not found"})
-            except (TimeoutError, socket.timeout):
+            except TimeoutError:
                 self.close_connection = True
                 self._send_json(408, {"error": "request timeout"})
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):

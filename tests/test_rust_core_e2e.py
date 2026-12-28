@@ -718,7 +718,7 @@ class TestRustCoreEndToEnd(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertGreaterEqual(len(muts_mix), 4)
         muts_gen = rt_bat.ingest_ble_adv_batch(
-            (x for x in [("p0", mac, -55, 0xFE95, _build_mibeacon_v4(4, key16, temp_raw=234), 4000)])
+            x for x in [("p0", mac, -55, 0xFE95, _build_mibeacon_v4(4, key16, temp_raw=234), 4000)]
         )
         self.assertEqual(len(muts_gen), 1)
         with self.assertRaises(ValueError):
