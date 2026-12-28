@@ -328,6 +328,7 @@ jobs:
           PY
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-dist/*.zip release-dist/wheels/*.whl release-dist/SHA256SUMS.txt --clobber
+            gh release edit "${TAG}" --draft=false --target "${GITHUB_SHA}" --title "${TAG}" --notes-file release-dist/release_notes.md
           else
             gh release create "${TAG}" release-dist/*.zip release-dist/wheels/*.whl release-dist/SHA256SUMS.txt --title "${TAG}" --notes-file release-dist/release_notes.md --verify-tag
           fi
