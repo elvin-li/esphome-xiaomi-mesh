@@ -1233,12 +1233,22 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         m_keys = list(manifest.keys())
         self.assertEqual(m_keys[:2], ["domain", "name"])
         self.assertEqual(m_keys[2:], sorted(m_keys[2:]), "manifest.json keys after domain/name must be sorted")
-        self.assertEqual(manifest["version"], "1.1.20")
+        version = manifest["version"]
+        self.assertRegex(version, r"^\d+\.\d+\.\d+$")
         self.assertEqual(manifest["dependencies"], [])
         self.assertIn("bluetooth", manifest["after_dependencies"])
-        self.assertIn('version = "1.1.20"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "1.1.20"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn('version: "1.1.20"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        # Every version source must match manifest.json (single source of truth).
+        self.assertIn(f'version = "{version}"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn(f'__version__ = "{version}"', (xm_dir / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn(f'version: "{version}"', (root / "addon" / "config.yaml").read_text(encoding="utf-8"))
+        cargo_toml = (root / "rust" / "Cargo.toml").read_text(encoding="utf-8")
+        ws_pkg = cargo_toml.split("[workspace.package]", 1)[1].split("\n[", 1)[0]
+        self.assertIn(f'version = "{version}"', ws_pkg, "rust/Cargo.toml [workspace.package] version drift")
+        cargo_lock = (root / "rust" / "Cargo.lock").read_text(encoding="utf-8")
+        for crate in ("catalog-store", "py-bridge"):
+            self.assertIn(
+                f'name = "{crate}"\nversion = "{version}"\n', cargo_lock, f"rust/Cargo.lock {crate} version drift"
+            )
         deploy_mod = importlib.import_module("xiaomi_mesh.deploy_gen")
         adv_dir = root / "esphome" / "components" / "xiaomi_mesh_adv"
         for fname, embedded in deploy_mod._EMBEDDED_COMPONENT_FILES.items():
