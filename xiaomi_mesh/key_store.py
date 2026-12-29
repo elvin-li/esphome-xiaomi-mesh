@@ -344,6 +344,15 @@ def _clamp_ele_num(val: object, default: int = 1) -> int:
     if val is None or (isinstance(val, str) and not val.strip()):
         return max(1, min(16, default))
     return max(1, min(16, int(val)))  # type: ignore[arg-type]
+def _raise_if_gateway_in_device_span(uni: int, devices: Iterable[dict]) -> None:
+    """Raise `ValueError` when gateway unicast `uni` falls inside a device's unicast element span."""
+    for d in devices:
+        p = int(d.get("pri_address") or 0)
+        if not (1 <= p <= 0x7FFF):
+            continue
+        n = max(1, min(16, int(d.get("ele_num") or 1)))
+        if p <= uni <= p + n - 1:
+            raise ValueError(f"网关单播地址 0x{uni:04X} 与设备「{d.get('name') or d.get('did')}」(0x{p:04X}) 冲突")
 def _safe_nonneg_int(val: object, default: int = 0) -> int:
     if val is None or isinstance(val, bool):
         return default
@@ -904,17 +913,7 @@ class KeyStore:
                     uni_val = parse_address(unicast_address, allow_group=False)
                     if not (1 <= uni_val <= 0x7FFF):
                         raise ValueError("unicast_address must be in 0x0001..0x7FFF")
-                    for d in m.get("devices", []):
-                        if not isinstance(d, dict):
-                            continue
-                        p = int(d.get("pri_address") or 0)
-                        if not (1 <= p <= 0x7FFF):
-                            continue
-                        n = max(1, min(16, int(d.get("ele_num") or 1)))
-                        if p <= uni_val <= p + n - 1:
-                            raise ValueError(
-                                f"网关单播地址 0x{uni_val:04X} 与设备「{d.get('name') or d.get('did')}」(0x{p:04X}) 冲突"
-                            )
+                    _raise_if_gateway_in_device_span(uni_val, (d for d in m.get("devices", []) if isinstance(d, dict)))
                 else:
                     uni_val = int(m.get("unicast_address") or 1)
                 seq_val = max(1, min(0xFFFFFF, int(seq))) if seq is not None else max(1, int(m.get("seq") or 1))
@@ -1086,15 +1085,7 @@ class KeyStore:
                                 did_by_pri[new_pri] = dev_copy["did"]
 
                     if "unicast_address" in m and not keep_cur_uni:
-                        for d in by_did.values():
-                            p = int(d.get("pri_address") or 0)
-                            if not (1 <= p <= 0x7FFF):
-                                continue
-                            n = max(1, min(16, int(d.get("ele_num") or 1)))
-                            if p <= new_uni <= p + n - 1:
-                                raise ValueError(
-                                    f"网关单播地址 0x{new_uni:04X} 与设备「{d.get('name') or d.get('did')}」(0x{p:04X}) 冲突"
-                                )
+                        _raise_if_gateway_in_device_span(new_uni, by_did.values())
 
                     new_nk = str(m.get("net_key") or cur_nk).strip().lower()
                     new_ak = str(m.get("app_key") or cur_ak).strip().lower()
