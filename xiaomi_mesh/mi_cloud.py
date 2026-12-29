@@ -19,12 +19,10 @@ from __future__ import annotations
 
 
 
-import base64
 import concurrent.futures
 import contextlib
 import http.cookiejar
 import json
-import os
 import re
 import secrets
 import ssl
@@ -32,7 +30,7 @@ import threading
 import time
 import urllib.parse
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -49,7 +47,6 @@ except ImportError:
 
 _NATIVE = load_native()
 _CLOUD_RC4_CRYPT = _NATIVE.cloud_rc4_crypt
-_CLOUD_MAKE_NONCE = _NATIVE.cloud_make_nonce
 _CLOUD_SIGN_NONCE = _NATIVE.cloud_sign_nonce
 _CLOUD_SIGNATURE = _NATIVE.cloud_signature
 _CLOUD_ENCRYPT_PARAMS = _NATIVE.cloud_encrypt_params
@@ -67,7 +64,6 @@ CLOUD_REGIONS: tuple[str, ...] = ("cn", "de", "us", "ru", "sg", "in", "i2", "tw"
 SID = "xiaomiio"
 STS_CALLBACK = "https://sts.api.io.mi.com/sts"
 _ACCOUNT_BASE = "https://account.xiaomi.com"
-_JSON_PREFIX = "&&&START&&&"
 _MAX_DEVICES_DETAIL = 200
 _DONE_RESULT_TTL_S = 180.0
 _MAX_CLOUD_URL_LEN = 2048
@@ -225,13 +221,6 @@ def _rc4_stream(signed_nonce: str) -> _NativeRc4:
     return _NativeRc4(signed_nonce)
 
 
-def make_nonce(now: float | None = None, rand: Callable[[int], bytes] = os.urandom) -> str:
-    if now is None and rand is os.urandom:
-        return str(_CLOUD_MAKE_NONCE())
-    minutes = int((time.time() if now is None else now) // 60)
-    return base64.b64encode(rand(8) + minutes.to_bytes(4, "big")).decode("ascii")
-
-
 def sign_nonce(ssecurity: str, nonce: str) -> str:
     return str(_CLOUD_SIGN_NONCE(ssecurity, nonce))
 
@@ -263,11 +252,6 @@ def encrypt_params(
         [(str(k), str(v)) for k, v in params.items()],
     )
     return dict(wire), str(sn)
-
-
-def _strip_json_prefix(text: str) -> str:
-    s = text.strip()
-    return s[len(_JSON_PREFIX) :] if s.startswith(_JSON_PREFIX) else s
 
 
 def decrypt_response(signed_nonce: str, raw_b64: bytes) -> Any:

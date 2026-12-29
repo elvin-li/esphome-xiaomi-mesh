@@ -3987,6 +3987,11 @@ _INDEX_HTML = _RAW_INDEX_HTML.replace("__EXM_VERSION__", __version__).replace(
     "__EXM_BOARD_OPTIONS__", _build_board_options_html()
 )
 del _RAW_INDEX_HTML
+del (
+    _STR__RAW_INDEX_HTML_1, _STR__RAW_INDEX_HTML_2, _STR__RAW_INDEX_HTML_3, _STR__RAW_INDEX_HTML_4,
+    _STR__RAW_INDEX_HTML_5, _STR__RAW_INDEX_HTML_6, _STR__RAW_INDEX_HTML_7, _STR__RAW_INDEX_HTML_8,
+    _STR__RAW_INDEX_HTML_9, _STR__RAW_INDEX_HTML_10,
+)
 
 _INDEX_CACHE_LOCK = threading.Lock()
 _INDEX_HTML_GZIP: bytes | None = None

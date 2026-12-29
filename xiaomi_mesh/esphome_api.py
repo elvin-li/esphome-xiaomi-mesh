@@ -129,6 +129,24 @@ async def finish_cleanup(aw: Awaitable[_T], *, grace: float = 5.0) -> _T:
         if not fut.done():
             await asyncio.wait({fut}, timeout=grace)
         raise
+def spawn_bg_task(bg_tasks: set[asyncio.Task], coro: Awaitable[object], *, name: str = "") -> None:
+    """Schedule `coro` on the running loop, tracked in `bg_tasks` until done; close it if no loop runs."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        if asyncio.iscoroutine(coro):
+            coro.close()
+        return
+    task = loop.create_task(coro, name=name or None)
+    bg_tasks.add(task)
+
+    def _done(t: asyncio.Task) -> None:
+        bg_tasks.discard(t)
+        if not t.cancelled():
+            with contextlib.suppress(BaseException):
+                t.exception()
+
+    task.add_done_callback(_done)
 def configure_tcp_socket(writer: asyncio.StreamWriter) -> None:
     """Enable `TCP_NODELAY` and `SO_KEEPALIVE` on a `StreamWriter` socket (best effort)."""
     sock = writer.get_extra_info("socket")
@@ -737,30 +755,8 @@ class EspHomeProxyClient:
             self.rtt_ms = sample
         else:
             self.rtt_ms = (1.0 - _RTT_EWMA_ALPHA) * self.rtt_ms + _RTT_EWMA_ALPHA * sample
-    def _fire_disconnect(self, reason: str) -> None:
-        if self._disconnect_fired or self._closing:
-            return
-        self._disconnect_fired = True
-        if self._on_disconnect is not None:
-            with contextlib.suppress(Exception):
-                self._on_disconnect(self.name, reason)
     def _spawn_bg(self, coro: Awaitable[object], *, name: str = "") -> None:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            if asyncio.iscoroutine(coro):
-                coro.close()
-            return
-        task = loop.create_task(coro, name=name or None)
-        self._bg_tasks.add(task)
-
-        def _done(t: asyncio.Task) -> None:
-            self._bg_tasks.discard(t)
-            if not t.cancelled():
-                with contextlib.suppress(BaseException):
-                    t.exception()
-
-        task.add_done_callback(_done)
+        spawn_bg_task(self._bg_tasks, coro, name=name)
     async def _send_control_reply(self, msg_type: int, payload: bytes, *, close_after: bool = False) -> None:
         with contextlib.suppress(Exception):
             await self._write_and_drain([(msg_type, payload)], timeout=3.0, allow_closing=close_after)
@@ -1133,9 +1129,6 @@ class EspHomeProxyClient:
         pkts.append((MSG_BLE_SUB_ADV_REQ, pb_field_varint(1, BLE_ADV_FLAG_RAW)))
         await self._write_and_drain(pkts, timeout=10.0)
         self._arm_subscription_watchdog()
-    async def subscribe_ble_adv(self) -> None:
-        """Subscribe to raw BLE advertisements (`flags=1`) and arm stale-slot watchdog when supported."""
-        await self._subscribe_ble(include_conn_free=False)
     async def subscribe_bluetooth(self) -> None:
         """Subscribe to raw BLE advertisements (`flags=1`) and connection slot counts."""
         await self._subscribe_ble(include_conn_free=True)

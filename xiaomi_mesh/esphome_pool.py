@@ -38,6 +38,7 @@ try:
         EspHomeApiError,
         EspHomeProxyClient,
         finish_cleanup,
+        spawn_bg_task,
     )
     from .mesh_crypto import (
         GATT_PROV_DATA_IN_UUID,
@@ -91,6 +92,7 @@ except ImportError:
         EspHomeApiError,
         EspHomeProxyClient,
         finish_cleanup,
+        spawn_bg_task,
     )
 _LOGGER = logging.getLogger(__name__)
 _MAX_CANDIDATES = 256
@@ -1220,22 +1222,7 @@ class EspHomeProxyPool:
             if cleaned:
                 put_lru(self._health_seeds, key, cleaned, limit=64)
     def _spawn_bg(self, coro: Awaitable[object], *, name: str = "") -> None:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            if asyncio.iscoroutine(coro):
-                coro.close()
-            return
-        task = loop.create_task(coro, name=name or None)
-        self._bg_tasks.add(task)
-
-        def _done(t: asyncio.Task) -> None:
-            self._bg_tasks.discard(t)
-            if not t.cancelled():
-                with contextlib.suppress(BaseException):
-                    t.exception()
-
-        task.add_done_callback(_done)
+        spawn_bg_task(self._bg_tasks, coro, name=name)
     def _wake_gatt_manager(self) -> None:
         if self._gatt_wake is not None:
             self._gatt_wake.set()

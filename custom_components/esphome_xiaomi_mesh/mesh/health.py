@@ -44,6 +44,9 @@ except Exception:
 _LOG = logging.getLogger(__name__)
 
 _RING_MAXLEN = 16
+# Shared immutable placeholder for a sample ring that has never been appended to.
+# An empty ``deque(maxlen=16)`` costs ~760 B, so each ring is allocated on first append.
+_EMPTY_RING: tuple[()] = ()
 _MAX_PROBE_COMMANDS = 8
 _MAX_DIAG_REASONS = 64
 
@@ -138,11 +141,6 @@ class SupplyBindingMode(StrEnum):
     INFERRED = "inferred"
 
 
-_TRUSTED_ACTIVE_SOURCES = frozenset({
-    TrafficSource.PASSIVE_PROP_EVENT,
-    TrafficSource.PROBE_REPLY,
-    TrafficSource.CONTROL_ACK,
-})
 _PASSIVE_ONLY_POWER_SOURCES = frozenset({
     PowerSource.BATTERY,
     PowerSource.SLEEPY,
@@ -398,15 +396,9 @@ class DeviceHealthRecord:
     jitter_s: float = 0.0
     has_periodic_traffic: bool = False
     dimensions: HealthDimensions = field(default_factory=HealthDimensions)
-    passive_intervals: collections.deque[float] = field(
-        default_factory=lambda: collections.deque(maxlen=_RING_MAXLEN)
-    )
-    rtt_samples_ms: collections.deque[float] = field(
-        default_factory=lambda: collections.deque(maxlen=_RING_MAXLEN)
-    )
-    probe_outcomes: collections.deque[bool] = field(
-        default_factory=lambda: collections.deque(maxlen=_RING_MAXLEN)
-    )
+    passive_intervals: collections.deque[float] | tuple[()] = _EMPTY_RING
+    rtt_samples_ms: collections.deque[float] | tuple[()] = _EMPTY_RING
+    probe_outcomes: collections.deque[bool] | tuple[()] = _EMPTY_RING
     probe_commands: list[ProbeCommand] = field(default_factory=list)
     best_proxy: str = ""
     last_probe_proxy: str = ""
@@ -423,6 +415,15 @@ class DeviceHealthRecord:
             return 0.0
         fails = sum(1 for ok in self.probe_outcomes if not ok)
         return fails / len(self.probe_outcomes)
+
+
+def _ring(rec: DeviceHealthRecord, name: str) -> collections.deque:
+    """Return ``rec.<name>`` as a bounded deque, allocating it on first use."""
+    ring = getattr(rec, name)
+    if ring is _EMPTY_RING:
+        ring = collections.deque(maxlen=_RING_MAXLEN)
+        setattr(rec, name, ring)
+    return ring
 
 
 class MeshHealthTracker:
@@ -488,9 +489,6 @@ class MeshHealthTracker:
     def state_of(self, did: str) -> HealthState | None:
         rec = self._records.get(did)
         return rec.state if rec is not None else None
-    def dimensions_of(self, did: str) -> HealthDimensions | None:
-        rec = self._records.get(did)
-        return rec.dimensions if rec is not None else None
     def clear(self) -> None:
         self._records.clear()
         self._offline_reasons.clear()
@@ -499,8 +497,6 @@ class MeshHealthTracker:
         bucket = self._supply_bindings.setdefault(key, [])
         bucket[:] = [b for b in bucket if b.light_dids != binding.light_dids or b.mode != binding.mode]
         bucket.append(binding)
-    def clear_supply_bindings(self) -> None:
-        self._supply_bindings.clear()
     def on_switch_state_change(
         self,
         switch_did: str,
@@ -596,7 +592,7 @@ class MeshHealthTracker:
         cfg = self.config
 
         if rtt_ms is not None and math.isfinite(rtt_ms) and rtt_ms >= 0.0:
-            rec.rtt_samples_ms.append(float(rtt_ms))
+            _ring(rec, "rtt_samples_ms").append(float(rtt_ms))
         if proxy:
             rec.best_proxy = proxy
 
@@ -605,7 +601,7 @@ class MeshHealthTracker:
                 dt = ts - rec.last_beacon_ts
                 if dt >= 1.0:
                     clamped = min(cfg.ema_max_interval_s, max(cfg.ema_min_interval_s, dt))
-                    rec.passive_intervals.append(clamped)
+                    _ring(rec, "passive_intervals").append(clamped)
                     if rec.ema_interval is None:
                         rec.ema_interval = clamped
                     else:
@@ -694,27 +690,6 @@ class MeshHealthTracker:
                 rec.suspect_reason = reason
             return True
         return False
-    def mark_suspect_immediately(self, did: str, *, now: float | None = None) -> bool:
-        """Backward-compatible alias for :meth:`submit_suspect_evidence`."""
-        return self.submit_suspect_evidence(did, reason="control_timeout", now=now)
-    def mark_offline_external(self, did: str, *, reason: str = "external", now: float | None = None) -> None:
-        """Align tracker state when an authoritative external source marks a device offline."""
-        rec = self._records.get(did)
-        if rec is None:
-            return
-        ts = self._clock() if now is None else float(now)
-        rec.state = HealthState.OFFLINE
-        rec.shadow_state = HealthState.OFFLINE
-        rec.suspect_since = None
-        rec.suspect_reason = ""
-        rec.offline_since = ts
-        rec.offline_reason = reason
-        rec.dimensions.alive = False
-        rec.dimensions.reachable = False
-        rec.dimensions.controllable = False
-        rec.dimensions.fresh = False
-        rec.next_probe_at = ts + max(0.0, self.config.offline_backoff_s)
-        self._record_offline_reason(did, reason)
     def silence_timeout_for(self, rec: DeviceHealthRecord) -> float:
         cfg = self.config
         loss = rec.packet_loss_rate
@@ -871,7 +846,7 @@ class MeshHealthTracker:
             rec.last_probe_bearer = bearer
 
         if outcome is ProbeOutcome.RESPONDED:
-            rec.probe_outcomes.append(True)
+            _ring(rec, "probe_outcomes").append(True)
             if cmd is not None:
                 cmd.verified = True
                 cmd.success_count += 1
@@ -913,7 +888,7 @@ class MeshHealthTracker:
             return None
         if cmd is not None:
             cmd.fail_count += 1
-        rec.probe_outcomes.append(False)
+        _ring(rec, "probe_outcomes").append(False)
 
         if rec.state is HealthState.SUSPECT:
             rec.retry_count += 1

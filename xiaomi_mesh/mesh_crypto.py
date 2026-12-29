@@ -13,7 +13,6 @@ import asyncio
 import collections
 import contextlib
 import functools
-import hmac
 import logging
 import math
 import os
@@ -182,11 +181,6 @@ _ST_HB_LE = struct.Struct("<HB")
 _ST_hB_LE = struct.Struct("<hB")
 _ST_HhB_LE = struct.Struct("<HhB")
 _ST_HHhB_LE = struct.Struct("<HHhB")
-_ST_2H_LE = struct.Struct("<HH")
-_ST_3H_LE = struct.Struct("<HHH")
-_ST_3HB_LE = struct.Struct("<HHHB")
-_ST_5H_LE = struct.Struct("<HHHHH")
-_ST_HBB_LE = struct.Struct("<HBB")
 def has_crypto() -> bool:
     """Return True if the compiled Rust crypto engine is available."""
     return _pc.has_crypto()
@@ -241,12 +235,6 @@ def match_proxy_service_data(
     ik = identity_key if len(identity_key) == 16 else None
     addrs = [int(a) & 0xFFFF for a in known_addresses] if known_addresses else None
     return _MATCH_PROXY_SERVICE_DATA(bytes(service_data), bytes(network_id), ik, addrs)
-@functools.lru_cache(maxsize=64)
-def _verify_beacon_cached(beacon22: bytes, beacon_key: bytes) -> tuple[int, int] | None:
-    calc = aes_cmac(beacon_key, beacon22[1:14])[:8]
-    if not hmac.compare_digest(calc, beacon22[14:22]):
-        return None
-    return beacon22[1], _ST_U32_BE.unpack_from(beacon22, 10)[0]
 def verify_secure_network_beacon(beacon: bytes, network_id: bytes, beacon_key: bytes) -> dict | None:
     """Verify a 22-byte Secure Network Beacon (`0x01 | flags | net_id[8] | iv_index[4] | auth[8]`)."""
     return _pc.verify_secure_network_beacon(beacon, network_id, beacon_key)
@@ -588,19 +576,6 @@ _MIOT_INT_SPECS: dict[str, tuple[int, int, struct.Struct]] = {
     "uint32": (0, 0xFFFFFFFF, _ST_U32_LE),
     "int32": (-0x80000000, 0x7FFFFFFF, _ST_I32_LE),
 }
-def _infer_miot_fmt(fmt: str, value: object) -> str:
-    f = (fmt or "").strip().lower()
-    if f:
-        return f
-    if isinstance(value, bool):
-        return "bool"
-    if isinstance(value, int):
-        return "int32" if value < 0 else "uint32"
-    if isinstance(value, float):
-        return "float"
-    if isinstance(value, str):
-        return "string"
-    return ""
 def _parse_bool(value: object) -> bool:
     if isinstance(value, bool):
         return value
