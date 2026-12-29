@@ -598,15 +598,6 @@ class MeshSelfHealCoordinator:
         self._cooldown_step_by_mac.pop(norm, None)
         self._pb_attempts_by_mac.pop(norm, None)
 
-    def warn_once_per_change(self, key: str, state: str, log_fn: Callable[[], None]) -> None:
-        """Invoke *log_fn* only when *state* changes for *key* to avoid watchdog log spam."""
-        if self._warn_cache.get(key) == state:
-            return
-        self._warn_cache[key] = state
-        if len(self._warn_cache) > 256:
-            self._warn_cache.pop(next(iter(self._warn_cache)))
-        log_fn()
-
     def freeze_device_prefs(self, did: str, prefs: Mapping[str, Any] | None) -> dict[str, Any]:
         """Freeze a device's pre-reset settings snapshot so post-reset defaults cannot overwrite it."""
         if not did:

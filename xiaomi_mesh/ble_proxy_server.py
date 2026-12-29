@@ -1308,11 +1308,6 @@ class _ProxyClientSession:
                         self._flushing = False
                 elif self._flush_task is None or self._flush_task.done():
                     self._flush_task = asyncio.create_task(self._delayed_flush())
-    async def flush_advs(self) -> None:
-        if self.closing or not self.adv_queue or self._flushing:
-            return
-        self._flushing = True
-        await self._drain_advs()
     async def send_packet(self, msg_type: int, payload: bytes) -> None:
         if self.closing:
             return

@@ -1129,9 +1129,6 @@ class EspHomeProxyClient:
         pkts.append((MSG_BLE_SUB_ADV_REQ, pb_field_varint(1, BLE_ADV_FLAG_RAW)))
         await self._write_and_drain(pkts, timeout=10.0)
         self._arm_subscription_watchdog()
-    async def subscribe_ble_adv(self) -> None:
-        """Subscribe to raw BLE advertisements (`flags=1`) and arm stale-slot watchdog when supported."""
-        await self._subscribe_ble(include_conn_free=False)
     async def subscribe_bluetooth(self) -> None:
         """Subscribe to raw BLE advertisements (`flags=1`) and connection slot counts."""
         await self._subscribe_ble(include_conn_free=True)

@@ -489,9 +489,6 @@ class MeshHealthTracker:
     def state_of(self, did: str) -> HealthState | None:
         rec = self._records.get(did)
         return rec.state if rec is not None else None
-    def dimensions_of(self, did: str) -> HealthDimensions | None:
-        rec = self._records.get(did)
-        return rec.dimensions if rec is not None else None
     def clear(self) -> None:
         self._records.clear()
         self._offline_reasons.clear()
@@ -500,8 +497,6 @@ class MeshHealthTracker:
         bucket = self._supply_bindings.setdefault(key, [])
         bucket[:] = [b for b in bucket if b.light_dids != binding.light_dids or b.mode != binding.mode]
         bucket.append(binding)
-    def clear_supply_bindings(self) -> None:
-        self._supply_bindings.clear()
     def on_switch_state_change(
         self,
         switch_did: str,
@@ -695,27 +690,6 @@ class MeshHealthTracker:
                 rec.suspect_reason = reason
             return True
         return False
-    def mark_suspect_immediately(self, did: str, *, now: float | None = None) -> bool:
-        """Backward-compatible alias for :meth:`submit_suspect_evidence`."""
-        return self.submit_suspect_evidence(did, reason="control_timeout", now=now)
-    def mark_offline_external(self, did: str, *, reason: str = "external", now: float | None = None) -> None:
-        """Align tracker state when an authoritative external source marks a device offline."""
-        rec = self._records.get(did)
-        if rec is None:
-            return
-        ts = self._clock() if now is None else float(now)
-        rec.state = HealthState.OFFLINE
-        rec.shadow_state = HealthState.OFFLINE
-        rec.suspect_since = None
-        rec.suspect_reason = ""
-        rec.offline_since = ts
-        rec.offline_reason = reason
-        rec.dimensions.alive = False
-        rec.dimensions.reachable = False
-        rec.dimensions.controllable = False
-        rec.dimensions.fresh = False
-        rec.next_probe_at = ts + max(0.0, self.config.offline_backoff_s)
-        self._record_offline_reason(did, reason)
     def silence_timeout_for(self, rec: DeviceHealthRecord) -> float:
         cfg = self.config
         loss = rec.packet_loss_rate
