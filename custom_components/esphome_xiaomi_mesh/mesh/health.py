@@ -44,6 +44,9 @@ except Exception:
 _LOG = logging.getLogger(__name__)
 
 _RING_MAXLEN = 16
+# Shared immutable placeholder for a sample ring that has never been appended to.
+# An empty ``deque(maxlen=16)`` costs ~760 B, so each ring is allocated on first append.
+_EMPTY_RING: tuple[()] = ()
 _MAX_PROBE_COMMANDS = 8
 _MAX_DIAG_REASONS = 64
 
@@ -393,15 +396,9 @@ class DeviceHealthRecord:
     jitter_s: float = 0.0
     has_periodic_traffic: bool = False
     dimensions: HealthDimensions = field(default_factory=HealthDimensions)
-    passive_intervals: collections.deque[float] = field(
-        default_factory=lambda: collections.deque(maxlen=_RING_MAXLEN)
-    )
-    rtt_samples_ms: collections.deque[float] = field(
-        default_factory=lambda: collections.deque(maxlen=_RING_MAXLEN)
-    )
-    probe_outcomes: collections.deque[bool] = field(
-        default_factory=lambda: collections.deque(maxlen=_RING_MAXLEN)
-    )
+    passive_intervals: collections.deque[float] | tuple[()] = _EMPTY_RING
+    rtt_samples_ms: collections.deque[float] | tuple[()] = _EMPTY_RING
+    probe_outcomes: collections.deque[bool] | tuple[()] = _EMPTY_RING
     probe_commands: list[ProbeCommand] = field(default_factory=list)
     best_proxy: str = ""
     last_probe_proxy: str = ""
@@ -418,6 +415,15 @@ class DeviceHealthRecord:
             return 0.0
         fails = sum(1 for ok in self.probe_outcomes if not ok)
         return fails / len(self.probe_outcomes)
+
+
+def _ring(rec: DeviceHealthRecord, name: str) -> collections.deque:
+    """Return ``rec.<name>`` as a bounded deque, allocating it on first use."""
+    ring = getattr(rec, name)
+    if ring is _EMPTY_RING:
+        ring = collections.deque(maxlen=_RING_MAXLEN)
+        setattr(rec, name, ring)
+    return ring
 
 
 class MeshHealthTracker:
@@ -591,7 +597,7 @@ class MeshHealthTracker:
         cfg = self.config
 
         if rtt_ms is not None and math.isfinite(rtt_ms) and rtt_ms >= 0.0:
-            rec.rtt_samples_ms.append(float(rtt_ms))
+            _ring(rec, "rtt_samples_ms").append(float(rtt_ms))
         if proxy:
             rec.best_proxy = proxy
 
@@ -600,7 +606,7 @@ class MeshHealthTracker:
                 dt = ts - rec.last_beacon_ts
                 if dt >= 1.0:
                     clamped = min(cfg.ema_max_interval_s, max(cfg.ema_min_interval_s, dt))
-                    rec.passive_intervals.append(clamped)
+                    _ring(rec, "passive_intervals").append(clamped)
                     if rec.ema_interval is None:
                         rec.ema_interval = clamped
                     else:
@@ -866,7 +872,7 @@ class MeshHealthTracker:
             rec.last_probe_bearer = bearer
 
         if outcome is ProbeOutcome.RESPONDED:
-            rec.probe_outcomes.append(True)
+            _ring(rec, "probe_outcomes").append(True)
             if cmd is not None:
                 cmd.verified = True
                 cmd.success_count += 1
@@ -908,7 +914,7 @@ class MeshHealthTracker:
             return None
         if cmd is not None:
             cmd.fail_count += 1
-        rec.probe_outcomes.append(False)
+        _ring(rec, "probe_outcomes").append(False)
 
         if rec.state is HealthState.SUSPECT:
             rec.retry_count += 1
