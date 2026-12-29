@@ -138,11 +138,6 @@ class SupplyBindingMode(StrEnum):
     INFERRED = "inferred"
 
 
-_TRUSTED_ACTIVE_SOURCES = frozenset({
-    TrafficSource.PASSIVE_PROP_EVENT,
-    TrafficSource.PROBE_REPLY,
-    TrafficSource.CONTROL_ACK,
-})
 _PASSIVE_ONLY_POWER_SOURCES = frozenset({
     PowerSource.BATTERY,
     PowerSource.SLEEPY,

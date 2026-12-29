@@ -181,11 +181,6 @@ _ST_HB_LE = struct.Struct("<HB")
 _ST_hB_LE = struct.Struct("<hB")
 _ST_HhB_LE = struct.Struct("<HhB")
 _ST_HHhB_LE = struct.Struct("<HHhB")
-_ST_2H_LE = struct.Struct("<HH")
-_ST_3H_LE = struct.Struct("<HHH")
-_ST_3HB_LE = struct.Struct("<HHHB")
-_ST_5H_LE = struct.Struct("<HHHHH")
-_ST_HBB_LE = struct.Struct("<HBB")
 def has_crypto() -> bool:
     """Return True if the compiled Rust crypto engine is available."""
     return _pc.has_crypto()

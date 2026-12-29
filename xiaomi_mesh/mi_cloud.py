@@ -67,7 +67,6 @@ CLOUD_REGIONS: tuple[str, ...] = ("cn", "de", "us", "ru", "sg", "in", "i2", "tw"
 SID = "xiaomiio"
 STS_CALLBACK = "https://sts.api.io.mi.com/sts"
 _ACCOUNT_BASE = "https://account.xiaomi.com"
-_JSON_PREFIX = "&&&START&&&"
 _MAX_DEVICES_DETAIL = 200
 _DONE_RESULT_TTL_S = 180.0
 _MAX_CLOUD_URL_LEN = 2048

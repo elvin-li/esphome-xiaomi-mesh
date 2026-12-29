@@ -737,13 +737,6 @@ class EspHomeProxyClient:
             self.rtt_ms = sample
         else:
             self.rtt_ms = (1.0 - _RTT_EWMA_ALPHA) * self.rtt_ms + _RTT_EWMA_ALPHA * sample
-    def _fire_disconnect(self, reason: str) -> None:
-        if self._disconnect_fired or self._closing:
-            return
-        self._disconnect_fired = True
-        if self._on_disconnect is not None:
-            with contextlib.suppress(Exception):
-                self._on_disconnect(self.name, reason)
     def _spawn_bg(self, coro: Awaitable[object], *, name: str = "") -> None:
         try:
             loop = asyncio.get_running_loop()
