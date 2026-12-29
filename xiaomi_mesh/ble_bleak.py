@@ -19,7 +19,7 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from .esphome_api import finish_cleanup
+from .esphome_api import finish_cleanup, spawn_bg_task
 from .esphome_pool import ConnectionBackoff, put_lru
 from .mesh_crypto import (
     GATT_PROV_DATA_IN_UUID,
@@ -285,22 +285,7 @@ class LocalBleakBackend:
     def connected_mac(self) -> str:
         return self._connected_mac if self.connected else ""
     def _spawn_bg(self, coro: Awaitable[object], *, name: str = "") -> None:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            if asyncio.iscoroutine(coro):
-                coro.close()
-            return
-        task = loop.create_task(coro, name=name or None)
-        self._bg_tasks.add(task)
-
-        def _done(t: asyncio.Task) -> None:
-            self._bg_tasks.discard(t)
-            if not t.cancelled():
-                with contextlib.suppress(BaseException):
-                    t.exception()
-
-        task.add_done_callback(_done)
+        spawn_bg_task(self._bg_tasks, coro, name=name)
     @property
     def candidate_count(self) -> int:
         now = time.monotonic()
