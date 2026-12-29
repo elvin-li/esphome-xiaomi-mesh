@@ -398,7 +398,37 @@ async def _handle_qr_step(
         warn_msg = str(summary.get("warning") or "").strip()
         if warn_msg:
             _LOGGER.warning("%s warning (%s): %s", log_prefix, region, warn_msg)
-        parsed = _parse_bundle_dict(res["bundle"])
+        try:
+            parsed = _parse_bundle_dict(res["bundle"])
+        except ValueError as exc:
+            err_detail = str(exc)
+            raw_devs = res["bundle"].get("devices") if isinstance(res.get("bundle"), dict) else None
+            if isinstance(raw_devs, list) and "overlapping unicast" in err_detail:
+                dev_notes = []
+                for d in raw_devs:
+                    if not isinstance(d, dict):
+                        continue
+                    pri = int(d.get("pri_address") or 0)
+                    ele = int(d.get("ele_num") or 1)
+                    did = str(d.get("did") or "")
+                    model = str(d.get("model") or "")
+                    if did and did in err_detail:
+                        dev_notes.append(f"{model or did} (did={did}, pri=0x{pri:04X}, ele_num={ele})")
+                if dev_notes:
+                    err_detail = f"{err_detail} | 涉及设备: {', '.join(dev_notes)}"
+            _LOGGER.warning("%s bundle rejected (%s): %s", log_prefix, region, err_detail)
+            detail = err_detail
+            errors["base"] = "cloud_sync_failed"
+            sess, start_err = await _try_start_qr_session(
+                hass, region, replace_flow_id=flow_id, known_bindkeys=known_bindkeys
+            )
+            if sess is not None:
+                flow_id = sess.flow_id
+            else:
+                flow_id = ""
+                if not detail:
+                    detail = start_err
+            return None, flow_id, region, sess, errors, detail, None
         has_keys = bool(parsed.get("net_key") and parsed.get("app_key"))
         if require_mesh_keys_when_devices_present and parsed.get("devices") and not has_keys:
             detail = warn_msg or (

@@ -1344,10 +1344,10 @@ class KeyStore:
             gw_addr = int(self.config["mesh"].get("unicast_address") or 1)
             span_err = validate_device_unicast_span(pri_address, n, controller_addr=gw_addr)
             if span_err:
-                if lo < 0x0002 or hi > 0x7FFF:
+                if lo < 0x0001 or hi > 0x7FFF:
                     if allow_group:
-                        return f"地址 0x{lo:04X} 超出有效范围（设备单播 0x0002..0x7EFF 或组控 0xC000..0xFEFF）"
-                    return f"单播地址范围 0x{lo:04X}..0x{hi:04X} 超出有效设备范围 (0x0002..0x7EFF)"
+                        return f"地址 0x{lo:04X} 超出有效范围（设备单播 0x0001..0x7EFF 或组控 0xC000..0xFEFF）"
+                    return f"单播地址范围 0x{lo:04X}..0x{hi:04X} 超出有效设备范围 (0x0001..0x7EFF)"
                 if hi >= 0x7F00:
                     return f"单播地址范围 0x{lo:04X}..0x{hi:04X} 与预留地址段 0x7F00..0x7FFF 冲突"
                 return f"单播地址 0x{lo:04X} 与网关自身地址 0x{gw_addr:04X} 冲突"

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.21] - 2026-12-28
+
+### Fixed
+- **兼容合法使用 `0x0001` 的历史 Mesh 终端设备（#14）**：`validate_device_unicast_span()` 与 `key_store.py` 仅在 `controller_addr == 0x0001` 时拒绝 `0x0001`（不再一刀切拒绝 `lo < 0x0002`），解决控制器为 `0x7E88` 等非冲突地址时升级报错的问题。
+- **修复米家扫码导入单播地址冲突导致 HTTP 500（#13）**：在 `config_flow.py` 的 `_handle_qr_step()` 中捕获 `parse_bundle_dict()` 抛出的 `ValueError`，将冲突设备型号、`did`、`pri_address` 及推断的 `ele_num` 返回配置表单提示并安全重置扫码会话，避免整个配置流程崩溃。
+
 ## [1.1.20] - 2026-12-27
 
 ### Added & Optimized

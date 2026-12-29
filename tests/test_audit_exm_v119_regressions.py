@@ -233,10 +233,12 @@ class TestExm02ReservedSpanValidation(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(rt_mc.validate_device_unicast_span(0xC000, 1, controller_addr=0x7E88))
         self.assertIsNone(rt_mc.validate_device_unicast_span(0x0010, 4, controller_addr=0x7E88))
         self.assertIsNone(rt_mc.validate_device_unicast_span(0x7EFE, 2, controller_addr=0x7E88))
+        # Legacy devices provisioned at 0x0001 are allowed when controller uses a different address (#14)
+        self.assertIsNone(rt_mc.validate_device_unicast_span(0x0001, 1, controller_addr=0x7E88))
 
         # Rejected
         for pri, ele, ctrl in (
-            (0x0001, 1, 0x7E88),
+            (0x0001, 1, 0x0001),
             (0x7F00, 1, 0x7E88),
             (0x7EFF, 2, 0x7E88),
             (0x7F50, 1, 0x7E88),
@@ -251,7 +253,10 @@ class TestExm02ReservedSpanValidation(unittest.IsolatedAsyncioTestCase):
 
         eng = rt_mc.MeshEngine()
         eng.configure(net_key_hex="00" * 16, app_key_hex="11" * 16, unicast_address=0x7E88)
-        for bad_pri, bad_ele in ((0x0001, 1), (0x7F00, 1), (0x7EFF, 2), (0x7E88, 1)):
+        eng.register_device(
+            rt_mc.MeshDevice(did="legacy_0001", name="Legacy0001", pri_address=0x0001, ele_num=1, saved=True)
+        )
+        for bad_pri, bad_ele in ((0x7F00, 1), (0x7EFF, 2), (0x7E88, 1)):
             with self.assertRaises(ValueError):
                 eng.register_device(
                     rt_mc.MeshDevice(did=f"bad_{bad_pri:04x}", name="Bad", pri_address=bad_pri, ele_num=bad_ele, saved=True)
@@ -275,8 +280,17 @@ class TestExm02ReservedSpanValidation(unittest.IsolatedAsyncioTestCase):
         ha_ce = sys.modules["homeassistant.config_entries"]
         ha_exc = sys.modules["homeassistant.exceptions"]
 
+        # Legacy 0x0001 allowed when controller uses 0x7E88, rejected when controller uses 0x0001 (#14)
+        parsed_legacy = bundle_mod.parse_bundle_dict(
+            {"unicast_address": 0x7E88, "devices": [{"did": "d_0001", "pri_address": 0x0001, "ele_num": 1}]}
+        )
+        self.assertEqual(parsed_legacy["devices"][0]["pri_address"], 0x0001)
+        with self.assertRaises(ValueError):
+            bundle_mod.parse_bundle_dict(
+                {"unicast_address": 0x0001, "devices": [{"did": "d_0001", "pri_address": 0x0001, "ele_num": 1}]}
+            )
+
         for bad_dev in (
-            {"did": "d_0001", "pri_address": 0x0001, "ele_num": 1},
             {"did": "d_7f00", "pri_address": 0x7F00, "ele_num": 1},
             {"did": "d_cross", "pri_address": 0x7EFF, "ele_num": 2},
             {"did": "d_ctrl", "pri_address": 0x7E87, "ele_num": 2},
@@ -285,7 +299,7 @@ class TestExm02ReservedSpanValidation(unittest.IsolatedAsyncioTestCase):
                 bundle_mod.parse_bundle_dict({"unicast_address": 0x7E88, "devices": [bad_dev]})
 
         cur = {const.CONF_UNICAST_ADDRESS: 0x7E88, const.CONF_DEVICES: []}
-        self.assertTrue(bundle_mod.has_addr_conflict(cur, 0x0001, 1))
+        self.assertFalse(bundle_mod.has_addr_conflict(cur, 0x0001, 1))
         self.assertTrue(bundle_mod.has_addr_conflict(cur, 0x7F00, 1))
         self.assertTrue(bundle_mod.has_addr_conflict(cur, 0x7EFF, 2))
         self.assertTrue(bundle_mod.has_addr_conflict(cur, 0x7E87, 2))
@@ -316,7 +330,7 @@ class TestExm02ReservedSpanValidation(unittest.IsolatedAsyncioTestCase):
         coord = coord_mod.XiaomiMeshCoordinator(hass, entry_ok)
         self.assertFalse(await coord.async_update_mesh_device("d_ok", {"pri_address": 0x7F00}))
         self.assertFalse(await coord.async_update_mesh_device("d_ok", {"pri_address": 0x7EFF, "ele_num": 2}))
-        self.assertFalse(await coord.async_update_mesh_device("d_ok", {"pri_address": 0x0001}))
+        self.assertTrue(await coord.async_update_mesh_device("d_ok", {"pri_address": 0x0001}))
 
         flow = cf_mod.EspHomeXiaomiMeshConfigFlow()
         flow.hass = hass

@@ -973,7 +973,7 @@ def validate_device_unicast_span(
 ) -> str | None:
     """Return an error message if a device span `[pri, pri + ele_num - 1]` is invalid or reserved.
 
-    Devices must reside strictly in `0x0002..0x7EFF` and must not overlap `controller_addr`
+    Devices must reside in `0x0001..0x7EFF` and must not overlap `controller_addr`
     or the reserved provisioner range `0x7F00..0x7FFF`. Group addresses (`0xC000..0xFEFF`)
     and unaddressed records (`pri_address == 0`) are permitted.
     """
@@ -983,8 +983,8 @@ def validate_device_unicast_span(
     eff_ele = max(1, min(16, int(ele_num or 1)))
     lo = pri
     hi = pri + eff_ele - 1
-    if lo < 0x0002 or hi > 0x7FFF:
-        return f"device unicast span 0x{lo:04X}..0x{hi:04X} out of allowed range 0x0002..0x7EFF"
+    if lo < 0x0001 or hi > 0x7FFF:
+        return f"device unicast span 0x{lo:04X}..0x{hi:04X} out of allowed range 0x0001..0x7EFF"
     if hi >= RESERVED_UNICAST_START:
         return (
             f"device unicast span 0x{lo:04X}..0x{hi:04X} overlaps reserved provisioner range "
