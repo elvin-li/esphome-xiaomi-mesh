@@ -224,31 +224,6 @@ _SIG_FULL_DECODE_MIN_PDU_LEN: dict[str, int] = {
 
 
 
-def _normalize_svc_data(raw_map: dict[Any, Any] | None) -> dict[str, bytes]:
-    out: dict[str, bytes] = {}
-    if not raw_map:
-        return out
-    for k, v in raw_map.items():
-        if v is None:
-            continue
-        ks = str(k).strip().lower()
-        out[ks] = bytes(v)
-    return out
-
-
-def _get_svc_bytes(svc_data: dict[str, bytes], full_uuid: str, short_hex: str) -> bytes:
-    if full_uuid in svc_data:
-        return svc_data[full_uuid]
-    if short_hex in svc_data:
-        return svc_data[short_hex]
-    pref = f"0000{short_hex}-"
-    for k, v in svc_data.items():
-        if k.startswith(pref):
-            return v
-    return b""
-
-
-
 def _parse_proxy_configs(raw_list: Any) -> list[ProxyConfig]:
     out: list[ProxyConfig] = []
     if not isinstance(raw_list, list):

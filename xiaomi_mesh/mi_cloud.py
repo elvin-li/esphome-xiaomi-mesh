@@ -265,11 +265,6 @@ def encrypt_params(
     return dict(wire), str(sn)
 
 
-def _strip_json_prefix(text: str) -> str:
-    s = text.strip()
-    return s[len(_JSON_PREFIX) :] if s.startswith(_JSON_PREFIX) else s
-
-
 def decrypt_response(signed_nonce: str, raw_b64: bytes) -> Any:
     """Decrypt base64 RC4 response payload via Rust `xiaomi_mesh_native`."""
     raw = bytes(raw_b64).strip()
