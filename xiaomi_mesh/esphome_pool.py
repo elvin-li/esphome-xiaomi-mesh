@@ -1341,7 +1341,14 @@ class EspHomeProxyPool:
 
         for key in removed | modified:
             self._auth_warned_proxies.discard(key)
+        npool = getattr(self, "_native_proxy_pool", None)
+        npool_adv_keys: set[str] | None = getattr(self, "_npool_adv_keys", None)
         for key in removed:
+            if npool is not None and npool is not False:
+                with contextlib.suppress(Exception):
+                    npool.remove_proxy(key)
+            if npool_adv_keys is not None:
+                npool_adv_keys.discard(key)
             self._breakers.pop(key, None)
             self._proxy_health.pop(key, None)
             self._health_seeds.pop(key, None)
@@ -3377,18 +3384,19 @@ class EspHomeProxyPool:
             try:
                 if delay_s > 0.0:
                     await asyncio.sleep(delay_s)
-                ok_any = False
+                # Every batch/PDU must be accepted by this proxy; a partial send is a failure so
+                # the caller keeps failing over instead of reporting a truncated transfer as sent.
+                ok_all = False
                 if len(clean_pdus) == 1:
-                    ok_any = bool(await asyncio.wait_for(cl.send_adv_mesh_pdu(clean_pdus[0]), timeout=4.0))
-                elif isinstance(cl, EspHomeProxyClient):
-                    for batch in pdu_batches:
-                        if await asyncio.wait_for(cl.send_adv_mesh_pdu(batch), timeout=4.0):
-                            ok_any = True
+                    ok_all = bool(await asyncio.wait_for(cl.send_adv_mesh_pdu(clean_pdus[0]), timeout=4.0))
                 else:
-                    for net_pdu in clean_pdus:
-                        if await asyncio.wait_for(cl.send_adv_mesh_pdu(net_pdu), timeout=4.0):
-                            ok_any = True
-                if ok_any:
+                    units: list[Any] = pdu_batches if isinstance(cl, EspHomeProxyClient) else clean_pdus
+                    ok_all = True
+                    for unit in units:
+                        if not await asyncio.wait_for(cl.send_adv_mesh_pdu(unit), timeout=4.0):
+                            ok_all = False
+                            break
+                if ok_all:
                     self._health_for(pk).record_adv_tx(True)
                     return (pk, cl.name)
                 if not settled:

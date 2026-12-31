@@ -3051,7 +3051,7 @@ class XiaomiMeshCoordinator(CoordinatorPersistenceMixin, CoordinatorRoomProximit
         self._event_waiters = rem
     @callback
     def _schedule_pending_segment_acks(self) -> None:
-        if not self._running or not self._has_any_gatt():
+        if not self._running or not (self._has_any_gatt() or self.has_adv_tx_ready):
             return
         acks = self.mesh.pop_pending_segment_acks()
         if not acks:
@@ -3061,6 +3061,7 @@ class XiaomiMeshCoordinator(CoordinatorPersistenceMixin, CoordinatorRoomProximit
             name=f"esphome_xiaomi_mesh_seg_ack_{self.entry.entry_id}",
         )
     async def _async_send_segment_acks(self, ack_pdus: list[bytes]) -> None:
+        """Best-effort Segment Ack TX: HA GATT -> pool GATT -> pool ADV (1 proxy) -> HA ESPHome ADV."""
         if not ack_pdus:
             return
         if self._has_ha_bleak_gatt():
@@ -3084,11 +3085,26 @@ class XiaomiMeshCoordinator(CoordinatorPersistenceMixin, CoordinatorRoomProximit
                         self._schedule_runtime_save()
                         return
                     except Exception as exc:
-                        _LOGGER.debug("Best-effort HA Bleak Segment Ack TX failed: %s", exc)
-                        return
+                        _LOGGER.debug("Best-effort HA Bleak Segment Ack TX failed, falling back: %s", exc)
         if self.pool.running and self.pool.has_active_gatt:
+            ok = False
             with contextlib.suppress(Exception):
-                await self.pool.send_mesh_pdus_detailed(ack_pdus, prefer_adv_fallback=False)
+                ok, _bearer, _detail = await self.pool.send_mesh_pdus_detailed(
+                    ack_pdus, prefer_adv_fallback=False
+                )
+            if ok:
+                self._schedule_runtime_save()
+                return
+        if self.pool.running and self.pool.has_adv_tx:
+            adv_detail: str | None = None
+            with contextlib.suppress(Exception):
+                adv_detail = await self.pool._dispatch_adv_tx(ack_pdus, max_proxies=1)
+            if adv_detail:
+                self._schedule_runtime_save()
+                return
+        with contextlib.suppress(Exception):
+            ok_ha, _svc = await self._send_via_ha_esphome_adv_service_detailed(ack_pdus)
+            if ok_ha:
                 self._schedule_runtime_save()
     @callback
     def _process_gatt_chunk(self, sar: ProxySarAssembler, data: bytes) -> None:
