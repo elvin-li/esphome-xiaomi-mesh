@@ -16,14 +16,13 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.const import (
-    CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
-    CONCENTRATION_MILLIGRAMS_PER_CUBIC_METER,
     LIGHT_LUX,
     PERCENTAGE,
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
     EntityCategory,
     UnitOfConductivity,
+    UnitOfDensity,
     UnitOfElectricPotential,
     UnitOfEnergy,
     UnitOfLength,
@@ -77,8 +76,8 @@ def _allowed_sensor_units(dc: SensorDeviceClass) -> set[str | None] | None:
         }
     return _SENSOR_DC_UNITS_CACHE.get(dc)
 _UNIT_NORMALIZATIONS: dict[str, str] = {
-    "ug/m3": CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
-    "µg/m³": CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+    "ug/m3": UnitOfDensity.MICROGRAMS_PER_CUBIC_METER,
+    "µg/m³": UnitOfDensity.MICROGRAMS_PER_CUBIC_METER,
     "µS/cm": "μS/cm",
     "uS/cm": "μS/cm",
 }
@@ -151,7 +150,7 @@ _DYNAMIC_MIBEACON_SENSOR_DESCRIPTIONS: tuple[tuple[SensorEntityDescription, str]
             key="pm25",
             translation_key="pm25",
             device_class=SensorDeviceClass.PM25,
-            native_unit_of_measurement=CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+            native_unit_of_measurement=UnitOfDensity.MICROGRAMS_PER_CUBIC_METER,
             state_class=SensorStateClass.MEASUREMENT,
         ),
         "pm25",
@@ -161,7 +160,7 @@ _DYNAMIC_MIBEACON_SENSOR_DESCRIPTIONS: tuple[tuple[SensorEntityDescription, str]
             key="pm10",
             translation_key="pm10",
             device_class=SensorDeviceClass.PM10,
-            native_unit_of_measurement=CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+            native_unit_of_measurement=UnitOfDensity.MICROGRAMS_PER_CUBIC_METER,
             state_class=SensorStateClass.MEASUREMENT,
         ),
         "pm10",
@@ -314,7 +313,7 @@ _DYNAMIC_MIBEACON_SENSOR_DESCRIPTIONS: tuple[tuple[SensorEntityDescription, str]
         SensorEntityDescription(
             key="formaldehyde",
             translation_key="formaldehyde",
-            native_unit_of_measurement=CONCENTRATION_MILLIGRAMS_PER_CUBIC_METER,
+            native_unit_of_measurement=UnitOfDensity.MILLIGRAMS_PER_CUBIC_METER,
             state_class=SensorStateClass.MEASUREMENT,
             suggested_display_precision=3,
             icon="mdi:molecule",
@@ -366,7 +365,7 @@ _DYNAMIC_MIBEACON_SENSOR_DESCRIPTIONS: tuple[tuple[SensorEntityDescription, str]
             key="tvoc",
             translation_key="tvoc",
             device_class=SensorDeviceClass.VOLATILE_ORGANIC_COMPOUNDS,
-            native_unit_of_measurement=CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+            native_unit_of_measurement=UnitOfDensity.MICROGRAMS_PER_CUBIC_METER,
             state_class=SensorStateClass.MEASUREMENT,
         ),
         "tvoc",

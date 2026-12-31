@@ -95,7 +95,14 @@ def _install_wheel_native_loader_fallback(target_globals: dict[str, Any]) -> Non
             if spec is not None:
                 mod = importlib.util.module_from_spec(spec)
                 sys.modules["xiaomi_mesh_native"] = mod
-                loader.exec_module(mod)
+                try:
+                    loader.exec_module(mod)
+                except BaseException:
+                    # Do not leave a half-initialized extension behind: the next
+                    # setup/reload must retry the real loader rather than return
+                    # a poisoned module from sys.modules.
+                    sys.modules.pop("xiaomi_mesh_native", None)
+                    raise
                 return mod
         import xiaomi_mesh_native as mod  # type: ignore[import-not-found]
         sys.modules.setdefault("xiaomi_mesh_native", mod)

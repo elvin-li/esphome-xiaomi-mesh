@@ -1482,28 +1482,36 @@ def decode_bthome_v2_service_data(
         ):
             return None
     else:
+        # BTHome v2 trigger-based devices often omit the optional packet ID.
+        # Those packets need only a short multi-proxy retransmission window;
+        # using the 25 s sensor-state window drops legitimate repeated presses.
+        std_raw = (bytes([dev_info & ~0x02]) + raw[7:]) if has_mac else raw
+        native_parsed: tuple[Any, ...] | None = None
+        packet_id: int | None = None
+        if _BTHOME_PARSE_SERVICE_DATA is not None:
+            try:
+                native_parsed = _BTHOME_PARSE_SERVICE_DATA(0xFCD2, std_raw, norm_mac, None)
+                packet_id = native_parsed[4]
+            except ValueError:
+                native_parsed = None
+        trigger_without_packet_id = bool(dev_info & 0x04) and packet_id is None
+        dedup_ttl = 1.5 if trigger_without_packet_id else 25.0
         if counter_tracker is not None and not counter_tracker.accept_passive(
-            norm_mac, _passive_sig(0xFCD2, raw), now
+            norm_mac, _passive_sig(0xFCD2, raw), now, ttl_s=dedup_ttl
         ):
             return None
-        if _BTHOME_PARSE_SERVICE_DATA is not None and b"\x3a\x81" not in raw:
-            std_raw = (bytes([dev_info & ~0x02]) + raw[7:]) if has_mac else raw
-            try:
-                _v, _m, _enc, _trig, pkt_id, _cnt, meas = _BTHOME_PARSE_SERVICE_DATA(
-                    0xFCD2, std_raw, norm_mac, None
+        if native_parsed is not None and b"\x3a\x81" not in raw:
+            _v, _m, _enc, _trig, pkt_id, _cnt, meas = native_parsed
+            items = _map_native_bthome_measurements(meas)
+            if items:
+                return PassiveBleResult(
+                    mac=norm_mac,
+                    brand="BTHome",
+                    model="BTHome v2 Sensor",
+                    protocol="bthome_v2",
+                    frame_cnt=pkt_id,
+                    items=items,
                 )
-                items = _map_native_bthome_measurements(meas)
-                if items:
-                    return PassiveBleResult(
-                        mac=norm_mac,
-                        brand="BTHome",
-                        model="BTHome v2 Sensor",
-                        protocol="bthome_v2",
-                        frame_cnt=pkt_id,
-                        items=items,
-                    )
-            except ValueError:
-                pass
         payload = raw[idx:]
 
     out: list[_EID_ITEM] = []

@@ -434,8 +434,9 @@ def _install_ha_stubs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     ha_const.UnitOfTime = SimpleNamespace(SECONDS="s", MINUTES="min", HOURS="h")  # type: ignore[attr-defined]
     ha_const.PERCENTAGE = "%"  # type: ignore[attr-defined]
     ha_const.LIGHT_LUX = "lx"  # type: ignore[attr-defined]
-    ha_const.CONCENTRATION_MICROGRAMS_PER_CUBIC_METER = "μg/m³"  # type: ignore[attr-defined]
-    ha_const.CONCENTRATION_MILLIGRAMS_PER_CUBIC_METER = "mg/m³"  # type: ignore[attr-defined]
+    ha_const.UnitOfDensity = SimpleNamespace(  # type: ignore[attr-defined]
+        GRAMS_PER_CUBIC_METER="g/m³", MILLIGRAMS_PER_CUBIC_METER="mg/m³", MICROGRAMS_PER_CUBIC_METER="μg/m³"
+    )
     ha_const.CONCENTRATION_PARTS_PER_MILLION = "ppm"  # type: ignore[attr-defined]
     ha_const.ATTR_TEMPERATURE = "temperature"  # type: ignore[attr-defined]
     ha_const.CONF_DEVICE_ID = "device_id"  # type: ignore[attr-defined]
