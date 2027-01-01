@@ -748,6 +748,14 @@ class EspHomeProxyPool:
         self._breakers: dict[str, ProxyCircuitBreaker] = {}
         self._auth_warned_proxies: set[str] = set()
         self._proxy_health: dict[str, ProxyHealth] = {}
+        self._diagnostic_counters: collections.Counter[str] = collections.Counter()
+        self._diagnostic_active: dict[str, set[str]] = {
+            "scan_subscriber_contention": set(),
+            "scanner_mode_conflict": set(),
+            "gatt_slot_exhaustion": set(),
+            "esphome_proxy_failure": set(),
+        }
+        self._proxy_last_errors: dict[str, tuple[str, float]] = {}
         self._health_seeds: collections.OrderedDict[str, dict[str, float]] = collections.OrderedDict()
         self._gatt_handle_cache: collections.OrderedDict[str, tuple[int, int, int]] = collections.OrderedDict()
         self._candidates: collections.OrderedDict[tuple[str, str], ProxyCandidate] = collections.OrderedDict()
@@ -790,7 +798,9 @@ class EspHomeProxyPool:
         # Track highest-TTL direct 0x2A originator MAC per Mesh src address: src -> (ttl, mac, last_seen)
         self._src_best_ttl: collections.OrderedDict[int, tuple[int, str, float]] = collections.OrderedDict()
         # Bounded per-device, per-proxy EWMA RSSI matrix: dev_key -> {proxy_key -> ProxyRssiSample}
-        self._device_proxy_rssi: collections.OrderedDict[str, dict[str, ProxyRssiSample]] = collections.OrderedDict()
+        self._device_proxy_rssi: collections.OrderedDict[
+            str, collections.OrderedDict[str, ProxyRssiSample]
+        ] = collections.OrderedDict()
 
         # Stats & diagnostics
         self.adv_total: int = 0
@@ -806,6 +816,39 @@ class EspHomeProxyPool:
     @property
     def running(self) -> bool:
         return self._running
+
+    def _set_diagnostic_active(self, code: str, proxy_keys: set[str]) -> None:
+        """Track active proxy members and count each inactive-to-active incident."""
+        current = self._diagnostic_active.setdefault(code, set())
+        was_active = bool(current)
+        current.clear()
+        current.update(proxy_keys)
+        if current and not was_active:
+            self._diagnostic_counters[f"{code}_events"] += 1
+
+    def _on_client_diagnostic_event(
+        self,
+        proxy_key: str,
+        generation: int,
+        code: str,
+        active: bool,
+        _detail: str,
+    ) -> None:
+        if not self._owns_proxy_generation(proxy_key, generation):
+            return
+        members = self._diagnostic_active.setdefault(code, set())
+        was_active = bool(members)
+        if active:
+            members.add(proxy_key)
+        else:
+            members.discard(proxy_key)
+        if members and not was_active:
+            self._diagnostic_counters[f"{code}_events"] += 1
+
+    def _clear_proxy_diagnostic_state(self, proxy_key: str) -> None:
+        for members in self._diagnostic_active.values():
+            members.discard(proxy_key)
+
     @property
     def active_session(self) -> ActiveGattSession | None:
         return self._session
@@ -1352,6 +1395,8 @@ class EspHomeProxyPool:
             self._breakers.pop(key, None)
             self._proxy_health.pop(key, None)
             self._health_seeds.pop(key, None)
+            self._proxy_last_errors.pop(key, None)
+            self._clear_proxy_diagnostic_state(key)
             lk = self._proxy_tx_locks.get(key)
             if lk is not None and not lk.locked():
                 self._proxy_tx_locks.pop(key, None)
@@ -1472,6 +1517,9 @@ class EspHomeProxyPool:
                 cfg.port,
                 noise_psk=cfg.noise_psk,
                 name=cfg.name or cfg.key,
+                on_diagnostic_event=lambda code, active, detail, k=cfg.key, g=gen: (
+                    self._on_client_diagnostic_event(k, g, code, active, detail)
+                ),
             )
             client._on_raw_adv = (
                 lambda _pname, adv, k=cfg.key, cl=client, g=gen: self._on_client_raw_adv(k, cl, adv, g)
@@ -1506,6 +1554,7 @@ class EspHomeProxyPool:
                 connected_at = time.monotonic()
                 self._auth_warned_proxies.discard(cfg.key)
                 breaker.record_success()
+                self._diagnostic_active["esphome_proxy_failure"].discard(cfg.key)
                 self.elect_cluster_roles(now=connected_at)
                 self._wake_gatt_manager()
                 _LOGGER.info("Connected to ESPHome proxy %s (%s)", client.name, cfg.key)
@@ -1515,6 +1564,9 @@ class EspHomeProxyPool:
                 return
             except Exception as exc:
                 breaker.record_failure()
+                self._diagnostic_counters["esphome_proxy_failure_events"] += 1
+                self._diagnostic_active["esphome_proxy_failure"].add(cfg.key)
+                self._proxy_last_errors[cfg.key] = (str(exc), time.monotonic())
                 if _is_esphome_auth_mismatch_error(exc):
                     auth_mismatch = True
                     breaker.force_open()
@@ -1539,6 +1591,8 @@ class EspHomeProxyPool:
                         self._client_generations.pop(cfg.key, None)
                 self._clear_session(proxy_key=cfg.key, notify=True, expected_gen=gen)
                 if owns_gen or owns_client:
+                    self._diagnostic_active["scan_subscriber_contention"].discard(cfg.key)
+                    self._diagnostic_active["scanner_mode_conflict"].discard(cfg.key)
                     self.elect_cluster_roles()
                 with contextlib.suppress(Exception):
                     await client.close()
@@ -1609,8 +1663,11 @@ class EspHomeProxyPool:
         if len(self._candidates) <= _MAX_CANDIDATES:
             return
         cutoff_c = now - self._candidate_ttl_s
-        for ck in [k for k, v in self._candidates.items() if v.last_seen < cutoff_c]:
-            self._candidates.pop(ck, None)
+        while self._candidates:
+            oldest_key = next(iter(self._candidates))
+            if self._candidates[oldest_key].last_seen >= cutoff_c:
+                break
+            self._candidates.popitem(last=False)
         while len(self._candidates) > _MAX_CANDIDATES:
             self._candidates.popitem(last=False)
     def _upsert_candidate(
@@ -1803,7 +1860,7 @@ class EspHomeProxyPool:
         self._bump_device_proxy_counter(self._device_rx_counts, device_key, proxy_key)
         pmap = self._device_proxy_rssi.get(device_key)
         if pmap is None:
-            pmap = {}
+            pmap = collections.OrderedDict()
             put_lru(self._device_proxy_rssi, device_key, pmap, limit=_MAX_DEVICE_RSSI_ENTRIES)
         else:
             self._device_proxy_rssi.move_to_end(device_key)
@@ -1811,16 +1868,19 @@ class EspHomeProxyPool:
         if sample is None:
             if len(pmap) >= _MAX_PROXIES_PER_DEV:
                 cutoff = now - _DEVICE_RSSI_TTL_S
-                for pk_old, s_old in list(pmap.items()):
-                    if s_old.last_seen < cutoff:
-                        pmap.pop(pk_old, None)
+                while pmap:
+                    oldest_sample = next(iter(pmap.values()))
+                    if oldest_sample.last_seen >= cutoff:
+                        break
+                    pmap.popitem(last=False)
                 if len(pmap) >= _MAX_PROXIES_PER_DEV:
-                    oldest_pk = min(pmap, key=lambda k: pmap[k].last_seen)
-                    pmap.pop(oldest_pk, None)
+                    pmap.popitem(last=False)
             pmap[proxy_key] = ProxyRssiSample(rssi, now, source)
             self._invalidate_cluster_cache()
         else:
             sample.update(rssi, now, source)
+            if isinstance(pmap, collections.OrderedDict):
+                pmap.move_to_end(proxy_key)
         npool = self._get_native_proxy_pool()
         if npool is not None:
             npool.observe_rssi(device_key, proxy_key, int(rssi), float(now))
@@ -2250,9 +2310,9 @@ class EspHomeProxyPool:
         cluster_pri, _ = self.elect_cluster_roles(now=t)
         cutoff = t - self._candidate_ttl_s
         pref = prefer_mac.strip().upper()
-        ready: list[tuple[int, tuple[int, int, float], ProxyCandidate]] = []
-        backed_off: list[tuple[int, float, tuple[int, int, float], ProxyCandidate]] = []
-        saw_zero_slots = False
+        best_ready: tuple[int, tuple[int, int, float], ProxyCandidate] | None = None
+        best_backed_off: tuple[int, float, tuple[int, int, float], ProxyCandidate] | None = None
+        zero_slot_proxies: set[str] = set()
 
         for k, cand in list(self._candidates.items()):
             if cand.last_seen < cutoff:
@@ -2265,7 +2325,7 @@ class EspHomeProxyPool:
                 continue
             slot_tier = self._client_slot_tier(client)
             if slot_tier <= 0:
-                saw_zero_slots = True
+                zero_slot_proxies.add(cand.proxy_key)
                 continue
             rank = self._candidate_score(cand, client)
             if cluster_pri and cand.proxy_key == cluster_pri:
@@ -2276,17 +2336,22 @@ class EspHomeProxyPool:
             if (bo is not None and bo[1] > t) or is_open:
                 if ignore_backoff:
                     retry_at = bo[1] if bo is not None else t
-                    backed_off.append((pref_hit, -retry_at, rank, cand))
+                    backed = (pref_hit, -retry_at, rank, cand)
+                    if best_backed_off is None or (backed[0], backed[2], backed[1]) > (
+                        best_backed_off[0], best_backed_off[2], best_backed_off[1]
+                    ):
+                        best_backed_off = backed
                 continue
-            ready.append((pref_hit, rank, cand))
+            ready = (pref_hit, rank, cand)
+            if best_ready is None or ready[:2] > best_ready[:2]:
+                best_ready = ready
 
-        if ready:
-            ready.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            return ready[0][2]
-        if ignore_backoff and backed_off:
-            backed_off.sort(key=lambda item: (item[0], item[2], item[1]), reverse=True)
-            return backed_off[0][3]
-        if saw_zero_slots and not self._session:
+        self._set_diagnostic_active("gatt_slot_exhaustion", zero_slot_proxies)
+        if best_ready is not None:
+            return best_ready[2]
+        if ignore_backoff and best_backed_off is not None:
+            return best_backed_off[3]
+        if zero_slot_proxies and not self._session:
             self.last_gatt_error = "所有在线 ESPHome 代理均无空闲 BLE 连接槽 (connections_free=0)"
         return None
     def should_roam(self, sess: ActiveGattSession, best: ProxyCandidate, now: float | None = None) -> bool:
@@ -2318,7 +2383,7 @@ class EspHomeProxyPool:
         cutoff = t - self._candidate_ttl_s
         used_proxies = {s.proxy_key for s in self.active_sessions}
         used_macs = {s.ble_mac for s in self.active_sessions}
-        ready: list[tuple[tuple[int, int, float], ProxyCandidate]] = []
+        best: tuple[tuple[int, int, float], ProxyCandidate] | None = None
         for k, cand in list(self._candidates.items()):
             if cand.last_seen < cutoff:
                 self._candidates.pop(k, None)
@@ -2339,11 +2404,10 @@ class EspHomeProxyPool:
             rank = self._candidate_score(cand, client)
             if cluster_sec and cand.proxy_key == cluster_sec:
                 rank = (rank[0], rank[1], rank[2] + 6.0)
-            ready.append((rank, cand))
-        if not ready:
-            return None
-        ready.sort(key=lambda item: item[0], reverse=True)
-        return ready[0][1]
+            ranked = (rank, cand)
+            if best is None or rank > best[0]:
+                best = ranked
+        return best[1] if best is not None else None
     def _notify_gatt_disconnected(self) -> None:
         if self._on_gatt_disconnected is not None:
             with contextlib.suppress(Exception):
@@ -2834,6 +2898,7 @@ class EspHomeProxyPool:
                         raise
 
                 if sess is None:
+                    self._diagnostic_counters["gatt_connect_failure_events"] += 1
                     self._record_cand_failure(cand.proxy_key, cand.ble_mac)
                     health.record_outcome(False)
                     breaker.record_failure()
@@ -2912,6 +2977,7 @@ class EspHomeProxyPool:
                     with contextlib.suppress(Exception):
                         await asyncio.wait_for(client.ble_disconnect(addr_int), timeout=1.5)
                 self.last_gatt_error = f"{cand.proxy_key} -> {cand.ble_mac}: {exc}"
+                self._diagnostic_counters["gatt_connect_failure_events"] += 1
                 _LOGGER.warning("GATT Proxy connect failed (%s -> %s): %s", cand.proxy_key, cand.ble_mac, exc)
                 self._clear_session(proxy_key=cand.proxy_key, notify=False)
                 self._record_cand_failure(cand.proxy_key, cand.ble_mac)
@@ -3810,6 +3876,7 @@ class EspHomeProxyPool:
                     "connected": bool(client and client.connected),
                     "connections_free": client.connections_free if client else 0,
                     "connections_limit": client.connections_limit if client else 0,
+                    "connections_reported": bool(getattr(client, "connections_reported", False)) if client else False,
                     "supports_adv_tx": bool(client and client.supports_adv_tx),
                     "adv_tx_args": adv_tx_args,
                     "adv_count": client.adv_count if client else 0,
@@ -3832,10 +3899,77 @@ class EspHomeProxyPool:
                     "subscription_conflict": bool(getattr(client, "subscription_conflict", False)) if client else False,
                     "scanner_state": getattr(client, "scanner_state", None) if client else None,
                     "scanner_mode": getattr(client, "scanner_mode", None) if client else None,
+                    "scanner_configured_mode": getattr(client, "scanner_configured_mode", None) if client else None,
+                    "scanner_mode_conflict": bool(
+                        client
+                        and getattr(client, "scanner_mode", None) is not None
+                        and getattr(client, "scanner_configured_mode", None) is not None
+                        and getattr(client, "scanner_mode", None) != getattr(client, "scanner_configured_mode", None)
+                    ),
+                    "last_ble_error": int(getattr(client, "last_ble_error", 0) or 0) if client else 0,
+                    "diagnostic_counters": dict(getattr(client, "diagnostic_counters", {})) if client else {},
                     "last_error": client.last_error if client else "",
                 }
             )
         return proxies_out
+
+    def _contention_snapshot(self, proxies_out: list[dict[str, Any]], now: float) -> dict[str, Any]:
+        """Return mutually distinguishable Bluetooth/GATT contention evidence."""
+        scan_keys = sorted(str(p["key"]) for p in proxies_out if p.get("subscription_conflict"))
+        scanner_mode_keys = sorted(str(p["key"]) for p in proxies_out if p.get("scanner_mode_conflict"))
+        fresh_candidate_proxies = {
+            cand.proxy_key
+            for cand in self._candidates.values()
+            if cand.last_seen >= now - self._candidate_ttl_s
+        }
+        candidate_status = [p for p in proxies_out if p.get("key") in fresh_candidate_proxies and p.get("connected")]
+        slot_keys = sorted(
+            str(p["key"])
+            for p in candidate_status
+            if p.get("connections_reported") and int(p.get("connections_free") or 0) <= 0
+        )
+        slots_exhausted = bool(candidate_status) and len(slot_keys) == len(candidate_status)
+        failed_keys = sorted(self._diagnostic_active["esphome_proxy_failure"])
+        proxy_failures = []
+        for key in failed_keys:
+            error, seen_at = self._proxy_last_errors.get(key, ("", now))
+            proxy_failures.append(
+                {
+                    "proxy": key,
+                    "last_error": error,
+                    "age_s": round(max(0.0, now - seen_at), 1),
+                }
+            )
+        active_causes: list[str] = []
+        if scan_keys:
+            active_causes.append("scan_subscriber_contention")
+        if slots_exhausted:
+            active_causes.append("gatt_slot_exhaustion")
+        if scanner_mode_keys:
+            active_causes.append("scanner_mode_conflict")
+        if failed_keys:
+            active_causes.append("esphome_proxy_failure")
+        return {
+            "active_causes": active_causes,
+            "counters": {
+                "scan_subscriber_contention_events": self._diagnostic_counters[
+                    "scan_subscriber_contention_events"
+                ],
+                "scanner_mode_conflict_events": self._diagnostic_counters["scanner_mode_conflict_events"],
+                "gatt_slot_exhaustion_events": self._diagnostic_counters["gatt_slot_exhaustion_events"],
+                "gatt_connect_failure_events": self._diagnostic_counters["gatt_connect_failure_events"],
+                "esphome_proxy_failure_events": self._diagnostic_counters["esphome_proxy_failure_events"],
+            },
+            "scan_subscriber_contention": {"active": bool(scan_keys), "proxies": scan_keys},
+            "gatt_slot_exhaustion": {
+                "active": slots_exhausted,
+                "proxies": slot_keys,
+                "candidate_proxy_count": len(candidate_status),
+            },
+            "scanner_mode_conflict": {"active": bool(scanner_mode_keys), "proxies": scanner_mode_keys},
+            "esphome_proxy_failure": {"active": bool(failed_keys), "proxies": proxy_failures},
+        }
+
     def snapshot(self) -> dict:
         """Public diagnostics snapshot (never contains Noise PSKs or Mesh keys)."""
         now = time.monotonic()
@@ -3873,6 +4007,7 @@ class EspHomeProxyPool:
         return {
             "proxies": proxies_out,
             "cluster": self.cluster_snapshot(now=now),
+            "contention": self._contention_snapshot(proxies_out, now),
             "subscription_conflicts": [str(p["key"]) for p in proxies_out if p.get("subscription_conflict")],
             "adv_tx_proxies": self.adv_tx_proxy_keys,
             "gatt_session": (

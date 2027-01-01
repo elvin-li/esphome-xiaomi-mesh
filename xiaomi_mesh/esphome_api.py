@@ -663,6 +663,7 @@ class EspHomeProxyClient:
         on_gatt_notify: Callable[[str, int, int, bytes], None] | None = None,
         on_disconnect: Callable[[str, str], None] | None = None,
         on_scanner_state: Callable[[str, int, int, int], None] | None = None,
+        on_diagnostic_event: Callable[[str, bool, str], None] | None = None,
     ) -> None:
         self.host = host.strip()
         self.port = int(port)
@@ -673,6 +674,7 @@ class EspHomeProxyClient:
         self._on_gatt_notify = on_gatt_notify
         self._on_disconnect = on_disconnect
         self._on_scanner_state = on_scanner_state
+        self._on_diagnostic_event = on_diagnostic_event
 
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
@@ -694,6 +696,8 @@ class EspHomeProxyClient:
         self.adv_count: int = 0
         self.bad_adv_addr_dropped: int = 0
         self.last_error: str = ""
+        self.diagnostic_counters: collections.Counter[str] = collections.Counter()
+        self._diagnostic_states: dict[str, bool] = {}
         self._ble_connected_addrs: set[int] = set()
         self._peer_disconnecting: bool = False
         self._reset_session_state()
@@ -707,6 +711,18 @@ class EspHomeProxyClient:
         self._pending_list_services: asyncio.Future | None = None
         self._pending_service_calls: dict[int, asyncio.Future[tuple[bool, str]]] = {}
         self._next_service_call_id: int = 1
+
+    def _set_diagnostic_state(self, code: str, active: bool, detail: str = "") -> None:
+        """Publish a diagnostic state transition and count new incidents."""
+        enabled = bool(active)
+        if self._diagnostic_states.get(code, False) == enabled:
+            return
+        self._diagnostic_states[code] = enabled
+        if enabled:
+            self.diagnostic_counters[f"{code}_events"] += 1
+        if self._on_diagnostic_event is not None:
+            with contextlib.suppress(Exception):
+                self._on_diagnostic_event(code, enabled, detail)
 
     def _reset_session_state(self) -> None:
         self._connected = False
@@ -726,6 +742,8 @@ class EspHomeProxyClient:
         self.scanner_configured_mode = None
         self.subscription_confirmed = False
         self.subscription_conflict = False
+        self._diagnostic_states["scan_subscriber_contention"] = False
+        self._diagnostic_states["scanner_mode_conflict"] = False
         self.last_ble_error = 0
     @property
     def connected(self) -> bool:
@@ -1084,6 +1102,12 @@ class EspHomeProxyClient:
                 if not self._connected or self._closing or self.subscription_confirmed:
                     return
                 self.subscription_conflict = True
+                self._set_diagnostic_state(
+                    "scan_subscriber_contention",
+                    True,
+                    "BluetoothScannerStateResponse missing after advertisement subscription",
+                )
+                self.diagnostic_counters["subscription_retries"] += 1
                 if attempt == 0:
                     _LOGGER.warning(
                         "%s: no BluetoothScannerStateResponse %.0fs after subscribing; "
@@ -1110,6 +1134,11 @@ class EspHomeProxyClient:
                 attempt += 1
             if self._connected and not self._closing and not self.subscription_confirmed:
                 self.subscription_conflict = True
+                self._set_diagnostic_state(
+                    "scan_subscriber_contention",
+                    True,
+                    "BLE advertisement subscriber slot remained unavailable after retries",
+                )
                 _LOGGER.warning(
                     "%s: stopping BLE advertisement resubscribe after %d attempts to avoid "
                     "interrupting another active client (such as HA's ESPHome Bluetooth proxy pipeline); "
@@ -1123,6 +1152,7 @@ class EspHomeProxyClient:
         self._cancel_subscription_watchdog()
         self.subscription_confirmed = False
         self.subscription_conflict = False
+        self._set_diagnostic_state("scan_subscriber_contention", False)
         pkts: list[tuple[int, bytes]] = []
         if include_conn_free:
             pkts.append((MSG_BLE_CONN_FREE_SUB_REQ, b""))
@@ -1552,6 +1582,12 @@ class EspHomeProxyClient:
             self.scanner_configured_mode = cfg_mode
             self.subscription_confirmed = True
             self.subscription_conflict = False
+            self._set_diagnostic_state("scan_subscriber_contention", False)
+            self._set_diagnostic_state(
+                "scanner_mode_conflict",
+                mode != cfg_mode,
+                f"scanner mode {mode} differs from configured mode {cfg_mode}",
+            )
             self._cancel_subscription_watchdog()
             if self._on_scanner_state is not None:
                 with contextlib.suppress(Exception):

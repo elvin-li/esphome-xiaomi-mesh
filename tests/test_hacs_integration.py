@@ -1722,10 +1722,18 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
                 name=name,
                 connections_free=free,
                 connections_limit=3,
+                connections_reported=True,
                 supports_adv_tx=False,
                 adv_count=42,
                 device_info=SimpleNamespace(esphome_version="2026.2.0"),
                 rtt_ms=11.5,
+                subscription_confirmed=True,
+                subscription_conflict=False,
+                scanner_state=2,
+                scanner_mode=1,
+                scanner_configured_mode=1,
+                last_ble_error=0,
+                diagnostic_counters={},
                 last_error="",
             )
 
@@ -1733,6 +1741,17 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
             "198.51.100.55:6053": _mock_client("esp-proxy", 2),
             "192.0.2.44:6053": _mock_client("esp-proxy-2", 1),
         }
+        issue15_client = coord.pool._clients["198.51.100.55:6053"]
+        issue15_client.connections_free = 0
+        issue15_client.subscription_conflict = True
+        issue15_client.scanner_mode = 0
+        now = time.monotonic()
+        pool_mod = importlib.import_module("xiaomi_mesh.esphome_pool")
+        issue15_candidate = pool_mod.ProxyCandidate(
+            "198.51.100.55:6053", mesh_mac, 0, -52, now, ema_rssi=-52.0
+        )
+        coord.pool._candidates[(issue15_candidate.proxy_key, mesh_mac)] = issue15_candidate
+        coord.pool.select_best_candidate(now=now)
         coord.active_proxy_mac = mesh_mac
         coord.active_proxy_source = "esphome_pool"
         coord.last_gatt_error = f"err on 198.51.100.55 ({mesh_mac}) token={inline_secret}"
@@ -1743,6 +1762,14 @@ class TestHacsIntegrationImportAndFlow(unittest.IsolatedAsyncioTestCase):
         snap0 = coord.get_diagnostics_snapshot()
         self.assertEqual(snap0["mesh_stats"]["spec_cache_size"], 0)
         self.assertTrue(snap0["mesh_stats"]["catalog_loaded"])
+        self.assertEqual(
+            snap0["contention"]["active_causes"],
+            ["ha_bluetooth_scan_contention", "gatt_slot_exhaustion", "scanner_mode_conflict"],
+        )
+        self.assertTrue(snap0["contention"]["ha_bluetooth_scan_contention"]["active"])
+        self.assertEqual(snap0["contention"]["ha_bluetooth_scan_contention"]["ha_scanner_count"], 1)
+        self.assertTrue(snap0["contention"]["gatt_slot_exhaustion"]["active"])
+        self.assertTrue(snap0["contention"]["scanner_mode_conflict"]["active"])
 
         # 1. ConfigEntry diagnostics layered redaction
         d_entry = await diag_mod.async_get_config_entry_diagnostics(hass, entry)

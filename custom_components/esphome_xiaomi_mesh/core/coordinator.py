@@ -806,6 +806,31 @@ class XiaomiMeshCoordinator(CoordinatorPersistenceMixin, CoordinatorRoomProximit
         exposed_count = sum(1 for d in all_devs if self.is_device_exposed(d))
         unsaved_count = sum(1 for d in all_devs if not d.saved and d.did not in self.suppressed_dids)
         mismatched, own_mismatched, own_labels = self.mismatched_network_details()
+        pool_snap = self.pool.snapshot()
+        pool_contention = pool_snap.get("contention", {})
+        scanner_count = self._bt_scanner_count()
+        scan_subscriber = pool_contention.get("scan_subscriber_contention", {})
+        ha_scan_contention = bool(scanner_count > 0 and scan_subscriber.get("active"))
+        raw_causes = list(pool_contention.get("active_causes", ()))
+        active_causes = [
+            "ha_bluetooth_scan_contention" if cause == "scan_subscriber_contention" and ha_scan_contention
+            else "direct_scan_subscriber_contention" if cause == "scan_subscriber_contention"
+            else cause
+            for cause in raw_causes
+        ]
+        contention = {
+            "active_causes": active_causes,
+            "counters": dict(pool_contention.get("counters", {})),
+            "ha_bluetooth_scan_contention": {
+                "active": ha_scan_contention,
+                "ha_scanner_count": scanner_count,
+                "direct_proxy_subscription_conflict": bool(scan_subscriber.get("active")),
+                "proxies": list(scan_subscriber.get("proxies", ())),
+            },
+            "gatt_slot_exhaustion": dict(pool_contention.get("gatt_slot_exhaustion", {})),
+            "scanner_mode_conflict": dict(pool_contention.get("scanner_mode_conflict", {})),
+            "esphome_proxy_failure": dict(pool_contention.get("esphome_proxy_failure", {})),
+        }
         snapshot: dict[str, Any] = {
             "keys_ready": mesh.keys_ready,
             "network_id": mesh.network_id.hex() if mesh.keys_ready else "",
@@ -829,8 +854,9 @@ class XiaomiMeshCoordinator(CoordinatorPersistenceMixin, CoordinatorRoomProximit
             "self_heal_history": list(self.self_healer.history),
             "unreachable_dids": sorted(self._unreachable_dids),
             "health": self.health_diagnostics(),
+            "contention": contention,
             "ha_bluetooth": {
-                "scanner_count": self._bt_scanner_count(),
+                "scanner_count": scanner_count,
                 "candidate_count": len(self._proxy_candidates),
                 "watched_adv_macs": len(self._adv_mac_unsubs),
                 "gatt_connected": self._has_ha_bleak_gatt(),
@@ -840,7 +866,7 @@ class XiaomiMeshCoordinator(CoordinatorPersistenceMixin, CoordinatorRoomProximit
                 "connected_proxies": self.pool.connected_proxy_keys,
                 "gatt_connected": self.pool.has_active_gatt,
                 "subscription_conflicts": self.pool.subscription_conflicts,
-                "snapshot": (pool_snap := self.pool.snapshot()),
+                "snapshot": pool_snap,
             },
             "device_rssi": pool_snap.get("device_rssi", {}),
             "subscription_conflicts": self.pool.subscription_conflicts,
