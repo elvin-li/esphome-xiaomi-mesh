@@ -1,6 +1,7 @@
 """Regression tests for the current audit fixes in the decode lane."""
 from __future__ import annotations
 
+import importlib.util
 import sys
 import types
 from pathlib import Path
@@ -40,30 +41,56 @@ def test_packet_id_keeps_strong_duplicate_identity() -> None:
 
 
 def test_hacs_native_loader_removes_half_initialized_module(tmp_path: Path) -> None:
-    from custom_components.esphome_xiaomi_mesh.core import _bootstrap as bootstrap
+    bootstrap_path = (
+        Path(__file__).parents[1]
+        / "custom_components"
+        / "esphome_xiaomi_mesh"
+        / "core"
+        / "_bootstrap.py"
+    )
+    spec = importlib.util.spec_from_file_location("_test_esphome_xiaomi_mesh_bootstrap", bootstrap_path)
+    assert spec is not None and spec.loader is not None
+    bootstrap = importlib.util.module_from_spec(spec)
 
-    target: dict[str, object] = {}
-    bootstrap._install_wheel_native_loader_fallback(target)
-    native_platform_tag = target["native_platform_tag"]
-    load_native = target["load_native"]
-    assert callable(native_platform_tag) and callable(load_native)
+    missing = object()
+    saved_native = sys.modules.get("xiaomi_mesh_native", missing)
+    saved_meta_path = list(sys.meta_path)
+    try:
+        # Load the bootstrap module directly so this unit test does not import the
+        # Home Assistant integration package or leak its finder into later tests.
+        spec.loader.exec_module(bootstrap)
+        target: dict[str, object] = {}
+        bootstrap._install_wheel_native_loader_fallback(target)
+        native_platform_tag = target["native_platform_tag"]
+        load_native = target["load_native"]
+        assert callable(native_platform_tag) and callable(load_native)
 
-    native_dir = tmp_path / "_native"
-    native_dir.mkdir()
-    (native_dir / f"xiaomi_mesh_native.{native_platform_tag()}.abi3.so").write_bytes(b"broken")
+        native_dir = tmp_path / "_native"
+        native_dir.mkdir()
+        (native_dir / f"xiaomi_mesh_native.{native_platform_tag()}.abi3.so").write_bytes(b"broken")
 
-    class BrokenLoader:
-        def exec_module(self, _module) -> None:
-            raise RuntimeError("broken extension")
+        class BrokenLoader:
+            def exec_module(self, _module) -> None:
+                raise RuntimeError("broken extension")
 
-    sys.modules.pop("xiaomi_mesh_native", None)
-    with (
-        patch.object(bootstrap, "_CC_ROOT", tmp_path),
-        patch.object(bootstrap.importlib.machinery, "ExtensionFileLoader", return_value=BrokenLoader()),
-        patch.object(bootstrap.importlib.util, "spec_from_loader", return_value=object()),
-        patch.object(bootstrap.importlib.util, "module_from_spec", return_value=types.ModuleType("xiaomi_mesh_native")),
-    ):
-        with pytest.raises(RuntimeError, match="broken extension"):
-            load_native()
+        sys.modules.pop("xiaomi_mesh_native", None)
+        with (
+            patch.object(bootstrap, "_CC_ROOT", tmp_path),
+            patch.object(bootstrap.importlib.machinery, "ExtensionFileLoader", return_value=BrokenLoader()),
+            patch.object(bootstrap.importlib.util, "spec_from_loader", return_value=object()),
+            patch.object(
+                bootstrap.importlib.util,
+                "module_from_spec",
+                return_value=types.ModuleType("xiaomi_mesh_native"),
+            ),
+        ):
+            with pytest.raises(RuntimeError, match="broken extension"):
+                load_native()
 
-    assert "xiaomi_mesh_native" not in sys.modules
+        assert "xiaomi_mesh_native" not in sys.modules
+    finally:
+        sys.meta_path[:] = saved_meta_path
+        if saved_native is missing:
+            sys.modules.pop("xiaomi_mesh_native", None)
+        else:
+            sys.modules["xiaomi_mesh_native"] = saved_native
