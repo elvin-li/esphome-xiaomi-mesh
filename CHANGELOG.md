@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.22] - 2027-01-02
+
+### Fixed
+- **ESPHome Segment ACK transport failover**: completed Segment ACK transport failover across proxy nodes.
+- **BLE BTHome dedup & HACS native loader**: repaired BTHome deduplication and native `.abi3.so` loading, with isolated regression coverage.
+
+### Performance & Maintenance
+- **Bluetooth contention diagnostics**: added Bluetooth pool contention diagnostics and lazy health sample ring allocation.
+- **Codebase & version hygiene**: synced Rust workspace version with manifest/pyproject/addon and removed unreferenced helpers (#16).
+
 ## [1.1.21] - 2026-12-28
 
 ### Fixed
